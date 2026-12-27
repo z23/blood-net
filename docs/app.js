@@ -140,9 +140,9 @@ const PACKAGES = [
     cat: "telemetry",
     badge: "pure · caps: []",
     badgeClass: "badge-pure",
-    rfcs: "sFlow v5 · RFC 2863 Counters",
-    desc: "sFlow v5 datagram codec for compact/expanded Flow & Counter samples, Extended Gateway/Router/Switch, generic interface counters, and L2/802.1Q/IP/L4 sampled header parser.",
-    apis: ["decode_datagram", "encode_datagram", "parse_header_summary", "InterfaceCounters"],
+    rfcs: "sFlow v5 · RFC 2863 · RFC 3635 · IEEE 802.3ad · VXLAN/GRE/MPLS",
+    desc: "Clean-room sFlow v5 codec: compact/expanded Flow & Counter samples, Extended MPLS/NAT/URL/User/TCP-Info/Gateway/Router/Switch, Interface/Ethernet/VLAN/LAG/Processor/Host counters, and QinQ/MPLS/IPv6-ext/GRE/VXLAN header parser.",
+    apis: ["decode_datagram", "encode_datagram", "parse_header_summary", "InterfaceCounters", "EthernetCounters", "LagPortStats", "HostCpuCounters"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/sflow --name net.sflow`,
   },
   {
