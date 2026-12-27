@@ -325,3 +325,164 @@ test "live udp loopback snmpv3 discovery, time-window resync, and authPriv get s
         assert v3.engine_state() is .Some(st) && st.engine_boots == 4 && st.engine_time == 901
     }
 }
+
+priv fn serve_v3_engine_rotation(
+    fd: std.os.Fd,
+    eid1: Vec<u8>,
+    eid2: Vec<u8>,
+    creds: V3Credentials,
+) -> u8 needs { std.sys.Net } fails { Error } {
+    let disc_creds: V3Credentials = V3Credentials {
+        user_name: "", security_level: .NoAuthNoPriv, auth_protocol: .None, priv_protocol: .None,
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+
+    // 1. Initial discovery -> eid1
+    let info1: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut rx, 4096) catch { e => fail .Io(e) }
+    let req1: V3Message = decode_v3_message(rx.view_of(), disc_creds, .None, true)?
+    let rep1: V3Message = V3Message {
+        header: V3Header { msg_id: req1.header.msg_id, reportable: false },
+        usm: UsmParams { engine_id: eid1.clone(), engine_boots: 1, engine_time: 10 },
+        scoped: ScopedPdu {
+            context_engine_id: eid1.clone(),
+            pdu: Pdu {
+                kind: .Report, request_id: req1.scoped.pdu.request_id,
+                varbinds: [VarBind { oid: Oid.parse(OID_USM_STATS_UNKNOWN_ENGINE_IDS)?, value: .Counter32(1) }],
+            },
+        },
+    }
+    let w1: Vec<u8> = encode_v3_message(rep1, disc_creds, [])?
+    let _ = std.sys.Net.send_to(fd, info1.addr, w1.view_of()) catch { e => fail .Io(e) }
+
+    // 2. Client sends authenticated GET with old eid1 -> agent has rotated to eid2 and replies with
+    //    UNAUTHENTICATED usmStatsUnknownEngineIDs Report (RFC 3414 §3.2 item 3b)!
+    rx.clear()
+    let info2: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut rx, 4096) catch { e => fail .Io(e) }
+    let raw2: AnyMessage = decode_any(rx.view_of())?
+    let .V3Raw { header: h2, .. } = raw2 else { fail .BadVersion }
+    let rep2: V3Message = V3Message {
+        header: V3Header { msg_id: h2.msg_id, reportable: false },
+        usm: UsmParams { engine_id: eid2.clone(), engine_boots: 2, engine_time: 50 },
+        scoped: ScopedPdu {
+            context_engine_id: eid2.clone(),
+            pdu: Pdu {
+                kind: .Report, request_id: 0,
+                varbinds: [VarBind { oid: Oid.parse(OID_USM_STATS_UNKNOWN_ENGINE_IDS)?, value: .Counter32(2) }],
+            },
+        },
+    }
+    let w2: Vec<u8> = encode_v3_message(rep2, disc_creds, [])?
+    let _ = std.sys.Net.send_to(fd, info2.addr, w2.view_of()) catch { e => fail .Io(e) }
+
+    // 3. Client re-discovers eid2
+    rx.clear()
+    let info3: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut rx, 4096) catch { e => fail .Io(e) }
+    let req3: V3Message = decode_v3_message(rx.view_of(), disc_creds, .None, true)?
+    let rep3: V3Message = V3Message {
+        header: V3Header { msg_id: req3.header.msg_id, reportable: false },
+        usm: UsmParams { engine_id: eid2.clone(), engine_boots: 2, engine_time: 51 },
+        scoped: ScopedPdu {
+            context_engine_id: eid2.clone(),
+            pdu: Pdu {
+                kind: .Report, request_id: req3.scoped.pdu.request_id,
+                varbinds: [VarBind { oid: Oid.parse(OID_USM_STATS_UNKNOWN_ENGINE_IDS)?, value: .Counter32(3) }],
+            },
+        },
+    }
+    let w3: Vec<u8> = encode_v3_message(rep3, disc_creds, [])?
+    let _ = std.sys.Net.send_to(fd, info3.addr, w3.view_of()) catch { e => fail .Io(e) }
+
+    // 4. Client retries GET authenticated with newly localized keys for eid2 -> agent verifies & replies!
+    rx.clear()
+    let info4: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut rx, 4096) catch { e => fail .Io(e) }
+    let req4: V3Message = decode_v3_message(
+        rx.view_of(), creds, .Some(UsmEngineState { engine_id: eid2.clone(), engine_boots: 2, engine_time: 51 }), false,
+    )?
+    let resp4: V3Message = V3Message {
+        header: V3Header { msg_id: req4.header.msg_id, auth: true, priv_flag: true, reportable: false },
+        usm: UsmParams { engine_id: eid2.clone(), engine_boots: 2, engine_time: 52, user_name: creds.user_name.clone() },
+        scoped: ScopedPdu {
+            context_engine_id: eid2.clone(),
+            pdu: Pdu {
+                kind: .Response, request_id: req4.scoped.pdu.request_id,
+                varbinds: [VarBind { oid: Oid.parse("1.3.6.1.2.1.1.5.0")?, value: .OctetString(std.bytes.of_str("rotated-ok")) }],
+            },
+        },
+    }
+    let w4: Vec<u8> = encode_v3_message(resp4, creds, [9u8, 8, 7, 6, 5, 4, 3, 2])?
+    let _ = std.sys.Net.send_to(fd, info4.addr, w4.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "authenticated V3Client recovers from engine-ID rotation and preserves non-UTF-8 user/context names losslessly" {
+    // 1. Non-UTF-8 msgUserName and contextName round-trip losslessly and enforce exact raw-byte matching.
+    let raw_user: Vec<u8> = [0xfeu8, 0x01u8, 0x80u8]
+    let raw_ctx: Vec<u8> = [0xc0u8, 0xafu8, 0x76u8]
+    let eid: Vec<u8> = [0x80u8, 0x00, 0x00, 0x09, 0x03, 0x11, 0x22, 0x33]
+    let raw_creds: V3Credentials = V3Credentials {
+        user_name: "",
+        user_name_raw: .Some(raw_user.clone()),
+        security_level: .AuthNoPriv,
+        auth_protocol: .Sha256,
+        auth_password: "non-utf8-user-password",
+    }
+    let msg: V3Message = V3Message {
+        header: V3Header { msg_id: 77, auth: true, priv_flag: false, reportable: true },
+        usm: UsmParams { engine_id: eid.clone(), engine_boots: 1, engine_time: 10 },
+        scoped: ScopedPdu {
+            context_engine_id: eid.clone(),
+            context_name_raw: .Some(raw_ctx.clone()),
+            pdu: Pdu { kind: .GetRequest, request_id: 77 },
+        },
+    }
+    let wire: Vec<u8> = encode_v3_message(msg, raw_creds, [])?
+    let dec: V3Message = decode_v3_message(wire.view_of(), raw_creds, .None, false)?
+    assert dec.usm.user_name_bytes() == raw_user
+    assert dec.scoped.context_name_bytes() == raw_ctx
+    // A lossy UTF-8 credential with replacement chars MUST NOT match raw_user!
+    let wrong_lossy_creds: V3Credentials = V3Credentials {
+        user_name: dec.usm.user_name.clone(),
+        security_level: .AuthNoPriv,
+        auth_protocol: .Sha256,
+        auth_password: "non-utf8-user-password",
+    }
+    assert (try decode_v3_message(wire.view_of(), wrong_lossy_creds, .None, false)) is .Err(.AuthenticationFailed)
+
+    // 2. Live authenticated V3Client recovers from an engine-ID change without timing out!
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port: u16 = std.sys.Net.local_port(fd)?
+
+        let eid1: Vec<u8> = [0x80u8, 0x00, 0x00, 0x09, 0x03, 0xaa, 0x00, 0x01]
+        let eid2: Vec<u8> = [0x80u8, 0x00, 0x00, 0x09, 0x03, 0xbb, 0x00, 0x02]
+        let creds: V3Credentials = V3Credentials {
+            user_name: "rot-user",
+            security_level: .AuthPriv,
+            auth_protocol: .Sha256,
+            auth_password: "auth-password-rotate",
+            priv_protocol: .Aes128,
+            priv_password: "priv-password-rotate",
+        }
+        let v3: V3Client = V3Client.open(V3Options {
+            agent: std.sys.SocketAddr.localhost(port),
+            credentials: creds.clone(),
+            timeout_ms: 2000,
+            attempts: 1,
+        })?
+        defer V3Client.close(move v3)
+
+        let sys_name_oid: Oid = Oid.parse("1.3.6.1.2.1.1.5.0")?
+        let vbs: Vec<VarBind> = scope {
+            let srv = fork { serve_v3_engine_rotation(fd, eid1, eid2.clone(), creds)? }
+            let r_res: Result<Vec<VarBind>, Error> = try {
+                let _ = v3.discover()?
+                v3.get([sys_name_oid.copy_owned()])?
+            }
+            let _ = srv.join()?
+            r_res?
+        }
+        assert vbs.len() == 1 && vbs[0].value.as_str() == .Some("rotated-ok")
+        assert v3.engine_state() is .Some(st) && st.engine_id == eid2 && st.engine_boots == 2
+    }
+}
