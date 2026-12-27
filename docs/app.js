@@ -129,9 +129,9 @@ const PACKAGES = [
     cat: "telemetry",
     badge: "pure · caps: []",
     badgeClass: "badge-pure",
-    rfcs: "RFC 7011 (IPFIX) · RFC 3954 (NetFlow v9) · NetFlow v5",
-    desc: "IPFIX v10, NetFlow v9, and NetFlow v5 decoders and encoders with stateful per-domain TemplateCache, enterprise PEN IEs, and variable-length fields.",
-    apis: ["TemplateCache", "decode_packet", "encode_ipfix", "encode_netflow_v5"],
+    rfcs: "RFC 7011 (IPFIX v10) · RFC 3954 (NetFlow v9) · NetFlow v5",
+    desc: "Clean-room IPFIX v10, NetFlow v9 (encoder + decoder + Options Templates), and NetFlow v5 codecs: exporter-scoped SipHash TemplateCache with withdrawal & TTL expiry, 60+ IANA IEs (IPv4/IPv6/MAC/Text), PEN/varlen fields, and sans-I/O TcpStream framer.",
+    apis: ["decode_packet_from", "encode_ipfix", "encode_netflow_v9", "TemplateCache", "TcpStream", "ie_name", "encode_netflow_v5"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/ipfix --name net.ipfix`,
   },
   {
