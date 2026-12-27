@@ -1,0 +1,282 @@
+/// Sans-I/O RADIUS proxy forwarding helpers: `Proxy-State` stacking and per-hop secret re-encryption (`namespace net.radius`).
+///
+/// Pure Blood, zero FFI, zero host capabilities. Re-encrypts `User-Password` (RFC 2865 §5.2),
+/// `Tunnel-Password` (RFC 2868 §3.5), and `MS-MPPE-Send-Key`/`MS-MPPE-Recv-Key` (RFC 2548) across
+/// client/upstream shared-secret boundaries while preserving `Proxy-State` ordering (RFC 2865 §5.33).
+namespace net.radius
+
+/// Parameters for forwarding a decoded client RADIUS request to an upstream home server.
+@derive(std.Eq, std.Show)
+pub struct ProxyRequestConfig {
+    pub client_secret: Vec<u8>,
+    pub upstream_secret: Vec<u8>,
+    pub upstream_id: u8,
+    /// Fresh 16-byte random Request Authenticator for `Access-Request`/`Status-Server` (ignored for
+    /// Accounting/CoA/Disconnect where the MD5 Request Authenticator is computed automatically).
+    pub upstream_auth: [u8; 16],
+    /// Opaque cookie appended as the final `Proxy-State` (Type 33) attribute to correlate replies.
+    pub proxy_state_cookie: Vec<u8>,
+    /// Random 16-bit salt used when re-encrypting `Tunnel-Password` or MPPE key attributes.
+    pub salt: u16,
+    /// Include RFC 2869 `Message-Authenticator` first (strongly recommended against Blast-RADIUS;
+    /// always omitted on `Accounting-Request` per RFC 2869 §5.19).
+    pub include_message_authenticator: bool = true,
+    pub max_packet_len: u64 = MAX_PACKET_LEN,
+}
+
+/// Parameters for forwarding a decoded upstream RADIUS response back to the originating client.
+@derive(std.Eq, std.Show)
+pub struct ProxyResponseConfig {
+    pub upstream_req_auth: [u8; 16],
+    pub upstream_secret: Vec<u8>,
+    pub client_req_id: u8,
+    pub client_req_auth: [u8; 16],
+    pub client_secret: Vec<u8>,
+    /// Expected trailing `Proxy-State` cookie that will be verified and stripped before returning.
+    pub expected_cookie: Vec<u8>,
+    /// Random 16-bit salt used when re-encrypting `Tunnel-Password` or MPPE key attributes.
+    pub salt: u16,
+    /// Include RFC 2869 `Message-Authenticator` first (strongly recommended against Blast-RADIUS;
+    /// always omitted on `Accounting-Response` per RFC 2869 §5.19).
+    pub include_message_authenticator: bool = true,
+    pub max_packet_len: u64 = MAX_PACKET_LEN,
+}
+
+@overflow(wrap)
+priv fn next_salt(mut salt: u16) -> u16 {
+    // RFC 2868 §3.5 / RFC 2548 §2.4.2 mandate MSB == 1, giving 32,768 distinct salts per packet.
+    let cur: u16 = salt | 0x8000u16
+    salt = ((cur + 1u16) & 0x7fffu16) | 0x8000u16
+    cur
+}
+
+priv fn is_all_zero_auth(auth: [u8; 16]) -> bool {
+    for i in 0..16u64 {
+        if auth[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn reencrypt_ms_vsa_if_needed(
+    attr: Attribute,
+    old_secret: [u8],
+    old_req_auth: [u8; 16],
+    new_secret: [u8],
+    new_req_auth: [u8; 16],
+    forbid_encrypted: bool,
+    mut salt_step: u16,
+) -> Attribute fails { Error } {
+    if attr.kind != ATTR_VENDOR_SPECIFIC || attr.value.len() < 4 {
+        return Attribute { kind: attr.kind, value: attr.value.clone() }
+    }
+    let vid: u32 = std.bytes.load_u32_be(attr.value.view_of(), 0)
+    if vid != VENDOR_MICROSOFT {
+        return Attribute { kind: attr.kind, value: attr.value.clone() }
+    }
+    // RFC 2548 Microsoft VSAs use standard 1-byte type/length sub-TLVs; fail closed if malformed.
+    let list: Vec<Vsa> = attr.as_vsa_list()?
+
+    let touched: bool = false
+    let rebuilt: Vec<VsaSubAttr> = Vec.with_capacity(list.len())
+    for v in move list {
+        if v.vendor_type == MS_ATTR_MPPE_SEND_KEY || v.vendor_type == MS_ATTR_MPPE_RECV_KEY {
+            if forbid_encrypted { fail .BadEncryptedAttr }
+            touched = true
+            let plain: Vec<u8> = mppe_key_decrypt(v.value.view_of(), old_secret, old_req_auth)?
+            let cur_salt: u16 = next_salt(mut salt_step)
+            let reenc_res = try mppe_key_encrypt(plain.view_of(), new_secret, new_req_auth, cur_salt)
+            std.crypto.Wipe.wipe_in_place(mut plain)
+            let reenc: Vec<u8> = reenc_res?
+            rebuilt.push(VsaSubAttr { vendor_type: v.vendor_type.to_u32(), value: reenc })
+        } else {
+            rebuilt.push(VsaSubAttr { vendor_type: v.vendor_type.to_u32(), value: v.value })
+        }
+    }
+    if !touched {
+        return Attribute { kind: attr.kind, value: attr.value.clone() }
+    }
+    Attribute.vsa_multi(VENDOR_MICROSOFT, rebuilt)?
+}
+
+/// Rewrites and re-encodes a decoded client RADIUS request for forwarding to an upstream server.
+///
+/// Re-encrypts `User-Password`, `Tunnel-Password`, and Microsoft MPPE keys to `cfg.upstream_secret`,
+/// preserves implicit RFC 2865 §5.3 CHAP challenges by injecting `CHAP-Challenge` when absent,
+/// and appends `cfg.proxy_state_cookie` as the trailing `Proxy-State` attribute.
+pub fn proxy_forward_request(req: Packet, config: ProxyRequestConfig) -> Vec<u8> fails { Error } {
+    if config.client_secret.len() == 0 || config.upstream_secret.len() == 0 {
+        fail .InvalidSecret
+    }
+    let md5_auth: bool = req.code.uses_md5_request_auth()
+    if !md5_auth && is_all_zero_auth(config.upstream_auth) {
+        fail .BadAuthenticator
+    }
+    let eff_up_auth: [u8; 16] = if md5_auth { [0u8; 16] } else { config.upstream_auth }
+
+    let has_chap_password: bool = false
+    let has_chap_challenge: bool = false
+    let out_attrs: Vec<Attribute> = Vec.with_capacity(req.attrs.len() + 2)
+    let salt_step: u16 = config.salt
+    for i in 0..req.attrs.len() {
+        let kind: u8 = req.attrs[i].kind
+        if kind == ATTR_MESSAGE_AUTHENTICATOR {
+            continue
+        } else if kind == ATTR_CHAP_PASSWORD {
+            has_chap_password = true
+            out_attrs.push(Attribute { kind, value: req.attrs[i].value.clone() })
+        } else if kind == ATTR_CHAP_CHALLENGE {
+            has_chap_challenge = true
+            out_attrs.push(Attribute { kind, value: req.attrs[i].value.clone() })
+        } else if kind == ATTR_USER_PASSWORD {
+            // RFC 5176 §3.2 / circular MD5 Request Authenticator: cannot encrypt against post-encode MD5 auth.
+            if md5_auth { fail .BadEncryptedAttr }
+            let plain: Vec<u8> = pap_reveal_password(
+                req.attrs[i].value.view_of(),
+                config.client_secret.view_of(),
+                req.authenticator,
+            )?
+            let hidden_res = try pap_hide_password(
+                plain.view_of(),
+                config.upstream_secret.view_of(),
+                eff_up_auth,
+            )
+            std.crypto.Wipe.wipe_in_place(mut plain)
+            let hidden: Vec<u8> = hidden_res?
+            out_attrs.push(Attribute { kind: ATTR_USER_PASSWORD, value: hidden })
+        } else if kind == ATTR_TUNNEL_PASSWORD {
+            if md5_auth { fail .BadEncryptedAttr }
+            let dec: TaggedValue = tunnel_password_decrypt(
+                req.attrs[i].value.view_of(),
+                config.client_secret.view_of(),
+                req.authenticator,
+            )?
+            let cur_salt: u16 = next_salt(mut salt_step)
+            let enc_res = try tunnel_password_encrypt(
+                dec.value.view_of(),
+                config.upstream_secret.view_of(),
+                eff_up_auth,
+                cur_salt,
+                dec.tag,
+            )
+            std.crypto.Wipe.wipe_in_place(mut dec.value)
+            let enc: Vec<u8> = enc_res?
+            out_attrs.push(Attribute { kind: ATTR_TUNNEL_PASSWORD, value: enc })
+        } else if kind == ATTR_VENDOR_SPECIFIC {
+            let rewritten: Attribute = reencrypt_ms_vsa_if_needed(
+                req.attrs[i],
+                config.client_secret.view_of(),
+                req.authenticator,
+                config.upstream_secret.view_of(),
+                eff_up_auth,
+                md5_auth,
+                mut salt_step,
+            )?
+            out_attrs.push(move rewritten)
+        } else {
+            out_attrs.push(Attribute { kind, value: req.attrs[i].value.clone() })
+        }
+    }
+    // RFC 2865 §5.3 / §5.40: when CHAP-Challenge is omitted, the client's Request Authenticator
+    // is the CHAP challenge; preserve it explicitly before replacing the Request Authenticator.
+    if !md5_auth && has_chap_password && !has_chap_challenge {
+        out_attrs.push(Attribute.bytes(ATTR_CHAP_CHALLENGE, req.authenticator))
+    }
+    out_attrs.push(Attribute.bytes(ATTR_PROXY_STATE, config.proxy_state_cookie.view_of()))
+
+    let out_pkt: Packet = Packet {
+        code: req.code,
+        id: config.upstream_id,
+        authenticator: eff_up_auth,
+        attrs: out_attrs,
+    }
+    // RFC 2869 §5.19: Message-Authenticator MUST NOT appear in Accounting-Request.
+    let include_ma: bool = if req.code is .AccountingRequest {
+        false
+    } else {
+        config.include_message_authenticator
+    }
+    encode_request_max(
+        out_pkt,
+        config.upstream_secret.view_of(),
+        include_ma,
+        config.max_packet_len,
+    )?
+}
+
+/// Verifies and strips the trailing `Proxy-State` cookie from an upstream RADIUS response,
+/// re-encrypts `Tunnel-Password` and Microsoft MPPE keys for the client hop, and re-encodes.
+pub fn proxy_forward_response(resp: Packet, config: ProxyResponseConfig) -> Vec<u8> fails { Error } {
+    if config.client_secret.len() == 0 || config.upstream_secret.len() == 0 {
+        fail .InvalidSecret
+    }
+    // RFC 2865 §5.33: find the last Proxy-State attribute (ours), verify it, and strip only it.
+    let last_ps_idx: Option<u64> = .None
+    for i in 0..resp.attrs.len() {
+        if resp.attrs[i].kind == ATTR_PROXY_STATE {
+            last_ps_idx = .Some(i)
+        }
+    }
+    let .Some(ps_idx) = last_ps_idx else { fail .ProxyStateMismatch }
+    if !std.crypto.ct_eq(resp.attrs[ps_idx].value.view_of(), config.expected_cookie.view_of()) {
+        fail .ProxyStateMismatch
+    }
+
+    let out_attrs: Vec<Attribute> = Vec.with_capacity(resp.attrs.len())
+    let salt_step: u16 = config.salt
+    for i in 0..resp.attrs.len() {
+        if i == ps_idx { continue }
+        let kind: u8 = resp.attrs[i].kind
+        if kind == ATTR_MESSAGE_AUTHENTICATOR {
+            continue
+        } else if kind == ATTR_TUNNEL_PASSWORD {
+            let dec: TaggedValue = tunnel_password_decrypt(
+                resp.attrs[i].value.view_of(),
+                config.upstream_secret.view_of(),
+                config.upstream_req_auth,
+            )?
+            let cur_salt: u16 = next_salt(mut salt_step)
+            let enc_res = try tunnel_password_encrypt(
+                dec.value.view_of(),
+                config.client_secret.view_of(),
+                config.client_req_auth,
+                cur_salt,
+                dec.tag,
+            )
+            std.crypto.Wipe.wipe_in_place(mut dec.value)
+            let enc: Vec<u8> = enc_res?
+            out_attrs.push(Attribute { kind: ATTR_TUNNEL_PASSWORD, value: enc })
+        } else if kind == ATTR_VENDOR_SPECIFIC {
+            let rewritten: Attribute = reencrypt_ms_vsa_if_needed(
+                resp.attrs[i],
+                config.upstream_secret.view_of(),
+                config.upstream_req_auth,
+                config.client_secret.view_of(),
+                config.client_req_auth,
+                false,
+                mut salt_step,
+            )?
+            out_attrs.push(move rewritten)
+        } else {
+            out_attrs.push(Attribute { kind, value: resp.attrs[i].value.clone() })
+        }
+    }
+
+    let out_pkt: Packet = Packet {
+        code: resp.code,
+        id: config.client_req_id,
+        attrs: out_attrs,
+    }
+    // RFC 2869 §5.19: Message-Authenticator MUST NOT appear in Accounting-Response.
+    let include_ma: bool = if resp.code is .AccountingResponse {
+        false
+    } else {
+        config.include_message_authenticator
+    }
+    encode_response_max(
+        out_pkt,
+        config.client_req_auth,
+        config.client_secret.view_of(),
+        include_ma,
+        config.max_packet_len,
+    )?
+}

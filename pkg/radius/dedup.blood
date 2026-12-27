@@ -1,0 +1,274 @@
+/// Sans-I/O RFC 5080 §2.2.2 RADIUS request deduplication cache (`namespace net.radius`).
+///
+/// Pure Blood, zero FFI, zero host capabilities. Backed by a SipHash-keyed `std.SecureMap` and
+/// amortized-O(1) FIFO eviction queue, taking explicit millisecond timestamps so servers can drive
+/// it from any monotonic clock and tests can verify expiry/retransmit deterministically.
+namespace net.radius
+
+/// Unique request identity per RFC 5080 §2.2.2 (`(source IP, source port, code, id, authenticator)`).
+@derive(std.Eq, std.Show, Copy)
+pub struct DedupKey {
+    pub peer: std.sys.SocketAddr,
+    pub id: u8,
+    pub code: Code,
+    pub authenticator: [u8; 16],
+}
+
+/// Builds a [[DedupKey]] from the source socket address and decoded request [[Packet]].
+pub fn DedupKey.from_packet(peer: std.sys.SocketAddr, pkt: Packet) -> DedupKey {
+    DedupKey { peer, id: pkt.id, code: pkt.code, authenticator: pkt.authenticator }
+}
+
+/// Decision returned by [[DedupCache.check_or_insert]].
+@derive(std.Eq, std.Show)
+pub enum DedupDecision {
+    /// First time seeing this request (or prior entry expired); inserted as in-flight.
+    New,
+    /// Identical request is already in-flight; caller should silently discard the duplicate.
+    InFlight,
+    /// Identical request already completed; caller should retransmit these cached wire bytes.
+    CachedReply(Vec<u8>),
+}
+
+/// Configuration for [[DedupCache]].
+@derive(std.Eq, std.Show, Copy)
+pub struct DedupConfig {
+    /// How long to retain completed replies for duplicate retransmission (ms; RFC 5080 recommends 5s–30s).
+    pub reply_ttl_ms: u64 = 5000,
+    /// How long an in-flight entry blocks duplicates before expiring (ms).
+    pub inflight_ttl_ms: u64 = 30000,
+    /// Hard upper bound on simultaneous cached entries (prevents memory exhaustion under UDP floods).
+    pub max_entries: u64 = 4096,
+}
+
+@derive(std.Eq, std.Show)
+priv enum DedupState {
+    InFlight,
+    Completed(Vec<u8>),
+}
+
+@derive(std.Eq, std.Show)
+priv struct DedupEntry {
+    state: DedupState,
+    seq: u64,
+    expires_at_ms: u64,
+}
+
+priv struct OrderItem {
+    key_bytes: Vec<u8>,
+    seq: u64,
+}
+
+priv const U64_MAX: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// Bounded RFC 5080 §2.2.2 RADIUS duplicate-detection and reply-caching table with O(1) lookups
+/// and amortized-O(1) capacity eviction.
+pub struct DedupCache {
+    pub config: DedupConfig,
+    priv entries: std.SecureMap<Vec<u8>, DedupEntry>,
+    priv order: Vec<OrderItem> = [],
+    priv order_head: u64 = 0,
+    priv next_seq: u64 = 0,
+    priv min_expires_at_ms: u64 = U64_MAX,
+}
+
+priv const DEFAULT_DEDUP_SEED: [u8; 16] = [
+    0x72, 0x61, 0x64, 0x69, 0x75, 0x73, 0x2d, 0x64,
+    0x65, 0x64, 0x75, 0x70, 0x2d, 0x76, 0x31, 0x00,
+]
+
+/// Creates a new [[DedupCache]] with `config` and an explicit 16-byte SipHash seed (recommended
+/// for production servers facing untrusted UDP traffic; obtain `seed` from `std.sys.Random`).
+pub fn DedupCache.with_seed(config: DedupConfig, seed: [u8; 16]) -> DedupCache {
+    let max_e: u64 = if config.max_entries == 0 { 1 } else { config.max_entries }
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes(seed)
+    DedupCache {
+        config: DedupConfig {
+            reply_ttl_ms: config.reply_ttl_ms,
+            inflight_ttl_ms: config.inflight_ttl_ms,
+            max_entries: max_e,
+        },
+        entries: std.SecureMap.with_key(key),
+    }
+}
+
+/// Creates a new [[DedupCache]] with `config` (pure, deterministic seed for tests/trusted peers;
+/// use [[DedupCache.with_seed]] with random bytes for HashDoS resistance on public UDP listeners).
+pub fn DedupCache.new(config: DedupConfig) -> DedupCache {
+    DedupCache.with_seed(config, DEFAULT_DEDUP_SEED)
+}
+
+/// Returns the current number of entries stored in `c` (including not-yet-evicted expired entries).
+pub fn DedupCache.len(c: DedupCache) -> u64 {
+    c.entries.len()
+}
+
+priv fn key_to_bytes(key: DedupKey) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(41)
+    match key.peer {
+        .V4 { ip, port } => {
+            out.push_byte(4u8)
+            out.push_bytes(ip.octets())
+            out.push_u16_be(port)
+        },
+        .V6 { ip, port, scope_id } => {
+            out.push_byte(6u8)
+            out.push_bytes(ip.octets())
+            out.push_u16_be(port)
+            out.push_u32_be(scope_id)
+        },
+    }
+    out.push_byte(key.code.to_u8())
+    out.push_byte(key.id)
+    out.push_bytes(key.authenticator)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn compact_order(mut c: DedupCache) {
+    if c.order_head >= c.order.len() {
+        c.order.clear()
+        c.order_head = 0
+        return
+    }
+    let fresh: Vec<OrderItem> = Vec.with_capacity(c.entries.len())
+    for i in c.order_head..c.order.len() {
+        let item_seq: u64 = c.order[i].seq
+        let live: bool = match c.entries.index_of_slice_opt(c.order[i].key_bytes.view_of()) {
+            .Some(idx) => c.entries.values_view()[idx].seq == item_seq,
+            .None => false,
+        }
+        if live {
+            fresh.push(OrderItem { key_bytes: c.order[i].key_bytes.clone(), seq: item_seq })
+        }
+    }
+    c.order = fresh
+    c.order_head = 0
+}
+
+priv fn maybe_compact_order(mut c: DedupCache) {
+    let tail_len: u64 = c.order.len() - c.order_head
+    let cap_limit: u64 = std.u64.saturating_add(c.config.max_entries, c.config.max_entries)
+    let compact_thresh: u64 = if cap_limit < 64 { 64 } else { cap_limit }
+    if (c.order_head >= 1024 && c.order_head * 2 >= c.order.len()) || tail_len > compact_thresh {
+        compact_order(mut c)
+    }
+}
+
+priv fn recompute_min_expires(mut c: DedupCache) {
+    let next_min: u64 = U64_MAX
+    let vals: [DedupEntry] = c.entries.values_view()
+    for i in 0..vals.len() {
+        if vals[i].expires_at_ms < next_min {
+            next_min = vals[i].expires_at_ms
+        }
+    }
+    c.min_expires_at_ms = next_min
+}
+
+priv fn evict_one_for_capacity(mut c: DedupCache, now_ms: u64) {
+    // Purge expired entries before evicting any live entry; the min_expires_at_ms watermark keeps
+    // live-only floods O(1) by skipping scans while every entry is strictly unexpired.
+    if now_ms >= c.min_expires_at_ms {
+        let _ = c.evict_expired(now_ms)
+    }
+    if c.entries.len() < c.config.max_entries {
+        maybe_compact_order(mut c)
+        return
+    }
+    // Every remaining entry is strictly unexpired; evict the oldest live FIFO entry in amortized O(1).
+    while c.order_head < c.order.len() && c.entries.len() >= c.config.max_entries {
+        let head: u64 = c.order_head
+        c.order_head += 1
+        let item_seq: u64 = c.order[head].seq
+        let live_match: bool = match c.entries.index_of_slice_opt(c.order[head].key_bytes.view_of()) {
+            .Some(idx) => c.entries.values_view()[idx].seq == item_seq,
+            .None => false,
+        }
+        if live_match {
+            let kb: Vec<u8> = c.order[head].key_bytes.clone()
+            let _ = c.entries.remove(kb)
+        }
+    }
+    if c.entries.len() == 0 {
+        c.min_expires_at_ms = U64_MAX
+    }
+    maybe_compact_order(mut c)
+}
+
+/// Removes all entries whose `expires_at_ms <= now_ms` and returns the number evicted.
+pub fn DedupCache.evict_expired(mut c: DedupCache, now_ms: u64) -> u64 {
+    let before: u64 = c.entries.len()
+    c.entries.retain { _, e => e.expires_at_ms > now_ms }
+    recompute_min_expires(mut c)
+    if c.entries.len() == 0 {
+        c.order.clear()
+        c.order_head = 0
+    }
+    before - c.entries.len()
+}
+
+/// Checks whether `key` is already tracked at `now_ms`, inserting a new in-flight entry if absent
+/// or expired.
+pub fn DedupCache.check_or_insert(mut c: DedupCache, key: DedupKey, now_ms: u64) -> DedupDecision {
+    let kb: Vec<u8> = key_to_bytes(key)
+    let existing: Option<u64> = c.entries.index_of_slice_opt(kb.view_of())
+    if existing is .Some(idx) {
+        let entry: view DedupEntry = c.entries.values_view()[idx]
+        if entry.expires_at_ms > now_ms {
+            match entry.state {
+                .InFlight => return .InFlight,
+                .Completed(wire) => return .CachedReply(wire.clone()),
+            }
+        }
+        // Expired: refresh in place as a brand-new in-flight request.
+        let seq: u64 = c.next_seq
+        c.next_seq = std.u64.saturating_add(c.next_seq, 1)
+        let expires: u64 = std.u64.saturating_add(now_ms, c.config.inflight_ttl_ms)
+        if expires < c.min_expires_at_ms { c.min_expires_at_ms = expires }
+        c.entries.insert(kb.clone(), DedupEntry { state: .InFlight, seq, expires_at_ms: expires })
+        c.order.push(OrderItem { key_bytes: move kb, seq })
+        maybe_compact_order(mut c)
+        return .New
+    }
+
+    if c.entries.len() >= c.config.max_entries {
+        evict_one_for_capacity(mut c, now_ms)
+    }
+
+    let seq: u64 = c.next_seq
+    c.next_seq = std.u64.saturating_add(c.next_seq, 1)
+    let expires: u64 = std.u64.saturating_add(now_ms, c.config.inflight_ttl_ms)
+    if expires < c.min_expires_at_ms { c.min_expires_at_ms = expires }
+    c.entries.insert(kb.clone(), DedupEntry { state: .InFlight, seq, expires_at_ms: expires })
+    c.order.push(OrderItem { key_bytes: move kb, seq })
+    maybe_compact_order(mut c)
+    .New
+}
+
+/// Records the encoded response wire bytes for `key` so subsequent duplicates receive `.CachedReply`.
+pub fn DedupCache.complete(mut c: DedupCache, key: DedupKey, move reply_wire: Vec<u8>, now_ms: u64) {
+    let kb: Vec<u8> = key_to_bytes(key)
+    let exists: bool = c.entries.index_of_slice_opt(kb.view_of()) is .Some(_)
+    if !exists && c.entries.len() >= c.config.max_entries {
+        evict_one_for_capacity(mut c, now_ms)
+    }
+    let seq: u64 = c.next_seq
+    c.next_seq = std.u64.saturating_add(c.next_seq, 1)
+    let expires: u64 = std.u64.saturating_add(now_ms, c.config.reply_ttl_ms)
+    if expires < c.min_expires_at_ms { c.min_expires_at_ms = expires }
+    c.entries.insert(
+        kb.clone(),
+        DedupEntry { state: .Completed(move reply_wire), seq, expires_at_ms: expires },
+    )
+    c.order.push(OrderItem { key_bytes: move kb, seq })
+    maybe_compact_order(mut c)
+}
+
+/// Removes an in-flight entry (e.g. if processing failed without emitting a reply so retries are allowed).
+pub fn DedupCache.abandon(mut c: DedupCache, key: DedupKey) {
+    let kb: Vec<u8> = key_to_bytes(key)
+    let _ = c.entries.remove(kb)
+    if c.entries.len() == 0 {
+        c.min_expires_at_ms = U64_MAX
+    }
+}
