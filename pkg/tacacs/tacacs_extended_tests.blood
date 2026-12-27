@@ -37,6 +37,11 @@ test "chap, mschapv1, and rfc 2759 mschapv2 payload builders and constant-time v
     assert ms2.len() == 66
     assert std.bytes.eq(ms2.view_of()[41..65], want_nt)
     assert verify_mschap2_data(ms2.view_of(), "User", "clientPass")
+    // RFC 2759 §4 / §8.2: prepended NT domain is stripped before ChallengeHash
+    let ms2_dom: Vec<u8> = build_mschap2_data(0x01u8, auth_ch, peer_ch, "BIGCO\\User", "clientPass")
+    assert std.bytes.eq(ms2_dom.view_of()[41..65], want_nt)
+    assert verify_mschap2_data(ms2_dom.view_of(), "BIGCO\\User", "clientPass")
+    assert verify_mschap2_data(ms2_dom.view_of(), "User", "clientPass")
     assert !verify_mschap2_data(ms2.view_of(), "User", "badPass")
     assert !verify_mschap2_data(ms2.view_of(), "OtherUser", "clientPass")
 }
@@ -58,6 +63,14 @@ test "av-pair parser, formatter, pass-add and pass-repl merging, and shell helpe
     assert find_av_pair(merged_add, "priv-lvl") == .Some(AvPair { key: "priv-lvl", value: "15", mandatory: true })
     assert find_av_pair(merged_add, "timeout") == .Some(AvPair { key: "timeout", value: "600", mandatory: false })
     assert find_av_pair(merged_add, "service") == .Some(AvPair { key: "service", value: "shell", mandatory: true })
+
+    // PassAdd preserves repeated order-dependent `cmd-arg` pairs rather than collapsing them.
+    let cmd_req: Vec<AvPair> = parse_av_pairs(["service=shell", "cmd=show", "cmd-arg=ip"])?
+    let merged_cmd: Vec<AvPair> = apply_author_response(
+        cmd_req,
+        AuthorResponse { status: .PassAdd, args: ["cmd-arg=bgp", "cmd-arg=summary"] },
+    )?
+    assert format_av_pairs(merged_cmd) == ["service=shell", "cmd=show", "cmd-arg=ip", "cmd-arg=bgp", "cmd-arg=summary"]
 
     // PassRepl replaces all request pairs.
     let merged_repl: Vec<AvPair> = apply_author_response(
@@ -117,48 +130,56 @@ priv fn serve_single_connect_multi(listener: std.os.Fd, secret: str) -> u8 needs
     let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
     defer std.sys.Net.close_quiet(move conn)
 
-    // Session 1: CHAP
+    // Session 1: CHAP — RFC 8907 §4.3: client sets SINGLE_CONNECT only on first packet; server latches it in reply 1.
     let (h1, b1) = read_packet_from_fd(conn, secret, false, 3000)?
+    assert (h1.flags & FLAG_SINGLE_CONNECT) != 0u8
     let s1: AuthenStart = decode_authen_start(b1.view_of())?
     let ok1: bool = (s1.authen_type is .Chap) && verify_chap_data(s1.data.view_of(), b"hunter2")
     let r1: Vec<u8> = encode_authen_reply(AuthenReply { status: if ok1 { .Pass } else { .Fail }, server_msg: "chap-ok" })?
     let w1: Vec<u8> = encode_server_reply(h1, r1.view_of(), secret, true)?
     std.sys.Net.send(conn, w1.view_of()) catch { e => fail .Io(e) }
 
-    // Session 2: MS-CHAPv2
+    // Session 2: MS-CHAPv2 — subsequent packets MUST NOT rely on repeating FLAG_SINGLE_CONNECT!
     let (h2, b2) = read_packet_from_fd(conn, secret, false, 3000)?
+    assert (h2.flags & FLAG_SINGLE_CONNECT) == 0u8
     let s2: AuthenStart = decode_authen_start(b2.view_of())?
     let ok2: bool = (s2.authen_type is .MsChapV2) && verify_mschap2_data(s2.data.view_of(), s2.user, "hunter2")
     let r2: Vec<u8> = encode_authen_reply(AuthenReply { status: if ok2 { .Pass } else { .Fail }, server_msg: "mschap2-ok" })?
-    let w2: Vec<u8> = encode_server_reply(h2, r2.view_of(), secret, true)?
+    let w2: Vec<u8> = encode_server_reply(h2, r2.view_of(), secret, false)?
     std.sys.Net.send(conn, w2.view_of()) catch { e => fail .Io(e) }
 
-    // Session 3: Enable (START -> GETPASS -> CONTINUE -> PASS)
+    // Session 3: ChangePass (RFC 8907 §5.4.2.7: GETDATA=old password, GETPASS=new password x2)
     let (h3, b3) = read_packet_from_fd(conn, secret, false, 3000)?
     let s3: AuthenStart = decode_authen_start(b3.view_of())?
-    assert s3.service is .Enable && s3.priv_lvl == 15
-    let ask3: Vec<u8> = encode_authen_reply(AuthenReply { status: .GetPass, no_echo: true, server_msg: "Enable password:" })?
-    let w3a: Vec<u8> = encode_server_reply(h3, ask3.view_of(), secret, true)?
+    assert s3.action is .ChangePass
+    let ask_old: Vec<u8> = encode_authen_reply(AuthenReply { status: .GetData, no_echo: true, server_msg: "Old password:" })?
+    let w3a: Vec<u8> = encode_server_reply(h3, ask_old.view_of(), secret, false)?
     std.sys.Net.send(conn, w3a.view_of()) catch { e => fail .Io(e) }
     let (h3b, b3b) = read_packet_from_fd(conn, secret, false, 3000)?
-    let c3: AuthenContinue = decode_authen_continue(b3b.view_of())?
-    let ok3: bool = c3.user_msg == "en-secret"
-    let r3: Vec<u8> = encode_authen_reply(AuthenReply { status: if ok3 { .Pass } else { .Fail } })?
-    let w3b: Vec<u8> = encode_server_reply(h3b, r3.view_of(), secret, true)?
+    let c3a: AuthenContinue = decode_authen_continue(b3b.view_of())?
+    assert c3a.user_msg == "old-pw"
+    let ask_new: Vec<u8> = encode_authen_reply(AuthenReply { status: .GetPass, no_echo: true, server_msg: "New password:" })?
+    let w3b: Vec<u8> = encode_server_reply(h3b, ask_new.view_of(), secret, false)?
     std.sys.Net.send(conn, w3b.view_of()) catch { e => fail .Io(e) }
+    let (h3c, b3c) = read_packet_from_fd(conn, secret, false, 3000)?
+    let c3b: AuthenContinue = decode_authen_continue(b3c.view_of())?
+    let ok3: bool = c3b.user_msg == "new-pw"
+    let r3: Vec<u8> = encode_authen_reply(AuthenReply { status: if ok3 { .Pass } else { .Fail } })?
+    let w3c: Vec<u8> = encode_server_reply(h3c, r3.view_of(), secret, false)?
+    std.sys.Net.send(conn, w3c.view_of()) catch { e => fail .Io(e) }
 
     // Session 4: Authorization
     let (h4, b4) = read_packet_from_fd(conn, secret, false, 3000)?
     let _aq: AuthorRequest = decode_author_request(b4.view_of())?
     let r4: Vec<u8> = encode_author_response(AuthorResponse { status: .PassAdd, args: ["priv-lvl=15"] })?
-    let w4: Vec<u8> = encode_server_reply(h4, r4.view_of(), secret, true)?
+    let w4: Vec<u8> = encode_server_reply(h4, r4.view_of(), secret, false)?
     std.sys.Net.send(conn, w4.view_of()) catch { e => fail .Io(e) }
 
     // Session 5: Accounting
     let (h5, b5) = read_packet_from_fd(conn, secret, false, 3000)?
     let _ac: AcctRequest = decode_acct_request(b5.view_of())?
     let r5: Vec<u8> = encode_acct_reply(AcctReply { status: .Success, server_msg: "recorded" })?
-    let w5: Vec<u8> = encode_server_reply(h5, r5.view_of(), secret, true)?
+    let w5: Vec<u8> = encode_server_reply(h5, r5.view_of(), secret, false)?
     std.sys.Net.send(conn, w5.view_of()) catch { e => fail .Io(e) }
     0u8
 }
@@ -181,11 +202,12 @@ test "live tcp loopback SINGLE_CONNECT reuses one tcp socket across chap, mschap
         })?
         defer TcpClient.close(move client)
 
-        let (r_chap, r_ms2, r_en, r_authz, r_acct, was_sc) = scope {
+        assert !client.is_single_connect()
+        let (r_chap, r_ms2, r_chp, r_authz, r_acct, was_sc) = scope {
             let srv = fork { serve_single_connect_multi(listener, secret)? }
             let c1 = try client.authenticate_chap(LoginRequest { user: "alice", password: "hunter2" })
-            let c2 = try client.authenticate_mschap2(LoginRequest { user: "alice", password: "hunter2" })
-            let c3 = try client.enable(LoginRequest { user: "alice", password: "en-secret" }, 15u8)
+            let c2 = try client.authenticate_mschap2(LoginRequest { user: "BIGCO\\alice", password: "hunter2" })
+            let c3 = try client.change_password(LoginRequest { user: "alice", password: "old-pw" }, "new-pw")
             let c4 = try client.authorize(AuthorRequest { user: "alice", args: shell_exec_args() })
             let c5 = try client.account(AcctRequest { user: "alice", args: acct_shell_args("9", "show ip bgp") })
             let sc: bool = client.is_single_connect()
@@ -195,7 +217,7 @@ test "live tcp loopback SINGLE_CONNECT reuses one tcp socket across chap, mschap
         assert was_sc
         assert r_chap.status is .Pass && r_chap.server_msg == "chap-ok"
         assert r_ms2.status is .Pass && r_ms2.server_msg == "mschap2-ok"
-        assert r_en.status is .Pass
+        assert r_chp.status is .Pass
         assert r_authz.status is .PassAdd && r_authz.args == ["priv-lvl=15"]
         assert r_acct.status is .Success && r_acct.server_msg == "recorded"
     }
