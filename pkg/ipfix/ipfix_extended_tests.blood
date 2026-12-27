@@ -1,0 +1,161 @@
+/// Comprehensive tests for `net.ipfix`: exporter-scoped SipHash TemplateCache, TTL expiry,
+/// RFC 7011 §8.1 template withdrawal, NetFlow v9 encoder + Options Templates, MAC/Text IANA IEs,
+/// and sans-I/O IPFIX-over-TCP stream framer.
+namespace net.ipfix
+
+test "exporter-scoped template cache isolates colliding domain_ids and enforces ttl expiry and capacity" {
+    let r1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]))
+    let r2: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]))
+    let cache: TemplateCache = TemplateCache.with_options([7u8; 16], 2, 60)
+
+    let t1: Template = Template { id: 256, fields: [FieldSpec { element_id: IE_SOURCE_IPV4_ADDRESS, length: 4 }] }
+    let t2: Template = Template { id: 256, fields: [FieldSpec { element_id: IE_SOURCE_IPV6_ADDRESS, length: 16 }] }
+
+    // Same domain_id=0, same template_id=256 from two different routers do NOT collide!
+    cache.insert_for(r1, 0, t1, 1000)
+    cache.insert_for(r2, 0, t2, 1010)
+    assert cache.len() == 2
+    assert cache.lookup_for(r1, 0, 256, 1050) == .Some(t1.clone())
+    assert cache.lookup_for(r2, 0, 256, 1050) == .Some(t2.clone())
+
+    // At t=1065, t1 (expires 1060) is expired while t2 (expires 1070) is still live!
+    assert cache.lookup_for(r1, 0, 256, 1065) is .None
+    assert cache.lookup_for(r2, 0, 256, 1065) == .Some(t2.clone())
+
+    // Inserting t3 at capacity=2 purges expired t1 first and preserves live t2!
+    let t3: Template = Template { id: 257, fields: [FieldSpec { element_id: IE_OCTET_DELTA_COUNT, length: 8 }] }
+    cache.insert_for(r2, 0, t3, 1065)
+    assert cache.len() == 2
+    assert cache.lookup_for(r2, 0, 256, 1065) == .Some(t2)
+    assert cache.lookup_for(r2, 0, 257, 1065) == .Some(t3)
+}
+
+test "rfc 7011 template withdrawal removes single or all templates for an exporter domain" {
+    let r1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]))
+    let cache: TemplateCache = TemplateCache.new()
+    let tmpl: Template = Template {
+        id: 300,
+        fields: [FieldSpec { element_id: IE_OCTET_DELTA_COUNT, length: 4 }],
+    }
+    let tx_cache: TemplateCache = TemplateCache.new()
+    let add_wire: Vec<u8> = encode_ipfix(Message { domain_id: 5, templates: [tmpl] }, tx_cache)?
+    let _ = decode_packet_from(add_wire.view_of(), r1, 100, mut cache)?
+    assert cache.lookup_for(r1, 5, 300, 100) is .Some(_)
+
+    // Withdraw template 300 via RFC 7011 §8.1 (field_count == 0)
+    let wd_wire: Vec<u8> = encode_ipfix(Message { domain_id: 5, withdrawn_template_ids: [300u16] }, tx_cache)?
+    let dec: Packet = decode_packet_from(wd_wire.view_of(), r1, 105, mut cache)?
+    assert cache.lookup_for(r1, 5, 300, 105) is .None
+    assert dec is .Flow(Message { withdrawn_template_ids, .. }) && withdrawn_template_ids == [300u16]
+}
+
+test "netflow v9 encoder supports regular templates, options templates, mac, and text ies" {
+    let opt_tmpl: Template = Template {
+        id: 260,
+        scope_count: 1,
+        fields: [
+            FieldSpec { element_id: IE_INGRESS_INTERFACE, length: 4 },
+            FieldSpec { element_id: IE_INTERFACE_NAME, length: 12 },
+            FieldSpec { element_id: IE_SAMPLING_INTERVAL, length: 4 },
+        ],
+    }
+    let flow_tmpl: Template = Template {
+        id: 261,
+        fields: [
+            FieldSpec { element_id: IE_SOURCE_MAC_ADDRESS, length: 6 },
+            FieldSpec { element_id: IE_POST_NAT_SOURCE_IPV4_ADDRESS, length: 4 },
+            FieldSpec { element_id: IE_POST_NAPT_SOURCE_TRANSPORT_PORT, length: 2 },
+            FieldSpec { element_id: IE_VRF_NAME, length: 8 },
+        ],
+    }
+    let opt_rec: DataRecord = DataRecord {
+        template_id: 260,
+        fields: [
+            DataField { element_id: IE_INGRESS_INTERFACE, value: .Uint(42) },
+            DataField { element_id: IE_INTERFACE_NAME, value: .Text("et-0/0/1") },
+            DataField { element_id: IE_SAMPLING_INTERVAL, value: .Uint(1000) },
+        ],
+    }
+    let flow_rec: DataRecord = DataRecord {
+        template_id: 261,
+        fields: [
+            DataField { element_id: IE_SOURCE_MAC_ADDRESS, value: .Mac([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]) },
+            DataField { element_id: IE_POST_NAT_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 99])) },
+            DataField { element_id: IE_POST_NAPT_SOURCE_TRANSPORT_PORT, value: .Uint(44321) },
+            DataField { element_id: IE_VRF_NAME, value: .Text("cust-a") },
+        ],
+    }
+
+    let tx_cache: TemplateCache = TemplateCache.new()
+    let nf9_wire: Vec<u8> = encode_netflow_v9(
+        Message {
+            version: VERSION_NF9,
+            sys_uptime_ms: 99_000,
+            export_time: 1_766_800_500,
+            sequence_number: 11,
+            domain_id: 9,
+            templates: [opt_tmpl, flow_tmpl],
+            records: [opt_rec.clone(), flow_rec.clone()],
+        },
+        tx_cache,
+    )?
+
+    let rx_cache: TemplateCache = TemplateCache.new()
+    let dec: Packet = decode_packet(nf9_wire.view_of(), mut rx_cache)?
+    match dec {
+        .Flow(m) => {
+            assert m.version == VERSION_NF9 && m.templates.len() == 2 && m.records.len() == 2
+            assert m.records[0] == opt_rec
+            assert m.records[1] == flow_rec
+            assert m.records[1].find_field(IE_VRF_NAME) == .Some(DataField { element_id: IE_VRF_NAME, value: .Text("cust-a") })
+        },
+        _ => assert false,
+    }
+    assert ie_name(IE_POST_NAT_SOURCE_IPV4_ADDRESS) == .Some("postNATSourceIPv4Address")
+    assert ie_name(IE_VRF_NAME) == .Some("VRFname")
+}
+
+test "sans-io ipfix tcp stream framer reassembles arbitrarily chunked messages" {
+    let tmpl: Template = Template {
+        id: 256,
+        fields: [
+            FieldSpec { element_id: IE_SOURCE_IPV4_ADDRESS, length: 4 },
+            FieldSpec { element_id: IE_APPLICATION_NAME, length: VARLEN_INDICATOR },
+        ],
+    }
+    let rec: DataRecord = DataRecord {
+        template_id: 256,
+        fields: [
+            DataField { element_id: IE_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 5])) },
+            DataField { element_id: IE_APPLICATION_NAME, value: .Text("bgp-session") },
+        ],
+    }
+    let tx_cache: TemplateCache = TemplateCache.new()
+    let m1: Vec<u8> = encode_ipfix(Message { domain_id: 1, sequence_number: 1, templates: [tmpl.clone()] }, tx_cache)?
+    tx_cache.insert(1, tmpl)
+    let m2: Vec<u8> = encode_ipfix(Message { domain_id: 1, sequence_number: 2, records: [rec.clone()] }, tx_cache)?
+
+    let combined: std.bytes.Bytes = std.bytes.Bytes.new()
+    combined.push_bytes(m1.view_of())
+    combined.push_bytes(m2.view_of())
+
+    let st: TcpStream = TcpStream.new()
+    let rx_cache: TemplateCache = TemplateCache.new()
+    let exporter: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]))
+    let msgs: Vec<Message> = []
+    let raw: [u8] = combined.view_of()
+    let at: u64 = 0
+    while at < raw.len() {
+        let end: u64 = if at + 7 < raw.len() { at + 7 } else { raw.len() }
+        st.push(raw[at..end])?
+        while st.next_message(exporter, 1000, mut rx_cache)? is .Some(m) {
+            msgs.push(move m)
+        }
+        at = end
+    }
+    assert msgs.len() == 2
+    assert msgs[1].records.len() == 1 && msgs[1].records[0] == rec
+
+    let tiny: TcpStream = TcpStream.with_max_buffer(16)
+    assert (try tiny.push([0u8; 20])) is .Err(.BufferOverflow)
+}
