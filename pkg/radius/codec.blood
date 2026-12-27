@@ -1,7 +1,26 @@
 /// Wire serialization and verified decoding for RADIUS packets (`namespace net.radius`).
 namespace net.radius
 
-priv fn write_attrs(attrs: Vec<Attribute>, put_ma_first: bool, mut out: std.bytes.Bytes) -> Option<u64> fails { Error } {
+/// Security and RFC verification policy for [[decode_request_with]] and [[decode_response_with]].
+@derive(std.Eq, std.Show, Copy)
+pub struct DecodePolicy {
+    /// Require `Message-Authenticator` (Type 80) on every decoded packet.
+    pub require_message_authenticator: bool = true,
+    /// When `Message-Authenticator` is present, require it to be the very first attribute
+    /// (offset 20, strict Blast-RADIUS recommendation).
+    pub require_ma_first: bool = false,
+    /// Reject Access packets carrying `Proxy-State` (Type 33) without `Message-Authenticator`
+    /// even when `require_message_authenticator` is `false` (closes CVE-2024-3596 downgrade).
+    pub reject_proxy_state_without_ma: bool = true,
+    /// Enforce RFC 2869 §5.14: packets carrying `EAP-Message` (Type 79) must carry `Message-Authenticator`.
+    pub require_ma_for_eap: bool = true,
+    /// Enforce RFC 5997: `Status-Server` requests must carry `Message-Authenticator`.
+    pub require_ma_for_status_server: bool = true,
+    /// Maximum accepted wire packet length (`4096` for UDP per RFC 2865; up to `65535` for RFC 6613/7930 TCP).
+    pub max_packet_len: u64 = MAX_PACKET_LEN,
+}
+
+priv fn write_attrs(attrs: Vec<Attribute>, put_ma_first: bool, max_len: u64, mut out: std.bytes.Bytes) -> Option<u64> fails { Error } {
     let ma_offset: Option<u64> = .None
     if put_ma_first {
         ma_offset = .Some(out.len() + 2)
@@ -20,12 +39,13 @@ priv fn write_attrs(attrs: Vec<Attribute>, put_ma_first: bool, mut out: std.byte
         let at: u64 = out.len()
         if kind == ATTR_MESSAGE_AUTHENTICATOR {
             if vlen != 16 { fail .BadMessageAuthenticator }
+            if ma_offset is .Some(_) { fail .DuplicateMessageAuthenticator }
             ma_offset = .Some(at + 2)
         }
         out.push_byte(kind)
         out.push_byte((vlen + 2).to_u8())
         out.push_bytes(attrs[i].value.view_of())
-        if out.len() > MAX_PACKET_LEN { fail .PacketTooLarge }
+        if out.len() > max_len { fail .PacketTooLarge }
     }
     ma_offset
 }
@@ -45,7 +65,20 @@ pub fn encode_request(
     secret: [u8],
     include_message_authenticator: bool,
 ) -> Vec<u8> fails { Error } {
+    encode_request_max(pkt, secret, include_message_authenticator, MAX_PACKET_LEN)?
+}
+
+/// Encodes a RADIUS request packet allowing a custom maximum length (e.g. `MAX_TCP_PACKET_LEN`).
+pub fn encode_request_max(
+    pkt: Packet,
+    secret: [u8],
+    include_message_authenticator: bool,
+    max_len: u64,
+) -> Vec<u8> fails { Error } {
     if secret.len() == 0 { fail .InvalidSecret }
+    let limit: u64 = if max_len > MAX_TCP_PACKET_LEN { MAX_TCP_PACKET_LEN } else { max_len }
+    if limit < HEADER_LEN { fail .PacketTooLarge }
+
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
     out.push_byte(pkt.code.to_u8())
     out.push_byte(pkt.id)
@@ -53,9 +86,9 @@ pub fn encode_request(
     let init_auth: [u8; 16] = if pkt.code.uses_md5_request_auth() { [0u8; 16] } else { pkt.authenticator }
     out.push_bytes(init_auth)
 
-    let ma_off: Option<u64> = write_attrs(pkt.attrs, include_message_authenticator, mut out)?
+    let ma_off: Option<u64> = write_attrs(pkt.attrs, include_message_authenticator, limit, mut out)?
     let total: u64 = out.len()
-    if total > MAX_PACKET_LEN { fail .PacketTooLarge }
+    if total > limit { fail .PacketTooLarge }
 
     let wire: Vec<u8> = std.bytes.Bytes.into_vec(move out)
     std.bytes.store_u16_be_slice(mut wire.slice_mut(0, 4), 2, total.to_u16())
@@ -82,16 +115,30 @@ pub fn encode_response(
     secret: [u8],
     include_message_authenticator: bool,
 ) -> Vec<u8> fails { Error } {
+    encode_response_max(pkt, req_auth, secret, include_message_authenticator, MAX_PACKET_LEN)?
+}
+
+/// Encodes a RADIUS response packet allowing a custom maximum length (e.g. `MAX_TCP_PACKET_LEN`).
+pub fn encode_response_max(
+    pkt: Packet,
+    req_auth: [u8; 16],
+    secret: [u8],
+    include_message_authenticator: bool,
+    max_len: u64,
+) -> Vec<u8> fails { Error } {
     if secret.len() == 0 { fail .InvalidSecret }
+    let limit: u64 = if max_len > MAX_TCP_PACKET_LEN { MAX_TCP_PACKET_LEN } else { max_len }
+    if limit < HEADER_LEN { fail .PacketTooLarge }
+
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
     out.push_byte(pkt.code.to_u8())
     out.push_byte(pkt.id)
     out.push_u16_be(0u16)
     out.push_bytes(req_auth)
 
-    let ma_off: Option<u64> = write_attrs(pkt.attrs, include_message_authenticator, mut out)?
+    let ma_off: Option<u64> = write_attrs(pkt.attrs, include_message_authenticator, limit, mut out)?
     let total: u64 = out.len()
-    if total > MAX_PACKET_LEN { fail .PacketTooLarge }
+    if total > limit { fail .PacketTooLarge }
 
     let wire: Vec<u8> = std.bytes.Bytes.into_vec(move out)
     std.bytes.store_u16_be_slice(mut wire.slice_mut(0, 4), 2, total.to_u16())
@@ -109,13 +156,15 @@ pub fn encode_response(
 priv struct DecodedRaw {
     pkt: Packet,
     ma_offset: Option<u64>,
+    has_eap: bool,
+    has_proxy_state: bool,
     wire_len: u64,
 }
 
-priv fn decode_raw(bytes: [u8]) -> DecodedRaw fails { Error } {
+priv fn decode_raw(bytes: [u8], max_packet_len: u64) -> DecodedRaw fails { Error } {
     if bytes.len() < HEADER_LEN { fail .Truncated }
     let wire_len: u64 = std.bytes.load_u16_be(bytes, 2).to_u64()
-    if wire_len < HEADER_LEN || wire_len > MAX_PACKET_LEN || wire_len > bytes.len() {
+    if wire_len < HEADER_LEN || wire_len > max_packet_len || wire_len > bytes.len() {
         fail .BadLength
     }
     let code: Code = Code.from_u8(bytes[0])
@@ -125,6 +174,8 @@ priv fn decode_raw(bytes: [u8]) -> DecodedRaw fails { Error } {
 
     let attrs: Vec<Attribute> = []
     let ma_offset: Option<u64> = .None
+    let has_eap: bool = false
+    let has_proxy_state: bool = false
     let at: u64 = HEADER_LEN
     while at < wire_len {
         if at + 2 > wire_len { fail .BadAttribute { offset: at } }
@@ -133,8 +184,13 @@ priv fn decode_raw(bytes: [u8]) -> DecodedRaw fails { Error } {
         if alen < 2 || at + alen > wire_len { fail .BadAttribute { offset: at } }
         let vlen: u64 = alen - 2
         if kind == ATTR_MESSAGE_AUTHENTICATOR {
-            if vlen != 16 || ma_offset is .Some(_) { fail .BadMessageAuthenticator }
+            if vlen != 16 { fail .BadMessageAuthenticator }
+            if ma_offset is .Some(_) { fail .DuplicateMessageAuthenticator }
             ma_offset = .Some(at + 2)
+        } else if kind == ATTR_EAP_MESSAGE {
+            has_eap = true
+        } else if kind == ATTR_PROXY_STATE {
+            has_proxy_state = true
         }
         let val: Vec<u8> = Vec.with_capacity(vlen)
         for j in 0..vlen { val.push(bytes[at + 2 + j]) }
@@ -144,22 +200,35 @@ priv fn decode_raw(bytes: [u8]) -> DecodedRaw fails { Error } {
     DecodedRaw {
         pkt: Packet { code, id, authenticator: auth, attrs },
         ma_offset,
+        has_eap,
+        has_proxy_state,
         wire_len,
     }
 }
 
-/// Decodes and authenticates an incoming RADIUS request packet.
-///
-/// Verifies the MD5 Request Authenticator on Accounting/CoA/Disconnect requests, and verifies
-/// `Message-Authenticator` whenever present (or fails `MissingMessageAuthenticator` when
-/// `require_message_authenticator` is `true`).
-pub fn decode_request(
+priv fn check_missing_ma_policy(raw: DecodedRaw, policy: DecodePolicy, is_request: bool) fails { Error } {
+    if policy.require_message_authenticator {
+        fail .MissingMessageAuthenticator
+    }
+    if policy.require_ma_for_eap && raw.has_eap {
+        fail .MissingMessageAuthenticator
+    }
+    if is_request && policy.require_ma_for_status_server && raw.pkt.code is .StatusServer {
+        fail .MissingMessageAuthenticator
+    }
+    if policy.reject_proxy_state_without_ma && raw.has_proxy_state && raw.pkt.code.is_access() {
+        fail .ProxyStateWithoutMessageAuthenticator
+    }
+}
+
+/// Decodes and authenticates an incoming RADIUS request packet using an explicit [[DecodePolicy]].
+pub fn decode_request_with(
     bytes: [u8],
     secret: [u8],
-    require_message_authenticator: bool,
+    policy: DecodePolicy,
 ) -> Packet fails { Error } {
     if secret.len() == 0 { fail .InvalidSecret }
-    let raw: DecodedRaw = decode_raw(bytes)?
+    let raw: DecodedRaw = decode_raw(bytes, policy.max_packet_len)?
     let wire: [u8] = bytes[0..raw.wire_len]
 
     if raw.pkt.code.uses_md5_request_auth() {
@@ -171,6 +240,9 @@ pub fn decode_request(
 
     match raw.ma_offset {
         .Some(off) => {
+            if policy.require_ma_first && off != HEADER_LEN + 2 {
+                fail .BadMessageAuthenticator
+            }
             let ma_auth: [u8; 16] = if raw.pkt.code.uses_md5_request_auth() {
                 [0u8; 16]
             } else {
@@ -181,9 +253,55 @@ pub fn decode_request(
                 fail .BadMessageAuthenticator
             }
         },
-        .None => if require_message_authenticator {
-            fail .MissingMessageAuthenticator
+        .None => check_missing_ma_policy(raw, policy, true)?,
+    }
+    raw.pkt
+}
+
+/// Decodes and authenticates an incoming RADIUS request packet.
+///
+/// Verifies the MD5 Request Authenticator on Accounting/CoA/Disconnect requests, verifies
+/// `Message-Authenticator` whenever present, and enforces RFC 2869 (`EAP-Message`), RFC 5997
+/// (`Status-Server`), and Blast-RADIUS (`Proxy-State` on Access requests).
+pub fn decode_request(
+    bytes: [u8],
+    secret: [u8],
+    require_message_authenticator: bool,
+) -> Packet fails { Error } {
+    decode_request_with(
+        bytes,
+        secret,
+        DecodePolicy { require_message_authenticator },
+    )?
+}
+
+/// Decodes and verifies a RADIUS response packet against `req_auth`, `secret`, and `policy`.
+pub fn decode_response_with(
+    bytes: [u8],
+    req_auth: [u8; 16],
+    secret: [u8],
+    policy: DecodePolicy,
+) -> Packet fails { Error } {
+    if secret.len() == 0 { fail .InvalidSecret }
+    let raw: DecodedRaw = decode_raw(bytes, policy.max_packet_len)?
+    let wire: [u8] = bytes[0..raw.wire_len]
+
+    let want_auth: [u8; 16] = compute_response_authenticator(wire, req_auth, secret)?
+    if !std.crypto.ct_eq(raw.pkt.authenticator, want_auth) {
+        fail .BadAuthenticator
+    }
+
+    match raw.ma_offset {
+        .Some(off) => {
+            if policy.require_ma_first && off != HEADER_LEN + 2 {
+                fail .BadMessageAuthenticator
+            }
+            let want_ma: [u8; 16] = compute_message_authenticator(wire, req_auth, off, secret)?
+            if !std.crypto.ct_eq(wire[off..off + 16], want_ma) {
+                fail .BadMessageAuthenticator
+            }
         },
+        .None => check_missing_ma_policy(raw, policy, false)?,
     }
     raw.pkt
 }
@@ -195,25 +313,10 @@ pub fn decode_response(
     secret: [u8],
     require_message_authenticator: bool,
 ) -> Packet fails { Error } {
-    if secret.len() == 0 { fail .InvalidSecret }
-    let raw: DecodedRaw = decode_raw(bytes)?
-    let wire: [u8] = bytes[0..raw.wire_len]
-
-    let want_auth: [u8; 16] = compute_response_authenticator(wire, req_auth, secret)?
-    if !std.crypto.ct_eq(raw.pkt.authenticator, want_auth) {
-        fail .BadAuthenticator
-    }
-
-    match raw.ma_offset {
-        .Some(off) => {
-            let want_ma: [u8; 16] = compute_message_authenticator(wire, req_auth, off, secret)?
-            if !std.crypto.ct_eq(wire[off..off + 16], want_ma) {
-                fail .BadMessageAuthenticator
-            }
-        },
-        .None => if require_message_authenticator {
-            fail .MissingMessageAuthenticator
-        },
-    }
-    raw.pkt
+    decode_response_with(
+        bytes,
+        req_auth,
+        secret,
+        DecodePolicy { require_message_authenticator },
+    )?
 }

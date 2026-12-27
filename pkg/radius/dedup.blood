@@ -1,0 +1,178 @@
+/// Sans-I/O RFC 5080 §2.2.2 RADIUS request deduplication cache (`namespace net.radius`).
+///
+/// Pure Blood, zero FFI, zero host capabilities. Takes explicit millisecond timestamps so servers
+/// can drive it from any monotonic clock and tests can verify expiry/retransmit deterministically.
+namespace net.radius
+
+/// Unique request identity per RFC 5080 §2.2.2 (`(source IP, source port, code, id, authenticator)`).
+@derive(std.Eq, std.Show, Copy)
+pub struct DedupKey {
+    pub peer: std.sys.SocketAddr,
+    pub id: u8,
+    pub code: Code,
+    pub authenticator: [u8; 16],
+}
+
+/// Builds a [[DedupKey]] from the source socket address and decoded request [[Packet]].
+pub fn DedupKey.from_packet(peer: std.sys.SocketAddr, pkt: Packet) -> DedupKey {
+    DedupKey { peer, id: pkt.id, code: pkt.code, authenticator: pkt.authenticator }
+}
+
+/// Decision returned by [[DedupCache.check_or_insert]].
+@derive(std.Eq, std.Show)
+pub enum DedupDecision {
+    /// First time seeing this request (or prior entry expired); inserted as in-flight.
+    New,
+    /// Identical request is already in-flight; caller should silently discard the duplicate.
+    InFlight,
+    /// Identical request already completed; caller should retransmit these cached wire bytes.
+    CachedReply(Vec<u8>),
+}
+
+/// Configuration for [[DedupCache]].
+@derive(std.Eq, std.Show, Copy)
+pub struct DedupConfig {
+    /// How long to retain completed replies for duplicate retransmission (ms; RFC 5080 recommends 5s–30s).
+    pub reply_ttl_ms: u64 = 5000,
+    /// How long an in-flight entry blocks duplicates before expiring (ms).
+    pub inflight_ttl_ms: u64 = 30000,
+    /// Hard upper bound on simultaneous cached entries (prevents memory exhaustion under UDP floods).
+    pub max_entries: u64 = 4096,
+}
+
+@derive(std.Eq, std.Show)
+priv enum DedupState {
+    InFlight,
+    Completed(Vec<u8>),
+}
+
+@derive(std.Eq, std.Show)
+priv struct DedupEntry {
+    key: DedupKey,
+    state: DedupState,
+    inserted_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+/// Bounded RFC 5080 §2.2.2 RADIUS duplicate-detection and reply-caching table.
+@derive(std.Eq, std.Show)
+pub struct DedupCache {
+    pub config: DedupConfig,
+    priv entries: Vec<DedupEntry> = [],
+}
+
+/// Creates a new [[DedupCache]] with `config`.
+pub fn DedupCache.new(config: DedupConfig) -> DedupCache {
+    let max_e: u64 = if config.max_entries == 0 { 1 } else { config.max_entries }
+    DedupCache {
+        config: DedupConfig {
+            reply_ttl_ms: config.reply_ttl_ms,
+            inflight_ttl_ms: config.inflight_ttl_ms,
+            max_entries: max_e,
+        },
+    }
+}
+
+/// Returns the current number of entries stored in `c` (including not-yet-evicted expired entries).
+pub fn DedupCache.len(c: DedupCache) -> u64 {
+    c.entries.len()
+}
+
+/// Removes all entries whose `expires_at_ms <= now_ms` and returns the number evicted.
+pub fn DedupCache.evict_expired(mut c: DedupCache, now_ms: u64) -> u64 {
+    let before: u64 = c.entries.len()
+    c.entries.retain { e => e.expires_at_ms > now_ms }
+    before - c.entries.len()
+}
+
+priv fn find_entry_idx(entries: Vec<DedupEntry>, key: DedupKey) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn evict_oldest_one(mut entries: Vec<DedupEntry>) {
+    if entries.len() == 0 { return }
+    let oldest_idx: u64 = 0
+    let oldest_ts: u64 = entries[0].inserted_at_ms
+    for i in 1..entries.len() {
+        if entries[i].inserted_at_ms < oldest_ts {
+            oldest_ts = entries[i].inserted_at_ms
+            oldest_idx = i
+        }
+    }
+    let last: u64 = entries.len() - 1
+    if (try entries.pop()).ok() is .Some(tail) {
+        if oldest_idx != last {
+            entries[oldest_idx] = move tail
+        }
+    }
+}
+
+/// Checks whether `key` is already tracked at `now_ms`, inserting a new in-flight entry if absent
+/// or expired.
+pub fn DedupCache.check_or_insert(mut c: DedupCache, key: DedupKey, now_ms: u64) -> DedupDecision {
+    if find_entry_idx(c.entries, key) is .Some(idx) {
+        if c.entries[idx].expires_at_ms > now_ms {
+            match c.entries[idx].state {
+                .InFlight => return .InFlight,
+                .Completed(wire) => return .CachedReply(wire.clone()),
+            }
+        }
+        // Expired: refresh in place as a brand-new in-flight request.
+        c.entries[idx] = DedupEntry {
+            key,
+            state: .InFlight,
+            inserted_at_ms: now_ms,
+            expires_at_ms: now_ms + c.config.inflight_ttl_ms,
+        }
+        return .New
+    }
+
+    if c.entries.len() >= c.config.max_entries {
+        let _ = c.evict_expired(now_ms)
+        if c.entries.len() >= c.config.max_entries {
+            evict_oldest_one(mut c.entries)
+        }
+    }
+
+    c.entries.push(DedupEntry {
+        key,
+        state: .InFlight,
+        inserted_at_ms: now_ms,
+        expires_at_ms: now_ms + c.config.inflight_ttl_ms,
+    })
+    .New
+}
+
+/// Records the encoded response wire bytes for `key` so subsequent duplicates receive `.CachedReply`.
+pub fn DedupCache.complete(mut c: DedupCache, key: DedupKey, move reply_wire: Vec<u8>, now_ms: u64) {
+    let expires: u64 = now_ms + c.config.reply_ttl_ms
+    if find_entry_idx(c.entries, key) is .Some(idx) {
+        c.entries[idx] = DedupEntry {
+            key,
+            state: .Completed(move reply_wire),
+            inserted_at_ms: now_ms,
+            expires_at_ms: expires,
+        }
+        return
+    }
+    if c.entries.len() >= c.config.max_entries {
+        let _ = c.evict_expired(now_ms)
+        if c.entries.len() >= c.config.max_entries {
+            evict_oldest_one(mut c.entries)
+        }
+    }
+    c.entries.push(DedupEntry {
+        key,
+        state: .Completed(move reply_wire),
+        inserted_at_ms: now_ms,
+        expires_at_ms: expires,
+    })
+}
+
+/// Removes an in-flight entry (e.g. if processing failed without emitting a reply so retries are allowed).
+pub fn DedupCache.abandon(mut c: DedupCache, key: DedupKey) {
+    c.entries.retain { e => e.key != key }
+}

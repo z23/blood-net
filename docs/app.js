@@ -74,9 +74,9 @@ const PACKAGES = [
     cat: "aaa-cli",
     badge: "caps: Net, Random",
     badgeClass: "badge-caps",
-    rfcs: "RFC 2865 · RFC 2866 · RFC 2869 · RFC 5176 (CoA/DM)",
-    desc: "RADIUS client and codec supporting PAP, Accounting, CoA/Disconnect, Vendor-Specific Attributes, and Blast-RADIUS Message-Authenticator verification.",
-    apis: ["encode_packet", "decode_packet", "Radius.Live", "Radius.Mock"],
+    rfcs: "RFC 2865 · 2866 · 2868 · 2869 · 2548 · 2759 · 3079 · 3748 · 5080 · 5176 · 5216 · 5997 · 6613 · 6929",
+    desc: "Clean-room RADIUS protocol library and UDP client: PAP/CHAP/MS-CHAPv2/MPPE, multi-TLV VSAs, tagged & salt-encrypted attrs, RFC 6929 extended/long-extended attrs, sans-I/O EAP & EAP-TLS framer, dictionary parser + IANA registry, TCP framer, RFC 5080 dedup cache, proxy re-encryption, Blast-RADIUS enforcement, and pooled UdpClient.",
+    apis: ["encode_request", "decode_request_with", "Dictionary", "EapTlsFramer", "TcpStream", "DedupCache", "proxy_forward_request", "UdpClient", "Radius.Live", "Radius.Mock"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/radius --name net.radius --caps Net,Random`,
   },
   {
