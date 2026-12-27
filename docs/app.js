@@ -30,9 +30,9 @@ const PACKAGES = [
     cat: "probing",
     badge: "caps: Net, Random",
     badgeClass: "badge-caps",
-    rfcs: "RFC 1035 · RFC 6891 (EDNS0)",
-    desc: "DNS wire codec with pointer-loop guards and EDNS0 OPT, UDP client with automatic TCP fallback on TC truncation, and IPv4/IPv6 PTR helpers.",
-    apis: ["build_query", "encode_message", "decode_message", "Dns.Live", "Dns.Mock", "lookup_ptr_v4"],
+    rfcs: "RFC 1035 · 1995 · 4034 · 5155 · 5452 · 5936 · 6698 · 6891 · 7871 · 7873 · 8914 · 8945 (TSIG) · 9460 (SVCB/HTTPS)",
+    desc: "Clean-room DNS library & pooled UDP/TCP clients: DNSSEC (DNSKEY/DS/RRSIG/NSEC/NSEC3), HTTPS/SVCB, NAPTR, TLSA, SSHFP, EDNS0 sub-options (ECS/Cookie/EDE), TSIG signing/verification, AXFR/IXFR, sans-I/O TcpStream, resolv.conf parser, and hardened UDP/TCP fallback.",
+    apis: ["UdpClient", "TcpClient", "TcpStream", "sign_tsig_message", "verify_tsig_message", "encode_edns_options", "parse_resolv_conf", "Dns.Live", "Dns.Mock"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/dns --name net.dns --caps Net,Random`,
   },
   {

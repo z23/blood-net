@@ -1,4 +1,5 @@
-/// UDP/TCP DNS prober client service, live `std.sys.Net` layer, and deterministic mock layer.
+/// Hardened UDP/TCP DNS clients (linear pooled `UdpClient` & `TcpClient` with AXFR/IXFR),
+/// live `std.sys.Net` layer, and deterministic mock layer (`namespace net.dns`).
 namespace net.dns
 
 /// Options for querying a DNS server over UDP (with optional TCP fallback) or TCP.
@@ -23,7 +24,7 @@ priv fn random_id() -> u16 needs { std.sys.Random } fails { Error } {
     std.bytes.load_u16_be(raw.view_of(), 0)
 }
 
-priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { std.sys.Poll } fails { Error } {
+priv fn wait_readable_ns(fd: std.os.BorrowedFd, wait_ns: u64) -> bool needs { std.sys.Poll } fails { Error } {
     let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
     let reg_res = try std.sys.Poll.register_fd(
         mut poller,
@@ -37,7 +38,7 @@ priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { st
         fail .Io(e)
     }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms.to_u64() * 1_000_000))
+    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
     std.sys.Poll.close(mut poller) catch { e => fail .Io(e) }
     match wait_res {
         .Ok(ready) => ready > 0,
@@ -45,15 +46,18 @@ priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { st
     }
 }
 
-priv fn read_exact(
+priv fn read_exact_deadline(
     fd: std.os.Fd,
     want: u64,
-    timeout_ms: u32,
+    deadline_ns: u64,
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let target: u64 = out.len() + want
     while out.len() < target {
-        if !wait_readable(fd.borrow(), timeout_ms)? { fail .Timeout }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        let rem_ns: u64 = deadline_ns - now
+        if !wait_readable_ns(fd.borrow(), rem_ns)? { fail .Timeout }
         let n: u64 = std.sys.Net.recv_upto(fd, mut out, target - out.len()) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => continue,
             e => fail .Io(e),
@@ -62,76 +66,167 @@ priv fn read_exact(
     }
 }
 
-priv fn exchange_tcp(
-    options: QueryOptions,
-    wire: [u8],
-    want_id: u16,
-) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    if wire.len() > 65535 { fail .PacketTooLarge }
-    let secs: i64 = options.timeout_ms.to_i64() / 1000
-    let nsec: i64 = (options.timeout_ms.to_i64() % 1000) * 1_000_000
-    let fd: std.os.Fd = std.sys.Net.connect(options.server, .Some(std.os.Timespec { sec: secs, nsec })) catch {
-        e => fail .Io(e)
+/// Validates RFC 5452 §9.1 response integrity: QR=1, matching ID, and (when present in response)
+/// case-insensitive matching Question tuple.
+priv fn response_matches_query(resp: Message, want_id: u16, expected_q: Option<Question>) -> bool {
+    if !resp.header.is_response || resp.header.id != want_id { return false }
+    if expected_q is .Some(q) && resp.questions.len() > 0 {
+        let rq: Question = resp.questions[0]
+        if !eq_domain_name(rq.name, q.name) || rq.qtype != q.qtype || rq.qclass != q.qclass {
+            return false
+        }
     }
-    defer std.sys.Net.close_quiet(move fd)
+    true
+}
 
-    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2 + wire.len())
-    framed.push_u16_be(wire.len().to_u16())
-    framed.push_bytes(wire)
-    std.sys.Net.send(fd, framed.view_of()) catch { e => fail .Io(e) }
-
+priv fn read_tcp_message_deadline(
+    fd: std.os.Fd,
+    deadline_ns: u64,
+) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
-    read_exact(fd, 2, options.timeout_ms, mut hdr)?
+    read_exact_deadline(fd, 2, deadline_ns, mut hdr)?
     let resp_len: u64 = std.bytes.load_u16_be(hdr.view_of(), 0).to_u64()
     if resp_len < HEADER_LEN { fail .Truncated }
 
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(resp_len)
-    read_exact(fd, resp_len, options.timeout_ms, mut body)?
-    let msg: Message = decode_message(body.view_of())?
+    read_exact_deadline(fd, resp_len, deadline_ns, mut body)?
+    decode_message(body.view_of())?
+}
+
+priv fn connect_tcp(options: QueryOptions) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let secs: i64 = options.timeout_ms.to_i64() / 1000
+    let nsec: i64 = (options.timeout_ms.to_i64() % 1000) * 1_000_000
+    std.sys.Net.connect(options.server, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        e => fail .Io(e)
+    }
+}
+
+priv fn exchange_tcp_on_fd(
+    fd: std.os.Fd,
+    wire: [u8],
+    want_id: u16,
+    expected_q: Option<Question>,
+    timeout_ms: u32,
+) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let framed: Vec<u8> = frame_tcp_message(wire)?
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000)
+    std.sys.Net.send(fd, framed.view_of()) catch { e => fail .Io(e) }
+    let msg: Message = read_tcp_message_deadline(fd, deadline_ns)?
     if msg.header.id != want_id {
         fail .UnexpectedId { expected: want_id, got: msg.header.id }
+    }
+    if !response_matches_query(msg, want_id, expected_q) {
+        fail .BadQuestionMatch
     }
     msg
 }
 
-priv fn exchange_udp(
+priv fn exchange_tcp(
     options: QueryOptions,
     wire: [u8],
     want_id: u16,
+    expected_q: Option<Question>,
 ) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let bind_addr: std.sys.SocketAddr = match options.server {
-        .V4 { .. } => std.sys.SocketAddr.unspecified(0),
-        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
-    }
-    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
+    let fd: std.os.Fd = connect_tcp(options)?
     defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.set_nonblocking(fd, true) catch { e => fail .Io(e) }
+    exchange_tcp_on_fd(fd, wire, want_id, expected_q, options.timeout_ms)?
+}
 
-    let max_rx: u64 = if options.edns_udp_size > 512 { options.edns_udp_size.to_u64() } else { 512 }
+priv fn exchange_udp_on_fd(
+    fd: std.os.Fd,
+    options: QueryOptions,
+    wire: [u8],
+    want_id: u16,
+    expected_q: Option<Question>,
+) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let max_rx: u64 = if options.edns_udp_size > 4096 { options.edns_udp_size.to_u64() } else { 4096 }
     let max_tries: u64 = if options.attempts == 0 { 1 } else { options.attempts.to_u64() }
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_rx)
 
     for _ in 0..max_tries {
         let _ = std.sys.Net.send_to(fd, options.server, wire) catch { e => fail .Io(e) }
-        if !wait_readable(fd.borrow(), options.timeout_ms)? { continue }
-        rx.clear()
-        let got: bool = try {
-            let _ = std.sys.Net.recv_from(fd, mut rx, max_rx)?
-            true
-        } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => false,
-            e => fail .Io(e),
+        let deadline_ns: u64 = std.u64.saturating_add(
+            std.perf.now_ns(),
+            options.timeout_ms.to_u64() * 1_000_000,
+        )
+        loop {
+            let now: u64 = std.perf.now_ns()
+            if now >= deadline_ns { break }
+            let rem_ns: u64 = deadline_ns - now
+            if !wait_readable_ns(fd.borrow(), rem_ns)? { break }
+            loop {
+                if std.perf.now_ns() >= deadline_ns { break }
+                rx.clear()
+                let recv_res = try std.sys.Net.recv_from(fd, mut rx, max_rx)
+                let info: std.sys.DatagramInfo = match recv_res {
+                    .Ok(i) => i,
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                    .Err(e) => fail .Io(e),
+                }
+                // RFC 5452: reject spoofed datagrams from unexpected source IP/port.
+                if info.addr != options.server { continue }
+                let dec_res = try decode_message(rx.view_of())
+                let msg: Message = match dec_res {
+                    .Ok(m) => m,
+                    .Err(_) => continue,
+                }
+                if !response_matches_query(msg, want_id, expected_q) { continue }
+                return msg
+            }
         }
-        if !got { continue }
-        let msg: Message = decode_message(rx.view_of())?
-        if msg.header.id != want_id { continue }
-        return msg
     }
     fail .Timeout
 }
 
-priv fn live_query(
-    options: QueryOptions,
+/// Reusable linear pooled UDP DNS client (reuses one bound UDP socket across queries, with
+/// source-address & question validation, stray-packet immunity, and optional TCP fallback on `TC`).
+pub linear struct UdpClient {
+    priv fd: std.os.Fd,
+    priv options: QueryOptions,
+}
+
+pub fn UdpClient.open(options: QueryOptions) -> UdpClient needs { std.sys.Net } fails { Error } {
+    let bind_addr: std.sys.SocketAddr = match options.server {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0),
+        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    UdpClient { fd, options }
+}
+
+/// Sends a pre-built DNS [[Message]] over the pooled UDP socket (with optional TCP fallback on `TC`).
+pub fn UdpClient.exchange(
+    mut client: UdpClient,
+    msg: Message,
+) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let wire: Vec<u8> = encode_message(msg)?
+    let expected_q: Option<Question> = if msg.questions.len() > 0 {
+        .Some(Question {
+            name: msg.questions[0].name.clone(),
+            qtype: msg.questions[0].qtype,
+            qclass: msg.questions[0].qclass,
+        })
+    } else {
+        .None
+    }
+    if client.options.force_tcp {
+        return exchange_tcp(client.options, wire.view_of(), msg.header.id, expected_q)?
+    }
+    let resp: Message = exchange_udp_on_fd(client.fd, client.options, wire.view_of(), msg.header.id, expected_q)?
+    if resp.header.truncated && client.options.tcp_fallback {
+        return exchange_tcp(client.options, wire.view_of(), msg.header.id, expected_q)?
+    }
+    resp
+}
+
+/// Queries `(name, qtype)` using a cryptographically random 16-bit transaction ID.
+pub fn UdpClient.query(
+    mut client: UdpClient,
     name: str,
     qtype: RecordType,
 ) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
@@ -141,20 +236,190 @@ priv fn live_query(
         name,
         qtype,
         QueryFlags {
-            recursion_desired: options.recursion_desired,
-            edns_udp_size: options.edns_udp_size,
-            dnssec_ok: options.dnssec_ok,
+            recursion_desired: client.options.recursion_desired,
+            edns_udp_size: client.options.edns_udp_size,
+            dnssec_ok: client.options.dnssec_ok,
         },
     )
-    let wire: Vec<u8> = encode_message(q)?
+    client.exchange(q)?
+}
+
+pub fn UdpClient.close(move client: UdpClient) needs { std.sys.Net } {
+    let UdpClient { fd, .. } = move client
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Reusable linear TCP DNS client supporting persistent RFC 7766 queries and RFC 5936 AXFR / RFC 1995 IXFR.
+pub linear struct TcpClient {
+    priv fd: std.os.Fd,
+    priv options: QueryOptions,
+}
+
+pub fn TcpClient.open(options: QueryOptions) -> TcpClient needs { std.sys.Net } fails { Error } {
+    let fd: std.os.Fd = connect_tcp(options)?
+    TcpClient { fd, options }
+}
+
+/// Exchanges one DNS [[Message]] on the persistent TCP connection.
+pub fn TcpClient.exchange(
+    mut client: TcpClient,
+    msg: Message,
+) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let wire: Vec<u8> = encode_message(msg)?
+    let expected_q: Option<Question> = if msg.questions.len() > 0 {
+        .Some(Question {
+            name: msg.questions[0].name.clone(),
+            qtype: msg.questions[0].qtype,
+            qclass: msg.questions[0].qclass,
+        })
+    } else {
+        .None
+    }
+    exchange_tcp_on_fd(client.fd, wire.view_of(), msg.header.id, expected_q, client.options.timeout_ms)?
+}
+
+/// Queries `(name, qtype)` on the persistent TCP connection.
+pub fn TcpClient.query(
+    mut client: TcpClient,
+    name: str,
+    qtype: RecordType,
+) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let id: u16 = random_id()?
+    let q: Message = build_query(
+        id,
+        name,
+        qtype,
+        QueryFlags {
+            recursion_desired: client.options.recursion_desired,
+            edns_udp_size: client.options.edns_udp_size,
+            dnssec_ok: client.options.dnssec_ok,
+        },
+    )
+    client.exchange(q)?
+}
+
+/// Performs an RFC 5936 full zone transfer (`AXFR`) for `zone`, streaming all TCP response
+/// messages from the opening SOA record through the closing SOA record.
+pub fn TcpClient.axfr(
+    mut client: TcpClient,
+    zone: str,
+) -> Vec<Record> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let id: u16 = random_id()?
+    let q: Message = Message {
+        header: Header { id, recursion_desired: false },
+        questions: [Question { name: zone.clone(), qtype: .Axfr, qclass: CLASS_IN }],
+    }
+    let framed: Vec<u8> = frame_tcp_message(encode_message(q)?.view_of())?
+    let deadline_ns: u64 = std.u64.saturating_add(
+        std.perf.now_ns(),
+        client.options.timeout_ms.to_u64() * 1_000_000,
+    )
+    std.sys.Net.send(client.fd, framed.view_of()) catch { e => fail .Io(e) }
+
+    let records: Vec<Record> = []
+    let soa_seen: u64 = 0
+    loop {
+        let msg: Message = read_tcp_message_deadline(client.fd, deadline_ns)?
+        if msg.header.id != id { fail .UnexpectedId { expected: id, got: msg.header.id } }
+        if !(msg.header.rcode is .NoError) || msg.answers.len() == 0 {
+            fail .ZoneTransferFailed
+        }
+        for i in 0..msg.answers.len() {
+            let rec: Record = clone_record(msg.answers[i])
+            if rec.rtype is .Soa { soa_seen += 1 }
+            records.push(move rec)
+            if soa_seen >= 2 { return records }
+        }
+        if soa_seen == 0 { fail .ZoneTransferFailed }
+    }
+}
+
+/// Performs an RFC 1995 incremental zone transfer (`IXFR`) for `zone` from `client_serial`.
+pub fn TcpClient.ixfr(
+    mut client: TcpClient,
+    zone: str,
+    client_serial: u32,
+) -> Vec<Record> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let id: u16 = random_id()?
+    let q: Message = Message {
+        header: Header { id, recursion_desired: false },
+        questions: [Question { name: zone.clone(), qtype: .Ixfr, qclass: CLASS_IN }],
+        authorities: [
+            Record {
+                name: zone.clone(),
+                rtype: .Soa,
+                rclass: CLASS_IN,
+                ttl: 0,
+                rdata: .Soa {
+                    mname: ".", rname: ".", serial: client_serial,
+                    refresh: 0, retry: 0, expire: 0, minimum: 0,
+                },
+            },
+        ],
+    }
+    let framed: Vec<u8> = frame_tcp_message(encode_message(q)?.view_of())?
+    let deadline_ns: u64 = std.u64.saturating_add(
+        std.perf.now_ns(),
+        client.options.timeout_ms.to_u64() * 1_000_000,
+    )
+    std.sys.Net.send(client.fd, framed.view_of()) catch { e => fail .Io(e) }
+
+    let records: Vec<Record> = []
+    let first_serial: Option<u32> = .None
+    let saw_inner: bool = false
+    loop {
+        let msg: Message = read_tcp_message_deadline(client.fd, deadline_ns)?
+        if msg.header.id != id { fail .UnexpectedId { expected: id, got: msg.header.id } }
+        if !(msg.header.rcode is .NoError) || msg.answers.len() == 0 {
+            fail .ZoneTransferFailed
+        }
+        for i in 0..msg.answers.len() {
+            let rec: Record = clone_record(msg.answers[i])
+            if rec.rdata is .Soa { serial, .. } {
+                match first_serial {
+                    .None => {
+                        first_serial = .Some(serial)
+                        records.push(move rec)
+                        // Already up-to-date: single SOA with serial <= client_serial.
+                        if serial == client_serial && msg.answers.len() == 1 {
+                            return records
+                        }
+                    },
+                    .Some(s0) => {
+                        records.push(move rec)
+                        if saw_inner && serial == s0 {
+                            return records
+                        }
+                        saw_inner = true
+                    },
+                }
+            } else {
+                saw_inner = true
+                records.push(move rec)
+            }
+        }
+        if first_serial is .None { fail .ZoneTransferFailed }
+    }
+}
+
+pub fn TcpClient.close(move client: TcpClient) needs { std.sys.Net } {
+    let TcpClient { fd, .. } = move client
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn live_query(
+    options: QueryOptions,
+    name: str,
+    qtype: RecordType,
+) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     if options.force_tcp {
-        return exchange_tcp(options, wire.view_of(), id)?
+        let tc: TcpClient = TcpClient.open(options)?
+        defer TcpClient.close(move tc)
+        return tc.query(name, qtype)?
     }
-    let resp: Message = exchange_udp(options, wire.view_of(), id)?
-    if resp.header.truncated && options.tcp_fallback {
-        return exchange_tcp(options, wire.view_of(), id)?
-    }
-    resp
+    let uc: UdpClient = UdpClient.open(options)?
+    defer UdpClient.close(move uc)
+    uc.query(name, qtype)?
 }
 
 /// High-level, mockable DNS prober service.
@@ -194,6 +459,39 @@ priv fn clone_rdata(r: Rdata) -> Rdata {
             mname: mname.clone(), rname: rname.clone(), serial, refresh, retry, expire, minimum,
         },
         .Srv { priority, weight, port, target } => .Srv { priority, weight, port, target: target.clone() },
+        .Naptr { order, preference, flags, service, regexp, replacement } => .Naptr {
+            order, preference, flags: flags.clone(), service: service.clone(),
+            regexp: regexp.clone(), replacement: replacement.clone(),
+        },
+        .Ds { key_tag, algorithm, digest_type, digest } => .Ds {
+            key_tag, algorithm, digest_type, digest: digest.clone(),
+        },
+        .Sshfp { algorithm, fp_type, fingerprint } => .Sshfp {
+            algorithm, fp_type, fingerprint: fingerprint.clone(),
+        },
+        .Rrsig { type_covered, algorithm, labels, original_ttl, sig_expiration, sig_inception, key_tag, signer_name, signature } => .Rrsig {
+            type_covered, algorithm, labels, original_ttl, sig_expiration, sig_inception,
+            key_tag, signer_name: signer_name.clone(), signature: signature.clone(),
+        },
+        .Nsec { next_domain, types } => .Nsec { next_domain: next_domain.clone(), types: types.clone() },
+        .Dnskey { flags, protocol, algorithm, public_key } => .Dnskey {
+            flags, protocol, algorithm, public_key: public_key.clone(),
+        },
+        .Nsec3 { hash_alg, flags, iterations, salt, next_hashed, types } => .Nsec3 {
+            hash_alg, flags, iterations, salt: salt.clone(), next_hashed: next_hashed.clone(), types: types.clone(),
+        },
+        .Tlsa { usage, selector, matching_type, cert_data } => .Tlsa {
+            usage, selector, matching_type, cert_data: cert_data.clone(),
+        },
+        .Svcb { priority, target, params } => {
+            let ps: Vec<SvcbParam> = Vec.with_capacity(params.len())
+            for i in 0..params.len() { ps.push(SvcbParam { key: params[i].key, value: params[i].value.clone() }) }
+            .Svcb { priority, target: target.clone(), params: ps }
+        },
+        .Tsig { algorithm, time_signed, fudge, mac, original_id, error, other_data } => .Tsig {
+            algorithm: algorithm.clone(), time_signed, fudge, mac: mac.clone(),
+            original_id, error, other_data: other_data.clone(),
+        },
         .Caa { flags, tag, value } => .Caa { flags, tag: tag.clone(), value: value.clone() },
         .Opt { udp_payload_size, ext_rcode, version, dnssec_ok, data } =>
             .Opt { udp_payload_size, ext_rcode, version, dnssec_ok, data: data.clone() },
@@ -201,17 +499,19 @@ priv fn clone_rdata(r: Rdata) -> Rdata {
     }
 }
 
+priv fn clone_record(rec: Record) -> Record {
+    Record {
+        name: rec.name.clone(),
+        rtype: rec.rtype,
+        rclass: rec.rclass,
+        ttl: rec.ttl,
+        rdata: clone_rdata(rec.rdata),
+    }
+}
+
 priv fn clone_records(xs: Vec<Record>) -> Vec<Record> {
     let out: Vec<Record> = Vec.with_capacity(xs.len())
-    for i in 0..xs.len() {
-        out.push(Record {
-            name: xs[i].name.clone(),
-            rtype: xs[i].rtype,
-            rclass: xs[i].rclass,
-            ttl: xs[i].ttl,
-            rdata: clone_rdata(xs[i].rdata),
-        })
-    }
+    for i in 0..xs.len() { out.push(clone_record(xs[i])) }
     out
 }
 

@@ -1,4 +1,6 @@
-/// RFC 1035 / RFC 6891 DNS wire message encoder and safe decompressing decoder (`namespace net.dns`).
+/// RFC 1035 / 3403 / 4034 / 4255 / 5155 / 6698 / 6891 / 7871 / 7873 / 8914 / 8945 / 9460
+/// DNS wire codec, EDNS0 sub-options, DNSSEC key-tag, and sans-I/O TCP stream framer (`namespace net.dns`).
+/// Pure `needs {}`, zero FFI.
 namespace net.dns
 
 priv const MAX_NAME_LEN: u64 = 255
@@ -31,6 +33,17 @@ pub fn encode_name(name: str, mut out: std.bytes.Bytes) fails { Error } {
     out.push_byte(0u8)
 }
 
+/// Encodes a canonical RFC 4034 §6.2 lowercased DNS wire name (used for DNSSEC & TSIG).
+pub fn encode_canonical_name(name: str, mut out: std.bytes.Bytes) fails { Error } {
+    let start: u64 = out.len()
+    encode_name(name, mut out)?
+    let end: u64 = out.len()
+    let slice: [u8] = out.slice_mut(start, end)
+    for i in 0..slice.len() {
+        slice[i] = ascii_lower_byte(slice[i])
+    }
+}
+
 /// Decodes a possibly-compressed RFC 1035 domain name starting at `offset` in `packet`,
 /// returning `(name, next_offset)` while rejecting pointer loops and out-of-bounds jumps.
 pub fn decode_name(packet: [u8], offset: u64) -> (str, u64) fails { Error } {
@@ -50,7 +63,7 @@ pub fn decode_name(packet: [u8], offset: u64) -> (str, u64) fails { Error } {
         }
         let kind: u8 = tag & 0xc0u8
         if kind == 0xc0u8 {
-            if cur + 1 >= packet.len() { fail .Truncated }
+            if packet.len() - cur < 2 { fail .Truncated }
             let ptr: u64 = (((tag & 0x3fu8).to_u64() << 8u64) | packet[cur + 1].to_u64())
             if ptr >= packet.len() { fail .BadCompression }
             if !jumped {
@@ -62,7 +75,7 @@ pub fn decode_name(packet: [u8], offset: u64) -> (str, u64) fails { Error } {
             cur = ptr
         } else if kind == 0u8 {
             let l: u64 = tag.to_u64()
-            if cur + 1 + l > packet.len() { fail .Truncated }
+            if l + 1 > packet.len() - cur { fail .Truncated }
             wire_total += l + 1
             if wire_total > MAX_NAME_LEN { fail .BadName { why: "decompressed DNS name exceeds 255 bytes" } }
             if out.len() > 0 { out.push_byte('.') }
@@ -83,16 +96,123 @@ pub fn decode_name(packet: [u8], offset: u64) -> (str, u64) fails { Error } {
     (name, next_off)
 }
 
+priv fn encode_char_str(s: str, mut out: std.bytes.Bytes) fails { Error } {
+    if s.len() > 255 { fail .BadRdata }
+    out.push_byte(s.len().to_u8())
+    out.push_str(s)
+}
+
+priv fn decode_char_str(packet: [u8], at: u64, end: u64) -> (str, u64) fails { Error } {
+    if at >= end { fail .BadRdata }
+    let l: u64 = packet[at].to_u64()
+    if l > end - (at + 1) { fail .BadRdata }
+    let s: str = std.text.from_utf8_slice(packet[at + 1..at + 1 + l]) catch {
+        std.Malformed { .. } => fail .BadRdata
+    }
+    (s, at + 1 + l)
+}
+
+/// Encodes RFC 4034 §4.1.2 NSEC / NSEC3 Type Bit Maps.
+pub fn encode_type_bitmap(types: Vec<RecordType>, mut out: std.bytes.Bytes) {
+    if types.len() == 0 { return }
+    // Collect sorted unique numeric RRtype codes.
+    let codes: Vec<u16> = []
+    for i in 0..types.len() {
+        let c: u16 = types[i].to_u16()
+        let exists: bool = for j in 0..codes.len() {
+            if codes[j] == c { break true }
+        } else {
+            false
+        }
+        if !exists { codes.push(c) }
+    }
+    // Insertion sort (tiny type lists).
+    for i in 1..codes.len() {
+        let key: u16 = codes[i]
+        let j: u64 = i
+        while j > 0 && codes[j - 1] > key {
+            codes[j] = codes[j - 1]
+            j -= 1
+        }
+        codes[j] = key
+    }
+
+    let idx: u64 = 0
+    while idx < codes.len() {
+        let win: u8 = (codes[idx] >> 8u16).to_u8()
+        let map: [u8; 32] = [0u8; 32]
+        let max_byte: u64 = 0
+        while idx < codes.len() && (codes[idx] >> 8u16).to_u8() == win {
+            let low: u64 = (codes[idx] & 0xffu16).to_u64()
+            let b_idx: u64 = low / 8
+            let bit: u8 = (7u64 - (low % 8)).to_u8()
+            map[b_idx] = map[b_idx] | (1u8 << bit)
+            if b_idx > max_byte { max_byte = b_idx }
+            idx += 1
+        }
+        let blen: u64 = max_byte + 1
+        out.push_byte(win)
+        out.push_byte(blen.to_u8())
+        out.push_bytes(map[0..blen])
+    }
+}
+
+/// Decodes RFC 4034 §4.1.2 NSEC / NSEC3 Type Bit Maps.
+pub fn decode_type_bitmap(data: [u8]) -> Vec<RecordType> fails { Error } {
+    let out: Vec<RecordType> = []
+    let at: u64 = 0
+    let last_win: i32 = -1
+    while at < data.len() {
+        if data.len() - at < 2 { fail .BadRdata }
+        let win: u8 = data[at]
+        let blen: u64 = data[at + 1].to_u64()
+        at += 2
+        if win.to_i32() <= last_win || blen == 0 || blen > 32 || blen > data.len() - at {
+            fail .BadRdata
+        }
+        last_win = win.to_i32()
+        for b in 0..blen {
+            let byte: u8 = data[at + b]
+            for bit in 0..8u8 {
+                if (byte & (1u8 << (7u8 - bit))) != 0u8 {
+                    let code: u16 = (win.to_u16() << 8u16) | (b * 8 + bit.to_u64()).to_u16()
+                    out.push(RecordType.from_u16(code))
+                }
+            }
+        }
+        at += blen
+    }
+    out
+}
+
+priv fn push_u48_be(v: u64, mut out: std.bytes.Bytes) {
+    out.push_byte(((v >> 40u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 32u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 24u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 16u64) & 0xffu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xffu64).to_u8())
+    out.push_byte((v & 0xffu64).to_u8())
+}
+
+priv fn load_u48_be(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 40u64)
+        | (data[at + 1].to_u64() << 32u64)
+        | (data[at + 2].to_u64() << 24u64)
+        | (data[at + 3].to_u64() << 16u64)
+        | (data[at + 4].to_u64() << 8u64)
+        | data[at + 5].to_u64()
+}
+
+priv fn copy_vec_slice(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() { out.push(s[i]) }
+    out
+}
+
 priv fn encode_rdata(rdata: Rdata, mut out: std.bytes.Bytes) fails { Error } {
     match rdata {
-        .A(ip) => {
-            let o: [u8; 4] = ip.octets()
-            out.push_bytes(o)
-        },
-        .Aaaa(ip) => {
-            let o: [u8; 16] = ip.octets()
-            out.push_bytes(o)
-        },
+        .A(ip) => out.push_bytes(ip.octets()),
+        .Aaaa(ip) => out.push_bytes(ip.octets()),
         .Ns(name) | .Cname(name) | .Ptr(name) => encode_name(name, mut out)?,
         .Mx { preference, exchange } => {
             out.push_u16_be(preference)
@@ -119,6 +239,88 @@ priv fn encode_rdata(rdata: Rdata, mut out: std.bytes.Bytes) fails { Error } {
             out.push_u16_be(weight)
             out.push_u16_be(port)
             encode_name(target, mut out)?
+        },
+        .Naptr { order, preference, flags, service, regexp, replacement } => {
+            out.push_u16_be(order)
+            out.push_u16_be(preference)
+            encode_char_str(flags, mut out)?
+            encode_char_str(service, mut out)?
+            encode_char_str(regexp, mut out)?
+            encode_name(replacement, mut out)?
+        },
+        .Ds { key_tag, algorithm, digest_type, digest } => {
+            out.push_u16_be(key_tag)
+            out.push_byte(algorithm)
+            out.push_byte(digest_type)
+            out.push_bytes(digest.view_of())
+        },
+        .Sshfp { algorithm, fp_type, fingerprint } => {
+            out.push_byte(algorithm)
+            out.push_byte(fp_type)
+            out.push_bytes(fingerprint.view_of())
+        },
+        .Rrsig { type_covered, algorithm, labels, original_ttl, sig_expiration, sig_inception, key_tag, signer_name, signature } => {
+            out.push_u16_be(type_covered.to_u16())
+            out.push_byte(algorithm)
+            out.push_byte(labels)
+            out.push_u32_be(original_ttl)
+            out.push_u32_be(sig_expiration)
+            out.push_u32_be(sig_inception)
+            out.push_u16_be(key_tag)
+            encode_name(signer_name, mut out)?
+            out.push_bytes(signature.view_of())
+        },
+        .Nsec { next_domain, types } => {
+            encode_name(next_domain, mut out)?
+            encode_type_bitmap(types, mut out)
+        },
+        .Dnskey { flags, protocol, algorithm, public_key } => {
+            out.push_u16_be(flags)
+            out.push_byte(protocol)
+            out.push_byte(algorithm)
+            out.push_bytes(public_key.view_of())
+        },
+        .Nsec3 { hash_alg, flags, iterations, salt, next_hashed, types } => {
+            if salt.len() > 255 || next_hashed.len() > 255 { fail .BadRdata }
+            out.push_byte(hash_alg)
+            out.push_byte(flags)
+            out.push_u16_be(iterations)
+            out.push_byte(salt.len().to_u8())
+            out.push_bytes(salt.view_of())
+            out.push_byte(next_hashed.len().to_u8())
+            out.push_bytes(next_hashed.view_of())
+            encode_type_bitmap(types, mut out)
+        },
+        .Tlsa { usage, selector, matching_type, cert_data } => {
+            out.push_byte(usage)
+            out.push_byte(selector)
+            out.push_byte(matching_type)
+            out.push_bytes(cert_data.view_of())
+        },
+        .Svcb { priority, target, params } => {
+            out.push_u16_be(priority)
+            encode_name(target, mut out)?
+            let prev_key: i32 = -1
+            for i in 0..params.len() {
+                if params[i].key.to_i32() <= prev_key { fail .BadRdata }
+                prev_key = params[i].key.to_i32()
+                if params[i].value.len() > 65535 { fail .BadRdata }
+                out.push_u16_be(params[i].key)
+                out.push_u16_be(params[i].value.len().to_u16())
+                out.push_bytes(params[i].value.view_of())
+            }
+        },
+        .Tsig { algorithm, time_signed, fudge, mac, original_id, error, other_data } => {
+            if mac.len() > 65535 || other_data.len() > 65535 { fail .BadTsig }
+            encode_canonical_name(algorithm, mut out)?
+            push_u48_be(time_signed, mut out)
+            out.push_u16_be(fudge)
+            out.push_u16_be(mac.len().to_u16())
+            out.push_bytes(mac.view_of())
+            out.push_u16_be(original_id)
+            out.push_u16_be(error)
+            out.push_u16_be(other_data.len().to_u16())
+            out.push_bytes(other_data.view_of())
         },
         .Caa { flags, tag, value } => {
             if tag.len() == 0 || tag.len() > 255 { fail .BadRdata }
@@ -206,8 +408,8 @@ priv fn decode_rdata(
     rclass: u16,
     ttl: u32,
 ) -> Rdata fails { Error } {
+    if start > packet.len() || rdlen > packet.len() - start { fail .Truncated }
     let end: u64 = start + rdlen
-    if end > packet.len() { fail .Truncated }
     match rtype {
         .A => {
             if rdlen != 4 { fail .BadRdata }
@@ -247,10 +449,8 @@ priv fn decode_rdata(
             while at < end {
                 let slen: u64 = packet[at].to_u64()
                 at += 1
-                if at + slen > end { fail .BadRdata }
-                let item: Vec<u8> = Vec.with_capacity(slen)
-                for j in 0..slen { item.push(packet[at + j]) }
-                parts.push(move item)
+                if slen > end - at { fail .BadRdata }
+                parts.push(copy_vec_slice(packet[at..at + slen]))
                 at += slen
             }
             .Txt(parts)
@@ -258,7 +458,7 @@ priv fn decode_rdata(
         .Soa => {
             let (mname, p1): (str, u64) = decode_name(packet, start)?
             let (rname, p2): (str, u64) = decode_name(packet, p1)?
-            if p2 + 20 != end { fail .BadRdata }
+            if end < p2 || end - p2 != 20 { fail .BadRdata }
             .Soa {
                 mname,
                 rname,
@@ -278,35 +478,153 @@ priv fn decode_rdata(
             if next != end { fail .BadRdata }
             .Srv { priority, weight, port, target }
         },
+        .Naptr => {
+            if rdlen < 8 { fail .BadRdata }
+            let order: u16 = std.bytes.load_u16_be(packet, start)
+            let preference: u16 = std.bytes.load_u16_be(packet, start + 2)
+            let (flags, p1) = decode_char_str(packet, start + 4, end)?
+            let (service, p2) = decode_char_str(packet, p1, end)?
+            let (regexp, p3) = decode_char_str(packet, p2, end)?
+            let (replacement, p4) = decode_name(packet, p3)?
+            if p4 != end { fail .BadRdata }
+            .Naptr { order, preference, flags, service, regexp, replacement }
+        },
+        .Ds => {
+            if rdlen < 5 { fail .BadRdata }
+            .Ds {
+                key_tag: std.bytes.load_u16_be(packet, start),
+                algorithm: packet[start + 2],
+                digest_type: packet[start + 3],
+                digest: copy_vec_slice(packet[start + 4..end]),
+            }
+        },
+        .Sshfp => {
+            if rdlen < 3 { fail .BadRdata }
+            .Sshfp {
+                algorithm: packet[start],
+                fp_type: packet[start + 1],
+                fingerprint: copy_vec_slice(packet[start + 2..end]),
+            }
+        },
+        .Rrsig => {
+            if rdlen < 19 { fail .BadRdata }
+            let type_covered: RecordType = RecordType.from_u16(std.bytes.load_u16_be(packet, start))
+            let algorithm: u8 = packet[start + 2]
+            let labels: u8 = packet[start + 3]
+            let original_ttl: u32 = std.bytes.load_u32_be(packet, start + 4)
+            let sig_expiration: u32 = std.bytes.load_u32_be(packet, start + 8)
+            let sig_inception: u32 = std.bytes.load_u32_be(packet, start + 12)
+            let key_tag: u16 = std.bytes.load_u16_be(packet, start + 16)
+            let (signer_name, after_name) = decode_name(packet, start + 18)?
+            if after_name > end { fail .BadRdata }
+            .Rrsig {
+                type_covered, algorithm, labels, original_ttl,
+                sig_expiration, sig_inception, key_tag, signer_name,
+                signature: copy_vec_slice(packet[after_name..end]),
+            }
+        },
+        .Nsec => {
+            let (next_domain, after_name) = decode_name(packet, start)?
+            if after_name > end { fail .BadRdata }
+            let types: Vec<RecordType> = decode_type_bitmap(packet[after_name..end])?
+            .Nsec { next_domain, types }
+        },
+        .Dnskey => {
+            if rdlen < 4 { fail .BadRdata }
+            .Dnskey {
+                flags: std.bytes.load_u16_be(packet, start),
+                protocol: packet[start + 2],
+                algorithm: packet[start + 3],
+                public_key: copy_vec_slice(packet[start + 4..end]),
+            }
+        },
+        .Nsec3 => {
+            if rdlen < 6 { fail .BadRdata }
+            let hash_alg: u8 = packet[start]
+            let flags: u8 = packet[start + 1]
+            let iterations: u16 = std.bytes.load_u16_be(packet, start + 2)
+            let slen: u64 = packet[start + 4].to_u64()
+            let cur: u64 = start + 5
+            if slen > end - cur { fail .BadRdata }
+            let salt: Vec<u8> = copy_vec_slice(packet[cur..cur + slen])
+            cur += slen
+            if cur >= end { fail .BadRdata }
+            let hlen: u64 = packet[cur].to_u64()
+            cur += 1
+            if hlen > end - cur { fail .BadRdata }
+            let next_hashed: Vec<u8> = copy_vec_slice(packet[cur..cur + hlen])
+            cur += hlen
+            let types: Vec<RecordType> = decode_type_bitmap(packet[cur..end])?
+            .Nsec3 { hash_alg, flags, iterations, salt, next_hashed, types }
+        },
+        .Tlsa => {
+            if rdlen < 4 { fail .BadRdata }
+            .Tlsa {
+                usage: packet[start],
+                selector: packet[start + 1],
+                matching_type: packet[start + 2],
+                cert_data: copy_vec_slice(packet[start + 3..end]),
+            }
+        },
+        .Svcb | .Https => {
+            if rdlen < 3 { fail .BadRdata }
+            let priority: u16 = std.bytes.load_u16_be(packet, start)
+            let (target, mut_at) = decode_name(packet, start + 2)?
+            if mut_at > end { fail .BadRdata }
+            let params: Vec<SvcbParam> = []
+            let at: u64 = mut_at
+            let prev_key: i32 = -1
+            while at < end {
+                if end - at < 4 { fail .BadRdata }
+                let key: u16 = std.bytes.load_u16_be(packet, at)
+                let vlen: u64 = std.bytes.load_u16_be(packet, at + 2).to_u64()
+                at += 4
+                if key.to_i32() <= prev_key || vlen > end - at { fail .BadRdata }
+                prev_key = key.to_i32()
+                params.push(SvcbParam { key, value: copy_vec_slice(packet[at..at + vlen]) })
+                at += vlen
+            }
+            .Svcb { priority, target, params }
+        },
+        .Tsig => {
+            let (algorithm, p1) = decode_name(packet, start)?
+            if end < p1 || end - p1 < 16 { fail .BadTsig }
+            let time_signed: u64 = load_u48_be(packet, p1)
+            let fudge: u16 = std.bytes.load_u16_be(packet, p1 + 6)
+            let mac_len: u64 = std.bytes.load_u16_be(packet, p1 + 8).to_u64()
+            let cur: u64 = p1 + 10
+            if mac_len > end - cur || end - (cur + mac_len) < 6 { fail .BadTsig }
+            let mac: Vec<u8> = copy_vec_slice(packet[cur..cur + mac_len])
+            cur += mac_len
+            let original_id: u16 = std.bytes.load_u16_be(packet, cur)
+            let error: u16 = std.bytes.load_u16_be(packet, cur + 2)
+            let other_len: u64 = std.bytes.load_u16_be(packet, cur + 4).to_u64()
+            cur += 6
+            if other_len != end - cur { fail .BadTsig }
+            .Tsig {
+                algorithm, time_signed, fudge, mac, original_id, error,
+                other_data: copy_vec_slice(packet[cur..end]),
+            }
+        },
         .Caa => {
             if rdlen < 2 { fail .BadRdata }
             let flags: u8 = packet[start]
             let tlen: u64 = packet[start + 1].to_u64()
-            if start + 2 + tlen > end { fail .BadRdata }
+            if tlen > end - (start + 2) { fail .BadRdata }
             let tag: str = std.text.from_utf8_slice(packet[start + 2..start + 2 + tlen]) catch {
                 std.Malformed { .. } => fail .BadRdata
             }
             let val_start: u64 = start + 2 + tlen
-            let value: Vec<u8> = Vec.with_capacity(end - val_start)
-            for i in val_start..end { value.push(packet[i]) }
-            .Caa { flags, tag, value }
+            .Caa { flags, tag, value: copy_vec_slice(packet[val_start..end]) }
         },
-        .Opt => {
-            let data: Vec<u8> = Vec.with_capacity(rdlen)
-            for i in start..end { data.push(packet[i]) }
-            .Opt {
-                udp_payload_size: rclass,
-                ext_rcode: ((ttl >> 24u32) & 0xffu32).to_u8(),
-                version: ((ttl >> 16u32) & 0xffu32).to_u8(),
-                dnssec_ok: (ttl & 0x8000u32) != 0u32,
-                data,
-            }
+        .Opt => .Opt {
+            udp_payload_size: rclass,
+            ext_rcode: ((ttl >> 24u32) & 0xffu32).to_u8(),
+            version: ((ttl >> 16u32) & 0xffu32).to_u8(),
+            dnssec_ok: (ttl & 0x8000u32) != 0u32,
+            data: copy_vec_slice(packet[start..end]),
         },
-        _ => {
-            let raw: Vec<u8> = Vec.with_capacity(rdlen)
-            for i in start..end { raw.push(packet[i]) }
-            .Raw(raw)
-        },
+        _ => .Raw(copy_vec_slice(packet[start..end])),
     }
 }
 
@@ -314,7 +632,7 @@ priv fn decode_record_section(packet: [u8], count: u64, mut offset: u64) -> Vec<
     let out: Vec<Record> = Vec.with_capacity(count)
     for _ in 0..count {
         let (name, at): (str, u64) = decode_name(packet, offset)?
-        if at + 10 > packet.len() { fail .Truncated }
+        if packet.len() - at < 10 { fail .Truncated }
         let rtype: RecordType = RecordType.from_u16(std.bytes.load_u16_be(packet, at))
         let rclass: u16 = std.bytes.load_u16_be(packet, at + 2)
         let ttl: u32 = std.bytes.load_u32_be(packet, at + 4)
@@ -341,7 +659,7 @@ pub fn decode_message(packet: [u8]) -> Message fails { Error } {
     let questions: Vec<Question> = Vec.with_capacity(qdcount)
     for _ in 0..qdcount {
         let (name, at): (str, u64) = decode_name(packet, offset)?
-        if at + 4 > packet.len() { fail .Truncated }
+        if packet.len() - at < 4 { fail .Truncated }
         let qtype: RecordType = RecordType.from_u16(std.bytes.load_u16_be(packet, at))
         let qclass: u16 = std.bytes.load_u16_be(packet, at + 2)
         questions.push(Question { name, qtype, qclass })
@@ -381,6 +699,125 @@ pub fn decode_message(packet: [u8]) -> Message fails { Error } {
     }
 }
 
+/// Encodes a list of RFC 6891 EDNS0 sub-options into the `OPT.data` payload.
+pub fn encode_edns_options(options: Vec<EdnsOption>) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(options.len() * 16)
+    for i in 0..options.len() {
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        let code: u16 = match options[i] {
+            .ClientSubnet { family, source_prefix_len, scope_prefix_len, address } => {
+                body.push_u16_be(family)
+                body.push_byte(source_prefix_len)
+                body.push_byte(scope_prefix_len)
+                body.push_bytes(address.view_of())
+                8u16
+            },
+            .Cookie { client, server } => {
+                if server.len() != 0 && (server.len() < 8 || server.len() > 32) { fail .BadEdnsOption }
+                body.push_bytes(client)
+                body.push_bytes(server.view_of())
+                10u16
+            },
+            .TcpKeepalive { timeout_ds } => {
+                if timeout_ds is .Some(t) { body.push_u16_be(t) }
+                11u16
+            },
+            .Padding(n) => {
+                for _ in 0..n.to_u64() { body.push_byte(0u8) }
+                12u16
+            },
+            .ExtendedError { info_code, extra_text } => {
+                body.push_u16_be(info_code)
+                body.push_str(extra_text)
+                15u16
+            },
+            .Unknown { code, data } => {
+                body.push_bytes(data.view_of())
+                code
+            },
+        }
+        if body.len() > 65535 { fail .BadEdnsOption }
+        out.push_u16_be(code)
+        out.push_u16_be(body.len().to_u16())
+        out.push_bytes(body.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes RFC 6891 EDNS0 sub-options from an `OPT.data` byte slice.
+pub fn decode_edns_options(data: [u8]) -> Vec<EdnsOption> fails { Error } {
+    let out: Vec<EdnsOption> = []
+    let at: u64 = 0
+    while at < data.len() {
+        if data.len() - at < 4 { fail .BadEdnsOption }
+        let code: u16 = std.bytes.load_u16_be(data, at)
+        let len: u64 = std.bytes.load_u16_be(data, at + 2).to_u64()
+        at += 4
+        if len > data.len() - at { fail .BadEdnsOption }
+        let body: [u8] = data[at..at + len]
+        let opt: EdnsOption = match code {
+            8u16 => {
+                if body.len() < 4 { fail .BadEdnsOption }
+                .ClientSubnet {
+                    family: std.bytes.load_u16_be(body, 0),
+                    source_prefix_len: body[2],
+                    scope_prefix_len: body[3],
+                    address: copy_vec_slice(body[4..body.len()]),
+                }
+            },
+            10u16 => {
+                if body.len() < 8 || (body.len() > 8 && (body.len() < 16 || body.len() > 40)) {
+                    fail .BadEdnsOption
+                }
+                let cli: [u8; 8] = [body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7]]
+                .Cookie { client: cli, server: copy_vec_slice(body[8..body.len()]) }
+            },
+            11u16 => {
+                if body.len() == 0 {
+                    .TcpKeepalive { timeout_ds: .None }
+                } else if body.len() == 2 {
+                    .TcpKeepalive { timeout_ds: .Some(std.bytes.load_u16_be(body, 0)) }
+                } else {
+                    fail .BadEdnsOption
+                }
+            },
+            12u16 => .Padding(len.to_u16()),
+            15u16 => {
+                if body.len() < 2 { fail .BadEdnsOption }
+                let text: str = std.text.from_utf8_slice(body[2..body.len()]) catch {
+                    std.Malformed { .. } => fail .BadEdnsOption
+                }
+                .ExtendedError { info_code: std.bytes.load_u16_be(body, 0), extra_text: text }
+            },
+            other => .Unknown { code: other, data: copy_vec_slice(body) },
+        }
+        out.push(move opt)
+        at += len
+    }
+    out
+}
+
+/// Computes the RFC 4034 Appendix B DNSSEC Key Tag for a `DNSKEY` record.
+@overflow(wrap)
+pub fn dnskey_key_tag(flags: u16, protocol: u8, algorithm: u8, public_key: [u8]) -> u16 {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4 + public_key.len())
+    buf.push_u16_be(flags)
+    buf.push_byte(protocol)
+    buf.push_byte(algorithm)
+    buf.push_bytes(public_key)
+    let raw: [u8] = buf.view_of()
+    let ac: u32 = 0u32
+    for i in 0..raw.len() {
+        if (i & 1u64) == 1u64 {
+            ac = ac + raw[i].to_u32()
+        } else {
+            ac = ac + (raw[i].to_u32() << 8u32)
+        }
+    }
+    ac = ac + ((ac >> 16u32) & 0xffffu32)
+    (ac & 0xffffu32).to_u16()
+}
+
 /// Query flag and EDNS0 parameters for [[build_query]].
 @derive(std.Eq, std.Show, Copy)
 pub struct QueryFlags {
@@ -417,4 +854,62 @@ pub fn build_query(
         questions: [Question { name: name.clone(), qtype, qclass: CLASS_IN }],
         additionals,
     }
+}
+
+/// Wraps a DNS wire message with its 2-byte RFC 1035 §4.2.2 TCP length prefix.
+pub fn frame_tcp_message(wire: [u8]) -> Vec<u8> fails { Error } {
+    if wire.len() > 65535 { fail .PacketTooLarge }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2 + wire.len())
+    out.push_u16_be(wire.len().to_u16())
+    out.push_bytes(wire)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn shift_front(mut b: std.bytes.Bytes, count: u64) {
+    let total: u64 = b.len()
+    if count >= total { b.clear(); return }
+    let rem: u64 = total - count
+    let dst: [u8] = b.slice_mut(0, total)
+    for i in 0..rem { dst[i] = dst[count + i] }
+    b.truncate(rem)
+}
+
+/// Sans-I/O RFC 1035 §4.2.2 incremental DNS-over-TCP / DoT message stream framer.
+pub struct TcpStream {
+    priv buf: std.bytes.Bytes,
+    priv max_buf: u64,
+}
+
+pub fn TcpStream.new() -> TcpStream {
+    TcpStream { buf: std.bytes.Bytes.new(), max_buf: DEFAULT_TCP_MAX_BUF }
+}
+
+pub fn TcpStream.with_max_buffer(max_buf: u64) -> TcpStream {
+    TcpStream { buf: std.bytes.Bytes.new(), max_buf }
+}
+
+pub fn TcpStream.push(mut s: TcpStream, chunk: [u8]) fails { Error } {
+    if chunk.len() > s.max_buf || s.buf.len() > s.max_buf - chunk.len() {
+        fail .BufferOverflow
+    }
+    s.buf.push_bytes(chunk)
+}
+
+/// Extracts the next length-prefixed raw DNS wire message, or `.None` when more bytes are needed.
+pub fn TcpStream.next_raw_message(mut s: TcpStream) -> Option<Vec<u8>> fails { Error } {
+    let data: [u8] = s.buf.view_of()
+    if data.len() < 2 { return .None }
+    let mlen: u64 = std.bytes.load_u16_be(data, 0).to_u64()
+    if mlen < HEADER_LEN { fail .Truncated }
+    let total: u64 = 2 + mlen
+    if data.len() < total { return .None }
+    let raw: Vec<u8> = copy_vec_slice(data[2..total])
+    shift_front(mut s.buf, total)
+    .Some(move raw)
+}
+
+/// Extracts and decodes the next complete DNS [[Message]] from `s`, or `.None` when incomplete.
+pub fn TcpStream.next_message(mut s: TcpStream) -> Option<Message> fails { Error } {
+    let .Some(raw) = s.next_raw_message()? else { return .None }
+    .Some(decode_message(raw.view_of())?)
 }
