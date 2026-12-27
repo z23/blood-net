@@ -1,0 +1,126 @@
+/// Unit, streaming framing, XML parsing, mock, and live subprocess tests for `net.netconf`.
+namespace net.netconf
+
+test "rfc 6242 1.0 eom framing decodes split chunks cleanly" {
+    let msg: str = build_hello([CAP_BASE_1_0, CAP_BASE_1_1])
+    let wire: Vec<u8> = encode_frame(msg, .Eom)
+    let dec: FrameDecoder = FrameDecoder.new(.Eom)
+    // Feed in 7-byte slices to verify boundary splits across `]]>]]>`.
+    let at: u64 = 0
+    let got: Option<str> = .None
+    while at < wire.len() {
+        let end: u64 = if at + 7 < wire.len() { at + 7 } else { wire.len() }
+        dec.push(wire.view_of()[at..end])?
+        if dec.next_message()? is .Some(m) {
+            got = .Some(m)
+        }
+        at = end
+    }
+    assert got is .Some(decoded) && decoded == msg
+}
+
+test "rfc 6242 1.1 chunked framing handles multi-chunk streams and rejects malformed headers" {
+    let dec: FrameDecoder = FrameDecoder.new(.Chunked)
+    let raw: [u8] = b"\n#5\n<rpc-\n#11\nreply/></r>\n##\n"
+    for i in 0..raw.len() {
+        dec.push(raw[i..i + 1])?
+        let step: Option<str> = dec.next_message()?
+        if i + 1 < raw.len() {
+            assert step is .None
+        } else {
+            assert step is .Some(m) && m == "<rpc-reply/></r>"
+        }
+    }
+
+    // Leading zero chunk size is illegal per RFC 6242 §4.2.
+    let bad: FrameDecoder = FrameDecoder.new(.Chunked)
+    bad.push(b"\n#04\nabcd\n##\n")?
+    assert (try bad.next_message()) is .Err(.BadFrame { .. })
+}
+
+test "parse_hello extracts capabilities and session id across namespace prefixes" {
+    let peer_xml: str = "<nc:hello xmlns:nc=\"urn:ietf:params:xml:ns:netconf:base:1.0\"><nc:capabilities><nc:capability>urn:ietf:params:netconf:base:1.0</nc:capability><nc:capability>urn:ietf:params:netconf:base:1.1</nc:capability><nc:capability>urn:ietf:params:netconf:capability:candidate:1.0</nc:capability></nc:capabilities><nc:session-id>4219</nc:session-id></nc:hello>"
+    let hello: Hello = parse_hello(peer_xml)?
+    assert hello.supports_v1_1()
+    assert hello.supports(CAP_CANDIDATE)
+    assert hello.session_id == .Some(4219u64)
+}
+
+test "parse_rpc_reply handles ok, data, and structured rpc-error replies" {
+    let ok_xml: str = "<rpc-reply message-id=\"101\" xmlns=\"urn:ietf:params:xml:ns:netconf:base:1.0\"><ok/></rpc-reply>"
+    let r_ok: RpcReply = parse_rpc_reply(ok_xml)?
+    assert r_ok.message_id == "101" && r_ok.ok && r_ok.is_ok()
+
+    let data_xml: str = "<rpc-reply message-id=\"102\" xmlns=\"urn:ietf:params:xml:ns:netconf:base:1.0\"><data><interfaces><interface><name>xe-0/0/0</name></interface></interfaces></data></rpc-reply>"
+    let r_data: RpcReply = parse_rpc_reply(data_xml)?
+    assert r_data.message_id == "102" && !r_data.ok && r_data.is_ok()
+    assert r_data.data_xml == "<interfaces><interface><name>xe-0/0/0</name></interface></interfaces>"
+
+    let err_xml: str = "<rpc-reply message-id=\"103\"><rpc-error><error-type>protocol</error-type><error-tag>lock-denied</error-tag><error-severity>error</error-severity><error-message>candidate datastore locked</error-message><error-info><session-id>77</session-id></error-info></rpc-error></rpc-reply>"
+    let r_err: RpcReply = parse_rpc_reply(err_xml)?
+    assert !r_err.is_ok() && r_err.errors.len() == 1
+    assert r_err.errors[0].error_type == "protocol"
+    assert r_err.errors[0].error_tag == "lock-denied"
+    assert r_err.errors[0].error_message == "candidate datastore locked"
+    assert r_err.errors[0].error_info == "<session-id>77</session-id>"
+}
+
+test "ssh command builder and rpc bodies produce expected invocations" {
+    let cmd: std.sys.Command = build_ssh_command(SshOptions {
+        host: "bng1.isp.example",
+        port: 830,
+        user: "noc",
+        identity_file: "/home/noc/.ssh/id_ed25519",
+    })
+    assert cmd.program == "ssh"
+    assert cmd.args.contains("netconf")
+    assert cmd.args.contains("bng1.isp.example")
+    assert cmd.args.contains("noc")
+
+    let edit: str = body_edit_config(.Candidate, "<system/>", .Some(.Merge), .Some(.RollbackOnError))
+    assert edit.contains("<candidate/>")
+    assert edit.contains("<default-operation>merge</default-operation>")
+    assert edit.contains("<error-option>rollback-on-error</error-option>")
+    assert body_commit(true, 120) == "<commit><confirmed/><confirm-timeout>120</confirm-timeout></commit>"
+}
+
+test "mock netconf service supports lock, edit-config, commit, unlock workflow" {
+    let rules: Vec<MockRule> = [
+        MockRule { match_substr: "<get-config>", reply: RpcReply { message_id: "1", data_xml: "<bgp/>" } },
+        MockRule { match_substr: "", reply: RpcReply { message_id: "2", ok: true } },
+    ]
+    provide { Netconf.Mock(rules) } {
+        assert Netconf.call(body_lock(.Candidate))?.ok
+        let cfg: RpcReply = Netconf.call(body_get_config(.Running, .None))?
+        assert cfg.data_xml == "<bgp/>"
+        assert Netconf.call(body_commit(false, 0))?.ok
+        assert Netconf.call(body_unlock(.Candidate))?.ok
+    }
+}
+
+test "live subprocess netconf 1.1 session negotiates chunked framing and exchanges rpcs" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let script: str = "printf '<hello xmlns=\"urn:ietf:params:xml:ns:netconf:base:1.0\"><capabilities><capability>urn:ietf:params:netconf:base:1.0</capability><capability>urn:ietf:params:netconf:base:1.1</capability></capabilities><session-id>88</session-id></hello>]]>]]>'; dd bs=1 count=1 >/dev/null 2>&1; r1='<rpc-reply message-id=\"1\"><data><hostname>bng1</hostname></data></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r1}\" \"$$r1\"; r2='<rpc-reply message-id=\"2\"><ok/></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r2}\" \"$$r2\""
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+
+    provide { std.sys.SystemProcess } {
+        let sess: Session = Session.connect_command(cmd, 3000)?
+        assert sess.server_hello().supports_v1_1()
+        assert sess.server_hello().session_id == .Some(88u64)
+        assert sess.framing() is .Chunked
+
+        let reply: RpcReply = try {
+            sess.get_config(.Running, .None)?
+        } catch {
+            e => {
+                let _ = try Session.close(move sess)
+                fail e
+            }
+        }
+        Session.close(move sess)?
+        assert reply.message_id == "1"
+        assert reply.data_xml == "<hostname>bng1</hostname>"
+    }
+}

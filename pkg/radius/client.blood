@@ -1,0 +1,222 @@
+/// UDP RADIUS client service, live `std.sys.Net` layer, and deterministic mock layer.
+namespace net.radius
+
+/// Configuration for a RADIUS UDP exchange.
+@derive(std.Eq, std.Show)
+pub struct ClientOptions {
+    pub server: std.sys.SocketAddr,
+    pub secret: str,
+    /// Per-attempt receive timeout in milliseconds.
+    pub timeout_ms: u32 = 3000,
+    /// Total transmission attempts (minimum `1`).
+    pub attempts: u8 = 3,
+    /// Send and require RFC 2869 `Message-Authenticator` (recommended against Blast-RADIUS).
+    pub require_message_authenticator: bool = true,
+}
+
+/// Generates a 16-byte random Request Authenticator via `std.sys.Random`.
+pub fn random_authenticator() -> [u8; 16] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16) catch { e => fail .RandomFailed(e) }
+    if raw.len() != 16 { fail .BadAuthenticator }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = raw[i] }
+    out
+}
+
+priv fn wait_fd_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg_res is .Err(e) {
+        let close_res = try std.sys.Poll.close(mut poller)
+        if close_res is .Err(ce) { fail .Io(ce) }
+        fail .Io(e)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let timeout_ns: u64 = timeout_ms.to_u64() * 1_000_000
+    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))
+    std.sys.Poll.close(mut poller) catch { e => fail .Io(e) }
+    match wait_res {
+        .Ok(ready) => ready > 0,
+        .Err(e) => fail .Io(e),
+    }
+}
+
+priv fn exchange_udp(
+    options: ClientOptions,
+    pkt: Packet,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let secret: [u8] = options.secret
+    if secret.len() == 0 { fail .InvalidSecret }
+
+    let req: Packet = pkt
+    if !req.code.uses_md5_request_auth() {
+        let all_zero: bool = true
+        for i in 0..16u64 {
+            if req.authenticator[i] != 0u8 { all_zero = false }
+        }
+        if all_zero {
+            req.authenticator = random_authenticator()?
+        }
+    }
+
+    let wire: Vec<u8> = encode_request(req, secret, options.require_message_authenticator)?
+    let req_auth: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { req_auth[i] = wire[4 + i] }
+    let want_id: u8 = wire[1]
+
+    let bind_addr: std.sys.SocketAddr = match options.server {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0),
+        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
+    let nb_res = try std.sys.Net.set_nonblocking(fd, true)
+    if nb_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+
+    let max_tries: u64 = if options.attempts == 0 { 1 } else { options.attempts.to_u64() }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_PACKET_LEN)
+
+    for _ in 0..max_tries {
+        let send_res = try std.sys.Net.send_to(fd, options.server, wire.view_of())
+        if send_res is .Err(e) {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io(e)
+        }
+
+        let got_ready: bool = try {
+            wait_fd_readable(fd.borrow(), options.timeout_ms)?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            }
+        }
+        if !got_ready { continue }
+
+        rx.clear()
+        let got_datagram: bool = try {
+            let _ = std.sys.Net.recv_from(fd, mut rx, MAX_PACKET_LEN)?
+            true
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => false,
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail .Io(e)
+            },
+        }
+        if !got_datagram { continue }
+
+        let resp: Packet = try {
+            decode_response(
+                rx.view_of(),
+                req_auth,
+                secret,
+                options.require_message_authenticator,
+            )?
+        } catch {
+            e => {
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            },
+        }
+        std.sys.Net.close_quiet(move fd)
+        if resp.id != want_id {
+            fail .UnexpectedId { expected: want_id, got: resp.id }
+        }
+        return resp
+    }
+
+    std.sys.Net.close_quiet(move fd)
+    fail .Timeout
+}
+
+/// High-level, mockable RADIUS client service.
+pub shareable service Radius {
+    /// Sends a RADIUS request and returns the authenticated response.
+    fn exchange(options: ClientOptions, pkt: Packet) -> Packet fails { Error }
+}
+
+/// Live UDP layer for [[Radius]] over `std.sys.Net` + `std.sys.Poll` + `std.sys.Random`.
+pub layer Radius.Live: Radius needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    fn exchange(options: ClientOptions, pkt: Packet) -> Packet fails { Error } {
+        exchange_udp(options, pkt)?
+    }
+}
+
+/// Scripted mock response entry for [[Radius.Mock]].
+@derive(std.Eq, std.Show)
+pub struct MockRule {
+    pub code: Option<Code> = .None,
+    pub id: Option<u8> = .None,
+    pub response: Packet,
+}
+
+priv fn clone_attrs(attrs: Vec<Attribute>) -> Vec<Attribute> {
+    let out: Vec<Attribute> = Vec.with_capacity(attrs.len())
+    for i in 0..attrs.len() {
+        out.push(Attribute { kind: attrs[i].kind, value: attrs[i].value.clone() })
+    }
+    out
+}
+
+/// Deterministic in-memory [[Radius]] layer for pure tests (zero sockets, zero FFI).
+pub layer Radius.Mock(rules: Vec<MockRule>): Radius {
+    fn exchange(_options: ClientOptions, pkt: Packet) -> Packet fails { Error } {
+        for r in rules {
+            if r.code is .Some(c) && c != pkt.code { continue }
+            if r.id is .Some(want) && want != pkt.id { continue }
+            return Packet {
+                code: r.response.code,
+                id: pkt.id,
+                authenticator: r.response.authenticator,
+                attrs: clone_attrs(r.response.attrs),
+            }
+        }
+        fail .Timeout
+    }
+}
+
+/// Builds and sends a PAP `Access-Request` (RFC 2865) through the active [[Radius]] layer.
+pub fn access_request_pap(
+    options: ClientOptions,
+    id: u8,
+    username: str,
+    password: str,
+    extra_attrs: Vec<Attribute>,
+) -> Packet needs { Radius, std.sys.Random } fails { Error } {
+    let req_auth: [u8; 16] = random_authenticator()?
+    let hidden: Vec<u8> = pap_hide_password(password, options.secret, req_auth)?
+    let attrs: Vec<Attribute> = Vec.with_capacity(extra_attrs.len() + 2)
+    attrs.push(Attribute.text(ATTR_USER_NAME, username))
+    attrs.push(Attribute { kind: ATTR_USER_PASSWORD, value: move hidden })
+    for i in 0..extra_attrs.len() {
+        attrs.push(Attribute { kind: extra_attrs[i].kind, value: extra_attrs[i].value.clone() })
+    }
+    let pkt: Packet = Packet { code: .AccessRequest, id, authenticator: req_auth, attrs }
+    Radius.exchange(options, pkt)?
+}
+
+/// Sends an RFC 5176 `CoA-Request` (Change of Authorization) through the active [[Radius]] layer.
+pub fn coa_request(
+    options: ClientOptions,
+    id: u8,
+    move attrs: Vec<Attribute>,
+) -> Packet needs { Radius } fails { Error } {
+    Radius.exchange(options, Packet { code: .CoaRequest, id, authenticator: [0u8; 16], attrs })?
+}
+
+/// Sends an RFC 5176 `Disconnect-Request` (DM / PoD) through the active [[Radius]] layer.
+pub fn disconnect_request(
+    options: ClientOptions,
+    id: u8,
+    move attrs: Vec<Attribute>,
+) -> Packet needs { Radius } fails { Error } {
+    Radius.exchange(options, Packet { code: .DisconnectRequest, id, authenticator: [0u8; 16], attrs })?
+}

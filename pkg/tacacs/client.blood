@@ -1,0 +1,285 @@
+/// TCP TACACS+ client service, live `std.sys.Net` layer, and deterministic mock layer.
+namespace net.tacacs
+
+/// Connection and authentication options for TACACS+ TCP sessions.
+@derive(std.Eq, std.Show)
+pub struct ClientOptions {
+    pub server: std.sys.SocketAddr,
+    pub secret: str,
+    pub timeout_ms: u32 = 5000,
+    pub allow_unencrypted: bool = false,
+}
+
+/// Credentials and client metadata for TACACS+ login authentication.
+@derive(std.Eq, std.Show)
+pub struct LoginRequest {
+    pub user: str,
+    pub password: str,
+    pub port: str = "tty0",
+    pub rem_addr: str = "",
+}
+
+priv fn random_session_id() -> u32 needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(4) catch { e => fail .RandomFailed(e) }
+    if raw.len() != 4 { fail .BadHeader }
+    std.bytes.load_u32_be(raw.view_of(), 0)
+}
+
+priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg_res is .Err(e) {
+        let close_res = try std.sys.Poll.close(mut poller)
+        if close_res is .Err(ce) { fail .Io(ce) }
+        fail .Io(e)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms.to_u64() * 1_000_000))
+    std.sys.Poll.close(mut poller) catch { e => fail .Io(e) }
+    match wait_res {
+        .Ok(ready) => ready > 0,
+        .Err(e) => fail .Io(e),
+    }
+}
+
+/// Reads exactly `want` bytes from TCP socket `fd` within `timeout_ms` per poll wait.
+priv fn read_exact(
+    fd: std.os.Fd,
+    want: u64,
+    timeout_ms: u32,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let target_len: u64 = out.len() + want
+    while out.len() < target_len {
+        let ready: bool = wait_readable(fd.borrow(), timeout_ms)?
+        if !ready { fail .Timeout }
+        let rem: u64 = target_len - out.len()
+        let n: u64 = std.sys.Net.recv_upto(fd, mut out, rem) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            e => fail .Io(e),
+        }
+        if n == 0 { fail .ConnectionClosed }
+    }
+}
+
+/// Reads and decodes one TACACS+ packet from `fd`, validating `session_id` and `expected_seq`.
+pub fn read_packet_from_fd(
+    fd: std.os.Fd,
+    secret: [u8],
+    allow_unencrypted: bool,
+    timeout_ms: u32,
+) -> (Header, Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HEADER_LEN)
+    read_exact(fd, HEADER_LEN, timeout_ms, mut buf)?
+    let hdr: Header = decode_header(buf.view_of())?
+    let blen: u64 = hdr.body_len.to_u64()
+    if blen > 0 {
+        read_exact(fd, blen, timeout_ms, mut buf)?
+    }
+    decode_packet(buf.view_of(), secret, allow_unencrypted)?
+}
+
+priv fn connect_tacacs(options: ClientOptions) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let secs: i64 = (options.timeout_ms.to_i64()) / 1000
+    let nsec: i64 = ((options.timeout_ms.to_i64()) % 1000) * 1_000_000
+    let timeout: std.os.Timespec = std.os.Timespec { sec: secs, nsec }
+    std.sys.Net.connect(options.server, .Some(timeout)) catch { e => fail .Io(e) }
+}
+
+priv fn exchange_once(
+    fd: std.os.Fd,
+    options: ClientOptions,
+    hdr: Header,
+    body: [u8],
+) -> (Header, Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let wire: Vec<u8> = encode_packet(hdr, body, options.secret)?
+    std.sys.Net.send(fd, wire.view_of()) catch { e => fail .Io(e) }
+    let (rhdr, rbody): (Header, Vec<u8>) = read_packet_from_fd(
+        fd,
+        options.secret,
+        options.allow_unencrypted,
+        options.timeout_ms,
+    )?
+    if rhdr.session_id != hdr.session_id {
+        fail .UnexpectedSession { expected: hdr.session_id, got: rhdr.session_id }
+    }
+    let want_seq: u8 = hdr.seq_no + 1u8
+    if rhdr.seq_no != want_seq {
+        fail .BadSeq { expected: want_seq, got: rhdr.seq_no }
+    }
+    (rhdr, move rbody)
+}
+
+priv fn live_authenticate_pap(
+    options: ClientOptions,
+    req: LoginRequest,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let sid: u32 = random_session_id()?
+    let fd: std.os.Fd = connect_tacacs(options)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let start: AuthenStart = AuthenStart {
+        action: .Login,
+        priv_lvl: 1,
+        authen_type: .Pap,
+        service: .Login,
+        user: req.user.clone(),
+        port: req.port.clone(),
+        rem_addr: req.rem_addr.clone(),
+        data: std.bytes.of_str(req.password),
+    }
+    let body: Vec<u8> = encode_authen_start(start)?
+    let flags: u8 = if options.allow_unencrypted && options.secret.is_empty() { FLAG_UNENCRYPTED } else { 0u8 }
+    let hdr: Header = Header { version: VERSION_MINOR_ONE, kind: .Authen, seq_no: 1, flags, session_id: sid }
+    let (_, rbody): (Header, Vec<u8>) = exchange_once(fd, options, hdr, body.view_of())?
+    decode_authen_reply(rbody.view_of())?
+}
+
+priv fn live_authenticate_ascii(
+    options: ClientOptions,
+    req: LoginRequest,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let sid: u32 = random_session_id()?
+    let fd: std.os.Fd = connect_tacacs(options)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let flags: u8 = if options.allow_unencrypted && options.secret.is_empty() { FLAG_UNENCRYPTED } else { 0u8 }
+    let start: AuthenStart = AuthenStart {
+        action: .Login,
+        priv_lvl: 1,
+        authen_type: .Ascii,
+        service: .Login,
+        user: req.user.clone(),
+        port: req.port.clone(),
+        rem_addr: req.rem_addr.clone(),
+    }
+    let body: Vec<u8> = encode_authen_start(start)?
+    let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1, flags, session_id: sid }
+    let (_, rbody): (Header, Vec<u8>) = exchange_once(fd, options, hdr, body.view_of())?
+    let reply: AuthenReply = decode_authen_reply(rbody.view_of())?
+
+    let seq: u8 = 3
+    let rounds: u64 = 0
+    while rounds < 4 && (reply.status is .GetUser | .GetPass | .GetData) {
+        let answer: str = match reply.status {
+            .GetUser => req.user.clone(),
+            .GetPass => req.password.clone(),
+            _ => "",
+        }
+        let cont_body: Vec<u8> = encode_authen_continue(AuthenContinue { user_msg: answer })?
+        let chdr: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: seq, flags, session_id: sid }
+        let (_, next_body): (Header, Vec<u8>) = exchange_once(fd, options, chdr, cont_body.view_of())?
+        reply = decode_authen_reply(next_body.view_of())?
+        seq += 2u8
+        rounds += 1
+    }
+    reply
+}
+
+priv fn live_authorize(
+    options: ClientOptions,
+    req: AuthorRequest,
+) -> AuthorResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let sid: u32 = random_session_id()?
+    let fd: std.os.Fd = connect_tacacs(options)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let flags: u8 = if options.allow_unencrypted && options.secret.is_empty() { FLAG_UNENCRYPTED } else { 0u8 }
+    let body: Vec<u8> = encode_author_request(req)?
+    let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Author, seq_no: 1, flags, session_id: sid }
+    let (_, rbody): (Header, Vec<u8>) = exchange_once(fd, options, hdr, body.view_of())?
+    decode_author_response(rbody.view_of())?
+}
+
+priv fn live_account(
+    options: ClientOptions,
+    req: AcctRequest,
+) -> AcctReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let sid: u32 = random_session_id()?
+    let fd: std.os.Fd = connect_tacacs(options)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let flags: u8 = if options.allow_unencrypted && options.secret.is_empty() { FLAG_UNENCRYPTED } else { 0u8 }
+    let body: Vec<u8> = encode_acct_request(req)?
+    let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Acct, seq_no: 1, flags, session_id: sid }
+    let (_, rbody): (Header, Vec<u8>) = exchange_once(fd, options, hdr, body.view_of())?
+    decode_acct_reply(rbody.view_of())?
+}
+
+/// High-level, mockable TACACS+ client service (RFC 8907).
+pub shareable service Tacacs {
+    fn authenticate_pap(options: ClientOptions, req: LoginRequest) -> AuthenReply fails { Error }
+    fn authenticate_ascii(options: ClientOptions, req: LoginRequest) -> AuthenReply fails { Error }
+    fn authorize(options: ClientOptions, req: AuthorRequest) -> AuthorResponse fails { Error }
+    fn account(options: ClientOptions, req: AcctRequest) -> AcctReply fails { Error }
+}
+
+/// Live TCP layer for [[Tacacs]] over `std.sys.Net` + `std.sys.Poll` + `std.sys.Random`.
+pub layer Tacacs.Live: Tacacs needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    fn authenticate_pap(options: ClientOptions, req: LoginRequest) -> AuthenReply fails { Error } {
+        live_authenticate_pap(options, req)?
+    }
+    fn authenticate_ascii(options: ClientOptions, req: LoginRequest) -> AuthenReply fails { Error } {
+        live_authenticate_ascii(options, req)?
+    }
+    fn authorize(options: ClientOptions, req: AuthorRequest) -> AuthorResponse fails { Error } {
+        live_authorize(options, req)?
+    }
+    fn account(options: ClientOptions, req: AcctRequest) -> AcctReply fails { Error } {
+        live_account(options, req)?
+    }
+}
+
+/// Scripted responses for [[Tacacs.Mock]].
+@derive(std.Eq, std.Show)
+pub struct MockState {
+    pub authen: AuthenReply = AuthenReply { status: .Pass },
+    pub author: AuthorResponse = AuthorResponse { status: .PassAdd },
+    pub acct: AcctReply = AcctReply { status: .Success },
+}
+
+priv fn clone_strs(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(xs[i].clone()) }
+    out
+}
+
+/// Deterministic in-memory [[Tacacs]] layer for pure tests (zero sockets, zero FFI).
+pub layer Tacacs.Mock(state: MockState): Tacacs {
+    fn authenticate_pap(_options: ClientOptions, _req: LoginRequest) -> AuthenReply fails { Error } {
+        AuthenReply {
+            status: state.authen.status,
+            no_echo: state.authen.no_echo,
+            server_msg: state.authen.server_msg.clone(),
+            data: state.authen.data.clone(),
+        }
+    }
+    fn authenticate_ascii(_options: ClientOptions, _req: LoginRequest) -> AuthenReply fails { Error } {
+        AuthenReply {
+            status: state.authen.status,
+            no_echo: state.authen.no_echo,
+            server_msg: state.authen.server_msg.clone(),
+            data: state.authen.data.clone(),
+        }
+    }
+    fn authorize(_options: ClientOptions, _req: AuthorRequest) -> AuthorResponse fails { Error } {
+        AuthorResponse {
+            status: state.author.status,
+            args: clone_strs(state.author.args),
+            server_msg: state.author.server_msg.clone(),
+            data: state.author.data.clone(),
+        }
+    }
+    fn account(_options: ClientOptions, _req: AcctRequest) -> AcctReply fails { Error } {
+        AcctReply {
+            status: state.acct.status,
+            server_msg: state.acct.server_msg.clone(),
+            data: state.acct.data.clone(),
+        }
+    }
+}

@@ -1,0 +1,263 @@
+/// NETCONF session over `ssh -s netconf` subprocess (`std.sys.Process`) and mockable service.
+namespace net.netconf
+
+/// Builds the `ssh` command line for a NETCONF subsystem session (`ssh ... -s netconf`).
+pub fn build_ssh_command(options: SshOptions) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(options.ssh_binary)
+    std.sys.arg(mut cmd, "-T")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, "none")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "BatchMode=yes")
+    if !options.strict_host_key_checking {
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, "StrictHostKeyChecking=no")
+    }
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, std.text.show(options.port))
+    if !options.user.is_empty() {
+        std.sys.arg(mut cmd, "-l")
+        std.sys.arg(mut cmd, options.user)
+    }
+    if !options.identity_file.is_empty() {
+        std.sys.arg(mut cmd, "-i")
+        std.sys.arg(mut cmd, options.identity_file)
+    }
+    for i in 0..options.extra_args.len() {
+        std.sys.arg(mut cmd, options.extra_args[i])
+    }
+    std.sys.arg(mut cmd, options.host)
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, "netconf")
+    cmd
+}
+
+/// Linear guard ensuring every opened [[Session]] is explicitly closed via [[Session.close]].
+priv linear struct SessionGuard {}
+priv fn SessionGuard.close(move g: SessionGuard) { let SessionGuard {} = g }
+
+/// Live bidirectional NETCONF session backed by a subprocess (`ssh -s netconf` or custom command).
+pub struct Session {
+    priv guard: SessionGuard,
+    priv child: std.sys.IoChild,
+    priv decoder: FrameDecoder,
+    priv peer_hello: Hello,
+    priv next_id: u64,
+    priv timeout_ns: u64,
+}
+
+priv fn read_framed_msg(
+    mut child: std.sys.IoChild,
+    mut dec: FrameDecoder,
+    timeout_ns: u64,
+) -> str fails { Error } {
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        if dec.next_message()? is .Some(msg) {
+            return msg
+        }
+        scratch.clear()
+        let n: u64 = child.read_stdout_within(mut scratch, timeout_ns) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout,
+            e => fail .Io(e),
+        }
+        if n == 0 { fail .SessionClosed }
+        dec.push(scratch.view_of())?
+    }
+}
+
+priv fn close_and_fail<T: ?Discard>(move child: std.sys.IoChild, move err: Error) -> T needs { std.sys.Process } fails { Error } {
+    let close_res = try child.close_exit()
+    if close_res is .Err(_) {
+        fail move err
+    }
+    fail move err
+}
+
+/// Spawns `cmd` as a NETCONF transport, exchanges `<hello>` messages, and automatically upgrades
+/// framing from NETCONF 1.0 EOM to RFC 6242 1.1 chunked framing when the peer supports `base:1.1`.
+pub fn Session.connect_command(
+    cmd: std.sys.Command,
+    timeout_ms: u32,
+) -> Session needs { std.sys.Process } fails { Error } {
+    let spawn_opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+    }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, spawn_opts) catch { e => fail .Io(e) }
+    let timeout_ns: u64 = timeout_ms.to_u64() * 1_000_000
+
+    let client_hello: str = build_hello([CAP_BASE_1_0, CAP_BASE_1_1])
+    let hello_frame: Vec<u8> = encode_frame(client_hello, .Eom)
+    let write_res = try child.write_all(hello_frame.view_of())
+    if write_res is .Err(e) {
+        return close_and_fail(move child, .Io(e))?
+    }
+
+    let dec: FrameDecoder = FrameDecoder.new(.Eom)
+    let peer_xml: str = try {
+        read_framed_msg(mut child, mut dec, timeout_ns)?
+    } catch {
+        e => return close_and_fail(move child, move e)?
+    }
+    let peer_hello: Hello = try {
+        parse_hello(peer_xml)?
+    } catch {
+        e => return close_and_fail(move child, move e)?
+    }
+    if peer_hello.supports_v1_1() {
+        dec.set_framing(.Chunked)
+    }
+    Session {
+        guard: SessionGuard {},
+        child,
+        decoder: dec,
+        peer_hello,
+        next_id: 1,
+        timeout_ns,
+    }
+}
+
+/// Connects to a NETCONF peer over `ssh -s netconf` using `options`.
+pub fn Session.connect_ssh(options: SshOptions) -> Session needs { std.sys.Process } fails { Error } {
+    let cmd: std.sys.Command = build_ssh_command(options)
+    Session.connect_command(cmd, options.timeout_ms)?
+}
+
+/// Returns the peer's advertised `<hello>` capabilities and session ID.
+pub fn Session.server_hello(s: Session) -> view Hello { s.peer_hello }
+
+/// Returns the negotiated RFC 6242 framing mode (`.Eom` or `.Chunked`).
+pub fn Session.framing(s: Session) -> Framing { s.decoder.framing() }
+
+/// Sends an RPC body XML fragment and returns the parsed [[RpcReply]].
+///
+/// Fails [[Error.UnexpectedMessageId]] if the peer's `message-id` does not match.
+pub fn Session.rpc(mut s: Session, body_xml: str) -> RpcReply fails { Error } {
+    let msg_id: str = std.text.show(s.next_id)
+    s.next_id += 1
+    let rpc_xml: str = build_rpc(msg_id, body_xml)
+    let frame: Vec<u8> = encode_frame(rpc_xml, s.decoder.framing())
+    s.child.write_all(frame.view_of()) catch { e => fail .Io(e) }
+    let reply_xml: str = read_framed_msg(mut s.child, mut s.decoder, s.timeout_ns)?
+    let reply: RpcReply = parse_rpc_reply(reply_xml)?
+    if !reply.message_id.is_empty() && reply.message_id != msg_id {
+        fail .UnexpectedMessageId { expected: msg_id, got: reply.message_id }
+    }
+    reply
+}
+
+/// Sends `<get>` with optional `filter`.
+pub fn Session.get(mut s: Session, filter: Filter) -> RpcReply fails { Error } {
+    s.rpc(body_get(filter))?
+}
+
+/// Sends `<get-config>` against `source` with optional `filter`.
+pub fn Session.get_config(mut s: Session, source: Datastore, filter: Filter) -> RpcReply fails { Error } {
+    s.rpc(body_get_config(source, filter))?
+}
+
+/// Sends `<edit-config>` against `target`.
+pub fn Session.edit_config(
+    mut s: Session,
+    target: Datastore,
+    config_xml: str,
+    default_op: Option<DefaultOperation>,
+    error_opt: Option<ErrorOption>,
+) -> RpcReply fails { Error } {
+    s.rpc(body_edit_config(target, config_xml, default_op, error_opt))?
+}
+
+/// Sends `<lock>` on `target`.
+pub fn Session.lock(mut s: Session, target: Datastore) -> RpcReply fails { Error } {
+    s.rpc(body_lock(target))?
+}
+
+/// Sends `<unlock>` on `target`.
+pub fn Session.unlock(mut s: Session, target: Datastore) -> RpcReply fails { Error } {
+    s.rpc(body_unlock(target))?
+}
+
+/// Sends `<commit>` (optionally confirmed).
+pub fn Session.commit(mut s: Session, confirmed: bool, confirm_timeout_secs: u32) -> RpcReply fails { Error } {
+    s.rpc(body_commit(confirmed, confirm_timeout_secs))?
+}
+
+/// Sends `<discard-changes/>`.
+pub fn Session.discard_changes(mut s: Session) -> RpcReply fails { Error } {
+    s.rpc(body_discard_changes())?
+}
+
+/// Sends `<validate>` against `source`.
+pub fn Session.validate(mut s: Session, source: Datastore) -> RpcReply fails { Error } {
+    s.rpc(body_validate(source))?
+}
+
+/// Sends `<close-session/>`, closes stdin, and reaps the underlying subprocess.
+pub fn Session.close(move s: Session) needs { std.sys.Process } fails { Error } {
+    match s {
+        Session { guard, child, decoder, next_id, timeout_ns, .. } => {
+            SessionGuard.close(move guard)
+            let msg_id: str = std.text.show(next_id)
+            let frame: Vec<u8> = encode_frame(build_rpc(msg_id, body_close_session()), decoder.framing())
+            let send_res = try child.write_all(frame.view_of())
+            if send_res is .Ok(_) {
+                let read_res = try read_framed_msg(mut child, mut decoder, timeout_ns)
+                if read_res is .Err(_) {
+                    // Best-effort close reply read; peer may close immediately after <close-session/>.
+                    child.close_stdin()
+                }
+            }
+            let close_res = try child.close_exit()
+            if close_res is .Err(e) { fail .Io(e) }
+        },
+    }
+}
+
+/// High-level mockable NETCONF RPC service for unit-testing automation logic without SSH.
+pub shareable service Netconf {
+    fn call(body_xml: str) -> RpcReply fails { Error }
+}
+
+/// One scripted RPC response rule for [[Netconf.Mock]] (matches when `body_xml` contains `match_substr`).
+@derive(std.Eq, std.Show)
+pub struct MockRule {
+    pub match_substr: str = "",
+    pub reply: RpcReply,
+}
+
+priv fn clone_errors(errs: Vec<RpcError>) -> Vec<RpcError> {
+    let out: Vec<RpcError> = Vec.with_capacity(errs.len())
+    for i in 0..errs.len() {
+        out.push(RpcError {
+            error_type: errs[i].error_type.clone(),
+            error_tag: errs[i].error_tag.clone(),
+            error_severity: errs[i].error_severity.clone(),
+            error_path: errs[i].error_path.clone(),
+            error_message: errs[i].error_message.clone(),
+            error_info: errs[i].error_info.clone(),
+        })
+    }
+    out
+}
+
+/// Pure deterministic in-memory [[Netconf]] layer for testing router automation workflows.
+pub layer Netconf.Mock(rules: Vec<MockRule>): Netconf {
+    fn call(body_xml: str) -> RpcReply fails { Error } {
+        for r in rules {
+            if r.match_substr.is_empty() || body_xml.contains(r.match_substr) {
+                return RpcReply {
+                    message_id: r.reply.message_id.clone(),
+                    ok: r.reply.ok,
+                    data_xml: r.reply.data_xml.clone(),
+                    errors: clone_errors(r.reply.errors),
+                    raw_xml: r.reply.raw_xml.clone(),
+                }
+            }
+        }
+        fail .SessionClosed
+    }
+}

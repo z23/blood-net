@@ -1,0 +1,219 @@
+/// Wire serialization and verified decoding for RADIUS packets (`namespace net.radius`).
+namespace net.radius
+
+priv fn write_attrs(attrs: Vec<Attribute>, put_ma_first: bool, mut out: std.bytes.Bytes) -> Option<u64> fails { Error } {
+    let ma_offset: Option<u64> = .None
+    if put_ma_first {
+        ma_offset = .Some(out.len() + 2)
+        out.push_byte(ATTR_MESSAGE_AUTHENTICATOR)
+        out.push_byte(18u8)
+        let zeros: [u8; 16] = [0u8; 16]
+        out.push_bytes(zeros)
+    }
+    for i in 0..attrs.len() {
+        let kind: u8 = attrs[i].kind
+        if put_ma_first && kind == ATTR_MESSAGE_AUTHENTICATOR {
+            continue
+        }
+        let vlen: u64 = attrs[i].value.len()
+        if vlen > 253 { fail .BadAttribute { offset: out.len() } }
+        let at: u64 = out.len()
+        if kind == ATTR_MESSAGE_AUTHENTICATOR {
+            if vlen != 16 { fail .BadMessageAuthenticator }
+            ma_offset = .Some(at + 2)
+        }
+        out.push_byte(kind)
+        out.push_byte((vlen + 2).to_u8())
+        out.push_bytes(attrs[i].value.view_of())
+        if out.len() > MAX_PACKET_LEN { fail .PacketTooLarge }
+    }
+    ma_offset
+}
+
+priv fn stamp_bytes_at(mut vec: Vec<u8>, at: u64, src: [u8; 16]) {
+    for i in 0..16u64 { vec[at + i] = src[i] }
+}
+
+/// Encodes a RADIUS request packet (`Access-Request`, `Accounting-Request`, `CoA-Request`,
+/// `Disconnect-Request`, `Status-Server`, etc.).
+///
+/// When `include_message_authenticator` is `true`, inserts `Message-Authenticator` as the
+/// first attribute (Blast-RADIUS mitigation) and computes its HMAC-MD5 digest. For Accounting,
+/// CoA, and Disconnect requests, computes the MD5 Request Authenticator automatically.
+pub fn encode_request(
+    pkt: Packet,
+    secret: [u8],
+    include_message_authenticator: bool,
+) -> Vec<u8> fails { Error } {
+    if secret.len() == 0 { fail .InvalidSecret }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    out.push_byte(pkt.code.to_u8())
+    out.push_byte(pkt.id)
+    out.push_u16_be(0u16)
+    let init_auth: [u8; 16] = if pkt.code.uses_md5_request_auth() { [0u8; 16] } else { pkt.authenticator }
+    out.push_bytes(init_auth)
+
+    let ma_off: Option<u64> = write_attrs(pkt.attrs, include_message_authenticator, mut out)?
+    let total: u64 = out.len()
+    if total > MAX_PACKET_LEN { fail .PacketTooLarge }
+
+    let wire: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    std.bytes.store_u16_be_slice(mut wire.slice_mut(0, 4), 2, total.to_u16())
+
+    if ma_off is .Some(off) {
+        let ma_auth: [u8; 16] = if pkt.code.uses_md5_request_auth() { [0u8; 16] } else { pkt.authenticator }
+        let digest: [u8; 16] = compute_message_authenticator(wire.view_of(), ma_auth, off, secret)?
+        stamp_bytes_at(mut wire, off, digest)
+    }
+
+    if pkt.code.uses_md5_request_auth() {
+        let auth: [u8; 16] = compute_request_authenticator(wire.view_of(), secret)?
+        stamp_bytes_at(mut wire, 4, auth)
+    }
+    wire
+}
+
+/// Encodes a RADIUS response packet (`Access-Accept`, `Access-Reject`, `Access-Challenge`,
+/// `Accounting-Response`, `CoA-Ack`/`Nak`, `Disconnect-Ack`/`Nak`), computing
+/// `Message-Authenticator` (when enabled) and the Response Authenticator against `req_auth`.
+pub fn encode_response(
+    pkt: Packet,
+    req_auth: [u8; 16],
+    secret: [u8],
+    include_message_authenticator: bool,
+) -> Vec<u8> fails { Error } {
+    if secret.len() == 0 { fail .InvalidSecret }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    out.push_byte(pkt.code.to_u8())
+    out.push_byte(pkt.id)
+    out.push_u16_be(0u16)
+    out.push_bytes(req_auth)
+
+    let ma_off: Option<u64> = write_attrs(pkt.attrs, include_message_authenticator, mut out)?
+    let total: u64 = out.len()
+    if total > MAX_PACKET_LEN { fail .PacketTooLarge }
+
+    let wire: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    std.bytes.store_u16_be_slice(mut wire.slice_mut(0, 4), 2, total.to_u16())
+
+    if ma_off is .Some(off) {
+        let digest: [u8; 16] = compute_message_authenticator(wire.view_of(), req_auth, off, secret)?
+        stamp_bytes_at(mut wire, off, digest)
+    }
+
+    let resp_auth: [u8; 16] = compute_response_authenticator(wire.view_of(), req_auth, secret)?
+    stamp_bytes_at(mut wire, 4, resp_auth)
+    wire
+}
+
+priv struct DecodedRaw {
+    pkt: Packet,
+    ma_offset: Option<u64>,
+    wire_len: u64,
+}
+
+priv fn decode_raw(bytes: [u8]) -> DecodedRaw fails { Error } {
+    if bytes.len() < HEADER_LEN { fail .Truncated }
+    let wire_len: u64 = std.bytes.load_u16_be(bytes, 2).to_u64()
+    if wire_len < HEADER_LEN || wire_len > MAX_PACKET_LEN || wire_len > bytes.len() {
+        fail .BadLength
+    }
+    let code: Code = Code.from_u8(bytes[0])
+    let id: u8 = bytes[1]
+    let auth: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { auth[i] = bytes[4 + i] }
+
+    let attrs: Vec<Attribute> = []
+    let ma_offset: Option<u64> = .None
+    let at: u64 = HEADER_LEN
+    while at < wire_len {
+        if at + 2 > wire_len { fail .BadAttribute { offset: at } }
+        let kind: u8 = bytes[at]
+        let alen: u64 = bytes[at + 1].to_u64()
+        if alen < 2 || at + alen > wire_len { fail .BadAttribute { offset: at } }
+        let vlen: u64 = alen - 2
+        if kind == ATTR_MESSAGE_AUTHENTICATOR {
+            if vlen != 16 || ma_offset is .Some(_) { fail .BadMessageAuthenticator }
+            ma_offset = .Some(at + 2)
+        }
+        let val: Vec<u8> = Vec.with_capacity(vlen)
+        for j in 0..vlen { val.push(bytes[at + 2 + j]) }
+        attrs.push(Attribute { kind, value: move val })
+        at += alen
+    }
+    DecodedRaw {
+        pkt: Packet { code, id, authenticator: auth, attrs },
+        ma_offset,
+        wire_len,
+    }
+}
+
+/// Decodes and authenticates an incoming RADIUS request packet.
+///
+/// Verifies the MD5 Request Authenticator on Accounting/CoA/Disconnect requests, and verifies
+/// `Message-Authenticator` whenever present (or fails `MissingMessageAuthenticator` when
+/// `require_message_authenticator` is `true`).
+pub fn decode_request(
+    bytes: [u8],
+    secret: [u8],
+    require_message_authenticator: bool,
+) -> Packet fails { Error } {
+    if secret.len() == 0 { fail .InvalidSecret }
+    let raw: DecodedRaw = decode_raw(bytes)?
+    let wire: [u8] = bytes[0..raw.wire_len]
+
+    if raw.pkt.code.uses_md5_request_auth() {
+        let want: [u8; 16] = compute_request_authenticator(wire, secret)?
+        if !std.crypto.ct_eq(raw.pkt.authenticator, want) {
+            fail .BadAuthenticator
+        }
+    }
+
+    match raw.ma_offset {
+        .Some(off) => {
+            let ma_auth: [u8; 16] = if raw.pkt.code.uses_md5_request_auth() {
+                [0u8; 16]
+            } else {
+                raw.pkt.authenticator
+            }
+            let want_ma: [u8; 16] = compute_message_authenticator(wire, ma_auth, off, secret)?
+            if !std.crypto.ct_eq(wire[off..off + 16], want_ma) {
+                fail .BadMessageAuthenticator
+            }
+        },
+        .None => if require_message_authenticator {
+            fail .MissingMessageAuthenticator
+        },
+    }
+    raw.pkt
+}
+
+/// Decodes and verifies a RADIUS response packet against `req_auth` and `secret`.
+pub fn decode_response(
+    bytes: [u8],
+    req_auth: [u8; 16],
+    secret: [u8],
+    require_message_authenticator: bool,
+) -> Packet fails { Error } {
+    if secret.len() == 0 { fail .InvalidSecret }
+    let raw: DecodedRaw = decode_raw(bytes)?
+    let wire: [u8] = bytes[0..raw.wire_len]
+
+    let want_auth: [u8; 16] = compute_response_authenticator(wire, req_auth, secret)?
+    if !std.crypto.ct_eq(raw.pkt.authenticator, want_auth) {
+        fail .BadAuthenticator
+    }
+
+    match raw.ma_offset {
+        .Some(off) => {
+            let want_ma: [u8; 16] = compute_message_authenticator(wire, req_auth, off, secret)?
+            if !std.crypto.ct_eq(wire[off..off + 16], want_ma) {
+                fail .BadMessageAuthenticator
+            }
+        },
+        .None => if require_message_authenticator {
+            fail .MissingMessageAuthenticator
+        },
+    }
+    raw.pkt
+}

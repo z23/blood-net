@@ -1,0 +1,189 @@
+/// RFC 6242 NETCONF 1.0 (EOM `]]>]]>`) and 1.1 (chunked `\n#<len>\n...\n##\n`) framing.
+namespace net.netconf
+
+priv const EOM_MARKER: [u8; 6] = [']', ']', '>', ']', ']', '>']
+priv const DEFAULT_MAX_MSG_BYTES: u64 = 16_777_216
+priv const CHUNK_WRITE_SIZE: u64 = 65_536
+
+/// Frames `xml_msg` according to `framing` (RFC 6242 §4.2 / §4.3).
+pub fn encode_frame(xml_msg: [u8], framing: Framing) -> Vec<u8> {
+    match framing {
+        .Eom => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(xml_msg.len() + 6)
+            out.push_bytes(xml_msg)
+            out.push_bytes(EOM_MARKER)
+            std.bytes.Bytes.into_vec(move out)
+        },
+        .Chunked => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(xml_msg.len() + 32)
+            let at: u64 = 0
+            while at < xml_msg.len() {
+                let rem: u64 = xml_msg.len() - at
+                let take: u64 = if rem > CHUNK_WRITE_SIZE { CHUNK_WRITE_SIZE } else { rem }
+                out.push_str("\n#")
+                out.push_u64(take)
+                out.push_byte('\n')
+                out.push_bytes(xml_msg[at..at + take])
+                at += take
+            }
+            out.push_str("\n##\n")
+            std.bytes.Bytes.into_vec(move out)
+        },
+    }
+}
+
+/// Incremental RFC 6242 message decoder supporting both 1.0 EOM and 1.1 chunked framing.
+pub struct FrameDecoder {
+    priv framing: Framing,
+    priv max_bytes: u64,
+    priv buf: std.bytes.Bytes,
+    priv chunk_acc: std.bytes.Bytes,
+    priv in_chunk_msg: bool,
+}
+
+/// Starts a new [[FrameDecoder]] in `framing` mode (default max message size 16 MiB).
+pub fn FrameDecoder.new(framing: Framing) -> FrameDecoder {
+    FrameDecoder {
+        framing,
+        max_bytes: DEFAULT_MAX_MSG_BYTES,
+        buf: std.bytes.Bytes.new(),
+        chunk_acc: std.bytes.Bytes.new(),
+        in_chunk_msg: false,
+    }
+}
+
+/// Switches framing mode (typically from `.Eom` to `.Chunked` right after `<hello>`).
+pub fn FrameDecoder.set_framing(mut dec: FrameDecoder, framing: Framing) {
+    dec.framing = framing
+}
+
+/// Returns the active framing mode of `dec`.
+pub fn FrameDecoder.framing(dec: FrameDecoder) -> Framing { dec.framing }
+
+/// Appends incoming transport bytes onto `dec`'s receive buffer.
+pub fn FrameDecoder.push(mut dec: FrameDecoder, chunk: [u8]) fails { Error } {
+    if dec.buf.len() + chunk.len() > dec.max_bytes + 4096 {
+        fail .FrameTooLarge
+    }
+    dec.buf.push_bytes(chunk)
+}
+
+priv fn find_eom(data: [u8]) -> Option<u64> {
+    if data.len() < 6 { return .None }
+    let limit: u64 = data.len() - 6
+    let i: u64 = 0
+    while i <= limit {
+        if data[i] == ']'
+            && data[i + 1] == ']'
+            && data[i + 2] == '>'
+            && data[i + 3] == ']'
+            && data[i + 4] == ']'
+            && data[i + 5] == '>'
+        {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn consume_front(mut b: std.bytes.Bytes, count: u64) {
+    let total: u64 = b.len()
+    if count >= total {
+        b.clear()
+        return
+    }
+    let rem: u64 = total - count
+    let dst: [u8] = b.slice_mut(0, total)
+    for i in 0..rem {
+        dst[i] = dst[count + i]
+    }
+    b.truncate(rem)
+}
+
+priv fn next_eom(mut dec: FrameDecoder) -> Option<str> fails { Error } {
+    let data: [u8] = dec.buf.view_of()
+    let .Some(pos) = find_eom(data) else {
+        if data.len() > dec.max_bytes { fail .FrameTooLarge }
+        return .None
+    }
+    if pos > dec.max_bytes { fail .FrameTooLarge }
+    let msg: str = std.text.from_utf8_slice(data[0..pos]) catch {
+        std.Malformed { .. } => fail .BadFrame { why: "NETCONF message is not valid UTF-8" }
+    }
+    consume_front(mut dec.buf, pos + 6)
+    .Some(msg)
+}
+
+priv fn parse_chunk_len(digits: [u8]) -> u64 fails { Error } {
+    if digits.len() == 0 || digits.len() > 10 {
+        fail .BadFrame { why: "invalid RFC 6242 chunk size" }
+    }
+    if digits[0] < '1' || digits[0] > '9' {
+        fail .BadFrame { why: "RFC 6242 chunk size must start with 1-9" }
+    }
+    let val: u64 = 0
+    for i in 0..digits.len() {
+        let c: u8 = digits[i]
+        if c < '0' || c > '9' {
+            fail .BadFrame { why: "non-digit byte in RFC 6242 chunk size" }
+        }
+        val = val * 10u64 + (c - '0').to_u64()
+        if val > 4_294_967_295u64 {
+            fail .BadFrame { why: "RFC 6242 chunk size exceeds uint32" }
+        }
+    }
+    val
+}
+
+priv fn next_chunked(mut dec: FrameDecoder) -> Option<str> fails { Error } {
+    loop {
+        let data: [u8] = dec.buf.view_of()
+        let n: u64 = data.len()
+        if n < 4 { return .None }
+        if data[0] != '\n' || data[1] != '#' {
+            fail .BadFrame { why: "expected '\\n#' at start of RFC 6242 chunk" }
+        }
+        // Check end-of-chunks marker `\n##\n`.
+        if data[2] == '#' {
+            if data[3] != '\n' {
+                fail .BadFrame { why: "expected '\\n' after '\\n##'" }
+            }
+            if !dec.in_chunk_msg {
+                fail .BadFrame { why: "unexpected '\\n##\\n' with zero chunks" }
+            }
+            consume_front(mut dec.buf, 4)
+            let msg: str = std.text.from_utf8_slice(dec.chunk_acc.view_of()) catch {
+                std.Malformed { .. } => fail .BadFrame { why: "chunked NETCONF message is not valid UTF-8" }
+            }
+            dec.chunk_acc.clear()
+            dec.in_chunk_msg = false
+            return .Some(msg)
+        }
+        // Find terminating `\n` of `\n#<chunk-size>\n`.
+        let nl: u64 = 2
+        while nl < n && data[nl] != '\n' {
+            if nl - 2 > 11 { fail .BadFrame { why: "chunk header too long" } }
+            nl += 1
+        }
+        if nl >= n { return .None }
+        let chunk_len: u64 = parse_chunk_len(data[2..nl])?
+        if dec.chunk_acc.len() + chunk_len > dec.max_bytes {
+            fail .FrameTooLarge
+        }
+        let body_start: u64 = nl + 1
+        if n < body_start + chunk_len { return .None }
+        dec.chunk_acc.push_bytes(data[body_start..body_start + chunk_len])
+        dec.in_chunk_msg = true
+        consume_front(mut dec.buf, body_start + chunk_len)
+    }
+}
+
+/// Extracts the next complete framed XML message if one is buffered, or `.None` if more bytes
+/// are needed from the transport.
+pub fn FrameDecoder.next_message(mut dec: FrameDecoder) -> Option<str> fails { Error } {
+    match dec.framing {
+        .Eom => next_eom(mut dec)?,
+        .Chunked => next_chunked(mut dec)?,
+    }
+}

@@ -1,0 +1,172 @@
+/// Unit, property, mock, and live TCP loopback tests for `net.tacacs`.
+namespace net.tacacs
+
+test "rfc 8907 md5 pseudo-pad obfuscation round-trips multi-block payloads" {
+    let plain: [u8] = b"tacacs-plus-body-longer-than-16-bytes-for-md5-chain!"
+    let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1, session_id: 0xdead_beefu32 }
+    let wire: Vec<u8> = encode_packet(hdr, plain, b"tacacs-secret")?
+    assert wire.len() == HEADER_LEN + plain.len()
+    // Obfuscated body differs from plaintext.
+    assert !std.bytes.eq(wire.view_of()[HEADER_LEN..wire.len()], plain)
+
+    let (dhdr, dbody): (Header, Vec<u8>) = decode_packet(wire.view_of(), b"tacacs-secret", false)?
+    assert dhdr.session_id == 0xdead_beefu32
+    assert dhdr.seq_no == 1
+    assert dhdr.kind is .Authen
+    assert std.bytes.eq(dbody.view_of(), plain)
+
+    // Wrong secret produces garbage, not plaintext.
+    let (_, bad_body): (Header, Vec<u8>) = decode_packet(wire.view_of(), b"wrong-secret", false)?
+    assert !std.bytes.eq(bad_body.view_of(), plain)
+}
+
+test "all six tacacs+ bodies encode and decode cleanly" {
+    let s: AuthenStart = AuthenStart {
+        action: .Login,
+        priv_lvl: 15,
+        authen_type: .Pap,
+        service: .Login,
+        user: "noc-eng",
+        port: "vty0",
+        rem_addr: "198.51.100.5",
+        data: std.bytes.of_str("pw123"),
+    }
+    let s_bytes: Vec<u8> = encode_authen_start(s)?
+    let s2: AuthenStart = decode_authen_start(s_bytes.view_of())?
+    assert s2.user == "noc-eng" && s2.priv_lvl == 15 && std.bytes.eq(s2.data.view_of(), b"pw123")
+
+    let r: AuthenReply = AuthenReply { status: .GetPass, no_echo: true, server_msg: "Password: " }
+    let r_bytes: Vec<u8> = encode_authen_reply(r)?
+    let r2: AuthenReply = decode_authen_reply(r_bytes.view_of())?
+    assert r2.status is .GetPass && r2.no_echo && r2.server_msg == "Password: "
+
+    let c: AuthenContinue = AuthenContinue { abort: false, user_msg: "s3cr3t" }
+    let c_bytes: Vec<u8> = encode_authen_continue(c)?
+    let c2: AuthenContinue = decode_authen_continue(c_bytes.view_of())?
+    assert !c2.abort && c2.user_msg == "s3cr3t"
+
+    let aq: AuthorRequest = AuthorRequest {
+        user: "noc-eng",
+        args: ["service=shell", "cmd=show", "cmd-arg=bgp"],
+    }
+    let aq_bytes: Vec<u8> = encode_author_request(aq)?
+    let aq2: AuthorRequest = decode_author_request(aq_bytes.view_of())?
+    assert aq2.user == "noc-eng" && aq2.args.len() == 3 && aq2.args[1] == "cmd=show"
+
+    let ar: AuthorResponse = AuthorResponse { status: .PassAdd, args: ["priv-lvl=15"], server_msg: "ok" }
+    let ar_bytes: Vec<u8> = encode_author_response(ar)?
+    let ar2: AuthorResponse = decode_author_response(ar_bytes.view_of())?
+    assert ar2.status is .PassAdd && ar2.args.len() == 1 && ar2.args[0] == "priv-lvl=15"
+
+    let acq: AcctRequest = AcctRequest {
+        flags: ACCT_FLAG_STOP,
+        user: "noc-eng",
+        args: ["task_id=42", "cmd=configure terminal"],
+    }
+    let acq_bytes: Vec<u8> = encode_acct_request(acq)?
+    let acq2: AcctRequest = decode_acct_request(acq_bytes.view_of())?
+    assert acq2.flags == ACCT_FLAG_STOP && acq2.args.len() == 2
+
+    let acr: AcctReply = AcctReply { status: .Success, server_msg: "logged" }
+    let acr_bytes: Vec<u8> = encode_acct_reply(acr)?
+    let acr2: AcctReply = decode_acct_reply(acr_bytes.view_of())?
+    assert acr2.status is .Success && acr2.server_msg == "logged"
+}
+
+test "mock tacacs layer serves auth, author, and acct without sockets" {
+    let opts: ClientOptions = ClientOptions {
+        server: std.sys.SocketAddr.localhost(PORT_DEFAULT),
+        secret: "mock-key",
+    }
+    let state: MockState = MockState {
+        authen: AuthenReply { status: .Pass, server_msg: "welcome" },
+        author: AuthorResponse { status: .PassAdd, args: ["priv-lvl=15"] },
+        acct: AcctReply { status: .Success },
+    }
+    provide { Tacacs.Mock(state) } {
+        let a: AuthenReply = Tacacs.authenticate_ascii(
+            opts,
+            LoginRequest { user: "brendan", password: "pw", port: "vty0", rem_addr: "10.0.0.1" },
+        )?
+        assert a.status is .Pass && a.server_msg == "welcome"
+        let z: AuthorResponse = Tacacs.authorize(opts, AuthorRequest { user: "brendan", args: ["service=shell"] })?
+        assert z.status is .PassAdd && z.args[0] == "priv-lvl=15"
+        let c: AcctReply = Tacacs.account(opts, AcctRequest { user: "brendan", args: ["task_id=1"] })?
+        assert c.status is .Success
+    }
+}
+
+priv fn serve_ascii_session(listener: std.os.Fd, secret: str) -> u8 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+
+    // Round 1: receive START (seq 1), respond GETPASS (seq 2)
+    let (h1, b1): (Header, Vec<u8>) = read_packet_from_fd(conn, secret, false, 2000)?
+    let start: AuthenStart = decode_authen_start(b1.view_of())?
+    assert start.user == "noc"
+    let rep1: Vec<u8> = encode_authen_reply(AuthenReply { status: .GetPass, no_echo: true, server_msg: "Password:" })?
+    let w1: Vec<u8> = encode_packet(
+        Header { version: h1.version, kind: .Authen, seq_no: 2, session_id: h1.session_id },
+        rep1.view_of(),
+        secret,
+    )?
+    std.sys.Net.send(conn, w1.view_of()) catch { e => fail .Io(e) }
+
+    // Round 2: receive CONTINUE (seq 3), respond PASS (seq 4)
+    let (h3, b3): (Header, Vec<u8>) = read_packet_from_fd(conn, secret, false, 2000)?
+    let cont: AuthenContinue = decode_authen_continue(b3.view_of())?
+    let ok_pw: bool = cont.user_msg == "correct-horse"
+    let rep2: Vec<u8> = encode_authen_reply(AuthenReply {
+        status: if ok_pw { .Pass } else { .Fail },
+        server_msg: if ok_pw { "authenticated" } else { "denied" },
+    })?
+    let w2: Vec<u8> = encode_packet(
+        Header { version: h3.version, kind: .Authen, seq_no: 4, session_id: h3.session_id },
+        rep2.view_of(),
+        secret,
+    )?
+    std.sys.Net.send(conn, w2.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "live tcp loopback multi-round ascii authentication succeeds" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, Tacacs.Live, std.tasks.PoolTasks } {
+        let secret: str = "isp-tacacs-key"
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let reply: AuthenReply = scope {
+            let srv = fork { serve_ascii_session(listener, secret)? }
+            let opts: ClientOptions = ClientOptions {
+                server: std.sys.SocketAddr.localhost(port),
+                secret: secret.clone(),
+                timeout_ms: 2000,
+            }
+            let r_res = try Tacacs.authenticate_ascii(
+                opts,
+                LoginRequest { user: "noc", password: "correct-horse", port: "vty0", rem_addr: "10.0.0.1" },
+            )
+            let _ = srv.join()?
+            r_res?
+        }
+        assert reply.status is .Pass
+        assert reply.server_msg == "authenticated"
+    }
+}
+
+test "property: obfuscated tacacs packets round-trip for arbitrary bodies" (seed: u64, mut random: std.Tape) {
+    let sid: u32 = random.pick(1_000_000).to_u32()
+    let seq: u8 = (random.pick(254) + 1).to_u8()
+    let blen: u64 = random.pick(96)
+    let body: Vec<u8> = Vec.with_capacity(blen)
+    for _ in 0..blen { body.push(random.pick(256).to_u8()) }
+    let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Author, seq_no: seq, session_id: sid }
+    let wire: Vec<u8> = encode_packet(hdr, body.view_of(), b"prop-key")?
+    let (dhdr, dbody): (Header, Vec<u8>) = decode_packet(wire.view_of(), b"prop-key", false)?
+    assert dhdr.session_id == sid && dhdr.seq_no == seq
+    assert std.bytes.eq(dbody.view_of(), body.view_of())
+}
