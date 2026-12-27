@@ -57,46 +57,168 @@ pub fn decode_auth(raw: [u8]) -> Auth fails { Error } {
     }
 }
 
-/// Finds the byte offset of Option 90's value and length inside an encoded DHCPv4 wire packet.
-priv fn find_v4_option_span(wire: [u8], want_code: u8) -> Option<(u64, u64)> {
-    if wire.len() < V4_HEADER_LEN { return .None }
-    if std.bytes.load_u32_be(wire, 236) != MAGIC_COOKIE { return .None }
-    let at: u64 = V4_HEADER_LEN
-    while at < wire.len() {
-        let code: u8 = wire[at]
-        if code == 0u8 { at += 1; continue }
-        if code == 255u8 { break }
-        if wire.len() - at < 2 { return .None }
-        let olen: u64 = wire[at + 1].to_u64()
-        let vstart: u64 = at + 2
-        if olen > wire.len() - vstart { return .None }
-        if code == want_code { return .Some((vstart, olen)) }
-        at = vstart + olen
-    }
-    .None
+/// Result of verifying an RFC 3118 §5 Delayed Authentication Option 90 on a DHCPv4 wire packet.
+@derive(std.Eq, std.Show)
+pub enum VerifiedDelayedAuthV4 {
+    /// RFC 3118 §5.2 11-byte authentication request in `DHCPDISCOVER` or `DHCPINFORM` (no MAC).
+    AuthRequest { packet: V4Packet, replay_detection: u64 },
+    /// RFC 3118 §5.2 31-byte HMAC-MD5 authenticated message (`Offer`, `Request`, `Ack`, etc.).
+    Authenticated { packet: V4Packet, secret_id: u32, replay_detection: u64 },
 }
 
-/// Signs a DHCPv4 packet using RFC 3118 §5 Delayed Authentication (HMAC-MD5 in Option 90).
-/// Per RFC 3118 §5.2, computes the MAC with `hops = 0`, `giaddr = 0.0.0.0`, and the 16-byte
-/// HMAC field zeroed, then writes the MAC into the encoded wire bytes.
+priv struct AuthScanV4 {
+    overload: u8,
+    opt90_value: Vec<u8>,
+    opt90_offsets: Vec<u64>,
+    drop_opt82: Vec<bool>,
+}
+
+priv fn scan_v4_region(
+    wire: [u8],
+    start: u64,
+    end: u64,
+    allow_overload: bool,
+    mut overload: u8,
+    mut opt90_value: Vec<u8>,
+    mut opt90_offsets: Vec<u64>,
+    mut drop_opt82: Vec<bool>,
+) fails { Error } {
+    let at: u64 = start
+    while at < end {
+        let tlv_start: u64 = at
+        let code: u8 = wire[at]
+        at += 1
+        if code == 0u8 { continue }
+        if code == 255u8 { break }
+        if at >= end { fail .Truncated }
+        let olen: u64 = wire[at].to_u64()
+        at += 1
+        if olen > end - at { fail .Truncated }
+        let vstart: u64 = at
+        let vend: u64 = at + olen
+        at = vend
+
+        if allow_overload && code == OPT4_OVERLOAD && olen == 1 {
+            overload = wire[vstart]
+        } else if code == OPT4_AUTH {
+            for k in vstart..vend {
+                opt90_value.push(wire[k])
+                opt90_offsets.push(k)
+            }
+        } else if code == OPT4_RELAY_AGENT_INFO {
+            for k in tlv_start..vend {
+                drop_opt82[k] = true
+            }
+        }
+    }
+}
+
+/// Scans a DHCPv4 wire packet following RFC 2131 Option 52 (`file` 108..236, `sname` 44..108)
+/// and RFC 3396 repeated-option concatenation, locating all Option 90 bytes and Option 82 TLVs.
+priv fn scan_v4_auth(wire: [u8]) -> AuthScanV4 fails { Error } {
+    if wire.len() < V4_HEADER_LEN { fail .Truncated }
+    if std.bytes.load_u32_be(wire, 236) != MAGIC_COOKIE { fail .BadMagicCookie }
+    let overload: u8 = 0u8
+    let opt90_value: Vec<u8> = []
+    let opt90_offsets: Vec<u64> = []
+    let drop_opt82: Vec<bool> = Vec.filled(wire.len(), false)
+
+    scan_v4_region(wire, V4_HEADER_LEN, wire.len(), true, mut overload, mut opt90_value, mut opt90_offsets, mut drop_opt82)?
+    if (overload & 1u8) != 0u8 {
+        scan_v4_region(wire, 108, 236, false, mut overload, mut opt90_value, mut opt90_offsets, mut drop_opt82)?
+    }
+    if (overload & 2u8) != 0u8 {
+        scan_v4_region(wire, 44, 108, false, mut overload, mut opt90_value, mut opt90_offsets, mut drop_opt82)?
+    }
+    AuthScanV4 { overload, opt90_value, opt90_offsets, drop_opt82 }
+}
+
+/// Builds the RFC 3118 §3 / §5.2 HMAC-MD5 input buffer from `wire`:
+/// - sets `hops` (byte 3) and `giaddr` (bytes 24..28) to zero,
+/// - zeros the 16 Option 90 HMAC bytes at their exact wire offsets (`opt90_offsets[15..31]`),
+/// - excludes every Option 82 TLV (from main options and, if overloaded, `file`/`sname` regions)
+///   without reordering any other options.
+priv fn build_v4_hmac_input(wire: [u8], scan: AuthScanV4) -> Vec<u8> fails { Error } {
+    if scan.opt90_offsets.len() != 31 { fail .BadAuth }
+    let zero_mask: Vec<bool> = Vec.filled(wire.len(), false)
+    zero_mask[3] = true
+    for i in 24..28u64 { zero_mask[i] = true }
+    for i in 15..31u64 {
+        let off: u64 = scan.opt90_offsets[i]
+        if off >= wire.len() { fail .BadAuth }
+        zero_mask[off] = true
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wire.len())
+    // Bytes 0..44 (fixed BOOTP header before sname)
+    for i in 0..44u64 {
+        out.push_byte(if zero_mask[i] { 0u8 } else { wire[i] })
+    }
+    // Bytes 44..108 (sname: 64 bytes; strip Option 82 and zero-pad tail if overloaded)
+    if (scan.overload & 2u8) != 0u8 {
+        let written: u64 = 0
+        for i in 44..108u64 {
+            if !scan.drop_opt82[i] {
+                out.push_byte(if zero_mask[i] { 0u8 } else { wire[i] })
+                written += 1
+            }
+        }
+        for _ in written..64u64 { out.push_byte(0u8) }
+    } else {
+        for i in 44..108u64 { out.push_byte(wire[i]) }
+    }
+    // Bytes 108..236 (file: 128 bytes; strip Option 82 and zero-pad tail if overloaded)
+    if (scan.overload & 1u8) != 0u8 {
+        let written: u64 = 0
+        for i in 108..236u64 {
+            if !scan.drop_opt82[i] {
+                out.push_byte(if zero_mask[i] { 0u8 } else { wire[i] })
+                written += 1
+            }
+        }
+        for _ in written..128u64 { out.push_byte(0u8) }
+    } else {
+        for i in 108..236u64 { out.push_byte(wire[i]) }
+    }
+    // Bytes 236..240 (magic cookie)
+    for i in 236..240u64 { out.push_byte(wire[i]) }
+    // Bytes 240..wire.len() (main options: omit Option 82 TLVs in place without reordering)
+    for i in V4_HEADER_LEN..wire.len() {
+        if !scan.drop_opt82[i] {
+            out.push_byte(if zero_mask[i] { 0u8 } else { wire[i] })
+        }
+    }
+    out.into_vec()
+}
+
+/// Encodes a DHCPv4 packet with RFC 3118 §5.2 Delayed Authentication (Option 90):
+/// - For `DHCPDISCOVER` and `DHCPINFORM`, emits the 11-byte authentication request form
+///   (`protocol=1, algorithm=1, rdm=0, replay_detection(8B)`, empty `auth_info`, no MAC).
+/// - For `DHCPOFFER`, `DHCPREQUEST`, `DHCPACK`, etc., emits the 31-byte form with
+///   `auth_info = secret_id(4B) || HMAC-MD5(16B)` (no wire realm), computed per RFC 3118 §3/§5.2
+///   with `hops = 0`, `giaddr = 0.0.0.0`, Option 82 excluded, and the 16-byte MAC field zeroed.
 pub fn sign_v4_delayed_auth(
     pkt: V4Packet,
-    realm: str,
     secret_id: u32,
     key: [u8],
     replay_detection: u64,
 ) -> Vec<u8> fails { Error } {
-    if key.len() == 0 || realm.len() > 224 { fail .BadAuth }
-    let info: std.bytes.Bytes = std.bytes.Bytes.with_capacity(realm.len() + 20)
-    info.push_str(realm)
-    info.push_u32_be(secret_id)
-    for _ in 0..16u64 { info.push_byte(0u8) }
+    let is_auth_req: bool = pkt.message_type() is .Some(.Discover) | .Some(.Inform)
+    let auth_info: Vec<u8> = if is_auth_req {
+        []
+    } else {
+        if key.len() == 0 { fail .BadAuth }
+        let info: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20)
+        info.push_u32_be(secret_id)
+        for _ in 0..16u64 { info.push_byte(0u8) }
+        info.into_vec()
+    }
     let auth_body: Vec<u8> = encode_auth(Auth {
         protocol: AUTH_PROTO_DELAYED,
         algorithm: AUTH_ALG_HMAC_MD5,
         rdm: AUTH_RDM_MONOTONIC,
         replay_detection,
-        auth_info: info.into_vec(),
+        auth_info,
     })
 
     let signed_pkt: V4Packet = pkt.clone()
@@ -112,59 +234,68 @@ pub fn sign_v4_delayed_auth(
     signed_pkt.options = kept
 
     let wire: Vec<u8> = encode_v4(signed_pkt)?
-    let .Some((val_start, val_len)) = find_v4_option_span(wire.view_of(), OPT4_AUTH) else {
-        fail .BadAuth
+    if is_auth_req {
+        return wire
     }
-    if val_len < 31 { fail .BadAuth }
-    let mac_off: u64 = val_start + val_len - 16
-
-    // Compute RFC 3118 §5.2 HMAC-MD5 on a copy with hops=0 and giaddr=0.
-    let scratch: Vec<u8> = wire.clone()
-    scratch[3] = 0u8
-    for i in 24..28u64 { scratch[i] = 0u8 }
-    let mac: [u8; 16] = dhcp_hmac_md5(key, scratch.view_of())
-    std.crypto.Wipe.wipe_in_place(mut scratch)
-    for i in 0..16u64 { wire[mac_off + i] = mac[i] }
+    let scan: AuthScanV4 = scan_v4_auth(wire.view_of())?
+    let hmac_in: Vec<u8> = build_v4_hmac_input(wire.view_of(), scan)?
+    let mac: [u8; 16] = dhcp_hmac_md5(key, hmac_in.view_of())
+    std.crypto.Wipe.wipe_in_place(mut hmac_in)
+    for i in 0..16u64 {
+        wire[scan.opt90_offsets[15 + i]] = mac[i]
+    }
     std.crypto.Wipe.wipe_in_place(mut mac)
     wire
 }
 
-/// Verifies an RFC 3118 §5 Delayed Authentication DHCPv4 wire packet in constant time,
-/// returning `(decoded_packet, secret_id, replay_detection)`.
+/// Verifies an RFC 3118 §5 Delayed Authentication DHCPv4 wire packet in constant time.
+///
+/// Honors Option 52 (`file`/`sname`) overloading, RFC 3396 Option 90 concatenation, RFC 3118 §3
+/// Option 82 exclusion, RDM validation (`AUTH_RDM_MONOTONIC`), and monotonic replay checking
+/// against `last_replay` (strictly greater per RFC 3118 §5.3/§5.6.1) before trusting the MAC.
 pub fn verify_v4_delayed_auth(
     wire: [u8],
     expected_secret_id: u32,
     key: [u8],
-) -> (V4Packet, u32, u64) fails { Error } {
+    last_replay: Option<u64>,
+) -> VerifiedDelayedAuthV4 fails { Error } {
+    let scan: AuthScanV4 = scan_v4_auth(wire)?
+    if scan.opt90_value.len() < 11 { fail .BadAuth }
+    let auth: Auth = decode_auth(scan.opt90_value.view_of())?
+    if auth.protocol != AUTH_PROTO_DELAYED
+        || auth.algorithm != AUTH_ALG_HMAC_MD5
+        || auth.rdm != AUTH_RDM_MONOTONIC
+    {
+        fail .BadAuth
+    }
+
+    let pkt: V4Packet = decode_v4(wire)?
+    if pkt.message_type() is .Some(.Discover) | .Some(.Inform) {
+        if !auth.auth_info.is_empty() { fail .BadAuth }
+        if last_replay is .Some(prev) && auth.replay_detection <= prev {
+            fail .BadAuth
+        }
+        return .AuthRequest { packet: move pkt, replay_detection: auth.replay_detection }
+    }
+
     if key.len() == 0 { fail .BadAuth }
-    let .Some((val_start, val_len)) = find_v4_option_span(wire, OPT4_AUTH) else {
-        fail .BadAuth
-    }
-    if val_len < 31 { fail .BadAuth }
-    let auth: Auth = decode_auth(wire[val_start..val_start + val_len])?
-    if auth.protocol != AUTH_PROTO_DELAYED || auth.algorithm != AUTH_ALG_HMAC_MD5 {
-        fail .BadAuth
-    }
-    if auth.auth_info.len() < 20 { fail .BadAuth }
-    let sid_off: u64 = auth.auth_info.len() - 20
-    let secret_id: u32 = std.bytes.load_u32_be(auth.auth_info.view_of(), sid_off)
+    if auth.auth_info.len() != 20 { fail .BadAuth }
+    let secret_id: u32 = std.bytes.load_u32_be(auth.auth_info.view_of(), 0)
     if secret_id != expected_secret_id { fail .BadAuth }
 
-    let mac_off: u64 = val_start + val_len - 16
-    let scratch: Vec<u8> = Vec.with_capacity(wire.len())
-    for i in 0..wire.len() { scratch.push(wire[i]) }
-    scratch[3] = 0u8
-    for i in 24..28u64 { scratch[i] = 0u8 }
-    for i in 0..16u64 { scratch[mac_off + i] = 0u8 }
+    // RFC 3118 §5.3 & §5.6.1: enforce monotonic replay counter before trusting the MAC.
+    if last_replay is .Some(prev) && auth.replay_detection <= prev {
+        fail .BadAuth
+    }
 
-    let expected_mac: [u8; 16] = dhcp_hmac_md5(key, scratch.view_of())
-    std.crypto.Wipe.wipe_in_place(mut scratch)
-    let ok: bool = std.crypto.ct_eq(wire[mac_off..mac_off + 16], expected_mac)
+    let hmac_in: Vec<u8> = build_v4_hmac_input(wire, scan)?
+    let expected_mac: [u8; 16] = dhcp_hmac_md5(key, hmac_in.view_of())
+    std.crypto.Wipe.wipe_in_place(mut hmac_in)
+    let ok: bool = std.crypto.ct_eq(auth.auth_info.view_of()[4..20], expected_mac)
     std.crypto.Wipe.wipe_in_place(mut expected_mac)
     if !ok { fail .BadAuth }
 
-    let pkt: V4Packet = decode_v4(wire)?
-    (move pkt, secret_id, auth.replay_detection)
+    .Authenticated { packet: move pkt, secret_id, replay_detection: auth.replay_detection }
 }
 
 // --- Option 43 (RFC 2132) & Option 124/125 (RFC 3925) Vendor Sub-Option Codecs ---
