@@ -1,0 +1,166 @@
+/// Comprehensive tests for `net.bfd`: RFC 5880 §6.7 MD5/SHA-1/Simple signing & verification,
+/// sequence-number replay window with 32-bit wraparound, RFC 5881 GTSM TTL checks, Echo codec,
+/// RFC 7880 Seamless BFD (S-BFD), SipHash SessionTable demuxer, and live authenticated UdpEndpoint.
+namespace net.bfd
+
+test "rfc 5880 simple password, keyed/meticulous md5, and keyed/meticulous sha1 sign and verify" {
+    let base: ControlPacket = ControlPacket {
+        state: .Up,
+        my_discriminator: 0x1020_3040,
+        your_discriminator: 0x5060_7080,
+        desired_min_tx_us: 50_000,
+        required_min_rx_us: 50_000,
+        detect_mult: 3,
+    }
+
+    let keys: Vec<AuthKey> = [
+        AuthKey { auth_type: .SimplePassword, key_id: 1, secret: std.bytes.of_str("bfd-pass-1") },
+        AuthKey { auth_type: .KeyedMd5, key_id: 2, secret: std.bytes.of_str("md5-shared-key") },
+        AuthKey { auth_type: .MeticulousKeyedMd5, key_id: 3, secret: std.bytes.of_str("met-md5-key!") },
+        AuthKey { auth_type: .KeyedSha1, key_id: 4, secret: std.bytes.of_str("sha1-bfd-secret-key") },
+        AuthKey { auth_type: .MeticulousKeyedSha1, key_id: 5, secret: std.bytes.of_str("met-sha1-secret-20b!") },
+    ]
+    for i in 0..keys.len() {
+        let wire: Vec<u8> = sign_control(base, keys[i], 100u32 + i.to_u32())?
+        let dec: ControlPacket = verify_control(wire.view_of(), keys[i])?
+        assert dec.my_discriminator == 0x1020_3040 && dec.state == .Up
+
+        // Tampering any header byte fails verification.
+        let tampered: Vec<u8> = wire.clone()
+        tampered[2] = tampered[2] ^ 0x01u8
+        if !(keys[i].auth_type is .SimplePassword) {
+            assert (try verify_control(tampered.view_of(), keys[i])) is .Err(.BadAuth)
+        }
+        // Wrong key_id fails.
+        let wrong_id: AuthKey = AuthKey {
+            auth_type: keys[i].auth_type,
+            key_id: keys[i].key_id + 1u8,
+            secret: keys[i].secret.clone(),
+        }
+        assert (try verify_control(wire.view_of(), wrong_id)) is .Err(.BadAuth)
+    }
+
+    // Both Poll and Final set is rejected per RFC 5880 §6.8.6.
+    let bad_pf: ControlPacket = ControlPacket { poll: true, final_bit: true, my_discriminator: 1 }
+    assert (try encode_control(bad_pf)) is .Err(.PollAndFinalBothSet)
+}
+
+test "rfc 5880 replay window enforces meticulous and non-meticulous bounds across 32-bit wraparound" {
+    let met: AuthReplayState = AuthReplayState.new(10, true)
+    assert met.accept(0xffff_fffeu32, 3u8)
+    // Duplicate rejected in meticulous mode
+    assert !met.accept(0xffff_fffeu32, 3u8)
+    // Wrapped forward by +3 (within 3 * 3 = 9) accepted!
+    assert met.accept(1u32, 3u8)
+    // Jump by +10 (> 9) rejected
+    assert !met.accept(11u32, 3u8)
+    // Jump by +9 (== 9) accepted
+    assert met.accept(10u32, 3u8)
+    // Backwards replay rejected
+    assert !met.accept(9u32, 3u8)
+
+    // Non-meticulous allows equal seq
+    let non_met: AuthReplayState = AuthReplayState.new(5, false)
+    assert non_met.accept(50u32, 3u8)
+    assert non_met.accept(50u32, 3u8)
+    assert non_met.accept(51u32, 3u8)
+    assert !non_met.accept(50u32, 3u8)
+}
+
+test "gtsm ttl validation and echo packet round-trip" {
+    validate_single_hop_ttl(255u8)?
+    assert (try validate_single_hop_ttl(254u8)) is .Err(.BadTtl { expected: 255u8, got: 254u8 })
+    validate_multihop_ttl(250u8, 5u8)?
+    assert (try validate_multihop_ttl(249u8, 5u8)) is .Err(.BadTtl { expected: 250u8, got: 249u8 })
+
+    let echo: EchoPacket = EchoPacket {
+        discriminator: 0x1234_5678,
+        seq: 77,
+        timestamp_us: 9_876_543,
+        payload: [0xde, 0xad, 0xbe, 0xef],
+    }
+    let ewire: Vec<u8> = encode_echo(echo)?
+    assert decode_echo(ewire.view_of())? == echo
+    assert (try decode_echo([0u8; 20])) is .Err(.BadEcho)
+}
+
+test "rfc 7880 seamless bfd initiator and reflector negotiate up and detect timeout" {
+    let reflector: SbfdReflector = SbfdReflector { local_disc: 9001, min_rx_us: 20_000 }
+    let init: SbfdInitiator = SbfdInitiator.new(1001, 9001, 50_000, 3u8)
+
+    // T=0: Initiator emits Demand=1, Poll=1 probe
+    let ev0: Vec<SessionEvent> = init.tick(0)
+    assert ev0.len() == 1
+    let .Send(probe) = ev0[0] else { assert false; return }
+    assert probe.demand && probe.poll && probe.your_discriminator == 9001
+
+    // Reflector reflects Up + Final=1
+    let .Some(reflected) = reflector.handle(probe) else { assert false; return }
+    assert reflected.state == .Up && reflected.final_bit && !reflected.poll && reflected.your_discriminator == 1001
+
+    // Initiator transitions Down -> Up immediately (1 RTT!)
+    let ev1: Vec<SessionEvent> = init.receive(reflected, 5_000)
+    assert init.state == .Up
+    assert ev1.len() == 1 && ev1[0] == SessionEvent.StateChanged(Transition { from: .Down, to: .Up, diag: .None })
+
+    // Silence for 3 * 50ms = 150ms expires Initiator back to Down
+    let ev2: Vec<SessionEvent> = init.tick(200_000)
+    assert init.state == .Down && init.local_diag == .ControlDetectionTimeExpired
+    assert ev2.len() >= 1
+
+    // AdminDown reflector keeps/forces Initiator Down
+    reflector.admin_down = true
+    let .Some(ad_resp) = reflector.handle(init.build_probe()) else { assert false; return }
+    assert ad_resp.state == .AdminDown
+}
+
+test "siphash session table multiplexes concurrent bfd sessions safely" {
+    let table: SessionTable = SessionTable.with_seed([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    table.insert(Session.new(SessionConfig { local_disc: 101 }))?
+    table.insert(Session.new(SessionConfig { local_disc: 202 }))?
+    assert table.len() == 2
+
+    let p1: ControlPacket = ControlPacket { state: .Down, my_discriminator: 901, your_discriminator: 101 }
+    let (d1, ev1) = table.dispatch(p1, .None, 1_000)?
+    assert d1 == 101 && ev1.len() == 1
+    assert table.get(101) is .Some(Session { state: .Init, remote_disc: 901, .. })
+    assert table.get(202) is .Some(Session { state: .Down, remote_disc: 0, .. })
+
+    let bad = try table.dispatch(ControlPacket { state: .Down, my_discriminator: 1, your_discriminator: 999 }, .None, 1_000)
+    assert bad is .Err(.UnknownDiscriminator { disc: 999 })
+
+    let ticks: Vec<(u32, SessionEvent)> = table.tick_all(0)
+    assert ticks.len() == 2
+}
+
+test "live udp loopback authenticated bfd exchange with UdpEndpoint and replay protection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let rx_ep: UdpEndpoint = UdpEndpoint.bind(std.sys.SocketAddr.localhost(0))?
+        defer UdpEndpoint.close(move rx_ep)
+        let tx_ep: UdpEndpoint = UdpEndpoint.bind(std.sys.SocketAddr.localhost(0))?
+        defer UdpEndpoint.close(move tx_ep)
+        let port: u16 = rx_ep.local_port()?
+
+        let key: AuthKey = AuthKey {
+            auth_type: .MeticulousKeyedSha1,
+            key_id: 9,
+            secret: std.bytes.of_str("live-bfd-sha1-key!"),
+        }
+        let tx_replay: AuthReplayState = AuthReplayState.new(500, true)
+        let rx_replay: AuthReplayState = AuthReplayState.new(0, true)
+
+        let seq1: u32 = tx_replay.next_tx_seq(false)
+        let pkt: ControlPacket = ControlPacket {
+            state: .Up, my_discriminator: 700, your_discriminator: 800,
+            desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+        }
+        tx_ep.send_signed_control(std.sys.SocketAddr.localhost(port), pkt, key, seq1)?
+
+        let .Some((_, raw1, _)) = rx_ep.recv_control(2000)? else { assert false; return }
+        let verified1: ControlPacket = verify_control_with_replay(raw1.view_of(), key, mut rx_replay, 3u8)?
+        assert verified1.my_discriminator == 700
+
+        // Replaying the identical packet fails with ReplayDetected!
+        assert (try verify_control_with_replay(raw1.view_of(), key, mut rx_replay, 3u8)) is .Err(.ReplayDetected)
+    }
+}
