@@ -1,0 +1,148 @@
+/// Unit, output-cleaning, mock, and live PTY fake-router integration tests for `net.cli`.
+namespace net.cli
+
+test "build_ssh_args formats keys, proxy_jump, host key policy, and mikrotik +ct" {
+    let args: Vec<str> = build_ssh_args(SshOptions {
+        host: "198.51.100.1",
+        port: 2222,
+        username: "netops",
+        identity_file: .Some("/home/ops/.ssh/id_ed25519"),
+        proxy_jump: .Some("bastion.isp.example"),
+        platform: .MikrotikRouterOs,
+        host_key_policy: .InsecureIgnore,
+    })
+    assert args.contains("-tt")
+    assert args.contains("BatchMode=yes")
+    assert args.contains("StrictHostKeyChecking=no")
+    assert args.contains("2222")
+    assert args.contains("bastion.isp.example")
+    assert args.contains("netops+ct")
+    assert args[args.len() - 1] == "198.51.100.1"
+}
+
+test "ansi stripping, table parsing, and kv parsing clean real router outputs" {
+    let raw: str = "\x1b[32mInterface              IP-Address      Status                Protocol\x1b[0m\r\nGigabitEthernet0/0/0   198.51.100.1    up                    up\r\nLoopback0              203.0.113.1     up                    up\r\n"
+    let clean: str = sanitize_terminal_text(raw)
+    let tbl: Table = parse_whitespace_table(clean)
+    assert tbl.headers.len() == 4 && tbl.headers[0] == "Interface"
+    assert tbl.rows.len() == 2
+    assert tbl.rows[0][0] == "GigabitEthernet0/0/0" && tbl.rows[0][1] == "198.51.100.1"
+    assert tbl.rows[1][0] == "Loopback0" && tbl.rows[1][3] == "up"
+
+    let kv: Vec<(str, str)> = parse_kv_lines("Hostname: pe-mel01\nOS: IOS-XE 17.9\nUptime: 42 days", ":")
+    assert kv.len() == 3 && kv[0] == ("Hostname", "pe-mel01") && kv[1] == ("OS", "IOS-XE 17.9")
+}
+
+test "live pty session drives simulated cisco ios router with password, enable, pager, config, and interactive prompt" {
+    if std.os.target() is .Windows | .Wasm { return }
+
+    // POSIX /bin/sh script simulating an IOS-XE router over a real PTY:
+    // 1) Password prompt with echo disabled
+    // 2) User EXEC prompt `pe-mel01>` + `enable` secret -> `pe-mel01#`
+    // 3) `terminal length 0` / `terminal width 512`
+    // 4) `show ip int brief` emitting ANSI codes AND a `--More--` pager prompt
+    // 5) `configure terminal` -> `pe-mel01(config)#` -> `end` -> `pe-mel01#`
+    // 6) `copy run start` interactive filename confirmation
+    // 7) Invalid command error detection
+    let script: str = "stty -echo; printf 'Password: '; IFS= read -r pw; stty echo; printf '\\r\\n'; "
+    script.push("if [ \"$$pw\" != 's3cr3t' ]; then printf 'Permission denied\\r\\n'; exit 1; fi; ")
+    script.push("prompt='pe-mel01>'; ")
+    script.push("printf 'Welcome to pe-mel01\\r\\n%s' \"$$prompt\"; ")
+    script.push("while IFS= read -r cmd; do ")
+    script.push("  cmd=$$(printf '%s' \"$$cmd\" | tr -d '\\r'); ")
+    script.push("  case \"$$cmd\" in ")
+    script.push("    enable) stty -echo; printf 'Password: '; IFS= read -r epw; stty echo; printf '\\r\\n'; prompt='pe-mel01#'; printf '%s' \"$$prompt\" ;; ")
+    script.push("    'terminal length 0'|'terminal width 512') printf '%s' \"$$prompt\" ;; ")
+    script.push("    'show ip int brief') printf '\\033[1mInterface IP Status\\033[0m\\r\\nGi0/0 198.51.100.1 up\\r\\n--More--'; stty -icanon -echo; dd bs=1 count=1 2>/dev/null >/dev/null; stty icanon echo; printf '\\r\\nLo0 203.0.113.1 up\\r\\n%s' \"$$prompt\" ;; ")
+    script.push("    'configure terminal') prompt='pe-mel01(config)#'; printf 'Enter configuration commands.\\r\\n%s' \"$$prompt\" ;; ")
+    script.push("    'interface Loopback99') prompt='pe-mel01(config-if)#'; printf '%s' \"$$prompt\" ;; ")
+    script.push("    'description test') printf '%s' \"$$prompt\" ;; ")
+    script.push("    end) prompt='pe-mel01#'; printf '%s' \"$$prompt\" ;; ")
+    script.push("    'copy run start') printf 'Destination filename [startup-config]? '; IFS= read -r fn; printf '\\r\\n[OK]\\r\\n%s' \"$$prompt\" ;; ")
+    script.push("    'show bogusthing') printf '%% Invalid input detected at marker.\\r\\n%s' \"$$prompt\" ;; ")
+    script.push("    exit) exit 0 ;; ")
+    script.push("    *) printf '%s' \"$$prompt\" ;; ")
+    script.push("  esac; ")
+    script.push("done")
+
+    provide { pty.PtySys, std.os.Libc, std.sys.Clock.Live } {
+        let sess: Session = Session.connect_command(
+            "/bin/sh",
+            ["-c", script],
+            Platform.CiscoIos.profile(),
+            SessionOptions {
+                timeout_ms: 5_000,
+                connect_timeout_ms: 5_000,
+                password: .Some("s3cr3t"),
+                enable_secret: .Some("en4ble"),
+            },
+        )?
+
+        let run_res: Result<bool, Error> = try {
+            assert sess.prompt() == "pe-mel01#"
+
+            let sh: CommandResult = sess.send_command_checked("show ip int brief")?
+            assert sh.is_ok()
+            assert sh.output.contains("Gi0/0 198.51.100.1 up")
+            assert sh.output.contains("Lo0 203.0.113.1 up")
+            assert !sh.output.contains("\x1b[")
+
+            let cfg: Vec<CommandResult> = sess.send_config_set(["interface Loopback99", "description test"])?
+            assert cfg.len() == 2 && sess.prompt() == "pe-mel01#"
+
+            let saved: CommandResult = sess.send_interactive([
+                InteractStep { send: "copy run start", expect_pattern: "Destination filename" },
+                InteractStep { send: "", expect_pattern: "pe-mel01#" },
+            ])?
+            assert saved.output.contains("[OK]")
+
+            let bad: CommandResult = sess.send_command("show bogusthing")?
+            assert !bad.is_ok() && bad.failed_marker == .Some("% Invalid input")
+            .Ok(true)
+        } catch { e => .Err(e) }
+
+        let _status: pty.ExitStatus = Session.close(move sess)
+        match run_res {
+            .Ok(ok) => assert ok,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "all built-in platform profiles compile and match canonical vendor prompts" {
+    let cases: Vec<(Platform, str)> = [
+        (.CiscoIos, "pe-mel01>"),
+        (.CiscoIos, "pe-mel01(config-if)#"),
+        (.CiscoNxos, "leaf-01(config-vlan)# "),
+        (.CiscoIosXr, "RP/0/RP0/CPU0:core-syd01(config)#"),
+        (.AristaEos, "spine-01#"),
+        (.JuniperJunos, "netops@mx960-01> "),
+        (.JuniperJunos, "netops@mx960-01# "),
+        (.MikrotikRouterOs, "[admin@ccr2216] /ip/bgp> "),
+        (.NokiaSros, "*A:pe-bne01>config>router# "),
+        (.Vyos, "vyos@edge01[edit interfaces]# "),
+        (.GenericLinux, "ops@bng-01:~$ "),
+    ]
+    for i in 0..cases.len() {
+        let prof: PlatformProfile = cases[i].0.profile()
+        let m: regex.Matcher = regex.Matcher.compile(prof.prompt_pattern, regex.CompileOptions {})?
+        assert regex.is_match(m, cases[i].1)
+        if prof.pager_pattern is .Some(pp) {
+            let _pm: regex.Matcher = regex.Matcher.compile(pp, regex.CompileOptions {})?
+        }
+    }
+}
+
+test "mock cli layer replays deterministic device outputs offline" {
+    let dev: MockDevice = MockDevice {
+        prompt: "core-rtr-1#",
+        responses: [MockCommand { command: "show version", output: "IOS-XE 17.12.1" }],
+    }
+    provide { Cli.Mock(dev) } {
+        assert Cli.prompt() == "core-rtr-1#"
+        let r: CommandResult = Cli.send_command("show version")?
+        assert r.is_ok() && r.output == "IOS-XE 17.12.1"
+        let cfg: Vec<CommandResult> = Cli.send_config_set(["router bgp 65001"])?
+        assert cfg.len() == 1
+    }
+}

@@ -1,0 +1,555 @@
+/// Interactive PTY-backed SSH CLI session (`namespace net.cli`).
+namespace net.cli
+
+/// Builds the OpenSSH argument list for `options` (without `argv[0]`).
+pub fn build_ssh_args(options: SshOptions) -> Vec<str> {
+    let args: Vec<str> = []
+    // Force remote PTY allocation (`-tt`) and disable SSH escape character (`-e none`).
+    args.push("-tt")
+    args.push("-e")
+    args.push("none")
+
+    match options.host_key_policy {
+        .Strict => {
+            args.push("-o")
+            args.push("StrictHostKeyChecking=yes")
+        },
+        .AcceptNew => {
+            args.push("-o")
+            args.push("StrictHostKeyChecking=accept-new")
+        },
+        .InsecureIgnore => {
+            args.push("-o")
+            args.push("StrictHostKeyChecking=no")
+            args.push("-o")
+            args.push("UserKnownHostsFile=/dev/null")
+        },
+    }
+
+    if options.password is .None {
+        args.push("-o")
+        args.push("BatchMode=yes")
+    } else {
+        args.push("-o")
+        args.push("NumberOfPasswordPrompts=1")
+    }
+
+    let connect_secs: u64 = if options.connect_timeout_ms < 1000u32 {
+        1u64
+    } else {
+        (options.connect_timeout_ms.to_u64() + 999u64) / 1000u64
+    }
+    let ct_s: str = ""
+    std.text.push_u64(mut ct_s, connect_secs)
+    args.push("-o")
+    args.push("ConnectTimeout=${ct_s}")
+
+    let port_s: str = ""
+    std.text.push_u64(mut port_s, options.port.to_u64())
+    args.push("-p")
+    args.push(port_s)
+
+    if options.identity_file is .Some(id) && !id.is_empty() {
+        args.push("-i")
+        args.push(id.clone())
+    }
+    if options.proxy_jump is .Some(jump) && !jump.is_empty() {
+        args.push("-J")
+        args.push(jump.clone())
+    }
+    for i in 0..options.extra_args.len() {
+        args.push(options.extra_args[i].clone())
+    }
+
+    if !options.username.is_empty() {
+        let user: str = if options.platform == .MikrotikRouterOs && options.mikrotik_disable_color && !options.username.contains("+") {
+            "${options.username}+ct"
+        } else {
+            options.username.clone()
+        }
+        args.push("-l")
+        args.push(user)
+    }
+
+    args.push(options.host.clone())
+    args
+}
+
+priv fn compile_re(pat: str) -> regex.Matcher fails { Error } {
+    regex.Matcher.compile(pat, regex.CompileOptions {}) catch {
+        e => fail .BadPattern { detail: std.text.show(e) }
+    }
+}
+
+/// Linear guard ensuring every opened [[Session]] is explicitly closed via [[Session.close]] or [[Session.kill_and_close]].
+priv linear struct SessionGuard {}
+priv fn SessionGuard.close(move g: SessionGuard) { let SessionGuard {} = g }
+
+/// Live interactive CLI session over a cross-platform `pty.Pty` (typically running `ssh -tt`).
+pub struct Session {
+    priv guard: SessionGuard,
+    priv terminal: pty.Pty,
+    priv profile: PlatformProfile,
+    priv prompt_re: regex.Matcher,
+    priv pager_re: Option<regex.Matcher>,
+    priv last_prompt: str,
+    priv default_timeout_ms: u32,
+}
+
+priv fn find_last_span(m: regex.Matcher, text: str) -> Option<regex.Span> {
+    let cur: Option<regex.Span> = regex.find(m, text)
+    let best: Option<regex.Span> = .None
+    while cur is .Some(sp) {
+        best = .Some(sp)
+        let next_from: u64 = if sp.hi > sp.lo { sp.hi } else { sp.lo + 1 }
+        if next_from > text.len() { break }
+        cur = regex.find_at(m, text, next_from)
+    }
+    best
+}
+
+priv fn pty_write(mut terminal: pty.Pty, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { Error } {
+    terminal.write_all(bytes) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+}
+
+priv fn pty_read_within(
+    mut terminal: pty.Pty,
+    mut into: std.bytes.Bytes,
+    ns: i64,
+) -> Result<u64, std.sys.IoError> needs { pty.PtySys, std.os.Libc } {
+    try terminal.read_within(mut into, std.time.Duration { ns })
+}
+
+priv fn read_until_pattern(
+    mut terminal: pty.Pty,
+    expect: regex.Matcher,
+    pager: Option<regex.Matcher>,
+    pager_send: str,
+    timeout_ms: u32,
+) -> (str, str, u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let started: u64 = std.sys.Clock.now()
+    let budget_ns: u64 = timeout_ms.to_u64() * 1_000_000
+    let acc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let pager_handled_up_to: u64 = 0
+
+    loop {
+        let sanitized: str = sanitize_terminal_text(std.text.from_utf8_lossy(acc.view_of()))
+        if find_last_span(expect, sanitized) is .Some(sp) {
+            let matched: str = sanitized[sp.lo..sp.hi].clone()
+            return (sanitized, matched, sp.lo)
+        }
+
+        if pager is .Some(pre) && sanitized.len() > pager_handled_up_to {
+            let tail: str = sanitized[pager_handled_up_to..sanitized.len()].clone()
+            if regex.find(pre, tail) is .Some(psp) {
+                pager_handled_up_to = pager_handled_up_to + psp.hi
+                let pbytes: [u8] = pager_send
+                pty_write(mut terminal, pbytes)?
+            }
+        }
+
+        let elapsed: u64 = std.sys.Clock.now() - started
+        if elapsed >= budget_ns {
+            fail .Timeout { partial: sanitized }
+        }
+        let rem_ns: u64 = budget_ns - elapsed
+        let slice_ns: u64 = if rem_ns < 200_000_000u64 { rem_ns } else { 200_000_000u64 }
+        let chunk_res: Result<u64, std.sys.IoError> = pty_read_within(mut terminal, mut acc, slice_ns.to_i64())
+        match chunk_res {
+            .Ok(0u64) => fail .Closed { partial: sanitized },
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
+            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+        }
+    }
+}
+
+priv fn wait_login_and_prompt(
+    mut terminal: pty.Pty,
+    prompt_re: regex.Matcher,
+    password: Option<str>,
+    timeout_ms: u32,
+) -> (str, str) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let pw_re: regex.Matcher = compile_re("(?i)(?:password|passphrase)[^\\r\\n]*:\\s*$")?
+    let hostkey_re: regex.Matcher = compile_re("(?i)continue connecting \\(yes/no")?
+    let denied_re: regex.Matcher = compile_re("(?i)(?:permission denied|authentication failed|access denied)")?
+
+    let started: u64 = std.sys.Clock.now()
+    let budget_ns: u64 = timeout_ms.to_u64() * 1_000_000
+    let acc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let sent_password: bool = false
+    let sent_hostkey: bool = false
+    let handled_len: u64 = 0
+
+    loop {
+        let sanitized: str = sanitize_terminal_text(std.text.from_utf8_lossy(acc.view_of()))
+        if regex.is_match(denied_re, sanitized) {
+            fail .AuthFailed { detail: "remote rejected credentials" }
+        }
+        if find_last_span(prompt_re, sanitized) is .Some(sp) {
+            let matched: str = sanitized[sp.lo..sp.hi].clone()
+            return (sanitized, matched)
+        }
+
+        let unseen: str = if sanitized.len() > handled_len {
+            sanitized[handled_len..sanitized.len()].clone()
+        } else {
+            ""
+        }
+
+        if !sent_hostkey && regex.is_match(hostkey_re, unseen) {
+            sent_hostkey = true
+            handled_len = sanitized.len()
+            pty_write(mut terminal, b"yes\n")?
+            continue
+        }
+
+        let is_pw_challenge: bool = regex.is_match(pw_re, unseen) ||
+            (sanitized.len() > handled_len && terminal.line_mode().is_password_prompt())
+        if is_pw_challenge {
+            if sent_password {
+                fail .AuthFailed { detail: "password rejected by remote" }
+            }
+            let .Some(pw) = password else {
+                fail .AuthFailed { detail: "remote requested password but none was provided" }
+            }
+            sent_password = true
+            handled_len = sanitized.len()
+            let line: str = "${pw}\n"
+            let raw_pw: [u8] = line
+            pty_write(mut terminal, raw_pw)?
+            continue
+        }
+
+        let elapsed: u64 = std.sys.Clock.now() - started
+        if elapsed >= budget_ns {
+            fail .Timeout { partial: sanitized }
+        }
+        let rem_ns: u64 = budget_ns - elapsed
+        let slice_ns: u64 = if rem_ns < 100_000_000u64 { rem_ns } else { 100_000_000u64 }
+        let chunk_res: Result<u64, std.sys.IoError> = pty_read_within(mut terminal, mut acc, slice_ns.to_i64())
+        match chunk_res {
+            .Ok(0u64) => {
+                if regex.is_match(denied_re, sanitized) {
+                    fail .AuthFailed { detail: "remote closed after authentication denial" }
+                }
+                fail .Closed { partial: sanitized }
+            },
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
+            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+        }
+    }
+}
+
+priv fn kill_and_fail<T: ?Discard>(move terminal: pty.Pty, move err: Error) -> T needs { pty.PtySys, std.os.Libc } fails { Error } {
+    let _st: pty.ExitStatus = pty.Pty.kill_and_close(move terminal)
+    fail move err
+}
+
+/// Spawns `program` inside a fresh PTY, completes login/enable/on-open setup, and returns a linear [[Session]].
+pub fn Session.connect_command(
+    program: str,
+    args: [str],
+    profile: PlatformProfile,
+    options: SessionOptions,
+) -> Session needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let prompt_re: regex.Matcher = compile_re(profile.prompt_pattern)?
+    let pager_re: Option<regex.Matcher> = match profile.pager_pattern {
+        .Some(pat) => .Some(compile_re(pat)?),
+        .None => .None,
+    }
+
+    let spawn_opts: pty.SpawnOptions = pty.SpawnOptions.new(pty.WinSize.new(options.rows, options.cols))
+    let terminal: pty.Pty = pty.Pty.spawn(program, args, spawn_opts) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+
+    let login_res: Result<(str, str), Error> = try wait_login_and_prompt(
+        mut terminal,
+        prompt_re,
+        options.password,
+        options.connect_timeout_ms,
+    )
+    let last_prompt: str = match login_res {
+        .Ok((_, p)) => p,
+        .Err(e) => return kill_and_fail(move terminal, move e)?,
+    }
+
+    let session: Session = Session {
+        guard: SessionGuard {},
+        terminal,
+        profile: profile.clone(),
+        prompt_re,
+        pager_re,
+        last_prompt,
+        default_timeout_ms: options.timeout_ms,
+    }
+
+    if options.enable_secret is .Some(sec) {
+        let en_res: Result<(), Error> = try session.enter_enable(.Some(sec.clone()))
+        if en_res is .Err(e) {
+            let _ = Session.kill_and_close(move session)
+            fail e
+        }
+    }
+
+    if options.run_on_open {
+        for i in 0..profile.on_open_commands.len() {
+            let cmd_res: Result<CommandResult, Error> = try session.send_command(profile.on_open_commands[i])
+            if cmd_res is .Err(e) {
+                let _ = Session.kill_and_close(move session)
+                fail e
+            }
+        }
+    }
+
+    session
+}
+
+/// Connects to a network device over OpenSSH (`ssh -tt`) inside a real PTY.
+pub fn Session.connect_ssh(
+    options: SshOptions,
+) -> Session needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let profile: PlatformProfile = match options.custom_profile {
+        .Some(cp) => cp.clone(),
+        .None => options.platform.profile(),
+    }
+    let args: Vec<str> = build_ssh_args(options)
+    let sess_opts: SessionOptions = SessionOptions {
+        timeout_ms: options.timeout_ms,
+        connect_timeout_ms: options.connect_timeout_ms,
+        password: options.password.clone(),
+        enable_secret: options.enable_secret.clone(),
+        cols: options.cols,
+        rows: options.rows,
+        run_on_open: true,
+    }
+    Session.connect_command(options.ssh_binary, args.view_of(), profile, sess_opts)?
+}
+
+/// Returns the most recently observed device prompt.
+pub fn Session.prompt(s: Session) -> str {
+    s.last_prompt.clone()
+}
+
+/// Enters privileged EXEC mode (e.g. Cisco/Arista `enable`) if supported by the profile.
+pub fn Session.enter_enable(
+    mut s: Session,
+    secret: Option<str>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let .Some(en_cmd) = s.profile.enable_command else { return }
+    let trimmed_prompt: str = s.last_prompt.trim_end()
+    if trimmed_prompt.ends_with("#") { return }
+
+    let pw_pat: str = match s.profile.enable_prompt_pattern {
+        .Some(p) => p.clone(),
+        .None => "(?i)password:\\s*$",
+    }
+    let combined: regex.Matcher = compile_re("(?:${pw_pat})|(?:${s.profile.prompt_pattern})")?
+    let pw_only: regex.Matcher = compile_re(pw_pat)?
+
+    let line: str = "${en_cmd}${s.profile.newline}"
+    let raw: [u8] = line
+    pty_write(mut s.terminal, raw)?
+
+    let (sanitized, matched, _start): (str, str, u64) = read_until_pattern(
+        mut s.terminal,
+        combined,
+        .None,
+        "",
+        s.default_timeout_ms,
+    )?
+
+    if regex.is_match(pw_only, matched) {
+        let .Some(sec) = secret else {
+            fail .EnableFailed { detail: "device requested enable password but none was provided" }
+        }
+        let sline: str = "${sec}${s.profile.newline}"
+        let sraw: [u8] = sline
+        pty_write(mut s.terminal, sraw)?
+        let (after, p2, _): (str, str, u64) = read_until_pattern(
+            mut s.terminal,
+            s.prompt_re,
+            .None,
+            "",
+            s.default_timeout_ms,
+        )?
+        if after.contains("Access denied") || after.contains("Bad secrets") {
+            fail .EnableFailed { detail: "enable secret rejected" }
+        }
+        s.last_prompt = p2
+    } else if sanitized.contains("Access denied") {
+        fail .EnableFailed { detail: "enable access denied" }
+    } else {
+        s.last_prompt = matched
+    }
+}
+
+/// Sends one command, auto-advances any pager prompts, waits for the device prompt, and returns cleaned output.
+pub fn Session.send_command(
+    mut s: Session,
+    command: str,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let line: str = "${command}${s.profile.newline}"
+    let raw: [u8] = line
+    pty_write(mut s.terminal, raw)?
+
+    let (sanitized, matched_prompt, prompt_start): (str, str, u64) = read_until_pattern(
+        mut s.terminal,
+        s.prompt_re,
+        s.pager_re,
+        s.profile.pager_send,
+        s.default_timeout_ms,
+    )?
+    s.last_prompt = matched_prompt.clone()
+    let output: str = extract_command_output(sanitized, command, prompt_start)
+    let failed_marker: Option<str> = find_error_marker(output, s.profile.error_markers.view_of())
+    CommandResult {
+        command: command.clone(),
+        output,
+        raw: sanitized,
+        prompt: matched_prompt,
+        failed_marker,
+    }
+}
+
+/// Like [[Session.send_command]], failing with [[Error.CommandFailed]] if a platform error marker appears.
+pub fn Session.send_command_checked(
+    mut s: Session,
+    command: str,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let res: CommandResult = s.send_command(command)?
+    if res.failed_marker is .Some(marker) {
+        let m: str = marker.clone()
+        fail .CommandFailed { command: res.command.clone(), marker: m, output: res.output.clone() }
+    }
+    res
+}
+
+/// Sends `command` and waits for `expect_pattern` instead of the default device prompt.
+pub fn Session.send_command_expect(
+    mut s: Session,
+    command: str,
+    expect_pattern: str,
+    timeout_ms: u32,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let expect_re: regex.Matcher = compile_re(expect_pattern)?
+    let eff_timeout: u32 = if timeout_ms == 0u32 { s.default_timeout_ms } else { timeout_ms }
+    let line: str = "${command}${s.profile.newline}"
+    let raw: [u8] = line
+    pty_write(mut s.terminal, raw)?
+    let (sanitized, matched, start): (str, str, u64) = read_until_pattern(
+        mut s.terminal,
+        expect_re,
+        s.pager_re,
+        s.profile.pager_send,
+        eff_timeout,
+    )?
+    let output: str = extract_command_output(sanitized, command, start)
+    let failed_marker: Option<str> = find_error_marker(output, s.profile.error_markers.view_of())
+    CommandResult {
+        command: command.clone(),
+        output,
+        raw: sanitized,
+        prompt: matched,
+        failed_marker,
+    }
+}
+
+/// Executes a multi-step interactive command exchange (e.g. `copy run start` confirmation prompts).
+pub fn Session.send_interactive(
+    mut s: Session,
+    steps: [InteractStep],
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let combined_raw: str = ""
+    let combined_out: str = ""
+    let last_matched: str = s.last_prompt.clone()
+    let first_cmd: str = if steps.is_empty() { "" } else { steps[0].send.clone() }
+
+    for i in 0..steps.len() {
+        let step: InteractStep = steps[i]
+        let re: regex.Matcher = compile_re(step.expect_pattern)?
+        let eff_timeout: u32 = if step.timeout_ms == 0u32 { s.default_timeout_ms } else { step.timeout_ms }
+        let payload: str = if step.send_newline { "${step.send}${s.profile.newline}" } else { step.send.clone() }
+        let raw_b: [u8] = payload
+        pty_write(mut s.terminal, raw_b)?
+
+        let (sanitized, matched, start): (str, str, u64) = read_until_pattern(
+            mut s.terminal,
+            re,
+            s.pager_re,
+            s.profile.pager_send,
+            eff_timeout,
+        )?
+        if !combined_raw.is_empty() { combined_raw.push("\n") }
+        combined_raw.push(sanitized)
+        let part: str = extract_command_output(sanitized, step.send, start)
+        if !part.is_empty() {
+            if !combined_out.is_empty() { combined_out.push("\n") }
+            combined_out.push(part)
+        }
+        last_matched = matched
+    }
+
+    if regex.is_match(s.prompt_re, last_matched) {
+        s.last_prompt = last_matched.clone()
+    }
+    let failed_marker: Option<str> = find_error_marker(combined_out, s.profile.error_markers.view_of())
+    CommandResult {
+        command: first_cmd,
+        output: combined_out,
+        raw: combined_raw,
+        prompt: last_matched,
+        failed_marker,
+    }
+}
+
+/// Enters configuration mode, sends each command in `commands`, and exits configuration mode.
+pub fn Session.send_config_set(
+    mut s: Session,
+    commands: [str],
+) -> Vec<CommandResult> needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let results: Vec<CommandResult> = []
+    for i in 0..s.profile.config_enter.len() {
+        let _ = s.send_command_checked(s.profile.config_enter[i])?
+    }
+    let failed: Option<Error> = .None
+    for i in 0..commands.len() {
+        let res: Result<CommandResult, Error> = try s.send_command(commands[i])
+        match res {
+            .Ok(r) => results.push(move r),
+            .Err(e) => { failed = .Some(e); break },
+        }
+    }
+    for i in 0..s.profile.config_exit.len() {
+        let _exit_res = try s.send_command(s.profile.config_exit[i])
+    }
+    if failed is .Some(e) { fail e }
+    results
+}
+
+/// Sends the profile's graceful exit command, closes the PTY, and reaps the child process.
+pub fn Session.close(move s: Session) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    match s {
+        Session { guard, terminal, profile, .. } => {
+            SessionGuard.close(move guard)
+            if !profile.exit_command.is_empty() {
+                let bye: str = "${profile.exit_command}${profile.newline}"
+                let raw: [u8] = bye
+                let _w = try terminal.write_all(raw)
+            }
+            pty.Pty.close(move terminal)
+        },
+    }
+}
+
+/// Force-terminates the underlying SSH/CLI process and closes the PTY immediately.
+pub fn Session.kill_and_close(move s: Session) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    match s {
+        Session { guard, terminal, .. } => {
+            SessionGuard.close(move guard)
+            pty.Pty.kill_and_close(move terminal)
+        },
+    }
+}
