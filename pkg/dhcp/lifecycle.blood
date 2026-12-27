@@ -1,0 +1,422 @@
+/// Pure sans-I/O DHCPv4 Lease Lifecycle FSM (RFC 2131 §4.4: T1/T2 Renew/Rebind/Release/Decline)
+/// and DHCPv4/DHCPv6 lifecycle & Leasequery message builders (`namespace net.dhcp`).
+/// Pure `needs {}`, zero FFI.
+namespace net.dhcp
+
+// --- Additional DHCPv4 Builders ---
+
+/// Builds a DHCPv4 `DECLINE` packet rejecting an address that failed duplicate-address detection.
+pub fn build_v4_decline(
+    xid: u32,
+    mac: [u8; 6],
+    declined_ip: std.sys.Ipv4Addr,
+    server_id: std.sys.Ipv4Addr,
+) -> V4Packet {
+    V4Packet {
+        op: .BootRequest,
+        xid,
+        chaddr: mac_to_chaddr(mac),
+        options: [
+            .MessageType(.Decline),
+            .RequestedIp(declined_ip),
+            .ServerId(server_id),
+            .ClientId([HTYPE_ETHERNET, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]),
+        ],
+    }
+}
+
+priv fn next_xid(x: u32) -> u32 {
+    if x == 0xffff_ffffu32 { 0u32 } else { x + 1u32 }
+}
+
+/// Builds a unicast DHCPv4 `REQUEST` for RFC 2131 §4.3.2 RENEWING state (`ciaddr = leased_ip`,
+/// no Option 50 Requested IP and no Option 54 Server Identifier).
+pub fn build_v4_renew(
+    xid: u32,
+    mac: [u8; 6],
+    leased_ip: std.sys.Ipv4Addr,
+    giaddr: std.sys.Ipv4Addr,
+    relay_suboptions: Vec<RelaySubOption>,
+) -> V4Packet {
+    let opts: Vec<V4Option> = [
+        .MessageType(.Request),
+        .ClientId([HTYPE_ETHERNET, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]),
+        .ParameterRequestList([
+            OPT4_SUBNET_MASK, OPT4_ROUTERS, OPT4_DNS_SERVERS, OPT4_DOMAIN_NAME,
+            OPT4_INTERFACE_MTU, OPT4_DOMAIN_SEARCH, OPT4_CLASSLESS_STATIC_ROUTES,
+        ]),
+    ]
+    if !relay_suboptions.is_empty() {
+        opts.push(.RelayAgentInfo(relay_suboptions.clone()))
+    }
+    let hops: u8 = if giaddr == std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]) { 0u8 } else { 1u8 }
+    V4Packet {
+        op: .BootRequest,
+        hops,
+        xid,
+        ciaddr: leased_ip,
+        giaddr,
+        chaddr: mac_to_chaddr(mac),
+        options: opts,
+    }
+}
+
+/// Builds a broadcast DHCPv4 `REQUEST` for RFC 2131 §4.3.2 REBINDING state (`ciaddr = leased_ip`).
+pub fn build_v4_rebind(
+    xid: u32,
+    mac: [u8; 6],
+    leased_ip: std.sys.Ipv4Addr,
+    giaddr: std.sys.Ipv4Addr,
+    relay_suboptions: Vec<RelaySubOption>,
+) -> V4Packet {
+    let pkt: V4Packet = build_v4_renew(xid, mac, leased_ip, giaddr, relay_suboptions)
+    pkt.broadcast = true
+    pkt
+}
+
+// --- RFC 2131 §4.4 Sans-I/O DHCPv4 Lease Lifecycle FSM ---
+
+/// RFC 2131 §4.4 DHCPv4 client lease states.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum LeaseStateV4 {
+    Init,
+    Selecting,
+    Requesting,
+    Bound,
+    Renewing,
+    Rebinding,
+}
+
+/// Output action emitted by [[LeaseFsmV4]].
+@derive(std.Eq, std.Show)
+pub enum LeaseActionV4 {
+    SendBroadcast(V4Packet),
+    SendUnicast { server_id: std.sys.Ipv4Addr, packet: V4Packet },
+    LeaseAcquired(LeaseV4),
+    LeaseRenewed(LeaseV4),
+    LeaseExpired,
+    StateChanged { from: LeaseStateV4, to: LeaseStateV4 },
+}
+
+/// Deterministic sans-I/O RFC 2131 §4.4 DHCPv4 client lease state machine (T1/T2 timers).
+pub struct LeaseFsmV4 {
+    pub state: LeaseStateV4,
+    pub mac: [u8; 6],
+    pub giaddr: std.sys.Ipv4Addr,
+    pub relay_suboptions: Vec<RelaySubOption>,
+    pub current_xid: u32,
+    pub lease: Option<LeaseV4>,
+    pub bound_at_secs: u64,
+    pub t1_at_secs: u64,
+    pub t2_at_secs: u64,
+    pub expires_at_secs: u64,
+}
+
+pub fn LeaseFsmV4.new(
+    mac: [u8; 6],
+    initial_xid: u32,
+    giaddr: std.sys.Ipv4Addr,
+    relay_suboptions: Vec<RelaySubOption>,
+) -> LeaseFsmV4 {
+    LeaseFsmV4 {
+        state: .Init,
+        mac,
+        giaddr,
+        relay_suboptions: relay_suboptions.clone(),
+        current_xid: initial_xid,
+        lease: .None,
+        bound_at_secs: 0,
+        t1_at_secs: 0,
+        t2_at_secs: 0,
+        expires_at_secs: 0,
+    }
+}
+
+priv fn LeaseFsmV4.transition(mut fsm: LeaseFsmV4, to: LeaseStateV4, mut out: Vec<LeaseActionV4>) {
+    if fsm.state != to {
+        let from: LeaseStateV4 = fsm.state
+        fsm.state = to
+        out.push(.StateChanged { from, to })
+    }
+}
+
+/// Starts lease acquisition (`Init -> Selecting`), emitting `DHCPDISCOVER`.
+pub fn LeaseFsmV4.start(mut fsm: LeaseFsmV4) -> Vec<LeaseActionV4> {
+    let out: Vec<LeaseActionV4> = []
+    let disc: V4Packet = build_v4_discover(fsm.current_xid, fsm.mac, fsm.giaddr, fsm.relay_suboptions)
+    fsm.transition(.Selecting, mut out)
+    out.push(.SendBroadcast(disc))
+    out
+}
+
+/// Processes an inbound DHCPv4 server packet at timestamp `now_secs`.
+pub fn LeaseFsmV4.on_packet(mut fsm: LeaseFsmV4, pkt: V4Packet, now_secs: u64) -> Vec<LeaseActionV4> {
+    let out: Vec<LeaseActionV4> = []
+    if pkt.op != .BootReply || pkt.xid != fsm.current_xid { return out }
+    let .Some(mtype) = pkt.message_type() else { return out }
+
+    match (fsm.state, mtype) {
+        (.Selecting, .Offer) => {
+            if pkt.server_id() is .Some(sid) {
+                let req: V4Packet = build_v4_request(
+                    fsm.current_xid, fsm.mac, pkt.yiaddr, sid, fsm.giaddr, fsm.relay_suboptions,
+                )
+                fsm.transition(.Requesting, mut out)
+                out.push(.SendBroadcast(req))
+            }
+        },
+        (.Requesting | .Renewing | .Rebinding, .Ack) => {
+            let was_renew: bool = fsm.state is .Renewing | .Rebinding
+            let lease: LeaseV4 = extract_lease_v4(pkt)
+            // RFC 2131 requires Option 51 (IP Address Lease Time) in DHCPACK; ignore malformed ACK.
+            let .Some(lease_secs) = lease.lease_time_secs else {
+                return out
+            }
+            let dur: u64 = lease_secs.to_u64()
+            let raw_t2: u64 = match lease.rebinding_time_secs { .Some(s) => s.to_u64(), .None => (dur * 7u64) / 8u64 }
+            let t2_dur: u64 = if raw_t2 > dur { dur } else { raw_t2 }
+            let raw_t1: u64 = match lease.renewal_time_secs { .Some(s) => s.to_u64(), .None => dur / 2u64 }
+            let t1_dur: u64 = if raw_t1 > t2_dur { t2_dur } else { raw_t1 }
+            fsm.bound_at_secs = now_secs
+            fsm.t1_at_secs = std.u64.saturating_add(now_secs, t1_dur)
+            fsm.t2_at_secs = std.u64.saturating_add(now_secs, t2_dur)
+            fsm.expires_at_secs = std.u64.saturating_add(now_secs, dur)
+            fsm.lease = .Some(lease.clone())
+            fsm.transition(.Bound, mut out)
+            if was_renew {
+                out.push(.LeaseRenewed(lease))
+            } else {
+                out.push(.LeaseAcquired(lease))
+            }
+        },
+        (.Requesting | .Renewing | .Rebinding, .Nak) => {
+            fsm.lease = .None
+            fsm.current_xid = next_xid(fsm.current_xid)
+            fsm.transition(.Init, mut out)
+            out.push(.LeaseExpired)
+            let disc: V4Packet = build_v4_discover(fsm.current_xid, fsm.mac, fsm.giaddr, fsm.relay_suboptions)
+            fsm.transition(.Selecting, mut out)
+            out.push(.SendBroadcast(disc))
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn LeaseFsmV4.expire_and_restart(mut fsm: LeaseFsmV4, mut out: Vec<LeaseActionV4>) {
+    fsm.lease = .None
+    fsm.current_xid = next_xid(fsm.current_xid)
+    fsm.transition(.Init, mut out)
+    out.push(.LeaseExpired)
+    let disc: V4Packet = build_v4_discover(fsm.current_xid, fsm.mac, fsm.giaddr, fsm.relay_suboptions)
+    fsm.transition(.Selecting, mut out)
+    out.push(.SendBroadcast(disc))
+}
+
+/// Advances T1 (Renew), T2 (Rebind), and lease-expiry timers at timestamp `now_secs`.
+pub fn LeaseFsmV4.on_tick(mut fsm: LeaseFsmV4, now_secs: u64) -> Vec<LeaseActionV4> {
+    let out: Vec<LeaseActionV4> = []
+    match fsm.state {
+        .Bound => {
+            if now_secs >= fsm.expires_at_secs {
+                fsm.expire_and_restart(mut out)
+            } else if now_secs >= fsm.t2_at_secs {
+                if fsm.lease is .Some(l) {
+                    let ip: std.sys.Ipv4Addr = l.ip
+                    fsm.current_xid = next_xid(fsm.current_xid)
+                    let req: V4Packet = build_v4_rebind(fsm.current_xid, fsm.mac, ip, fsm.giaddr, fsm.relay_suboptions)
+                    fsm.transition(.Rebinding, mut out)
+                    out.push(.SendBroadcast(req))
+                }
+            } else if now_secs >= fsm.t1_at_secs {
+                if fsm.lease is .Some(l) {
+                    let ip: std.sys.Ipv4Addr = l.ip
+                    let sid_opt: Option<std.sys.Ipv4Addr> = l.server_id
+                    fsm.current_xid = next_xid(fsm.current_xid)
+                    let req: V4Packet = build_v4_renew(fsm.current_xid, fsm.mac, ip, fsm.giaddr, fsm.relay_suboptions)
+                    fsm.transition(.Renewing, mut out)
+                    match sid_opt {
+                        .Some(sid) => out.push(.SendUnicast { server_id: sid, packet: req }),
+                        .None => out.push(.SendBroadcast(req)),
+                    }
+                }
+            }
+        },
+        .Renewing => {
+            if now_secs >= fsm.expires_at_secs {
+                fsm.expire_and_restart(mut out)
+            } else if now_secs >= fsm.t2_at_secs {
+                if fsm.lease is .Some(l) {
+                    let ip: std.sys.Ipv4Addr = l.ip
+                    fsm.current_xid = next_xid(fsm.current_xid)
+                    let req: V4Packet = build_v4_rebind(fsm.current_xid, fsm.mac, ip, fsm.giaddr, fsm.relay_suboptions)
+                    fsm.transition(.Rebinding, mut out)
+                    out.push(.SendBroadcast(req))
+                }
+            }
+        },
+        .Rebinding => {
+            if now_secs >= fsm.expires_at_secs {
+                fsm.expire_and_restart(mut out)
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Releases the active lease (`Bound/Renewing/Rebinding -> Init`), emitting `DHCPRELEASE`.
+pub fn LeaseFsmV4.release(mut fsm: LeaseFsmV4) -> Vec<LeaseActionV4> {
+    let out: Vec<LeaseActionV4> = []
+    if fsm.lease is .Some(l) {
+        let ip: std.sys.Ipv4Addr = l.ip
+        let sid_opt: Option<std.sys.Ipv4Addr> = l.server_id
+        fsm.lease = .None
+        fsm.transition(.Init, mut out)
+        if sid_opt is .Some(sid) {
+            fsm.current_xid = next_xid(fsm.current_xid)
+            let rel: V4Packet = build_v4_release(fsm.current_xid, fsm.mac, ip, sid)
+            out.push(.SendUnicast { server_id: sid, packet: rel })
+        }
+    }
+    out
+}
+
+// --- Additional DHCPv6 Builders (RFC 8415 & RFC 5007) ---
+
+priv fn build_v6_ia_message(
+    msg_type: V6MessageType,
+    transaction_id: u32,
+    client_id: Duid,
+    server_id: Option<Duid>,
+    ia_options: Vec<V6Option>,
+    oro: Vec<u16>,
+) -> V6Message {
+    let opts: Vec<V6Option> = [
+        .ClientId(client_id.clone()),
+        .ElapsedTime(0),
+    ]
+    if server_id is .Some(sid) {
+        opts.push(.ServerId(sid.clone()))
+    }
+    for i in 0..ia_options.len() {
+        opts.push(ia_options[i].clone())
+    }
+    if !oro.is_empty() {
+        opts.push(.Oro(oro.clone()))
+    }
+    .ClientServer { msg_type, transaction_id: transaction_id & 0x00ff_ffffu32, options: opts }
+}
+
+/// Builds an RFC 8415 §18.2.4 DHCPv6 `Renew` message carrying `IA_NA`/`IA_PD` options.
+pub fn build_v6_renew(
+    transaction_id: u32,
+    client_id: Duid,
+    server_id: Duid,
+    ia_options: Vec<V6Option>,
+    oro: Vec<u16>,
+) -> V6Message {
+    build_v6_ia_message(.Renew, transaction_id, client_id, .Some(server_id.clone()), ia_options, oro)
+}
+
+/// Builds an RFC 8415 §18.2.5 DHCPv6 `Rebind` message (omits Server ID per RFC 8415).
+pub fn build_v6_rebind(
+    transaction_id: u32,
+    client_id: Duid,
+    ia_options: Vec<V6Option>,
+    oro: Vec<u16>,
+) -> V6Message {
+    build_v6_ia_message(.Rebind, transaction_id, client_id, .None, ia_options, oro)
+}
+
+/// Builds an RFC 8415 §18.2.7 DHCPv6 `Release` message returning `IA_NA`/`IA_PD` bindings.
+pub fn build_v6_release(
+    transaction_id: u32,
+    client_id: Duid,
+    server_id: Duid,
+    ia_options: Vec<V6Option>,
+) -> V6Message {
+    build_v6_ia_message(.Release, transaction_id, client_id, .Some(server_id.clone()), ia_options, [])
+}
+
+/// Builds an RFC 8415 §18.2.3 DHCPv6 `Confirm` message verifying on-link `IA_NA` addresses.
+pub fn build_v6_confirm(
+    transaction_id: u32,
+    client_id: Duid,
+    ia_options: Vec<V6Option>,
+) -> V6Message {
+    build_v6_ia_message(.Confirm, transaction_id, client_id, .None, ia_options, [])
+}
+
+/// Builds an RFC 8415 §18.2.8 DHCPv6 `Decline` message reporting duplicate IPv6 addresses.
+pub fn build_v6_decline(
+    transaction_id: u32,
+    client_id: Duid,
+    server_id: Duid,
+    ia_options: Vec<V6Option>,
+) -> V6Message {
+    build_v6_ia_message(.Decline, transaction_id, client_id, .Some(server_id.clone()), ia_options, [])
+}
+
+/// Builds an RFC 8415 §18.2.6 stateless DHCPv6 `Information-Request` (DNS/NTP/search list).
+pub fn build_v6_info_request(
+    transaction_id: u32,
+    client_id: Option<Duid>,
+    oro: Vec<u16>,
+) -> V6Message {
+    let opts: Vec<V6Option> = [.ElapsedTime(0)]
+    if client_id is .Some(cid) { opts.push(.ClientId(cid.clone())) }
+    if !oro.is_empty() { opts.push(.Oro(oro.clone())) }
+    .ClientServer { msg_type: .InformationRequest, transaction_id: transaction_id & 0x00ff_ffffu32, options: opts }
+}
+
+/// Builds an RFC 5007 DHCPv6 `LeaseQuery` by IPv6 address (`QUERY_BY_ADDRESS = 1`).
+pub fn build_v6_leasequery_by_addr(
+    transaction_id: u32,
+    client_id: Duid,
+    link_addr: std.sys.Ipv6Addr,
+    query_addr: std.sys.Ipv6Addr,
+) -> V6Message {
+    // OPTION_LQ_QUERY (44): 1B query_type (1) + 16B link_addr + IA_ADDR sub-option (code 5, len 24)
+    let q: std.bytes.Bytes = std.bytes.Bytes.with_capacity(45)
+    q.push_byte(1u8)
+    q.push_bytes(link_addr.octets())
+    q.push_u16_be(OPT6_IA_ADDR)
+    q.push_u16_be(24u16)
+    q.push_bytes(query_addr.octets())
+    q.push_u32_be(0u32)
+    q.push_u32_be(0u32)
+    .ClientServer {
+        msg_type: .LeaseQuery,
+        transaction_id: transaction_id & 0x00ff_ffffu32,
+        options: [
+            .ClientId(client_id.clone()),
+            .Raw { code: OPT6_LQ_QUERY, data: q.into_vec() },
+        ],
+    }
+}
+
+/// Builds an RFC 5007 DHCPv6 `LeaseQuery` by client DUID (`QUERY_BY_CLIENTID = 2`).
+pub fn build_v6_leasequery_by_duid(
+    transaction_id: u32,
+    requestor_id: Duid,
+    link_addr: std.sys.Ipv6Addr,
+    target_client_id: Duid,
+) -> V6Message fails { Error } {
+    let cid_wire: Vec<u8> = encode_duid(target_client_id)
+    if cid_wire.len() > 65535u64 { fail .PacketTooLarge }
+    let q: std.bytes.Bytes = std.bytes.Bytes.with_capacity(21 + cid_wire.len())
+    q.push_byte(2u8)
+    q.push_bytes(link_addr.octets())
+    q.push_u16_be(OPT6_CLIENT_ID)
+    q.push_u16_be(cid_wire.len().to_u16())
+    q.push_bytes(cid_wire.view_of())
+    .ClientServer {
+        msg_type: .LeaseQuery,
+        transaction_id: transaction_id & 0x00ff_ffffu32,
+        options: [
+            .ClientId(requestor_id.clone()),
+            .Raw { code: OPT6_LQ_QUERY, data: q.into_vec() },
+        ],
+    }
+}
