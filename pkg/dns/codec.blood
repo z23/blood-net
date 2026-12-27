@@ -1,0 +1,420 @@
+/// RFC 1035 / RFC 6891 DNS wire message encoder and safe decompressing decoder (`namespace net.dns`).
+namespace net.dns
+
+priv const MAX_NAME_LEN: u64 = 255
+priv const MAX_LABEL_LEN: u64 = 63
+priv const MAX_POINTER_JUMPS: u64 = 64
+
+/// Encodes domain name `name` into RFC 1035 length-prefixed labels ending in a `0` root byte.
+pub fn encode_name(name: str, mut out: std.bytes.Bytes) fails { Error } {
+    if name.is_empty() || name == "." {
+        out.push_byte(0u8)
+        return
+    }
+    let trimmed: view str = if name.ends_with(".") { name[0..name.len() - 1] } else { name[0..name.len()] }
+    let start: u64 = 0
+    let wire_len: u64 = 0
+    let i: u64 = 0
+    while i <= trimmed.len() {
+        if i == trimmed.len() || trimmed.byte(i) == '.' {
+            let l: u64 = i - start
+            if l == 0 { fail .BadName { why: "empty DNS label" } }
+            if l > MAX_LABEL_LEN { fail .BadName { why: "DNS label exceeds 63 bytes" } }
+            wire_len += l + 1
+            if wire_len + 1 > MAX_NAME_LEN { fail .BadName { why: "DNS name exceeds 255 wire bytes" } }
+            out.push_byte(l.to_u8())
+            for j in start..i { out.push_byte(trimmed.byte(j)) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push_byte(0u8)
+}
+
+/// Decodes a possibly-compressed RFC 1035 domain name starting at `offset` in `packet`,
+/// returning `(name, next_offset)` while rejecting pointer loops and out-of-bounds jumps.
+pub fn decode_name(packet: [u8], offset: u64) -> (str, u64) fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let cur: u64 = offset
+    let next_off: u64 = 0
+    let jumped: bool = false
+    let jumps: u64 = 0
+    let wire_total: u64 = 0
+
+    loop {
+        if cur >= packet.len() { fail .Truncated }
+        let tag: u8 = packet[cur]
+        if tag == 0u8 {
+            if !jumped { next_off = cur + 1 }
+            break
+        }
+        let kind: u8 = tag & 0xc0u8
+        if kind == 0xc0u8 {
+            if cur + 1 >= packet.len() { fail .Truncated }
+            let ptr: u64 = (((tag & 0x3fu8).to_u64() << 8u64) | packet[cur + 1].to_u64())
+            if ptr >= packet.len() { fail .BadCompression }
+            if !jumped {
+                next_off = cur + 2
+                jumped = true
+            }
+            jumps += 1
+            if jumps > MAX_POINTER_JUMPS { fail .BadCompression }
+            cur = ptr
+        } else if kind == 0u8 {
+            let l: u64 = tag.to_u64()
+            if cur + 1 + l > packet.len() { fail .Truncated }
+            wire_total += l + 1
+            if wire_total > MAX_NAME_LEN { fail .BadName { why: "decompressed DNS name exceeds 255 bytes" } }
+            if out.len() > 0 { out.push_byte('.') }
+            out.push_bytes(packet[cur + 1..cur + 1 + l])
+            cur += 1 + l
+        } else {
+            fail .BadCompression
+        }
+    }
+
+    let name: str = if out.len() == 0 {
+        "."
+    } else {
+        std.text.from_utf8_slice(out.view_of()) catch {
+            std.Malformed { .. } => fail .BadName { why: "DNS label contains non-UTF-8 bytes" }
+        }
+    }
+    (name, next_off)
+}
+
+priv fn encode_rdata(rdata: Rdata, mut out: std.bytes.Bytes) fails { Error } {
+    match rdata {
+        .A(ip) => {
+            let o: [u8; 4] = ip.octets()
+            out.push_bytes(o)
+        },
+        .Aaaa(ip) => {
+            let o: [u8; 16] = ip.octets()
+            out.push_bytes(o)
+        },
+        .Ns(name) | .Cname(name) | .Ptr(name) => encode_name(name, mut out)?,
+        .Mx { preference, exchange } => {
+            out.push_u16_be(preference)
+            encode_name(exchange, mut out)?
+        },
+        .Txt(parts) => {
+            for i in 0..parts.len() {
+                if parts[i].len() > 255 { fail .BadRdata }
+                out.push_byte(parts[i].len().to_u8())
+                out.push_bytes(parts[i].view_of())
+            }
+        },
+        .Soa { mname, rname, serial, refresh, retry, expire, minimum } => {
+            encode_name(mname, mut out)?
+            encode_name(rname, mut out)?
+            out.push_u32_be(serial)
+            out.push_u32_be(refresh)
+            out.push_u32_be(retry)
+            out.push_u32_be(expire)
+            out.push_u32_be(minimum)
+        },
+        .Srv { priority, weight, port, target } => {
+            out.push_u16_be(priority)
+            out.push_u16_be(weight)
+            out.push_u16_be(port)
+            encode_name(target, mut out)?
+        },
+        .Caa { flags, tag, value } => {
+            if tag.len() == 0 || tag.len() > 255 { fail .BadRdata }
+            out.push_byte(flags)
+            out.push_byte(tag.len().to_u8())
+            out.push_str(tag)
+            out.push_bytes(value.view_of())
+        },
+        .Opt { data, .. } => out.push_bytes(data.view_of()),
+        .Raw(raw) => out.push_bytes(raw.view_of()),
+    }
+}
+
+priv fn encode_record(rec: Record, mut out: std.bytes.Bytes) fails { Error } {
+    match rec.rdata {
+        .Opt { udp_payload_size, ext_rcode, version, dnssec_ok, data } => {
+            out.push_byte(0u8)
+            out.push_u16_be(RecordType.Opt.to_u16())
+            out.push_u16_be(udp_payload_size)
+            let flags_hi: u32 = if dnssec_ok { 0x8000u32 } else { 0u32 }
+            let ttl_val: u32 = (ext_rcode.to_u32() << 24u32) | (version.to_u32() << 16u32) | flags_hi
+            out.push_u32_be(ttl_val)
+            if data.len() > 65535 { fail .PacketTooLarge }
+            out.push_u16_be(data.len().to_u16())
+            out.push_bytes(data.view_of())
+        },
+        _ => {
+            encode_name(rec.name, mut out)?
+            out.push_u16_be(rec.rtype.to_u16())
+            out.push_u16_be(rec.rclass)
+            out.push_u32_be(rec.ttl)
+            let rbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_rdata(rec.rdata, mut rbuf)?
+            if rbuf.len() > 65535 { fail .PacketTooLarge }
+            out.push_u16_be(rbuf.len().to_u16())
+            out.push_bytes(rbuf.view_of())
+        },
+    }
+}
+
+/// Encodes `msg` into a DNS wire packet (RFC 1035 §4.1).
+pub fn encode_message(msg: Message) -> Vec<u8> fails { Error } {
+    if msg.questions.len() > 65535
+        || msg.answers.len() > 65535
+        || msg.authorities.len() > 65535
+        || msg.additionals.len() > 65535
+    {
+        fail .PacketTooLarge
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    out.push_u16_be(msg.header.id)
+    let flags: u16 = (if msg.header.is_response { 0x8000u16 } else { 0u16 })
+        | ((msg.header.opcode.to_u16() & 0x0fu16) << 11u16)
+        | (if msg.header.authoritative { 0x0400u16 } else { 0u16 })
+        | (if msg.header.truncated { 0x0200u16 } else { 0u16 })
+        | (if msg.header.recursion_desired { 0x0100u16 } else { 0u16 })
+        | (if msg.header.recursion_available { 0x0080u16 } else { 0u16 })
+        | (if msg.header.authentic_data { 0x0020u16 } else { 0u16 })
+        | (if msg.header.checking_disabled { 0x0010u16 } else { 0u16 })
+        | (msg.header.rcode.to_u16() & 0x0fu16)
+    out.push_u16_be(flags)
+    out.push_u16_be(msg.questions.len().to_u16())
+    out.push_u16_be(msg.answers.len().to_u16())
+    out.push_u16_be(msg.authorities.len().to_u16())
+    out.push_u16_be(msg.additionals.len().to_u16())
+
+    for i in 0..msg.questions.len() {
+        encode_name(msg.questions[i].name, mut out)?
+        out.push_u16_be(msg.questions[i].qtype.to_u16())
+        out.push_u16_be(msg.questions[i].qclass)
+    }
+    for i in 0..msg.answers.len() { encode_record(msg.answers[i], mut out)? }
+    for i in 0..msg.authorities.len() { encode_record(msg.authorities[i], mut out)? }
+    for i in 0..msg.additionals.len() { encode_record(msg.additionals[i], mut out)? }
+
+    if out.len() > 65535 { fail .PacketTooLarge }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_rdata(
+    packet: [u8],
+    start: u64,
+    rdlen: u64,
+    rtype: RecordType,
+    rclass: u16,
+    ttl: u32,
+) -> Rdata fails { Error } {
+    let end: u64 = start + rdlen
+    if end > packet.len() { fail .Truncated }
+    match rtype {
+        .A => {
+            if rdlen != 4 { fail .BadRdata }
+            .A(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(packet, start)))
+        },
+        .Aaaa => {
+            if rdlen != 16 { fail .BadRdata }
+            let o: [u8; 16] = [0u8; 16]
+            for i in 0..16u64 { o[i] = packet[start + i] }
+            .Aaaa(std.sys.Ipv6Addr.from_octets(o))
+        },
+        .Ns => {
+            let (n, next): (str, u64) = decode_name(packet, start)?
+            if next != end { fail .BadRdata }
+            .Ns(n)
+        },
+        .Cname => {
+            let (n, next): (str, u64) = decode_name(packet, start)?
+            if next != end { fail .BadRdata }
+            .Cname(n)
+        },
+        .Ptr => {
+            let (n, next): (str, u64) = decode_name(packet, start)?
+            if next != end { fail .BadRdata }
+            .Ptr(n)
+        },
+        .Mx => {
+            if rdlen < 3 { fail .BadRdata }
+            let preference: u16 = std.bytes.load_u16_be(packet, start)
+            let (exchange, next): (str, u64) = decode_name(packet, start + 2)?
+            if next != end { fail .BadRdata }
+            .Mx { preference, exchange }
+        },
+        .Txt => {
+            let parts: Vec<Vec<u8>> = []
+            let at: u64 = start
+            while at < end {
+                let slen: u64 = packet[at].to_u64()
+                at += 1
+                if at + slen > end { fail .BadRdata }
+                let item: Vec<u8> = Vec.with_capacity(slen)
+                for j in 0..slen { item.push(packet[at + j]) }
+                parts.push(move item)
+                at += slen
+            }
+            .Txt(parts)
+        },
+        .Soa => {
+            let (mname, p1): (str, u64) = decode_name(packet, start)?
+            let (rname, p2): (str, u64) = decode_name(packet, p1)?
+            if p2 + 20 != end { fail .BadRdata }
+            .Soa {
+                mname,
+                rname,
+                serial: std.bytes.load_u32_be(packet, p2),
+                refresh: std.bytes.load_u32_be(packet, p2 + 4),
+                retry: std.bytes.load_u32_be(packet, p2 + 8),
+                expire: std.bytes.load_u32_be(packet, p2 + 12),
+                minimum: std.bytes.load_u32_be(packet, p2 + 16),
+            }
+        },
+        .Srv => {
+            if rdlen < 7 { fail .BadRdata }
+            let priority: u16 = std.bytes.load_u16_be(packet, start)
+            let weight: u16 = std.bytes.load_u16_be(packet, start + 2)
+            let port: u16 = std.bytes.load_u16_be(packet, start + 4)
+            let (target, next): (str, u64) = decode_name(packet, start + 6)?
+            if next != end { fail .BadRdata }
+            .Srv { priority, weight, port, target }
+        },
+        .Caa => {
+            if rdlen < 2 { fail .BadRdata }
+            let flags: u8 = packet[start]
+            let tlen: u64 = packet[start + 1].to_u64()
+            if start + 2 + tlen > end { fail .BadRdata }
+            let tag: str = std.text.from_utf8_slice(packet[start + 2..start + 2 + tlen]) catch {
+                std.Malformed { .. } => fail .BadRdata
+            }
+            let val_start: u64 = start + 2 + tlen
+            let value: Vec<u8> = Vec.with_capacity(end - val_start)
+            for i in val_start..end { value.push(packet[i]) }
+            .Caa { flags, tag, value }
+        },
+        .Opt => {
+            let data: Vec<u8> = Vec.with_capacity(rdlen)
+            for i in start..end { data.push(packet[i]) }
+            .Opt {
+                udp_payload_size: rclass,
+                ext_rcode: ((ttl >> 24u32) & 0xffu32).to_u8(),
+                version: ((ttl >> 16u32) & 0xffu32).to_u8(),
+                dnssec_ok: (ttl & 0x8000u32) != 0u32,
+                data,
+            }
+        },
+        _ => {
+            let raw: Vec<u8> = Vec.with_capacity(rdlen)
+            for i in start..end { raw.push(packet[i]) }
+            .Raw(raw)
+        },
+    }
+}
+
+priv fn decode_record_section(packet: [u8], count: u64, mut offset: u64) -> Vec<Record> fails { Error } {
+    let out: Vec<Record> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let (name, at): (str, u64) = decode_name(packet, offset)?
+        if at + 10 > packet.len() { fail .Truncated }
+        let rtype: RecordType = RecordType.from_u16(std.bytes.load_u16_be(packet, at))
+        let rclass: u16 = std.bytes.load_u16_be(packet, at + 2)
+        let ttl: u32 = std.bytes.load_u32_be(packet, at + 4)
+        let rdlen: u64 = std.bytes.load_u16_be(packet, at + 8).to_u64()
+        let rdata: Rdata = decode_rdata(packet, at + 10, rdlen, rtype, rclass, ttl)?
+        out.push(Record { name, rtype, rclass, ttl, rdata })
+        offset = at + 10 + rdlen
+    }
+    out
+}
+
+/// Decodes a DNS wire packet into a [[Message]], applying RFC 6891 extended RCODE when an
+/// EDNS0 `OPT` record is present in the Additional section.
+pub fn decode_message(packet: [u8]) -> Message fails { Error } {
+    if packet.len() < HEADER_LEN { fail .Truncated }
+    let id: u16 = std.bytes.load_u16_be(packet, 0)
+    let flags: u16 = std.bytes.load_u16_be(packet, 2)
+    let qdcount: u64 = std.bytes.load_u16_be(packet, 4).to_u64()
+    let ancount: u64 = std.bytes.load_u16_be(packet, 6).to_u64()
+    let nscount: u64 = std.bytes.load_u16_be(packet, 8).to_u64()
+    let arcount: u64 = std.bytes.load_u16_be(packet, 10).to_u64()
+
+    let offset: u64 = HEADER_LEN
+    let questions: Vec<Question> = Vec.with_capacity(qdcount)
+    for _ in 0..qdcount {
+        let (name, at): (str, u64) = decode_name(packet, offset)?
+        if at + 4 > packet.len() { fail .Truncated }
+        let qtype: RecordType = RecordType.from_u16(std.bytes.load_u16_be(packet, at))
+        let qclass: u16 = std.bytes.load_u16_be(packet, at + 2)
+        questions.push(Question { name, qtype, qclass })
+        offset = at + 4
+    }
+
+    let answers: Vec<Record> = decode_record_section(packet, ancount, mut offset)?
+    let authorities: Vec<Record> = decode_record_section(packet, nscount, mut offset)?
+    let additionals: Vec<Record> = decode_record_section(packet, arcount, mut offset)?
+
+    let base_rcode: u16 = flags & 0x0fu16
+    let full_rcode: u16 = base_rcode
+    for i in 0..additionals.len() {
+        if additionals[i].rdata is .Opt { ext_rcode, .. } {
+            full_rcode = (ext_rcode.to_u16() << 4u16) | base_rcode
+            break
+        }
+    }
+
+    Message {
+        header: Header {
+            id,
+            is_response: (flags & 0x8000u16) != 0u16,
+            opcode: ((flags >> 11u16) & 0x0fu16).to_u8(),
+            authoritative: (flags & 0x0400u16) != 0u16,
+            truncated: (flags & 0x0200u16) != 0u16,
+            recursion_desired: (flags & 0x0100u16) != 0u16,
+            recursion_available: (flags & 0x0080u16) != 0u16,
+            authentic_data: (flags & 0x0020u16) != 0u16,
+            checking_disabled: (flags & 0x0010u16) != 0u16,
+            rcode: Rcode.from_u16(full_rcode),
+        },
+        questions,
+        answers,
+        authorities,
+        additionals,
+    }
+}
+
+/// Query flag and EDNS0 parameters for [[build_query]].
+@derive(std.Eq, std.Show, Copy)
+pub struct QueryFlags {
+    pub recursion_desired: bool = true,
+    pub edns_udp_size: u16 = DEFAULT_EDNS_UDP_SIZE,
+    pub dnssec_ok: bool = false,
+}
+
+/// Builds a standard DNS query message with optional EDNS0 OPT record.
+pub fn build_query(
+    id: u16,
+    name: str,
+    qtype: RecordType,
+    flags: QueryFlags,
+) -> Message {
+    let additionals: Vec<Record> = []
+    if flags.edns_udp_size > 0 {
+        additionals.push(Record {
+            name: ".",
+            rtype: .Opt,
+            rclass: flags.edns_udp_size,
+            ttl: 0,
+            rdata: .Opt {
+                udp_payload_size: flags.edns_udp_size,
+                ext_rcode: 0,
+                version: 0,
+                dnssec_ok: flags.dnssec_ok,
+                data: [],
+            },
+        })
+    }
+    Message {
+        header: Header { id, recursion_desired: flags.recursion_desired },
+        questions: [Question { name: name.clone(), qtype, qclass: CLASS_IN }],
+        additionals,
+    }
+}

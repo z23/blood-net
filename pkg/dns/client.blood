@@ -1,0 +1,260 @@
+/// UDP/TCP DNS prober client service, live `std.sys.Net` layer, and deterministic mock layer.
+namespace net.dns
+
+/// Options for querying a DNS server over UDP (with optional TCP fallback) or TCP.
+@derive(std.Eq, std.Show, Copy)
+pub struct QueryOptions {
+    pub server: std.sys.SocketAddr,
+    pub timeout_ms: u32 = 2000,
+    pub attempts: u8 = 2,
+    /// EDNS0 UDP payload size (`0` disables EDNS0 OPT).
+    pub edns_udp_size: u16 = DEFAULT_EDNS_UDP_SIZE,
+    pub dnssec_ok: bool = false,
+    pub recursion_desired: bool = true,
+    /// Automatically retry over TCP when a UDP response arrives with the `TC` (truncated) bit set.
+    pub tcp_fallback: bool = true,
+    /// Send the query directly over TCP instead of UDP.
+    pub force_tcp: bool = false,
+}
+
+priv fn random_id() -> u16 needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(2) catch { e => fail .RandomFailed(e) }
+    if raw.len() != 2 { fail .Truncated }
+    std.bytes.load_u16_be(raw.view_of(), 0)
+}
+
+priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg_res is .Err(e) {
+        let close_res = try std.sys.Poll.close(mut poller)
+        if close_res is .Err(ce) { fail .Io(ce) }
+        fail .Io(e)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms.to_u64() * 1_000_000))
+    std.sys.Poll.close(mut poller) catch { e => fail .Io(e) }
+    match wait_res {
+        .Ok(ready) => ready > 0,
+        .Err(e) => fail .Io(e),
+    }
+}
+
+priv fn read_exact(
+    fd: std.os.Fd,
+    want: u64,
+    timeout_ms: u32,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let target: u64 = out.len() + want
+    while out.len() < target {
+        if !wait_readable(fd.borrow(), timeout_ms)? { fail .Timeout }
+        let n: u64 = std.sys.Net.recv_upto(fd, mut out, target - out.len()) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            e => fail .Io(e),
+        }
+        if n == 0 { fail .ConnectionClosed }
+    }
+}
+
+priv fn exchange_tcp(
+    options: QueryOptions,
+    wire: [u8],
+    want_id: u16,
+) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if wire.len() > 65535 { fail .PacketTooLarge }
+    let secs: i64 = options.timeout_ms.to_i64() / 1000
+    let nsec: i64 = (options.timeout_ms.to_i64() % 1000) * 1_000_000
+    let fd: std.os.Fd = std.sys.Net.connect(options.server, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        e => fail .Io(e)
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2 + wire.len())
+    framed.push_u16_be(wire.len().to_u16())
+    framed.push_bytes(wire)
+    std.sys.Net.send(fd, framed.view_of()) catch { e => fail .Io(e) }
+
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+    read_exact(fd, 2, options.timeout_ms, mut hdr)?
+    let resp_len: u64 = std.bytes.load_u16_be(hdr.view_of(), 0).to_u64()
+    if resp_len < HEADER_LEN { fail .Truncated }
+
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(resp_len)
+    read_exact(fd, resp_len, options.timeout_ms, mut body)?
+    let msg: Message = decode_message(body.view_of())?
+    if msg.header.id != want_id {
+        fail .UnexpectedId { expected: want_id, got: msg.header.id }
+    }
+    msg
+}
+
+priv fn exchange_udp(
+    options: QueryOptions,
+    wire: [u8],
+    want_id: u16,
+) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let bind_addr: std.sys.SocketAddr = match options.server {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0),
+        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch { e => fail .Io(e) }
+
+    let max_rx: u64 = if options.edns_udp_size > 512 { options.edns_udp_size.to_u64() } else { 512 }
+    let max_tries: u64 = if options.attempts == 0 { 1 } else { options.attempts.to_u64() }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_rx)
+
+    for _ in 0..max_tries {
+        let _ = std.sys.Net.send_to(fd, options.server, wire) catch { e => fail .Io(e) }
+        if !wait_readable(fd.borrow(), options.timeout_ms)? { continue }
+        rx.clear()
+        let got: bool = try {
+            let _ = std.sys.Net.recv_from(fd, mut rx, max_rx)?
+            true
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => false,
+            e => fail .Io(e),
+        }
+        if !got { continue }
+        let msg: Message = decode_message(rx.view_of())?
+        if msg.header.id != want_id { continue }
+        return msg
+    }
+    fail .Timeout
+}
+
+priv fn live_query(
+    options: QueryOptions,
+    name: str,
+    qtype: RecordType,
+) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let id: u16 = random_id()?
+    let q: Message = build_query(
+        id,
+        name,
+        qtype,
+        QueryFlags {
+            recursion_desired: options.recursion_desired,
+            edns_udp_size: options.edns_udp_size,
+            dnssec_ok: options.dnssec_ok,
+        },
+    )
+    let wire: Vec<u8> = encode_message(q)?
+    if options.force_tcp {
+        return exchange_tcp(options, wire.view_of(), id)?
+    }
+    let resp: Message = exchange_udp(options, wire.view_of(), id)?
+    if resp.header.truncated && options.tcp_fallback {
+        return exchange_tcp(options, wire.view_of(), id)?
+    }
+    resp
+}
+
+/// High-level, mockable DNS prober service.
+pub shareable service Dns {
+    fn query(options: QueryOptions, name: str, qtype: RecordType) -> Message fails { Error }
+}
+
+/// Live UDP/TCP DNS layer over `std.sys.Net` + `std.sys.Poll` + `std.sys.Random`.
+pub layer Dns.Live: Dns needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    fn query(options: QueryOptions, name: str, qtype: RecordType) -> Message fails { Error } {
+        live_query(options, name, qtype)?
+    }
+}
+
+/// Scripted mock response for [[Dns.Mock]].
+@derive(std.Eq, std.Show)
+pub struct MockRule {
+    pub name: Option<str> = .None,
+    pub qtype: Option<RecordType> = .None,
+    pub response: Message,
+}
+
+priv fn clone_rdata(r: Rdata) -> Rdata {
+    match r {
+        .A(ip) => .A(ip),
+        .Aaaa(ip) => .Aaaa(ip),
+        .Ns(s) => .Ns(s.clone()),
+        .Cname(s) => .Cname(s.clone()),
+        .Ptr(s) => .Ptr(s.clone()),
+        .Mx { preference, exchange } => .Mx { preference, exchange: exchange.clone() },
+        .Txt(parts) => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity(parts.len())
+            for i in 0..parts.len() { out.push(parts[i].clone()) }
+            .Txt(out)
+        },
+        .Soa { mname, rname, serial, refresh, retry, expire, minimum } => .Soa {
+            mname: mname.clone(), rname: rname.clone(), serial, refresh, retry, expire, minimum,
+        },
+        .Srv { priority, weight, port, target } => .Srv { priority, weight, port, target: target.clone() },
+        .Caa { flags, tag, value } => .Caa { flags, tag: tag.clone(), value: value.clone() },
+        .Opt { udp_payload_size, ext_rcode, version, dnssec_ok, data } =>
+            .Opt { udp_payload_size, ext_rcode, version, dnssec_ok, data: data.clone() },
+        .Raw(b) => .Raw(b.clone()),
+    }
+}
+
+priv fn clone_records(xs: Vec<Record>) -> Vec<Record> {
+    let out: Vec<Record> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(Record {
+            name: xs[i].name.clone(),
+            rtype: xs[i].rtype,
+            rclass: xs[i].rclass,
+            ttl: xs[i].ttl,
+            rdata: clone_rdata(xs[i].rdata),
+        })
+    }
+    out
+}
+
+priv fn clone_message(m: Message) -> Message {
+    let qs: Vec<Question> = Vec.with_capacity(m.questions.len())
+    for i in 0..m.questions.len() {
+        qs.push(Question { name: m.questions[i].name.clone(), qtype: m.questions[i].qtype, qclass: m.questions[i].qclass })
+    }
+    Message {
+        header: m.header,
+        questions: qs,
+        answers: clone_records(m.answers),
+        authorities: clone_records(m.authorities),
+        additionals: clone_records(m.additionals),
+    }
+}
+
+/// Deterministic in-memory [[Dns]] layer for pure tests.
+pub layer Dns.Mock(rules: Vec<MockRule>): Dns {
+    fn query(_options: QueryOptions, name: str, qtype: RecordType) -> Message fails { Error } {
+        for r in rules {
+            if r.name is .Some(n) && n != name { continue }
+            if r.qtype is .Some(t) && t != qtype { continue }
+            return clone_message(r.response)
+        }
+        Message { header: Header { id: 0, is_response: true, rcode: .NxDomain } }
+    }
+}
+
+/// Queries the PTR reverse-DNS record for IPv4 address `ip` through the active [[Dns]] layer.
+pub fn lookup_ptr_v4(options: QueryOptions, ip: std.sys.Ipv4Addr) -> Option<str> needs { Dns } fails { Error } {
+    let msg: Message = Dns.query(options, reverse_ipv4(ip), .Ptr)?
+    for i in 0..msg.answers.len() {
+        if msg.answers[i].rdata is .Ptr(host) { return .Some(host.clone()) }
+    }
+    .None
+}
+
+/// Queries the PTR reverse-DNS record for IPv6 address `ip` through the active [[Dns]] layer.
+pub fn lookup_ptr_v6(options: QueryOptions, ip: std.sys.Ipv6Addr) -> Option<str> needs { Dns } fails { Error } {
+    let msg: Message = Dns.query(options, reverse_ipv6(ip), .Ptr)?
+    for i in 0..msg.answers.len() {
+        if msg.answers[i].rdata is .Ptr(host) { return .Some(host.clone()) }
+    }
+    .None
+}

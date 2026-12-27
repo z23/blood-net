@@ -1,0 +1,175 @@
+/// Unit, compression-safety, property, mock, and live UDP+TCP loopback tests for `net.dns`.
+namespace net.dns
+
+test "reverse_ipv4 and reverse_ipv6 format standard arpa names" {
+    assert reverse_ipv4(std.sys.Ipv4Addr.from_octets([1, 2, 3, 4])) == "4.3.2.1.in-addr.arpa"
+    let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8::1")?
+    assert reverse_ipv6(v6) == "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"
+}
+
+test "dns message with A, AAAA, MX, TXT, SOA, SRV, CAA, and EDNS0 round-trips" {
+    let msg: Message = Message {
+        header: Header { id: 0x1234, is_response: true, authoritative: true, recursion_available: true, rcode: .NoError },
+        questions: [Question { name: "isp.example", qtype: .Any }],
+        answers: [
+            Record { name: "isp.example", rtype: .A, ttl: 300, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])) },
+            Record { name: "isp.example", rtype: .Aaaa, ttl: 300, rdata: .Aaaa(std.sys.Ipv6Addr.parse("2001:db8::1")?) },
+            Record { name: "isp.example", rtype: .Mx, ttl: 600, rdata: .Mx { preference: 10, exchange: "mail.isp.example" } },
+            Record { name: "isp.example", rtype: .Txt, ttl: 60, rdata: .Txt([std.bytes.of_str("v=spf1 -all")]) },
+            Record { name: "_bgp._tcp.isp.example", rtype: .Srv, ttl: 120, rdata: .Srv { priority: 1, weight: 5, port: 179, target: "rr1.isp.example" } },
+            Record { name: "isp.example", rtype: .Caa, ttl: 3600, rdata: .Caa { flags: 0, tag: "issue", value: std.bytes.of_str("letsencrypt.org") } },
+        ],
+        authorities: [
+            Record {
+                name: "isp.example",
+                rtype: .Soa,
+                ttl: 3600,
+                rdata: .Soa {
+                    mname: "ns1.isp.example",
+                    rname: "noc.isp.example",
+                    serial: 2026122701,
+                    refresh: 3600,
+                    retry: 600,
+                    expire: 86400,
+                    minimum: 300,
+                },
+            },
+        ],
+        additionals: [
+            Record {
+                name: ".",
+                rtype: .Opt,
+                rclass: 1232,
+                ttl: 0,
+                rdata: .Opt { udp_payload_size: 1232, ext_rcode: 0, version: 0, dnssec_ok: true, data: [] },
+            },
+        ],
+    }
+
+    let wire: Vec<u8> = encode_message(msg)?
+    let dec: Message = decode_message(wire.view_of())?
+    assert dec.header.id == 0x1234 && dec.header.authoritative
+    assert dec.answers.len() == 6
+    assert dec.answers[0].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]))
+    assert dec.answers[2].rdata == Rdata.Mx { preference: 10, exchange: "mail.isp.example" }
+    assert dec.authorities.len() == 1
+    assert dec.additionals.len() == 1
+    assert dec.additionals[0].rdata is .Opt { udp_payload_size: 1232, dnssec_ok: true, .. }
+}
+
+test "dns compression pointers decompress and reject pointer loops" {
+    // Minimal packet: 12-byte header + name "a.example" at offset 12 + compressed "b.<ptr 14>" at offset 23.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..12u64 { buf.push_byte(0u8) }
+    buf.push_byte(1u8); buf.push_byte('a')
+    buf.push_byte(7u8); buf.push_str("example")
+    buf.push_byte(0u8)
+    let off_b: u64 = buf.len()
+    buf.push_byte(1u8); buf.push_byte('b')
+    buf.push_byte(0xc0u8); buf.push_byte(14u8)
+    let (name, next): (str, u64) = decode_name(buf.view_of(), off_b)?
+    assert name == "b.example" && next == off_b + 4
+
+    // Self-referential pointer loop at offset 0 -> BadCompression.
+    let loop_pkt: [u8; 2] = [0xc0u8, 0x00u8]
+    assert (try decode_name(loop_pkt, 0)) is .Err(.BadCompression)
+}
+
+test "mock dns layer resolves reverse ptr without sockets" {
+    let target: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([1, 1, 1, 1])
+    let rules: Vec<MockRule> = [
+        MockRule {
+            name: .Some("1.1.1.1.in-addr.arpa"),
+            qtype: .Some(.Ptr),
+            response: Message {
+                header: Header { id: 1, is_response: true },
+                answers: [Record { name: "1.1.1.1.in-addr.arpa", rtype: .Ptr, ttl: 600, rdata: .Ptr("one.one.one.one") }],
+            },
+        },
+    ]
+    let opts: QueryOptions = QueryOptions { server: std.sys.SocketAddr.localhost(PORT_DEFAULT) }
+    provide { Dns.Mock(rules) } {
+        assert lookup_ptr_v4(opts, target)? == .Some("one.one.one.one")
+    }
+}
+
+priv fn serve_dns_udp_tc(udp_fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    let info: std.sys.DatagramInfo = std.sys.Net.recv_from(udp_fd, mut rx, 2048) catch { e => fail .Io(e) }
+    let req: Message = decode_message(rx.view_of())?
+    let resp: Message = Message {
+        header: Header { id: req.header.id, is_response: true, truncated: true, recursion_available: true },
+        questions: req.questions,
+    }
+    let wire: Vec<u8> = encode_message(resp)?
+    let _ = std.sys.Net.send_to(udp_fd, info.addr, wire.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+priv fn serve_dns_tcp_full(tcp_listener: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(tcp_listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+    while hdr.len() < 2 {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut hdr, 2 - hdr.len()) catch { e => fail .Io(e) }
+        if n == 0 { fail .ConnectionClosed }
+    }
+    let qlen: u64 = std.bytes.load_u16_be(hdr.view_of(), 0).to_u64()
+    let qbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(qlen)
+    while qbuf.len() < qlen {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut qbuf, qlen - qbuf.len()) catch { e => fail .Io(e) }
+        if n == 0 { fail .ConnectionClosed }
+    }
+    let req: Message = decode_message(qbuf.view_of())?
+    let resp: Message = Message {
+        header: Header { id: req.header.id, is_response: true, recursion_available: true },
+        questions: req.questions,
+        answers: [Record { name: "big.isp.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 9])) }],
+    }
+    let wire: Vec<u8> = encode_message(resp)?
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2 + wire.len())
+    framed.push_u16_be(wire.len().to_u16())
+    framed.push_bytes(wire.view_of())
+    std.sys.Net.send(conn, framed.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "live udp truncated response triggers automatic tcp fallback" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, Dns.Live, std.tasks.PoolTasks } {
+        let tcp_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tcp_l)
+        let port: u16 = std.sys.Net.local_port(tcp_l)?
+        let udp_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port))?
+        defer std.sys.Net.close_quiet(move udp_fd)
+
+        let resp: Message = scope {
+            let t_udp = fork { serve_dns_udp_tc(udp_fd)? }
+            let t_tcp = fork { serve_dns_tcp_full(tcp_l)? }
+            let opts: QueryOptions = QueryOptions {
+                server: std.sys.SocketAddr.localhost(port),
+                timeout_ms: 2000,
+                tcp_fallback: true,
+            }
+            let r_res = try Dns.query(opts, "big.isp.example", .A)
+            let u_res = t_udp.join()
+            let t_res = t_tcp.join()
+            let _ = u_res?
+            let _ = t_res?
+            r_res?
+        }
+        assert !resp.header.truncated
+        assert resp.answers.len() == 1
+        assert resp.answers[0].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 9]))
+    }
+}
+
+test "property: dns query packets round-trip cleanly" (seed: u64, mut random: std.Tape) {
+    let id: u16 = random.pick(65536).to_u16()
+    let q: Message = build_query(id, "edge1.pop.isp.example", .Aaaa, QueryFlags { dnssec_ok: true })
+    let wire: Vec<u8> = encode_message(q)?
+    let dec: Message = decode_message(wire.view_of())?
+    assert dec.header.id == id
+    assert dec.questions.len() == 1 && dec.questions[0].name == "edge1.pop.isp.example"
+    assert dec.questions[0].qtype is .Aaaa
+}

@@ -1,0 +1,167 @@
+/// Unit, streaming, and property tests for `net.bgp` (BGP-4 + BMP v3).
+namespace net.bgp
+
+test "bgp open with 4-byte asn and multiprotocol capabilities round-trips" {
+    let open: Message = .Open {
+        version: 4,
+        my_asn: AS_TRANS,
+        hold_time: 90,
+        bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]),
+        capabilities: [
+            .MultiProtocol { afi: .Ipv4, safi: .Unicast },
+            .MultiProtocol { afi: .Ipv6, safi: .Unicast },
+            .RouteRefresh,
+            .FourOctetAsn(133_350),
+            .ExtendedMessage,
+        ],
+    }
+    let wire: Vec<u8> = encode_message(open, true)?
+    let (dec, consumed): (Message, u64) = decode_message(wire.view_of(), true)?
+    assert consumed == wire.len()
+    match dec {
+        .Open { version, my_asn, hold_time, capabilities, .. } => {
+            assert version == 4 && my_asn == AS_TRANS && hold_time == 90
+            assert capabilities.len() == 5
+            assert capabilities[3] == Capability.FourOctetAsn(133_350)
+        },
+        _ => assert false,
+    }
+}
+
+test "bgp update with ipv4 nlri, ipv6 mp_reach, 4-byte as_path, communities, and large communities" {
+    let v6_pfx: Prefix = .V6 { addr: std.sys.Ipv6Addr.parse("2001:db8:4200::")?, len: 40 }
+    let v6_nh: [u8; 16] = std.sys.Ipv6Addr.parse("2001:db8::1")?.octets()
+    let nh_vec: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16u64 { nh_vec.push(v6_nh[i]) }
+
+    let upd: Message = .Update {
+        withdrawn: [.V4 { addr: std.sys.Ipv4Addr.from_octets([192, 0, 2, 0]), len: 24 }],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsSegment { kind: .AsSequence, asns: [133_350, 2914, 13335] }]),
+            .NextHop(std.sys.Ipv4Addr.from_octets([198, 51, 100, 254])),
+            .LocalPref(200),
+            .Med(50),
+            .Communities([COMM_NO_EXPORT, COMM_BLACKHOLE]),
+            .LargeCommunities([LargeCommunity { global_admin: 133_350, local_data1: 100, local_data2: 666 }]),
+            .MpReachNlri { afi: .Ipv6, safi: .Unicast, next_hop: move nh_vec, nlri: [v6_pfx] },
+        ],
+        nlri: [.V4 { addr: std.sys.Ipv4Addr.from_octets([203, 0, 113, 0]), len: 24 }],
+    }
+
+    let wire: Vec<u8> = encode_message(upd, true)?
+    let (dec, consumed): (Message, u64) = decode_message(wire.view_of(), true)?
+    assert consumed == wire.len()
+    match dec {
+        .Update { withdrawn, attrs, nlri } => {
+            assert withdrawn.len() == 1 && std.text.show(withdrawn[0]) == "192.0.2.0/24"
+            assert nlri.len() == 1 && std.text.show(nlri[0]) == "203.0.113.0/24"
+            assert attrs.len() == 8
+            assert attrs[5] == PathAttr.Communities([COMM_NO_EXPORT, COMM_BLACKHOLE])
+            assert std.text.show(COMM_BLACKHOLE) == "65535:666"
+            assert attrs[6] == PathAttr.LargeCommunities([LargeCommunity { global_admin: 133_350, local_data1: 100, local_data2: 666 }])
+            assert attrs[7] is .MpReachNlri { afi: .Ipv6, safi: .Unicast, .. }
+        },
+        _ => assert false,
+    }
+}
+
+test "bmp v3 stream frames initiation, peer_up, and route_monitoring with embedded bgp update" {
+    let open_wire: Vec<u8> = encode_message(
+        .Open {
+            version: 4,
+            my_asn: 65001,
+            hold_time: 90,
+            bgp_id: std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]),
+            capabilities: [.FourOctetAsn(65001)],
+        },
+        true,
+    )?
+    let upd_wire: Vec<u8> = encode_message(
+        .Update {
+            withdrawn: [],
+            attrs: [.Origin(.Igp), .AsPath([AsSegment { kind: .AsSequence, asns: [65002] }])],
+            nlri: [.V4 { addr: std.sys.Ipv4Addr.from_octets([100, 64, 0, 0]), len: 16 }],
+        },
+        true,
+    )?
+    let peer: BmpPeerHeader = BmpPeerHeader {
+        peer_type: .Global,
+        is_post_policy: true,
+        peer_addr: .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])),
+        peer_asn: 65002,
+        peer_bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]),
+        timestamp_sec: 1_766_800_000,
+    }
+
+    let m1: Vec<u8> = encode_bmp(.Initiation([BmpTlv { kind: 2, value: std.bytes.of_str("edge-rtr-1") }]))?
+    let m2: Vec<u8> = encode_bmp(.PeerUp {
+        peer,
+        local_addr: .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])),
+        local_port: 52100,
+        remote_port: 179,
+        sent_open: open_wire.clone(),
+        recv_open: open_wire,
+        info: [],
+    })?
+    let m3: Vec<u8> = encode_bmp(.RouteMonitoring { peer, bgp_pdu: upd_wire })?
+
+    let stream: BmpStream = BmpStream.new()
+    let combined: std.bytes.Bytes = std.bytes.Bytes.new()
+    combined.push_bytes(m1.view_of())
+    combined.push_bytes(m2.view_of())
+    combined.push_bytes(m3.view_of())
+
+    // Feed 13 bytes at a time across message boundaries.
+    let decoded: Vec<BmpMessage> = []
+    let at: u64 = 0
+    let all: [u8] = combined.view_of()
+    while at < all.len() {
+        let end: u64 = if at + 13 < all.len() { at + 13 } else { all.len() }
+        stream.push(all[at..end])
+        while stream.next_message()? is .Some(m) {
+            decoded.push(move m)
+        }
+        at = end
+    }
+    assert decoded.len() == 3
+    assert decoded[0] is .Initiation(_)
+    assert decoded[1] is .PeerUp { remote_port: 179, .. }
+    match decoded[2] {
+        .RouteMonitoring { peer: p, bgp_pdu } => {
+            assert p.peer_asn == 65002 && p.is_post_policy
+            let (bgp_msg, _): (Message, u64) = decode_message(bgp_pdu.view_of(), !p.is_as_path_2byte)?
+            assert bgp_msg is .Update { nlri, .. } && nlri.len() == 1
+        },
+        _ => assert false,
+    }
+}
+
+test "bgp stream decodes back-to-back keepalive and route refresh" {
+    let k: Vec<u8> = encode_message(.Keepalive, true)?
+    let rr: Vec<u8> = encode_message(.RouteRefresh { afi: .Ipv6, safi: .Unicast, subtype: 0 }, true)?
+    let s: Stream = Stream.new(true)
+    s.push(k.view_of())
+    s.push(rr.view_of())
+    assert s.next_message()? is .Some(.Keepalive)
+    assert s.next_message()? == .Some(.RouteRefresh { afi: .Ipv6, safi: .Unicast, subtype: 0 })
+    assert s.next_message()? is .None
+}
+
+test "property: bgp ipv4 prefix update messages round-trip" (seed: u64, mut random: std.Tape) {
+    let b0: u8 = random.pick(224).to_u8()
+    let b1: u8 = random.pick(256).to_u8()
+    let b2: u8 = random.pick(256).to_u8()
+    let plen: u8 = 24
+    let asn: u32 = (random.pick(400_000) + 1).to_u32()
+    let pfx: Prefix = .V4 { addr: std.sys.Ipv4Addr.from_octets([b0, b1, b2, 0]), len: plen }
+    let upd: Message = .Update {
+        withdrawn: [],
+        attrs: [.Origin(.Igp), .AsPath([AsSegment { kind: .AsSequence, asns: [asn] }])],
+        nlri: [pfx],
+    }
+    let wire: Vec<u8> = encode_message(upd, true)?
+    let (dec, n): (Message, u64) = decode_message(wire.view_of(), true)?
+    assert n == wire.len()
+    assert dec is .Update { nlri, .. } && nlri.len() == 1 && nlri[0] == pfx
+}
