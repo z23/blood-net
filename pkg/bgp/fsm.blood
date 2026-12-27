@@ -1,0 +1,496 @@
+/// Deterministic sans-I/O BGP-4 finite state machine (RFC 4271 §8) and RFC 4271 §9.1.2
+/// best-path decision comparator (`namespace net.bgp`). Pure `needs {}`, zero FFI.
+namespace net.bgp
+
+/// RFC 4271 §8.2.2 BGP-4 FSM states.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SessionState {
+    Idle,
+    Connect,
+    Active,
+    OpenSent,
+    OpenConfirm,
+    Established,
+}
+
+/// Local BGP peer session configuration.
+@derive(std.Eq, std.Show)
+pub struct SessionConfig {
+    pub local_asn: u32,
+    pub peer_asn: u32,
+    pub local_bgp_id: std.sys.Ipv4Addr,
+    pub hold_time: u16 = 90,
+    pub families: Vec<AddressFamily> = [AddressFamily { afi: .Ipv4, safi: .Unicast }],
+    pub enable_four_byte_asn: bool = true,
+    pub enable_route_refresh: bool = true,
+    pub enable_enhanced_rr: bool = true,
+    pub enable_extended_message: bool = false,
+    pub add_path: Vec<AddPathFamily> = [],
+}
+
+/// Capabilities and timers negotiated upon entering `Established`.
+@derive(std.Eq, std.Show)
+pub struct NegotiatedSession {
+    pub peer_asn: u32,
+    pub peer_bgp_id: std.sys.Ipv4Addr,
+    pub hold_time: u16,
+    pub keepalive_time: u16,
+    pub four_byte_asn: bool,
+    pub route_refresh: bool,
+    pub enhanced_route_refresh: bool,
+    pub extended_message: bool,
+    pub families: Vec<AddressFamily>,
+    pub add_path_tx: Vec<AddressFamily>,
+    pub add_path_rx: Vec<AddressFamily>,
+}
+
+/// Output action emitted by [[Fsm]] for the caller's transport layer to execute.
+@derive(std.Eq, std.Show)
+pub enum FsmAction {
+    Send(Message),
+    StateChanged { from: SessionState, to: SessionState },
+    PeerEstablished(NegotiatedSession),
+    ReceivedUpdate(Message),
+    ReceivedRouteRefresh { afi: Afi, safi: Safi, subtype: u8 },
+    ReceivedNotification { code: u8, subcode: u8, data: Vec<u8> },
+    CloseConnection,
+}
+
+/// Deterministic sans-I/O BGP-4 peer state machine.
+pub struct Fsm {
+    pub config: SessionConfig,
+    pub state: SessionState,
+    pub negotiated: Option<NegotiatedSession>,
+    priv last_rx_ms: u64,
+    priv last_tx_ms: u64,
+}
+
+pub fn Fsm.new(config: SessionConfig) -> Fsm {
+    Fsm {
+        config: config.clone(),
+        state: .Idle,
+        negotiated: .None,
+        last_rx_ms: 0,
+        last_tx_ms: 0,
+    }
+}
+
+priv fn Fsm.transition(mut fsm: Fsm, to: SessionState, mut out: Vec<FsmAction>) {
+    if fsm.state != to {
+        let from: SessionState = fsm.state
+        fsm.state = to
+        out.push(.StateChanged { from, to })
+    }
+}
+
+/// Builds the local BGP `OPEN` message advertising all configured capabilities.
+pub fn Fsm.build_open(fsm: Fsm) -> Message {
+    let caps: Vec<Capability> = []
+    for i in 0..fsm.config.families.len() {
+        caps.push(.MultiProtocol { afi: fsm.config.families[i].afi, safi: fsm.config.families[i].safi })
+    }
+    if fsm.config.enable_route_refresh {
+        caps.push(.RouteRefresh)
+    }
+    if fsm.config.enable_enhanced_rr {
+        caps.push(.EnhancedRouteRefresh)
+    }
+    if fsm.config.enable_extended_message {
+        caps.push(.ExtendedMessage)
+    }
+    if fsm.config.enable_four_byte_asn {
+        caps.push(.FourOctetAsn(fsm.config.local_asn))
+    }
+    if fsm.config.add_path.len() > 0 {
+        caps.push(.AddPath(fsm.config.add_path.clone()))
+    }
+    let open_asn: u16 = if fsm.config.local_asn > 65535 { AS_TRANS } else { fsm.config.local_asn.to_u16() }
+    .Open {
+        version: 4,
+        my_asn: open_asn,
+        hold_time: fsm.config.hold_time,
+        bgp_id: fsm.config.local_bgp_id,
+        capabilities: caps,
+    }
+}
+
+/// Starts the session (`Idle -> Connect`).
+pub fn Fsm.start(mut fsm: Fsm) -> Vec<FsmAction> {
+    let out: Vec<FsmAction> = []
+    if fsm.state is .Idle {
+        fsm.transition(.Connect, mut out)
+    }
+    out
+}
+
+/// Handles TCP connection established: sends `OPEN` and enters `OpenSent`.
+pub fn Fsm.tcp_connected(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
+    let out: Vec<FsmAction> = []
+    if !(fsm.state is .Connect | .Active | .Idle) { return out }
+    let open_msg: Message = fsm.build_open()
+    fsm.last_rx_ms = now_ms
+    fsm.last_tx_ms = now_ms
+    out.push(.Send(open_msg))
+    fsm.transition(.OpenSent, mut out)
+    out
+}
+
+/// Handles TCP transport loss: clears negotiated state and returns to `Idle`.
+pub fn Fsm.tcp_disconnected(mut fsm: Fsm) -> Vec<FsmAction> {
+    let out: Vec<FsmAction> = []
+    fsm.negotiated = .None
+    fsm.transition(.Idle, mut out)
+    out
+}
+
+/// Administratively shuts down the session with a `NOTIFICATION` and returns to `Idle`.
+pub fn Fsm.shutdown(mut fsm: Fsm, code: u8, subcode: u8) -> Vec<FsmAction> {
+    let out: Vec<FsmAction> = []
+    if !(fsm.state is .Idle | .Connect | .Active) {
+        out.push(.Send(.Notification { code, subcode, data: [] }))
+    }
+    fsm.negotiated = .None
+    out.push(.CloseConnection)
+    fsm.transition(.Idle, mut out)
+    out
+}
+
+priv fn has_family(list: Vec<AddressFamily>, fam: AddressFamily) -> bool {
+    for i in 0..list.len() {
+        if list[i] == fam { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct OpenReject {
+    code: u8,
+    subcode: u8,
+}
+
+priv fn negotiate_open(
+    cfg: SessionConfig,
+    peer_my_asn: u16,
+    peer_hold: u16,
+    peer_bgp_id: std.sys.Ipv4Addr,
+    peer_caps: Vec<Capability>,
+) -> NegotiatedSession fails { OpenReject } {
+    // RFC 4271 §6.2: Hold time must be 0 or >= 3 seconds.
+    if peer_hold == 1 || peer_hold == 2 {
+        fail OpenReject { code: NOTIF_OPEN_MSG, subcode: 6u8 }
+    }
+    // RFC 4271 §6.2: BGP Identifier must be non-zero.
+    if ipv4_bits(peer_bgp_id) == 0u32 {
+        fail OpenReject { code: NOTIF_OPEN_MSG, subcode: 3u8 }
+    }
+
+    let peer_as4: Option<u32> = .None
+    let peer_rr: bool = false
+    let peer_err: bool = false
+    let peer_ext: bool = false
+    let peer_fams: Vec<AddressFamily> = []
+    let peer_ap: Vec<AddPathFamily> = []
+
+    for i in 0..peer_caps.len() {
+        match peer_caps[i] {
+            .FourOctetAsn(a) => peer_as4 = .Some(a),
+            .RouteRefresh => peer_rr = true,
+            .EnhancedRouteRefresh => peer_err = true,
+            .ExtendedMessage => peer_ext = true,
+            .MultiProtocol { afi, safi } => {
+                let f: AddressFamily = AddressFamily { afi, safi }
+                if !has_family(peer_fams, f) { peer_fams.push(f) }
+            },
+            .AddPath(aps) => {
+                for j in 0..aps.len() { peer_ap.push(aps[j]) }
+            },
+            _ => (),
+        }
+    }
+
+    let resolved_peer_asn: u32 = if cfg.enable_four_byte_asn {
+        match peer_as4 {
+            .Some(a4) => a4,
+            .None => peer_my_asn.to_u32(),
+        }
+    } else {
+        peer_my_asn.to_u32()
+    }
+    if cfg.peer_asn != 0 && resolved_peer_asn != cfg.peer_asn {
+        fail OpenReject { code: NOTIF_OPEN_MSG, subcode: 2u8 }
+    }
+
+    // If peer advertised no MP capabilities, RFC 4760 defaults to IPv4 Unicast.
+    if peer_fams.len() == 0 {
+        peer_fams.push(AddressFamily { afi: .Ipv4, safi: .Unicast })
+    }
+    let common_fams: Vec<AddressFamily> = []
+    for i in 0..cfg.families.len() {
+        if has_family(peer_fams, cfg.families[i]) && !has_family(common_fams, cfg.families[i]) {
+            common_fams.push(cfg.families[i])
+        }
+    }
+
+    let add_path_tx: Vec<AddressFamily> = []
+    let add_path_rx: Vec<AddressFamily> = []
+    for i in 0..cfg.add_path.len() {
+        let local_ap: AddPathFamily = cfg.add_path[i]
+        let fam: AddressFamily = AddressFamily { afi: local_ap.afi, safi: local_ap.safi }
+        for j in 0..peer_ap.len() {
+            if peer_ap[j].afi == local_ap.afi && peer_ap[j].safi == local_ap.safi {
+                let local_sends: bool = local_ap.mode is .Send | .Both
+                let local_recvs: bool = local_ap.mode is .Receive | .Both
+                let peer_sends: bool = peer_ap[j].mode is .Send | .Both
+                let peer_recvs: bool = peer_ap[j].mode is .Receive | .Both
+                if local_sends && peer_recvs && !has_family(add_path_tx, fam) {
+                    add_path_tx.push(fam)
+                }
+                if local_recvs && peer_sends && !has_family(add_path_rx, fam) {
+                    add_path_rx.push(fam)
+                }
+            }
+        }
+    }
+
+    let hold_time: u16 = if cfg.hold_time < peer_hold { cfg.hold_time } else { peer_hold }
+    let keepalive_time: u16 = hold_time / 3u16
+    NegotiatedSession {
+        peer_asn: resolved_peer_asn,
+        peer_bgp_id,
+        hold_time,
+        keepalive_time,
+        four_byte_asn: cfg.enable_four_byte_asn && (peer_as4 is .Some(_)),
+        route_refresh: cfg.enable_route_refresh && peer_rr,
+        enhanced_route_refresh: cfg.enable_enhanced_rr && peer_err,
+        extended_message: cfg.enable_extended_message && peer_ext,
+        families: common_fams,
+        add_path_tx,
+        add_path_rx,
+    }
+}
+
+/// Feeds an inbound decoded BGP [[Message]] into the FSM at timestamp `now_ms`.
+pub fn Fsm.on_message(mut fsm: Fsm, msg: Message, now_ms: u64) -> Vec<FsmAction> {
+    let out: Vec<FsmAction> = []
+    match msg {
+        .Notification { code, subcode, data } => {
+            out.push(.ReceivedNotification { code, subcode, data: data.clone() })
+            fsm.negotiated = .None
+            out.push(.CloseConnection)
+            fsm.transition(.Idle, mut out)
+        },
+        .Open { version, my_asn, hold_time, bgp_id, capabilities } => {
+            if !(fsm.state is .OpenSent) {
+                out.push(.Send(.Notification { code: NOTIF_FSM_ERROR, subcode: 0, data: [] }))
+                fsm.negotiated = .None
+                out.push(.CloseConnection)
+                fsm.transition(.Idle, mut out)
+                return out
+            }
+            if version != 4u8 {
+                out.push(.Send(.Notification { code: NOTIF_OPEN_MSG, subcode: 1, data: [0u8, 4u8] }))
+                fsm.negotiated = .None
+                out.push(.CloseConnection)
+                fsm.transition(.Idle, mut out)
+                return out
+            }
+            let neg_res = try negotiate_open(fsm.config, my_asn, hold_time, bgp_id, capabilities)
+            match neg_res {
+                .Ok(neg) => {
+                    fsm.negotiated = .Some(neg)
+                    fsm.last_rx_ms = now_ms
+                    fsm.last_tx_ms = now_ms
+                    out.push(.Send(.Keepalive))
+                    fsm.transition(.OpenConfirm, mut out)
+                },
+                .Err(OpenReject { code, subcode }) => {
+                    out.push(.Send(.Notification { code, subcode, data: [] }))
+                    fsm.negotiated = .None
+                    out.push(.CloseConnection)
+                    fsm.transition(.Idle, mut out)
+                },
+            }
+        },
+        .Keepalive => {
+            fsm.last_rx_ms = now_ms
+            if fsm.state is .OpenConfirm {
+                fsm.transition(.Established, mut out)
+                if fsm.negotiated is .Some(neg) {
+                    out.push(.PeerEstablished(neg.clone()))
+                }
+            } else if !(fsm.state is .Established) {
+                out.push(.Send(.Notification { code: NOTIF_FSM_ERROR, subcode: 0, data: [] }))
+                fsm.negotiated = .None
+                out.push(.CloseConnection)
+                fsm.transition(.Idle, mut out)
+            }
+        },
+        .Update { .. } => {
+            if fsm.state is .Established {
+                fsm.last_rx_ms = now_ms
+                out.push(.ReceivedUpdate(msg.clone()))
+            } else {
+                out.push(.Send(.Notification { code: NOTIF_FSM_ERROR, subcode: 0, data: [] }))
+                fsm.negotiated = .None
+                out.push(.CloseConnection)
+                fsm.transition(.Idle, mut out)
+            }
+        },
+        .RouteRefresh { afi, safi, subtype } => {
+            if fsm.state is .Established {
+                fsm.last_rx_ms = now_ms
+                out.push(.ReceivedRouteRefresh { afi, safi, subtype })
+            } else {
+                out.push(.Send(.Notification { code: NOTIF_FSM_ERROR, subcode: 0, data: [] }))
+                fsm.negotiated = .None
+                out.push(.CloseConnection)
+                fsm.transition(.Idle, mut out)
+            }
+        },
+    }
+    out
+}
+
+/// Advances hold and keepalive timers at monotonic timestamp `now_ms`.
+pub fn Fsm.on_tick(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
+    let out: Vec<FsmAction> = []
+    if !(fsm.state is .OpenSent | .OpenConfirm | .Established) { return out }
+    let (hold_s, ka_s): (u16, u16) = match fsm.negotiated {
+        .Some(neg) => (neg.hold_time, neg.keepalive_time),
+        .None => (fsm.config.hold_time, 0u16),
+    }
+    if hold_s > 0 {
+        let hold_ms: u64 = hold_s.to_u64() * 1000u64
+        if now_ms >= fsm.last_rx_ms && (now_ms - fsm.last_rx_ms) >= hold_ms {
+            out.push(.Send(.Notification { code: NOTIF_HOLD_TIMER_EXPIRED, subcode: 0, data: [] }))
+            fsm.negotiated = .None
+            out.push(.CloseConnection)
+            fsm.transition(.Idle, mut out)
+            return out
+        }
+    }
+    if (fsm.state is .OpenConfirm | .Established) && ka_s > 0 {
+        let ka_ms: u64 = ka_s.to_u64() * 1000u64
+        if now_ms >= fsm.last_tx_ms && (now_ms - fsm.last_tx_ms) >= ka_ms {
+            fsm.last_tx_ms = now_ms
+            out.push(.Send(.Keepalive))
+        }
+    }
+    out
+}
+
+/// Computes the RFC 4271 §9.1.2.2(a) + RFC 5065 AS_PATH hop count
+/// (`AS_SET` counts as 1; `AS_CONFED_SEQUENCE` and `AS_CONFED_SET` count as 0).
+pub fn as_path_len(segs: Vec<AsSegment>) -> u64 {
+    let total: u64 = 0
+    for i in 0..segs.len() {
+        match segs[i].kind {
+            .AsSequence => total += segs[i].asns.len(),
+            .AsSet => {
+                if segs[i].asns.len() > 0 { total += 1 }
+            },
+            .AsConfedSequence => (),
+            .AsConfedSet => (),
+        }
+    }
+    total
+}
+
+/// Returns the first non-confederation neighbor ASN in `segs` (for MED comparison), if any.
+pub fn first_neighbor_asn(segs: Vec<AsSegment>) -> Option<u32> {
+    for i in 0..segs.len() {
+        match segs[i].kind {
+            .AsSequence => {
+                if segs[i].asns.len() > 0 { return .Some(segs[i].asns[0]) }
+            },
+            .AsSet => return .None,
+            .AsConfedSequence => (),
+            .AsConfedSet => (),
+        }
+    }
+    .None
+}
+
+/// Candidate BGP route metadata for RFC 4271 §9.1.2 + RFC 4456 best-path tie-breaking.
+@derive(std.Eq, std.Show)
+pub struct RouteCandidate {
+    pub local_pref: u32 = 100,
+    pub as_path: Vec<AsSegment> = [],
+    pub origin: Origin = .Igp,
+    pub med: u32 = 0,
+    pub is_ebgp: bool = true,
+    pub igp_cost: u32 = 0,
+    pub originator_id: Option<std.sys.Ipv4Addr> = .None,
+    pub cluster_list_len: u64 = 0,
+    pub peer_bgp_id: std.sys.Ipv4Addr,
+    pub peer_ip: std.sys.IpAddr,
+}
+
+priv fn origin_rank(o: Origin) -> u8 {
+    match o { .Igp => 0u8, .Egp => 1u8, .Incomplete => 2u8 }
+}
+
+priv fn cmp_ip(a: std.sys.IpAddr, b: std.sys.IpAddr) -> i32 {
+    match (a, b) {
+        (.V4(x), .V4(y)) => {
+            if ipv4_bits(x) < ipv4_bits(y) { -1 } else if ipv4_bits(x) > ipv4_bits(y) { 1 } else { 0 }
+        },
+        (.V6(x), .V6(y)) => {
+            let ox: [u8; 16] = x.octets()
+            let oy: [u8; 16] = y.octets()
+            for i in 0..16u64 {
+                if ox[i] < oy[i] { return -1 }
+                if ox[i] > oy[i] { return 1 }
+            }
+            0
+        },
+        (.V4(_), .V6(_)) => -1,
+        (.V6(_), .V4(_)) => 1,
+    }
+}
+
+/// RFC 4271 §9.1.2 + RFC 4456 best-path comparison.
+/// Returns `-1` if `a` is strictly preferred over `b`, `1` if `b` is preferred, `0` if tied.
+pub fn compare_best_path(a: RouteCandidate, b: RouteCandidate, always_compare_med: bool) -> i32 {
+    // 1. Highest LOCAL_PREF.
+    if a.local_pref != b.local_pref {
+        return if a.local_pref > b.local_pref { -1 } else { 1 }
+    }
+    // 2. Shortest AS_PATH.
+    let la: u64 = as_path_len(a.as_path)
+    let lb: u64 = as_path_len(b.as_path)
+    if la != lb {
+        return if la < lb { -1 } else { 1 }
+    }
+    // 3. Lowest ORIGIN (IGP < EGP < INCOMPLETE).
+    let oa: u8 = origin_rank(a.origin)
+    let ob: u8 = origin_rank(b.origin)
+    if oa != ob {
+        return if oa < ob { -1 } else { 1 }
+    }
+    // 4. Lowest MED (when from the same neighboring AS or always_compare_med is set).
+    let same_nbr: bool = always_compare_med || first_neighbor_asn(a.as_path) == first_neighbor_asn(b.as_path)
+    if same_nbr && a.med != b.med {
+        return if a.med < b.med { -1 } else { 1 }
+    }
+    // 5. eBGP preferred over iBGP.
+    if a.is_ebgp != b.is_ebgp {
+        return if a.is_ebgp { -1 } else { 1 }
+    }
+    // 6. Lowest IGP cost to NEXT_HOP.
+    if a.igp_cost != b.igp_cost {
+        return if a.igp_cost < b.igp_cost { -1 } else { 1 }
+    }
+    // 7. Lowest ORIGINATOR_ID (or peer BGP Identifier per RFC 4456 §9).
+    let ida: u32 = match a.originator_id { .Some(ip) => ipv4_bits(ip), .None => ipv4_bits(a.peer_bgp_id) }
+    let idb: u32 = match b.originator_id { .Some(ip) => ipv4_bits(ip), .None => ipv4_bits(b.peer_bgp_id) }
+    if ida != idb {
+        return if ida < idb { -1 } else { 1 }
+    }
+    // 8. Shortest CLUSTER_LIST (RFC 4456 §9).
+    if a.cluster_list_len != b.cluster_list_len {
+        return if a.cluster_list_len < b.cluster_list_len { -1 } else { 1 }
+    }
+    // 9. Lowest neighbor IP address.
+    cmp_ip(a.peer_ip, b.peer_ip)
+}

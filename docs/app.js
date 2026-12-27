@@ -96,9 +96,9 @@ const PACKAGES = [
     cat: "routing",
     badge: "pure · caps: []",
     badgeClass: "badge-pure",
-    rfcs: "RFC 4271 · RFC 4760 · RFC 6793 · RFC 8092 · RFC 7854 (BMP)",
-    desc: "BGP-4 (OPEN, UPDATE, NOTIFICATION, KEEPALIVE, ROUTE_REFRESH, 4-byte ASN, IPv4/IPv6 MP_REACH/MP_UNREACH, Standard & Large Communities) + BMP v3 codec & TCP framers.",
-    apis: ["encode_message", "decode_message", "Stream", "encode_bmp", "decode_bmp", "BmpStream"],
+    rfcs: "RFC 4271 · 4360 · 4364 · 4724 · 4760 · 6793 · 6810 · 6811 · 7313 · 7432 · 7606 · 7854 · 7911 · 8092 · 8210 · 8277 · 8671 · 8955 · 9072",
+    desc: "Clean-room BGP-4 (Extended/Large Communities, ADD-PATH, Labeled/VPN/EVPN/FlowSpec NLRIs, RFC 7606 treat-as-withdraw, AS4_PATH merge, sans-I/O FSM & best-path), RPKI-RTR + ROV, and BMP v3 typed stats/PeerDown + bounded TCP framers.",
+    apis: ["encode_message", "decode_update_rfc7606", "decode_evpn_nlri", "decode_flowspec_nlri", "Fsm", "compare_best_path", "encode_rtr", "VrpTable", "decode_bmp_stat", "BmpStream"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/bgp --name net.bgp`,
   },
   {
