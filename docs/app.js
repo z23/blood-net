@@ -1,0 +1,395 @@
+const VERSION = "v0.5.0";
+const REPO = "https://github.com/z23/blood-net/tree/main";
+
+const PACKAGES = [
+  {
+    name: "net.wire",
+    path: "pkg/wire",
+    cat: "probing",
+    badge: "pure · caps: []",
+    badgeClass: "badge-pure",
+    rfcs: "RFC 791 · RFC 792 · RFC 1071 · RFC 4443 · RFC 8200",
+    desc: "RFC 1071 ones'-complement checksums, IPv4/IPv6 + extension-header parsers, and ICMPv4/ICMPv6 packet and quoted-error codecs.",
+    apis: ["checksum", "parse_ipv4", "parse_ipv6", "encode_echo_v4", "decode_icmp_v4", "decode_icmp_v6"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/wire --name net.wire`,
+  },
+  {
+    name: "net.icmp",
+    path: "pkg/icmp",
+    cat: "probing",
+    badge: "ffi · allow_ffi",
+    badgeClass: "badge-ffi",
+    rfcs: "Linux IP_RECVERR/MSG_ERRQUEUE · Darwin DGRAM · Windows IP Helper",
+    desc: "Unprivileged IPv4/IPv6 ICMP datagram sockets for ping and TTL hop sweeps, linear Socket handle, kernel timestamps, and mockable Icmp service.",
+    apis: ["Socket", "Icmp.Live", "Icmp.Mock", "route_source", "compute_rtt_ns"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/icmp --name net.icmp --allow-ffi`,
+  },
+  {
+    name: "net.dns",
+    path: "pkg/dns",
+    cat: "probing",
+    badge: "caps: Net, Random",
+    badgeClass: "badge-caps",
+    rfcs: "RFC 1035 · RFC 6891 (EDNS0)",
+    desc: "DNS wire codec with pointer-loop guards and EDNS0 OPT, UDP client with automatic TCP fallback on TC truncation, and IPv4/IPv6 PTR helpers.",
+    apis: ["build_query", "encode_message", "decode_message", "Dns.Live", "Dns.Mock", "lookup_ptr_v4"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/dns --name net.dns --caps Net,Random`,
+  },
+  {
+    name: "net.bfd",
+    path: "pkg/bfd",
+    cat: "probing",
+    badge: "caps: Net",
+    badgeClass: "badge-caps",
+    rfcs: "RFC 5880 · RFC 5881 · RFC 5883",
+    desc: "BFD Control packet codec (with Simple/MD5/SHA1 auth sections), deterministic RFC 5880 §6.8.6 state machine (Poll/Final, detect timer), and UDP transport.",
+    apis: ["Session", "encode_control", "decode_control", "Bfd.Live", "Bfd.Mock"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/bfd --name net.bfd --caps Net`,
+  },
+  {
+    name: "net.cli",
+    path: "pkg/cli",
+    cat: "aaa-cli",
+    badge: "pty · Clock, allow_ffi",
+    badgeClass: "badge-ffi",
+    rfcs: "OpenSSH PTY · 9 NOS Profiles",
+    desc: "Netmiko/Scrapli-style interactive SSH CLI driver over pkg/pty + pkg/regex: IOS/NX-OS/IOS-XR/EOS/Junos/RouterOS/SR OS/VyOS/Linux, password/enable, ANSI strip, paging, config mode.",
+    apis: ["Session.connect_ssh", "send_command", "send_config_set", "send_interactive", "Cli.Mock", "parse_whitespace_table"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/cli --name net.cli --caps Clock --allow-ffi`,
+  },
+  {
+    name: "net.dhcp",
+    path: "pkg/dhcp",
+    cat: "aaa-cli",
+    badge: "caps: Net, Random",
+    badgeClass: "badge-caps",
+    rfcs: "RFC 2131 · RFC 3046 (Opt 82) · RFC 3442 · RFC 4388 · RFC 8415 · IA_PD",
+    desc: "DHCPv4 (Option 82 Circuit/Remote/Link/VRF, Option 121 routes, Option 119 search, Leasequery, DORA) and DHCPv6 (DUIDs, IA_NA, IA_PD prefix delegation, Relay-Forw/Repl, SARR).",
+    apis: ["encode_v4", "decode_v4", "encode_v6", "decode_v6", "Dhcp.Live", "Dhcp.Mock"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/dhcp --name net.dhcp --caps Net,Random`,
+  },
+  {
+    name: "net.radius",
+    path: "pkg/radius",
+    cat: "aaa-cli",
+    badge: "caps: Net, Random",
+    badgeClass: "badge-caps",
+    rfcs: "RFC 2865 · RFC 2866 · RFC 2869 · RFC 5176 (CoA/DM)",
+    desc: "RADIUS client and codec supporting PAP, Accounting, CoA/Disconnect, Vendor-Specific Attributes, and Blast-RADIUS Message-Authenticator verification.",
+    apis: ["encode_packet", "decode_packet", "Radius.Live", "Radius.Mock"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/radius --name net.radius --caps Net,Random`,
+  },
+  {
+    name: "net.tacacs",
+    path: "pkg/tacacs",
+    cat: "aaa-cli",
+    badge: "caps: Net, Random",
+    badgeClass: "badge-caps",
+    rfcs: "RFC 8907 (TACACS+)",
+    desc: "TACACS+ TCP client and wire codec with MD5 pseudo-pad obfuscation, multi-round ASCII & PAP Authentication, Authorization, and Accounting.",
+    apis: ["LoginRequest", "encode_packet", "decode_packet", "Tacacs.Live", "Tacacs.Mock"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/tacacs --name net.tacacs --caps Net,Random`,
+  },
+  {
+    name: "net.bgp",
+    path: "pkg/bgp",
+    cat: "routing",
+    badge: "pure · caps: []",
+    badgeClass: "badge-pure",
+    rfcs: "RFC 4271 · RFC 4760 · RFC 6793 · RFC 8092 · RFC 7854 (BMP)",
+    desc: "BGP-4 (OPEN, UPDATE, NOTIFICATION, KEEPALIVE, ROUTE_REFRESH, 4-byte ASN, IPv4/IPv6 MP_REACH/MP_UNREACH, Standard & Large Communities) + BMP v3 codec & TCP framers.",
+    apis: ["encode_message", "decode_message", "Stream", "encode_bmp", "decode_bmp", "BmpStream"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/bgp --name net.bgp`,
+  },
+  {
+    name: "net.netlink",
+    path: "pkg/netlink",
+    cat: "routing",
+    badge: "ffi · allow_ffi",
+    badgeClass: "badge-ffi",
+    rfcs: "Linux NETLINK_ROUTE · Cross-Platform Stub",
+    desc: "Policy-aware Linux FIB RTM_GETROUTE lookups (DSCP, OIF, IP proto, L4 port, fwmark) plus route, link (IFLA_STATS64, VRF master), address, and ARP/NDP neighbor dumps.",
+    apis: ["route_for", "RouteQuery", "Netlink.Live", "Netlink.Mock", "MacAddr"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/netlink --name net.netlink --allow-ffi`,
+  },
+  {
+    name: "net.syslog",
+    path: "pkg/syslog",
+    cat: "telemetry",
+    badge: "caps: Net",
+    badgeClass: "badge-caps",
+    rfcs: "RFC 5424 · RFC 3164 · RFC 6587",
+    desc: "RFC 5424 (structured data) & legacy RFC 3164 BSD router log codecs, RFC 6587 octet-counted & newline TCP stream framer, and mockable UDP sender.",
+    apis: ["encode_rfc5424", "decode_auto", "Stream", "Syslog.Live", "Syslog.Mock"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/syslog --name net.syslog --caps Net`,
+  },
+  {
+    name: "net.ipfix",
+    path: "pkg/ipfix",
+    cat: "telemetry",
+    badge: "pure · caps: []",
+    badgeClass: "badge-pure",
+    rfcs: "RFC 7011 (IPFIX) · RFC 3954 (NetFlow v9) · NetFlow v5",
+    desc: "IPFIX v10, NetFlow v9, and NetFlow v5 decoders and encoders with stateful per-domain TemplateCache, enterprise PEN IEs, and variable-length fields.",
+    apis: ["TemplateCache", "decode_packet", "encode_ipfix", "encode_netflow_v5"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/ipfix --name net.ipfix`,
+  },
+  {
+    name: "net.sflow",
+    path: "pkg/sflow",
+    cat: "telemetry",
+    badge: "pure · caps: []",
+    badgeClass: "badge-pure",
+    rfcs: "sFlow v5 · RFC 2863 Counters",
+    desc: "sFlow v5 datagram codec for compact/expanded Flow & Counter samples, Extended Gateway/Router/Switch, generic interface counters, and L2/802.1Q/IP/L4 sampled header parser.",
+    apis: ["decode_datagram", "encode_datagram", "parse_header_summary", "InterfaceCounters"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/sflow --name net.sflow`,
+  },
+  {
+    name: "net.snmp",
+    path: "pkg/snmp",
+    cat: "telemetry",
+    badge: "caps: Net, Random",
+    badgeClass: "badge-caps",
+    rfcs: "RFC 1157 · RFC 3416 (SNMPv1/v2c)",
+    desc: "Strict ASN.1 BER SNMPv1/v2c codec (Counter64, IpAddress, TimeTicks, OID compare/prefix), GET/GETNEXT/GETBULK client with walk(), and sorted MIB mock layer.",
+    apis: ["Oid.parse", "encode_message", "decode_message", "Snmp.Live", "Snmp.Mock", "walk"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/snmp --name net.snmp --caps Net,Random`,
+  },
+  {
+    name: "net.netconf",
+    path: "pkg/netconf",
+    cat: "mgmt",
+    badge: "caps: Process · xml",
+    badgeClass: "badge-caps",
+    rfcs: "RFC 6241 · RFC 6242",
+    desc: "NETCONF 1.0 (EOM) & 1.1 (chunked) framing, pkg/xml-backed hello/rpc-reply/rpc-error codecs, zero-FFI ssh -s netconf subprocess transport, linear Session, and mock layer.",
+    apis: ["Session.connect_ssh", "get", "get_config", "edit_config", "commit", "Netconf.Mock"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/netconf --name net.netconf --caps Process`,
+  },
+  {
+    name: "net.restconf",
+    path: "pkg/restconf",
+    cat: "mgmt",
+    badge: "pkg/http caps",
+    badgeClass: "badge-caps",
+    rfcs: "RFC 8040 · RFC 8072 (YANG Patch)",
+    desc: "RESTCONF client over Blood's http.Client: host-meta root discovery, RFC 8040 percent-encoded YANG list keys, ETag/304, Basic/Bearer auth, YANG Patch, and structured error decoding.",
+    apis: ["discover_root", "get_data", "yang_patch", "invoke_rpc", "encode_key_value"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/restconf --name net.restconf --caps Clock,Fs,Net,Process,Random,Scheduler`,
+  },
+  {
+    name: "net.gnmi",
+    path: "pkg/gnmi",
+    cat: "mgmt",
+    badge: "pkg/grpc + pkg/proto",
+    badgeClass: "badge-caps",
+    rfcs: "OpenConfig gNMI v0.10.0",
+    desc: "OpenConfig gNMI Protobuf wire codecs, path parser/formatter (origin & escaped keys), Capabilities/Get/Set + linear bidi Subscribe/Poll client over grpc.Channel, and mock service.",
+    apis: ["parse_path", "Client.capabilities", "Client.get", "Client.set", "Client.subscribe", "Gnmi.Mock"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/gnmi --name net.gnmi --caps Clock,Fs,Net,Process,Random,Scheduler`,
+  },
+];
+
+const EXAMPLES = {
+  icmp: {
+    title: "Unprivileged IPv4/IPv6 ICMP Echo via net.icmp",
+    code: `provide { net.icmp.Sys, net.icmp.Icmp.Live } {
+    let target = net.icmp.Peer.v4(std.sys.Ipv4Addr.from_octets([1, 1, 1, 1]))
+    let sock = net.icmp.Icmp.open(net.icmp.OpenOptions { family: .Ipv4 })?
+    defer { let _ = try net.icmp.Icmp.close(move sock) }
+
+    let sent = net.icmp.Icmp.send_echo(mut sock, target, 64, 1, 1, b"blood-net")?
+    if net.icmp.Icmp.wait(sock, 1000)? {
+        if net.icmp.Icmp.recv(mut sock)? is .Some(ev) {
+            let rtt_ns = net.icmp.compute_rtt_ns(sent, ev)
+            std.sys.Stdio.write_out("reply in \${rtt_ns / 1_000_000} ms\\n")?
+        }
+    }
+}`,
+  },
+  cli: {
+    title: "Interactive SSH CLI session with net.cli",
+    code: `provide { pty.PtySys, std.os.Libc, std.sys.Clock.Live } {
+    let sess = net.cli.Session.connect_ssh(net.cli.SshOptions {
+        host: "pe-mel01.isp.example",
+        username: "netops",
+        identity_file: .Some("/home/ops/.ssh/id_ed25519"),
+        enable_secret: .Some("en4ble"),
+        platform: .CiscoIos,
+    })?
+    defer { let _ = net.cli.Session.close(move sess) }
+
+    let res = sess.send_command_checked("show ip interface brief")?
+    let table = net.cli.parse_whitespace_table(res.output)
+    let _cfg = sess.send_config_set(["interface Loopback99", "description telemetry"])?
+}`,
+  },
+  dhcp: {
+    title: "Relayed DHCPv4 DORA (Option 82) & DHCPv6 IA_PD (/56) via net.dhcp",
+    code: `provide { std.sys.Net.Live, std.sys.Poll.Live, net.dhcp.Dhcp.Live } {
+    let bng_v4 = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]), 67)
+    let disc = net.dhcp.build_v4_discover(
+        0x1020_3040,
+        [0x02, 0x00, 0x00, 0x00, 0x00, 0x42],
+        std.sys.Ipv4Addr.from_octets([100, 64, 10, 1]),
+        [.CircuitId(std.bytes.of_str("olt01 eth 1/1/1:400")), .VrfName("VRF-RES")],
+    )
+    let lease4 = net.dhcp.Dhcp.dora_v4(bng_v4, disc, 2000)?
+
+    let sol = net.dhcp.build_v6_solicit(net.dhcp.SolicitConfig {
+        transaction_id: 0x0012_3456,
+        client_id: net.dhcp.Duid.ethernet([0x02, 0x00, 0x00, 0x00, 0x00, 0x42]),
+        ia_na_id: .Some(1),
+        ia_pd_id: .Some(2),
+        prefix_len_hint: 56,
+    })
+    let relayed = net.dhcp.wrap_v6_relay_forw(
+        0,
+        std.sys.Ipv6Addr.parse("2001:db8:1::1")?,
+        std.sys.Ipv6Addr.parse("fe80::1")?,
+        sol,
+        [.InterfaceId(std.bytes.of_str("xe-0/0/1.400"))],
+    )?
+    let lease6 = net.dhcp.Dhcp.sarr_v6(bng_v6, relayed, 2000)?
+}`,
+  },
+  netlink: {
+    title: "Policy-aware Linux FIB route lookup via net.netlink",
+    code: `provide { net.netlink.Sys, net.netlink.Netlink.Live } {
+    let route = net.netlink.Netlink.route_lookup(net.netlink.RouteQuery {
+        dst: .V4(std.sys.Ipv4Addr.from_octets([1, 1, 1, 1])),
+        dscp: 46,
+        ip_proto: net.netlink.IPPROTO_ICMP,
+    })?
+    let links = net.netlink.Netlink.list_links()?
+    let neighs = net.netlink.Netlink.list_neighbors(.Unspec)?
+}`,
+  },
+  gnmi: {
+    title: "OpenConfig gNMI Capabilities, Get, and Bidi Subscribe via net.gnmi",
+    code: `let cfg = grpc.ChannelConfig.cleartext("127.0.0.1", 6030)?.with_private_ips()
+let ch = grpc.Channel.open(move cfg)?
+let client = net.gnmi.Client.new(
+    move ch,
+    .Some(net.gnmi.Credentials { username: "netops", password: "secret" }),
+)
+defer net.gnmi.Client.close(move client)
+
+let path = net.gnmi.parse_path("openconfig:/interfaces/interface[name=Ethernet1/1]/state/counters")?
+let resp = client.get(
+    net.gnmi.GetRequest { paths: [path.clone()], data_type: .State, encoding: .Proto },
+    grpc.CallOptions.default(),
+)?
+
+let sub = client.subscribe(
+    .Subscribe(net.gnmi.SubscriptionList {
+        mode: .Stream,
+        subscriptions: [net.gnmi.Subscription { path, mode: .Sample, sample_interval_ns: 10_000_000_000 }],
+    }),
+    grpc.CallOptions.default(),
+)?
+while sub.recv(mut client)? is .Some(msg) {
+    // Handle Update notifications and SyncResponse(true)
+}
+net.gnmi.SubscribeStream.close(move sub, mut client)`,
+  },
+};
+
+let activeCat = "all";
+let searchQuery = "";
+
+function escapeHtml(s) {
+  return s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function renderPackages() {
+  const grid = document.getElementById("pkg-grid");
+  const q = searchQuery.trim().toLowerCase();
+  const visible = PACKAGES.filter((p) => {
+    if (activeCat !== "all" && p.cat !== activeCat) return false;
+    if (!q) return true;
+    const hay = `${p.name} ${p.path} ${p.rfcs} ${p.desc} ${p.apis.join(" ")}`.toLowerCase();
+    return hay.includes(q);
+  });
+
+  if (visible.length === 0) {
+    grid.innerHTML = `<div class="empty-state">No packages matching "${escapeHtml(searchQuery)}".</div>`;
+    return;
+  }
+
+  grid.innerHTML = visible
+    .map((p, idx) => {
+      const codeId = `pkg-cmd-${idx}`;
+      const apis = p.apis.map((a) => `<span class="api-tag">${escapeHtml(a)}</span>`).join("");
+      return `
+        <article class="pkg-card">
+          <div>
+            <div class="pkg-head">
+              <div class="pkg-name"><a href="${REPO}/${p.path}">${escapeHtml(p.name)}</a></div>
+              <span class="badge ${p.badgeClass}">${escapeHtml(p.badge)}</span>
+            </div>
+            <div class="pkg-rfcs">${escapeHtml(p.rfcs)}</div>
+            <p class="pkg-desc">${escapeHtml(p.desc)}</p>
+            <div class="pkg-apis">${apis}</div>
+          </div>
+          <div class="pkg-install">
+            <code id="${codeId}">${escapeHtml(p.install)}</code>
+            <button class="copy-btn" type="button" data-copy-target="${codeId}">Copy</button>
+          </div>
+        </article>`;
+    })
+    .join("");
+}
+
+function renderExample(key) {
+  const ex = EXAMPLES[key] || EXAMPLES.icmp;
+  document.getElementById("example-title").textContent = ex.title;
+  document.getElementById("example-code").textContent = ex.code;
+}
+
+document.addEventListener("click", (ev) => {
+  const copyBtn = ev.target.closest("button.copy-btn");
+  if (copyBtn) {
+    const id = copyBtn.getAttribute("data-copy-target");
+    const el = document.getElementById(id);
+    if (!el) return;
+    navigator.clipboard.writeText(el.textContent).then(() => {
+      const prev = copyBtn.textContent;
+      copyBtn.textContent = "Copied";
+      copyBtn.classList.add("copied");
+      setTimeout(() => {
+        copyBtn.textContent = prev;
+        copyBtn.classList.remove("copied");
+      }, 1400);
+    });
+    return;
+  }
+
+  const filterBtn = ev.target.closest("button.filter-btn");
+  if (filterBtn) {
+    activeCat = filterBtn.getAttribute("data-cat");
+    document.querySelectorAll("button.filter-btn").forEach((b) => b.classList.toggle("active", b === filterBtn));
+    renderPackages();
+    return;
+  }
+
+  const tabBtn = ev.target.closest("button.tab-btn");
+  if (tabBtn) {
+    const key = tabBtn.getAttribute("data-example");
+    document.querySelectorAll("button.tab-btn").forEach((b) => b.classList.toggle("active", b === tabBtn));
+    renderExample(key);
+  }
+});
+
+document.getElementById("pkg-search").addEventListener("input", (ev) => {
+  searchQuery = ev.target.value;
+  renderPackages();
+});
+
+renderPackages();
+renderExample("icmp");

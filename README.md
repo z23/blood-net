@@ -2,6 +2,8 @@
 
 Networking and ISP/operator protocol libraries for the [Blood](https://github.com/anomalyco/blood) programming language.
 
+Documentation & package catalog: [net.bloodpkgs.org](https://net.bloodpkgs.org) (GitHub Pages: `z23.github.io/blood-net`)
+
 ## Available packages
 
 | Package | Path | Authority | Description |
