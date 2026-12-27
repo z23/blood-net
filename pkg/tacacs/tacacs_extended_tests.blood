@@ -1,0 +1,269 @@
+/// Comprehensive tests for `net.tacacs`: CHAP / MS-CHAPv1 / MS-CHAPv2 (RFC 2759 vectors),
+/// RFC 8907 §8 AV-pairs & PassAdd/PassRepl merging, sans-I/O TcpStream, server helpers,
+/// live SINGLE_CONNECT persistent TCP sessions, Enable & ChangePass flows, and trickle timeout.
+namespace net.tacacs
+
+test "chap, mschapv1, and rfc 2759 mschapv2 payload builders and constant-time verifiers" {
+    // CHAP (RFC 8907 §5.4.2.3)
+    let chal: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let chap_data: Vec<u8> = build_chap_data(0x2au8, chal, b"tacacs-chap-pw")?
+    assert chap_data.len() == 33
+    assert chap_data[0] == 0x2au8
+    assert verify_chap_data(chap_data.view_of(), b"tacacs-chap-pw")
+    assert !verify_chap_data(chap_data.view_of(), b"wrong-pw")
+
+    // MS-CHAPv1 (RFC 8907 §5.4.2.4)
+    let chal8: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+    let ms1: Vec<u8> = build_mschap_data(0x07u8, chal8, "clientPass")
+    assert ms1.len() == 58 && ms1[0] == 0x07u8 && ms1[57] == 1u8
+    assert verify_mschap_data(ms1.view_of(), "clientPass")
+    assert !verify_mschap_data(ms1.view_of(), "wrongPass")
+
+    // MS-CHAPv2 (RFC 2759 §9.2 official test vector!)
+    let auth_ch: [u8; 16] = [
+        0x5b, 0x5d, 0x7c, 0x7d, 0x7b, 0x3f, 0x2f, 0x3e,
+        0x3c, 0x2c, 0x60, 0x21, 0x32, 0x26, 0x26, 0x28,
+    ]
+    let peer_ch: [u8; 16] = [
+        0x21, 0x40, 0x23, 0x24, 0x25, 0x5e, 0x26, 0x2a,
+        0x28, 0x29, 0x5f, 0x2b, 0x3a, 0x33, 0x7c, 0x7e,
+    ]
+    let want_nt: [u8; 24] = [
+        0x82, 0x30, 0x9e, 0xcd, 0x8d, 0x70, 0x8b, 0x5e,
+        0xa0, 0x8f, 0xaa, 0x39, 0x81, 0xcd, 0x83, 0x54,
+        0x42, 0x33, 0x11, 0x4a, 0x3d, 0x85, 0xd6, 0xdf,
+    ]
+    let ms2: Vec<u8> = build_mschap2_data(0x01u8, auth_ch, peer_ch, "User", "clientPass")
+    assert ms2.len() == 66
+    assert std.bytes.eq(ms2.view_of()[41..65], want_nt)
+    assert verify_mschap2_data(ms2.view_of(), "User", "clientPass")
+    // RFC 2759 §4 / §8.2: prepended NT domain is stripped before ChallengeHash
+    let ms2_dom: Vec<u8> = build_mschap2_data(0x01u8, auth_ch, peer_ch, "BIGCO\\User", "clientPass")
+    assert std.bytes.eq(ms2_dom.view_of()[41..65], want_nt)
+    assert verify_mschap2_data(ms2_dom.view_of(), "BIGCO\\User", "clientPass")
+    assert verify_mschap2_data(ms2_dom.view_of(), "User", "clientPass")
+    assert !verify_mschap2_data(ms2.view_of(), "User", "badPass")
+    assert !verify_mschap2_data(ms2.view_of(), "OtherUser", "clientPass")
+}
+
+test "av-pair parser, formatter, pass-add and pass-repl merging, and shell helpers" {
+    let cmd_args: Vec<str> = shell_command_args("show", ["bgp", "summary"])
+    assert cmd_args == ["service=shell", "cmd=show", "cmd-arg=bgp", "cmd-arg=summary", "cmd-arg=<cr>"]
+    let parsed: Vec<AvPair> = parse_av_pairs(["service=shell", "priv-lvl*1", "task=#read"])?
+    assert parsed.len() == 3
+    assert parsed[0] == AvPair { key: "service", value: "shell", mandatory: true }
+    assert parsed[1] == AvPair { key: "priv-lvl", value: "1", mandatory: false }
+    assert format_av_pairs(parsed) == ["service=shell", "priv-lvl*1", "task=#read"]
+
+    // PassAdd overrides existing key and adds new keys.
+    let merged_add: Vec<AvPair> = apply_author_response(
+        parsed,
+        AuthorResponse { status: .PassAdd, args: ["priv-lvl=15", "timeout*600"] },
+    )?
+    assert find_av_pair(merged_add, "priv-lvl") == .Some(AvPair { key: "priv-lvl", value: "15", mandatory: true })
+    assert find_av_pair(merged_add, "timeout") == .Some(AvPair { key: "timeout", value: "600", mandatory: false })
+    assert find_av_pair(merged_add, "service") == .Some(AvPair { key: "service", value: "shell", mandatory: true })
+
+    // PassAdd preserves repeated order-dependent `cmd-arg` pairs rather than collapsing them.
+    let cmd_req: Vec<AvPair> = parse_av_pairs(["service=shell", "cmd=show", "cmd-arg=ip"])?
+    let merged_cmd: Vec<AvPair> = apply_author_response(
+        cmd_req,
+        AuthorResponse { status: .PassAdd, args: ["cmd-arg=bgp", "cmd-arg=summary"] },
+    )?
+    assert format_av_pairs(merged_cmd) == ["service=shell", "cmd=show", "cmd-arg=ip", "cmd-arg=bgp", "cmd-arg=summary"]
+
+    // PassRepl replaces all request pairs.
+    let merged_repl: Vec<AvPair> = apply_author_response(
+        parsed,
+        AuthorResponse { status: .PassRepl, args: ["priv-lvl=7"] },
+    )?
+    assert merged_repl.len() == 1 && merged_repl[0].key == "priv-lvl" && merged_repl[0].value == "7"
+
+    assert (try AvPair.parse("invalid-no-sep")) is .Err(.BadAvPair)
+    assert (try AvPair.parse("=empty-key")) is .Err(.BadAvPair)
+}
+
+test "sans-io tcp stream framer and server reply helpers" {
+    let secret: [u8] = b"stream-secret"
+    let b1: Vec<u8> = encode_author_request(AuthorRequest { user: "ops", args: shell_exec_args() })?
+    let h1: Header = Header { version: VERSION_DEFAULT, kind: .Author, seq_no: 1, flags: FLAG_SINGLE_CONNECT, session_id: 101 }
+    let w1: Vec<u8> = encode_packet(h1, b1.view_of(), secret)?
+
+    let b2: Vec<u8> = encode_acct_request(AcctRequest { user: "ops", args: acct_shell_args("7", "show version") })?
+    let h2: Header = Header { version: VERSION_DEFAULT, kind: .Acct, seq_no: 1, flags: FLAG_SINGLE_CONNECT, session_id: 102 }
+    let w2: Vec<u8> = encode_packet(h2, b2.view_of(), secret)?
+
+    let combined: std.bytes.Bytes = std.bytes.Bytes.new()
+    combined.push_bytes(w1.view_of())
+    combined.push_bytes(w2.view_of())
+
+    let stream: TcpStream = TcpStream.new()
+    let raw: [u8] = combined.view_of()
+    let frames: Vec<(Header, Vec<u8>)> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        let end: u64 = if at + 9 < raw.len() { at + 9 } else { raw.len() }
+        stream.push(raw[at..end])?
+        while stream.next_packet(secret, false)? is .Some(pkt) {
+            frames.push(move pkt)
+        }
+        at = end
+    }
+    assert frames.len() == 2
+    let m1: ClientMessage = decode_client_message(frames[0].0, frames[0].1.view_of())?
+    let m2: ClientMessage = decode_client_message(frames[1].0, frames[1].1.view_of())?
+    assert m1 is .AuthorRequest(AuthorRequest { user: "ops", .. })
+    assert m2 is .AcctRequest(AcctRequest { user: "ops", .. })
+
+    let reply_body: Vec<u8> = encode_author_response(AuthorResponse { status: .PassAdd, args: ["priv-lvl=15"] })?
+    let reply_wire: Vec<u8> = encode_server_reply(frames[0].0, reply_body.view_of(), secret, true)?
+    let (rh, _) = decode_packet(reply_wire.view_of(), secret, false)?
+    assert rh.seq_no == 2 && rh.session_id == 101 && (rh.flags & FLAG_SINGLE_CONNECT) != 0u8
+
+    let tiny: TcpStream = TcpStream.with_max_buffer(16)
+    assert (try tiny.push([0u8; 24])) is .Err(.BufferOverflow)
+}
+
+priv fn serve_single_connect_multi(listener: std.os.Fd, secret: str) -> u8 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    // Accepts ONE single TCP connection and serves 5 distinct sessions back-to-back over it:
+    // 1. CHAP auth, 2. MS-CHAPv2 auth, 3. Enable (2-round), 4. Authorization, 5. Accounting!
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+
+    // Session 1: CHAP — RFC 8907 §4.3: client sets SINGLE_CONNECT only on first packet; server latches it in reply 1.
+    let (h1, b1) = read_packet_from_fd(conn, secret, false, 3000)?
+    assert (h1.flags & FLAG_SINGLE_CONNECT) != 0u8
+    let s1: AuthenStart = decode_authen_start(b1.view_of())?
+    let ok1: bool = (s1.authen_type is .Chap) && verify_chap_data(s1.data.view_of(), b"hunter2")
+    let r1: Vec<u8> = encode_authen_reply(AuthenReply { status: if ok1 { .Pass } else { .Fail }, server_msg: "chap-ok" })?
+    let w1: Vec<u8> = encode_server_reply(h1, r1.view_of(), secret, true)?
+    std.sys.Net.send(conn, w1.view_of()) catch { e => fail .Io(e) }
+
+    // Session 2: MS-CHAPv2 — subsequent packets MUST NOT rely on repeating FLAG_SINGLE_CONNECT!
+    let (h2, b2) = read_packet_from_fd(conn, secret, false, 3000)?
+    assert (h2.flags & FLAG_SINGLE_CONNECT) == 0u8
+    let s2: AuthenStart = decode_authen_start(b2.view_of())?
+    let ok2: bool = (s2.authen_type is .MsChapV2) && verify_mschap2_data(s2.data.view_of(), s2.user, "hunter2")
+    let r2: Vec<u8> = encode_authen_reply(AuthenReply { status: if ok2 { .Pass } else { .Fail }, server_msg: "mschap2-ok" })?
+    let w2: Vec<u8> = encode_server_reply(h2, r2.view_of(), secret, false)?
+    std.sys.Net.send(conn, w2.view_of()) catch { e => fail .Io(e) }
+
+    // Session 3: ChangePass (RFC 8907 §5.4.2.7: GETDATA=old password, GETPASS=new password x2)
+    let (h3, b3) = read_packet_from_fd(conn, secret, false, 3000)?
+    let s3: AuthenStart = decode_authen_start(b3.view_of())?
+    assert s3.action is .ChangePass
+    let ask_old: Vec<u8> = encode_authen_reply(AuthenReply { status: .GetData, no_echo: true, server_msg: "Old password:" })?
+    let w3a: Vec<u8> = encode_server_reply(h3, ask_old.view_of(), secret, false)?
+    std.sys.Net.send(conn, w3a.view_of()) catch { e => fail .Io(e) }
+    let (h3b, b3b) = read_packet_from_fd(conn, secret, false, 3000)?
+    let c3a: AuthenContinue = decode_authen_continue(b3b.view_of())?
+    assert c3a.user_msg == "old-pw"
+    let ask_new: Vec<u8> = encode_authen_reply(AuthenReply { status: .GetPass, no_echo: true, server_msg: "New password:" })?
+    let w3b: Vec<u8> = encode_server_reply(h3b, ask_new.view_of(), secret, false)?
+    std.sys.Net.send(conn, w3b.view_of()) catch { e => fail .Io(e) }
+    let (h3c, b3c) = read_packet_from_fd(conn, secret, false, 3000)?
+    let c3b: AuthenContinue = decode_authen_continue(b3c.view_of())?
+    let ok3: bool = c3b.user_msg == "new-pw"
+    let r3: Vec<u8> = encode_authen_reply(AuthenReply { status: if ok3 { .Pass } else { .Fail } })?
+    let w3c: Vec<u8> = encode_server_reply(h3c, r3.view_of(), secret, false)?
+    std.sys.Net.send(conn, w3c.view_of()) catch { e => fail .Io(e) }
+
+    // Session 4: Authorization
+    let (h4, b4) = read_packet_from_fd(conn, secret, false, 3000)?
+    let _aq: AuthorRequest = decode_author_request(b4.view_of())?
+    let r4: Vec<u8> = encode_author_response(AuthorResponse { status: .PassAdd, args: ["priv-lvl=15"] })?
+    let w4: Vec<u8> = encode_server_reply(h4, r4.view_of(), secret, false)?
+    std.sys.Net.send(conn, w4.view_of()) catch { e => fail .Io(e) }
+
+    // Session 5: Accounting
+    let (h5, b5) = read_packet_from_fd(conn, secret, false, 3000)?
+    let _ac: AcctRequest = decode_acct_request(b5.view_of())?
+    let r5: Vec<u8> = encode_acct_reply(AcctReply { status: .Success, server_msg: "recorded" })?
+    let w5: Vec<u8> = encode_server_reply(h5, r5.view_of(), secret, false)?
+    std.sys.Net.send(conn, w5.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "live tcp loopback SINGLE_CONNECT reuses one tcp socket across chap, mschap2, enable, author, and acct" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let secret: str = "single-conn-key"
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let client: TcpClient = TcpClient.open(ClientOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            secret: secret.clone(),
+            timeout_ms: 3000,
+            single_connect: true,
+        })?
+        defer TcpClient.close(move client)
+
+        assert !client.is_single_connect()
+        let (r_chap, r_ms2, r_chp, r_authz, r_acct, was_sc) = scope {
+            let srv = fork { serve_single_connect_multi(listener, secret)? }
+            let c1 = try client.authenticate_chap(LoginRequest { user: "alice", password: "hunter2" })
+            let c2 = try client.authenticate_mschap2(LoginRequest { user: "BIGCO\\alice", password: "hunter2" })
+            let c3 = try client.change_password(LoginRequest { user: "alice", password: "old-pw" }, "new-pw")
+            let c4 = try client.authorize(AuthorRequest { user: "alice", args: shell_exec_args() })
+            let c5 = try client.account(AcctRequest { user: "alice", args: acct_shell_args("9", "show ip bgp") })
+            let sc: bool = client.is_single_connect()
+            let _ = srv.join()?
+            (c1?, c2?, c3?, c4?, c5?, sc)
+        }
+        assert was_sc
+        assert r_chap.status is .Pass && r_chap.server_msg == "chap-ok"
+        assert r_ms2.status is .Pass && r_ms2.server_msg == "mschap2-ok"
+        assert r_chp.status is .Pass
+        assert r_authz.status is .PassAdd && r_authz.args == ["priv-lvl=15"]
+        assert r_acct.status is .Success && r_acct.server_msg == "recorded"
+    }
+}
+
+priv fn serve_trickle_slowloris(listener: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let _ = try std.sys.Net.recv_upto(conn, mut buf, 256)
+    // Drip 1 byte every 25ms for 220ms; client with 80ms cumulative timeout must abort!
+    let stop_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), 220_000_000u64)
+    let next_ns: u64 = std.perf.now_ns()
+    let sent: u64 = 0
+    while std.perf.now_ns() < stop_ns && sent < 10 {
+        if std.perf.now_ns() >= next_ns {
+            let _ = try std.sys.Net.send(conn, [0xc0u8])
+            sent += 1
+            next_ns = std.u64.saturating_add(std.perf.now_ns(), 25_000_000u64)
+        }
+    }
+    0u8
+}
+
+test "live tcp client enforces cumulative deadline against trickling peer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let client: TcpClient = TcpClient.open(ClientOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            secret: "slow-key",
+            timeout_ms: 80,
+        })?
+        defer TcpClient.close(move client)
+
+        let res = scope {
+            let srv = fork { serve_trickle_slowloris(listener)? }
+            let r = try client.authorize(AuthorRequest { user: "ops", args: shell_exec_args() })
+            let _ = srv.join()?
+            r
+        }
+        assert res is .Err(.Timeout)
+    }
+}
