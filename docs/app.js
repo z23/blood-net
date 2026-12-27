@@ -119,8 +119,8 @@ const PACKAGES = [
     badge: "caps: Net",
     badgeClass: "badge-caps",
     rfcs: "RFC 5424 · RFC 3164 · RFC 6587",
-    desc: "RFC 5424 (structured data) & legacy RFC 3164 BSD router log codecs, RFC 6587 octet-counted & newline TCP stream framer, and mockable UDP sender.",
-    apis: ["encode_rfc5424", "decode_auto", "Stream", "Syslog.Live", "Syslog.Mock"],
+    desc: "RFC 5424 (strict validation, UTF-8 BOM, §7 timeQuality/origin/meta SD builders) & RFC 3164 BSD encoder/decoder, Facility/Severity parsers, pure Filter & Batcher, bounded RFC 6587 TCP Stream, persistent TcpClient & pooled UdpClient, and mockable Syslog service.",
+    apis: ["encode_rfc5424_strict", "encode_rfc3164", "decode_auto", "Filter", "Batcher", "Stream", "TcpClient", "UdpClient", "Syslog.Live", "Syslog.Mock"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/syslog --name net.syslog --caps Net`,
   },
   {
