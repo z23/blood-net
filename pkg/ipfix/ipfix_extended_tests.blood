@@ -159,3 +159,120 @@ test "sans-io ipfix tcp stream framer reassembles arbitrarily chunked messages" 
     let tiny: TcpStream = TcpStream.with_max_buffer(16)
     assert (try tiny.push([0u8; 20])) is .Err(.BufferOverflow)
 }
+
+test "options template withdrawals use set id 3, data sets avoid phantom pad records, and transport sessions isolate versions and ports" {
+    let r1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 10]))
+    let tx_cache: TemplateCache = TemplateCache.new()
+    let rx_cache: TemplateCache = TemplateCache.new()
+
+    // 1. Options template withdrawal (single ID 260 and all-options sentinel 3) uses Set ID 3.
+    let data_t: Template = Template {
+        id: 256,
+        fields: [FieldSpec { element_id: IE_PROTOCOL_IDENTIFIER, length: 1 }],
+    }
+    let opt_t: Template = Template {
+        id: 260,
+        scope_count: 1,
+        fields: [
+            FieldSpec { element_id: IE_INGRESS_INTERFACE, length: 4 },
+            FieldSpec { element_id: IE_SAMPLING_INTERVAL, length: 4 },
+        ],
+    }
+    let opt_t2: Template = Template {
+        id: 261,
+        scope_count: 1,
+        fields: [
+            FieldSpec { element_id: IE_INGRESS_INTERFACE, length: 4 },
+            FieldSpec { element_id: IE_SAMPLING_ALGORITHM, length: 1 },
+        ],
+    }
+    let def_wire: Vec<u8> = encode_ipfix_for(
+        Message { domain_id: 7, templates: [data_t.clone(), opt_t.clone(), opt_t2.clone()] },
+        tx_cache, r1, 100,
+    )?
+    tx_cache.insert_for(r1, 7, data_t, 100)
+    tx_cache.insert_for(r1, 7, opt_t, 100)
+    tx_cache.insert_for(r1, 7, opt_t2, 100)
+    let _ = decode_packet_from(def_wire.view_of(), r1, 100, mut rx_cache)?
+    assert rx_cache.lookup_for(r1, 7, 260, 100) is .Some(_)
+
+    // Single options template 260 withdrawal MUST be serialized in Set ID 3 (offset 16..18).
+    let wd_opt_wire: Vec<u8> = encode_ipfix_for(
+        Message { domain_id: 7, withdrawn_template_ids: [260u16] },
+        tx_cache, r1, 105,
+    )?
+    assert std.bytes.load_u16_be(wd_opt_wire.view_of(), 16) == SET_ID_IPFIX_OPTIONS
+    let _ = decode_packet_from(wd_opt_wire.view_of(), r1, 105, mut rx_cache)?
+    assert rx_cache.lookup_for(r1, 7, 260, 105) is .None
+    assert rx_cache.lookup_for(r1, 7, 261, 105) is .Some(_)
+    assert rx_cache.lookup_for(r1, 7, 256, 105) is .Some(_)
+
+    // Sentinel 3 withdraws remaining options template 261 while leaving data template 256 active.
+    let wd_all_opt: Vec<u8> = encode_ipfix_for(
+        Message { domain_id: 7, withdrawn_template_ids: [SET_ID_IPFIX_OPTIONS] },
+        tx_cache, r1, 110,
+    )?
+    assert std.bytes.load_u16_be(wd_all_opt.view_of(), 16) == SET_ID_IPFIX_OPTIONS
+    let _ = decode_packet_from(wd_all_opt.view_of(), r1, 110, mut rx_cache)?
+    assert rx_cache.lookup_for(r1, 7, 261, 110) is .None
+    assert rx_cache.lookup_for(r1, 7, 256, 110) is .Some(_)
+
+    // 2. RFC 7011 §3.3.1 Data Set padding: 1-byte protocolIdentifier in IPFIX & NFv9, and 3-byte varlen "ab".
+    let proto_rec: DataRecord = DataRecord {
+        template_id: 256,
+        fields: [DataField { element_id: IE_PROTOCOL_IDENTIFIER, value: .Uint(6) }],
+    }
+    // Uses exporter-scoped tx_cache lookup for r1 (not DEFAULT_EXPORTER)!
+    let ipfix_1b: Vec<u8> = encode_ipfix_for(
+        Message { domain_id: 7, records: [proto_rec.clone()] },
+        tx_cache, r1, 120,
+    )?
+    let dec_1b: Packet = decode_packet_from(ipfix_1b.view_of(), r1, 120, mut rx_cache)?
+    assert dec_1b is .Flow(Message { records, .. }) && records.len() == 1 && records[0] == proto_rec
+
+    let nf9_cache: TemplateCache = TemplateCache.new()
+    let nf9_1b: Vec<u8> = encode_netflow_v9_for(
+        Message { version: VERSION_NF9, domain_id: 7, templates: [data_t.clone()], records: [proto_rec.clone()] },
+        nf9_cache, r1, 120,
+    )?
+    let dec_nf9_1b: Packet = decode_packet_from(nf9_1b.view_of(), r1, 120, mut rx_cache)?
+    assert dec_nf9_1b is .Flow(Message { records, .. }) && records.len() == 1 && records[0] == proto_rec
+
+    // Variable-length IE "ab" (3 wire bytes, min_rec_len=1): must NOT pad with 0x00 and produce phantom 2nd record!
+    let var_t: Template = Template {
+        id: 270,
+        fields: [FieldSpec { element_id: IE_APPLICATION_NAME, length: VARLEN_INDICATOR }],
+    }
+    let var_rec: DataRecord = DataRecord {
+        template_id: 270,
+        fields: [DataField { element_id: IE_APPLICATION_NAME, value: .Text("ab") }],
+    }
+    let ipfix_var: Vec<u8> = encode_ipfix_for(
+        Message { domain_id: 7, templates: [var_t], records: [var_rec.clone()] },
+        tx_cache, r1, 130,
+    )?
+    let dec_var: Packet = decode_packet_from(ipfix_var.view_of(), r1, 130, mut rx_cache)?
+    assert dec_var is .Flow(Message { records, .. }) && records.len() == 1 && records[0] == var_rec
+
+    // 3. TransportSession isolates two NAT-shared UDP sessions by port AND isolates IPFIX v10 vs NFv9.
+    let shared_cache: TemplateCache = TemplateCache.new()
+    let col: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([203, 0, 113, 50]))
+    let s_port_a: TransportSession = TransportSession {
+        version: VERSION_IPFIX, exporter_ip: r1, exporter_port: 40001, collector_ip: col, collector_port: 4739,
+    }
+    let s_port_b: TransportSession = TransportSession {
+        version: VERSION_IPFIX, exporter_ip: r1, exporter_port: 40002, collector_ip: col, collector_port: 4739,
+    }
+    let s_nf9_a: TransportSession = TransportSession {
+        version: VERSION_NF9, exporter_ip: r1, exporter_port: 40001, collector_ip: col, collector_port: 4739,
+    }
+    let t_v4: Template = Template { id: 256, fields: [FieldSpec { element_id: IE_SOURCE_IPV4_ADDRESS, length: 4 }] }
+    let t_v6: Template = Template { id: 256, fields: [FieldSpec { element_id: IE_SOURCE_IPV6_ADDRESS, length: 16 }] }
+    let t_nf9: Template = Template { id: 256, fields: [FieldSpec { element_id: IE_OCTET_DELTA_COUNT, length: 4 }] }
+    shared_cache.insert_session(s_port_a, 1, t_v4, 500)
+    shared_cache.insert_session(s_port_b, 1, t_v6, 500)
+    shared_cache.insert_session(s_nf9_a, 1, t_nf9, 500)
+    assert shared_cache.lookup_session(s_port_a, 1, 256, 500) == .Some(t_v4)
+    assert shared_cache.lookup_session(s_port_b, 1, 256, 500) == .Some(t_v6)
+    assert shared_cache.lookup_session(s_nf9_a, 1, 256, 500) == .Some(t_nf9)
+}

@@ -275,7 +275,7 @@ priv fn decode_templates_set(
     set_end: u64,
     version: u16,
     is_options: bool,
-    exporter: std.sys.IpAddr,
+    session: TransportSession,
     domain_id: u32,
     now_secs: u64,
     mut cache: TemplateCache,
@@ -293,17 +293,19 @@ priv fn decode_templates_set(
             if fcount == 0u16 {
                 pos += 4
                 if tid == SET_ID_IPFIX_TEMPLATE {
-                    let _ = cache.withdraw_all(exporter, domain_id, false)
+                    if is_options { fail .BadTemplateId { id: tid } }
+                    let _ = cache.withdraw_all_session(session, domain_id, false)
                     withdrawn.push(tid)
                     continue
                 }
                 if tid == SET_ID_IPFIX_OPTIONS {
-                    let _ = cache.withdraw_all(exporter, domain_id, true)
+                    if !is_options { fail .BadTemplateId { id: tid } }
+                    let _ = cache.withdraw_all_session(session, domain_id, true)
                     withdrawn.push(tid)
                     continue
                 }
                 if tid < SET_ID_DATA_MIN { fail .BadTemplateId { id: tid } }
-                let _ = cache.withdraw(exporter, domain_id, tid)
+                let _ = cache.withdraw_session(session, domain_id, tid, .Some(is_options))
                 withdrawn.push(tid)
                 continue
             }
@@ -350,7 +352,7 @@ priv fn decode_templates_set(
         }
 
         let tmpl: Template = Template { id: tid, scope_count, fields }
-        cache.insert_for(exporter, domain_id, tmpl, now_secs)
+        cache.insert_session(session, domain_id, tmpl, now_secs)
         templates.push(move tmpl)
     }
 }
@@ -403,11 +405,11 @@ priv fn decode_data_set(
     }
 }
 
-/// Decodes a NetFlow v5, NetFlow v9, or RFC 7011 IPFIX datagram scoped to `(exporter, now_secs)`,
-/// updating `cache` with any templates or RFC 7011 §8.1 template withdrawals.
-pub fn decode_packet_from(
+/// Decodes a NetFlow v5, NetFlow v9, or RFC 7011 IPFIX datagram scoped to `(session, now_secs)`,
+/// isolating templates by wire protocol version and full transport 4-tuple per RFC 7011 §8/§8.4.
+pub fn decode_packet_session(
     data: [u8],
-    exporter: std.sys.IpAddr,
+    session: TransportSession,
     now_secs: u64,
     mut cache: TemplateCache,
 ) -> Packet fails { Error } {
@@ -418,6 +420,13 @@ pub fn decode_packet_from(
     }
     if ver != VERSION_NF9 && ver != VERSION_IPFIX {
         fail .UnsupportedVersion { got: ver }
+    }
+    let eff_session: TransportSession = TransportSession {
+        version: ver,
+        exporter_ip: session.exporter_ip,
+        exporter_port: session.exporter_port,
+        collector_ip: session.collector_ip,
+        collector_port: session.collector_port,
     }
 
     let pos: u64 = 0
@@ -462,11 +471,11 @@ pub fn decode_packet_from(
         {
             let is_opts: bool = set_id == SET_ID_IPFIX_OPTIONS || set_id == SET_ID_NF9_OPTIONS
             decode_templates_set(
-                data, body_start, body_end, ver, is_opts, exporter, domain_id, now_secs,
+                data, body_start, body_end, ver, is_opts, eff_session, domain_id, now_secs,
                 mut cache, mut templates, mut withdrawn_template_ids,
             )?
         } else if set_id >= SET_ID_DATA_MIN {
-            match cache.lookup_for(exporter, domain_id, set_id, now_secs) {
+            match cache.lookup_session(eff_session, domain_id, set_id, now_secs) {
                 .Some(tmpl) => decode_data_set(data, body_start, body_end, ver, tmpl, mut records)?,
                 .None => skipped_template_ids.push(set_id),
             }
@@ -485,6 +494,17 @@ pub fn decode_packet_from(
         skipped_template_ids,
         withdrawn_template_ids,
     })
+}
+
+/// Decodes a NetFlow v5, NetFlow v9, or RFC 7011 IPFIX datagram scoped to `(exporter, now_secs)`,
+/// updating `cache` with any templates or RFC 7011 §8.1 template withdrawals.
+pub fn decode_packet_from(
+    data: [u8],
+    exporter: std.sys.IpAddr,
+    now_secs: u64,
+    mut cache: TemplateCache,
+) -> Packet fails { Error } {
+    decode_packet_session(data, TransportSession.for_exporter(VERSION_IPFIX, exporter), now_secs, mut cache)?
 }
 
 /// Decodes a NetFlow v5, NetFlow v9, or RFC 7011 IPFIX datagram using the default exporter scope.
@@ -532,14 +552,76 @@ priv fn encode_nf9_template_record(t: Template, mut dst: std.bytes.Bytes) fails 
     }
 }
 
-/// Encodes an RFC 7011 IPFIX (v10) message containing templates, template withdrawals, and data records.
+priv fn is_options_template_id(
+    msg: Message,
+    cache: TemplateCache,
+    session: TransportSession,
+    now_secs: u64,
+    tid: u16,
+) -> bool {
+    for k in 0..msg.templates.len() {
+        if msg.templates[k].id == tid {
+            return msg.templates[k].scope_count > 0
+        }
+    }
+    if cache.lookup_session(session, msg.domain_id, tid, now_secs) is .Some(t) {
+        return t.scope_count > 0
+    }
+    false
+}
+
+priv fn maybe_pad_data_set(mut set_body: std.bytes.Bytes, tmpl: Template) {
+    // RFC 7011 §3.3.1: Data Set padding MUST be strictly shorter than the minimum record length
+    // so decoders do not misinterpret trailing zero bytes as extra records.
+    let min_rec_len: u64 = min_template_record_len(tmpl)
+    let pad: u64 = (4u64 - (set_body.len() % 4u64)) % 4u64
+    if pad > 0u64 && pad < min_rec_len {
+        for _ in 0..pad { set_body.push_byte(0u8) }
+    }
+}
+
+/// Encodes an RFC 7011 IPFIX (v10) message using full transport-session cache lookup.
 ///
-/// Looks up templates for `msg.records` first in `msg.templates`, then in `cache`.
-pub fn encode_ipfix(msg: Message, cache: TemplateCache) -> Vec<u8> fails { Error } {
+/// Emits template withdrawals before definitions in the appropriate Set ID (Set ID 2 for Data
+/// Templates, Set ID 3 for Options Templates per RFC 7011 §8.1), and applies RFC 7011 §3.3.1
+/// Data Set padding only when strictly shorter than the template's minimum record length.
+pub fn encode_ipfix_session(
+    msg: Message,
+    cache: TemplateCache,
+    session: TransportSession,
+    now_secs: u64,
+) -> Vec<u8> fails { Error } {
+    let eff_session: TransportSession = TransportSession {
+        version: VERSION_IPFIX,
+        exporter_ip: session.exporter_ip,
+        exporter_port: session.exporter_port,
+        collector_ip: session.collector_ip,
+        collector_port: session.collector_port,
+    }
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
 
     let reg_tmpls: std.bytes.Bytes = std.bytes.Bytes.new()
     let opt_tmpls: std.bytes.Bytes = std.bytes.Bytes.new()
+    // RFC 7011 §8.1 Template Withdrawals (`field_count == 0`) precede template definitions so
+    // withdrawing and redefining the same ID in one message happens in wire order.
+    for i in 0..msg.withdrawn_template_ids.len() {
+        let wid: u16 = msg.withdrawn_template_ids[i]
+        if wid == SET_ID_IPFIX_OPTIONS {
+            opt_tmpls.push_u16_be(wid)
+            opt_tmpls.push_u16_be(0u16)
+        } else if wid == SET_ID_IPFIX_TEMPLATE {
+            reg_tmpls.push_u16_be(wid)
+            reg_tmpls.push_u16_be(0u16)
+        } else if wid < SET_ID_DATA_MIN {
+            fail .BadTemplateId { id: wid }
+        } else if is_options_template_id(msg, cache, eff_session, now_secs, wid) {
+            opt_tmpls.push_u16_be(wid)
+            opt_tmpls.push_u16_be(0u16)
+        } else {
+            reg_tmpls.push_u16_be(wid)
+            reg_tmpls.push_u16_be(0u16)
+        }
+    }
     for i in 0..msg.templates.len() {
         let t: Template = msg.templates[i]
         if t.id < SET_ID_DATA_MIN { fail .BadTemplateId { id: t.id } }
@@ -547,17 +629,6 @@ pub fn encode_ipfix(msg: Message, cache: TemplateCache) -> Vec<u8> fails { Error
             encode_template_record(t, mut opt_tmpls)
         } else {
             encode_template_record(t, mut reg_tmpls)
-        }
-    }
-    // RFC 7011 §8.1 Template Withdrawals (`field_count == 0`).
-    for i in 0..msg.withdrawn_template_ids.len() {
-        let wid: u16 = msg.withdrawn_template_ids[i]
-        if wid == SET_ID_IPFIX_OPTIONS {
-            opt_tmpls.push_u16_be(wid)
-            opt_tmpls.push_u16_be(0u16)
-        } else {
-            reg_tmpls.push_u16_be(wid)
-            reg_tmpls.push_u16_be(0u16)
         }
     }
 
@@ -584,7 +655,7 @@ pub fn encode_ipfix(msg: Message, cache: TemplateCache) -> Vec<u8> fails { Error
             }
         }
         if found is .None {
-            found = cache.lookup(msg.domain_id, rec.template_id)
+            found = cache.lookup_session(eff_session, msg.domain_id, rec.template_id, now_secs)
         }
         let .Some(tmpl) = found else {
             fail .UnknownTemplate { domain_id: msg.domain_id, template_id: rec.template_id }
@@ -595,7 +666,7 @@ pub fn encode_ipfix(msg: Message, cache: TemplateCache) -> Vec<u8> fails { Error
         for j in 0..tmpl.fields.len() {
             encode_field_value(tmpl.fields[j], rec.fields[j].value, mut set_body)?
         }
-        while (set_body.len() % 4) != 0 { set_body.push_byte(0u8) }
+        maybe_pad_data_set(mut set_body, tmpl)
         let set_len: u64 = 4 + set_body.len()
         if set_len > 65535u64 { fail .MessageTooLarge }
         body.push_u16_be(rec.template_id)
@@ -615,8 +686,37 @@ pub fn encode_ipfix(msg: Message, cache: TemplateCache) -> Vec<u8> fails { Error
     out.into_vec()
 }
 
-/// Encodes an RFC 3954 NetFlow v9 message containing templates, options templates, and data records.
-pub fn encode_netflow_v9(msg: Message, cache: TemplateCache) -> Vec<u8> fails { Error } {
+/// Encodes an RFC 7011 IPFIX (v10) message using exporter-scoped cache lookup at `now_secs`.
+pub fn encode_ipfix_for(
+    msg: Message,
+    cache: TemplateCache,
+    exporter: std.sys.IpAddr,
+    now_secs: u64,
+) -> Vec<u8> fails { Error } {
+    encode_ipfix_session(msg, cache, TransportSession.for_exporter(VERSION_IPFIX, exporter), now_secs)?
+}
+
+/// Encodes an RFC 7011 IPFIX (v10) message using the default exporter scope.
+///
+/// Looks up templates for `msg.records` first in `msg.templates`, then in `cache`.
+pub fn encode_ipfix(msg: Message, cache: TemplateCache) -> Vec<u8> fails { Error } {
+    encode_ipfix_for(msg, cache, DEFAULT_EXPORTER, 0u64)?
+}
+
+/// Encodes an RFC 3954 NetFlow v9 message using transport-session cache lookup at `now_secs`.
+pub fn encode_netflow_v9_session(
+    msg: Message,
+    cache: TemplateCache,
+    session: TransportSession,
+    now_secs: u64,
+) -> Vec<u8> fails { Error } {
+    let eff_session: TransportSession = TransportSession {
+        version: VERSION_NF9,
+        exporter_ip: session.exporter_ip,
+        exporter_port: session.exporter_port,
+        collector_ip: session.collector_ip,
+        collector_port: session.collector_port,
+    }
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     let reg_tmpls: std.bytes.Bytes = std.bytes.Bytes.new()
     let opt_tmpls: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -656,7 +756,7 @@ pub fn encode_netflow_v9(msg: Message, cache: TemplateCache) -> Vec<u8> fails { 
             }
         }
         if found is .None {
-            found = cache.lookup(msg.domain_id, rec.template_id)
+            found = cache.lookup_session(eff_session, msg.domain_id, rec.template_id, now_secs)
         }
         let .Some(tmpl) = found else {
             fail .UnknownTemplate { domain_id: msg.domain_id, template_id: rec.template_id }
@@ -667,7 +767,7 @@ pub fn encode_netflow_v9(msg: Message, cache: TemplateCache) -> Vec<u8> fails { 
         for j in 0..tmpl.fields.len() {
             encode_field_value(tmpl.fields[j], rec.fields[j].value, mut set_body)?
         }
-        while (set_body.len() % 4) != 0 { set_body.push_byte(0u8) }
+        maybe_pad_data_set(mut set_body, tmpl)
         let set_len: u64 = 4 + set_body.len()
         if set_len > 65535u64 { fail .MessageTooLarge }
         body.push_u16_be(rec.template_id)
@@ -686,6 +786,21 @@ pub fn encode_netflow_v9(msg: Message, cache: TemplateCache) -> Vec<u8> fails { 
     out.push_u32_be(msg.domain_id)
     out.push_bytes(body.view_of())
     out.into_vec()
+}
+
+/// Encodes an RFC 3954 NetFlow v9 message using exporter-scoped cache lookup at `now_secs`.
+pub fn encode_netflow_v9_for(
+    msg: Message,
+    cache: TemplateCache,
+    exporter: std.sys.IpAddr,
+    now_secs: u64,
+) -> Vec<u8> fails { Error } {
+    encode_netflow_v9_session(msg, cache, TransportSession.for_exporter(VERSION_NF9, exporter), now_secs)?
+}
+
+/// Encodes an RFC 3954 NetFlow v9 message using the default exporter scope.
+pub fn encode_netflow_v9(msg: Message, cache: TemplateCache) -> Vec<u8> fails { Error } {
+    encode_netflow_v9_for(msg, cache, DEFAULT_EXPORTER, 0u64)?
 }
 
 priv fn shift_front(mut b: std.bytes.Bytes, count: u64) {
