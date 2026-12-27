@@ -85,9 +85,9 @@ const PACKAGES = [
     cat: "aaa-cli",
     badge: "caps: Net, Random",
     badgeClass: "badge-caps",
-    rfcs: "RFC 8907 (TACACS+)",
-    desc: "TACACS+ TCP client and wire codec with MD5 pseudo-pad obfuscation, multi-round ASCII & PAP Authentication, Authorization, and Accounting.",
-    apis: ["LoginRequest", "encode_packet", "decode_packet", "Tacacs.Live", "Tacacs.Mock"],
+    rfcs: "RFC 8907 (TACACS+) · RFC 2433 · RFC 2759 · RFC 9887",
+    desc: "Clean-room TACACS+ library & persistent SINGLE_CONNECT TcpClient: ASCII/PAP/CHAP/MS-CHAPv1/MS-CHAPv2/Enable/ChangePass Authentication, Authorization + AV-pair merging, Accounting, sans-I/O TcpStream framer, server helpers, and secret zeroization.",
+    apis: ["TcpClient", "TcpStream", "AvPair", "build_chap_data", "build_mschap2_data", "decode_client_message", "encode_server_reply", "Tacacs.Live", "Tacacs.Mock"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/tacacs --name net.tacacs --caps Net,Random`,
   },
   {
