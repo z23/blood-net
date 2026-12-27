@@ -164,3 +164,131 @@ test "live udp loopback authenticated bfd exchange with UdpEndpoint and replay p
         assert (try verify_control_with_replay(raw1.view_of(), key, mut rx_replay, 3u8)) is .Err(.ReplayDetected)
     }
 }
+
+test "sbfd initiator loop-brake, admindown 1s backoff, poll/final, and reflector admindown/init handling" {
+    let reflector: SbfdReflector = SbfdReflector { local_disc: 9001, min_rx_us: 20_000 }
+    // Reflector accepts AdminDown and Init probes per RFC 7880 §7.2.1, and rejects zero disc/mult.
+    let ad_probe: ControlPacket = ControlPacket {
+        state: .AdminDown, demand: true, detect_mult: 3, my_discriminator: 1001, your_discriminator: 9001,
+    }
+    assert reflector.handle(ad_probe) is .Some(ControlPacket { state: .Up, your_discriminator: 1001, .. })
+    let init_probe: ControlPacket = ControlPacket {
+        state: .Init, demand: true, detect_mult: 3, my_discriminator: 1001, your_discriminator: 9001,
+    }
+    assert reflector.handle(init_probe) is .Some(ControlPacket { state: .Up, .. })
+    assert reflector.handle(ControlPacket { demand: true, detect_mult: 3, my_discriminator: 0, your_discriminator: 9001 }) is .None
+    assert reflector.handle(ControlPacket { demand: true, detect_mult: 0, my_discriminator: 1001, your_discriminator: 9001 }) is .None
+
+    let init: SbfdInitiator = SbfdInitiator.new(1001, 9001, 50_000, 3u8)
+    // Spoofed Demand=1, Multipoint=1, Sta=Down, and Sta=Init packets are discarded without updating timers.
+    let spoof_d: ControlPacket = ControlPacket {
+        state: .Up, demand: true, final_bit: true, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 999,
+    }
+    assert init.receive(spoof_d, 10_000).len() == 0 && init.state == .Down && init.last_rx_us is .None && init.remote_min_rx_us == 0
+    let spoof_m: ControlPacket = ControlPacket {
+        state: .Up, multipoint: true, final_bit: true, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 999,
+    }
+    assert init.receive(spoof_m, 10_000).len() == 0 && init.last_rx_us is .None
+    let spoof_down: ControlPacket = ControlPacket {
+        state: .Down, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 999,
+    }
+    assert init.receive(spoof_down, 10_000).len() == 0 && init.last_rx_us is .None
+
+    // Down -> Up succeeds on Sta=Up WITHOUT Final=1 (RFC 7880 §7.3.1), and Poll clears after Final=1.
+    let ev_tx0: Vec<SessionEvent> = init.tick(0)
+    assert ev_tx0.len() == 1
+    let .Send(p0) = ev_tx0[0] else { assert false; return }
+    assert p0.poll && !p0.final_bit
+    let up_no_final: ControlPacket = ControlPacket {
+        state: .Up, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 20_000,
+    }
+    let ev_up: Vec<SessionEvent> = init.receive(up_no_final, 5_000)
+    assert init.state == .Up && ev_up.len() == 1
+    // Receiving Final=1 clears poll_active; subsequent probes carry Poll=0.
+    let up_final: ControlPacket = ControlPacket {
+        state: .Up, final_bit: true, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 20_000,
+    }
+    let _ = init.receive(up_final, 10_000)
+    assert !init.poll_active
+    let p_steady: ControlPacket = init.build_probe()
+    assert !p_steady.poll && !p_steady.final_bit
+
+    // Receiving Poll=1 from reflector causes next tick probe to send Final=1, Poll=0 once.
+    let poll_from_refl: ControlPacket = ControlPacket {
+        state: .Up, poll: true, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 20_000,
+    }
+    let _ = init.receive(poll_from_refl, 15_000)
+    let ev_fin: Vec<SessionEvent> = init.tick(60_000)
+    assert ev_fin.len() == 1
+    let .Send(p_fin) = ev_fin[0] else { assert false; return }
+    assert p_fin.final_bit && !p_fin.poll
+    assert !init.final_owed
+
+    // Spoofed Demand=1 while Up does not refresh last_rx_us.
+    assert init.receive(spoof_d, 90_000).len() == 0
+    assert init.last_rx_us == .Some(15_000)
+
+    // AdminDown transitions Up -> Down (NeighborSignaledSessionDown) and backs off TX to >= 1s.
+    let ad_resp: ControlPacket = ControlPacket {
+        state: .AdminDown, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 20_000,
+    }
+    let ev_ad: Vec<SessionEvent> = init.receive(ad_resp, 70_000)
+    assert init.state == .Down && init.remote_admin_down && init.local_diag == .NeighborSignaledSessionDown
+    assert ev_ad.len() == 1
+    assert init.tx_interval_us() == 1_000_000
+    assert init.tick(120_000).len() == 0
+    assert init.tick(1_070_000).len() == 1
+    // Returning Up clears remote_admin_down backoff.
+    let _ = init.receive(up_no_final, 1_080_000)
+    assert init.state == .Up && !init.remote_admin_down && init.tx_interval_us() == 50_000
+}
+
+test "session table demux enforces rfc 5880 §6.8.6 multipoint and your_discriminator=0 rules, and auth replay resets after 2*detect_time silence" {
+    let table: SessionTable = SessionTable.with_seed([9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6])
+    table.insert(Session.new(SessionConfig { local_disc: 101 }))?
+    table.insert(Session.new(SessionConfig { local_disc: 202 }))?
+
+    // Multipoint=1 is rejected immediately.
+    let mp: ControlPacket = ControlPacket { state: .Down, multipoint: true, my_discriminator: 500, your_discriminator: 101 }
+    assert (try table.dispatch(mp, .None, 1_000)) is .Err(.InvalidPacket)
+
+    // your_discriminator=0 with Sta=Up or Sta=Init is rejected.
+    let yd0_up: ControlPacket = ControlPacket { state: .Up, my_discriminator: 500, your_discriminator: 0 }
+    assert (try table.dispatch(yd0_up, .Some(101), 1_000)) is .Err(.InvalidPacket)
+
+    // your_discriminator=0 with Sta=Down succeeds for unbound Down session 101 (moves it to Init, remote_disc=500).
+    let yd0_down: ControlPacket = ControlPacket { state: .Down, my_discriminator: 500, your_discriminator: 0 }
+    let (d, _) = table.dispatch(yd0_down, .Some(101), 1_000)?
+    assert d == 101
+    // Now 101 is bound & Init — a second your_discriminator=0 packet targeting 101 MUST be rejected!
+    assert (try table.dispatch(yd0_down, .Some(101), 2_000)) is .Err(.UnknownDiscriminator { disc: 0 })
+
+    // RFC 5880 §6.8.1: after >= 2 * detect_time_us silence, AuthSeqKnown resets without advancing rcv_auth_seq.
+    let key: AuthKey = AuthKey {
+        auth_type: .MeticulousKeyedSha1,
+        key_id: 3,
+        secret: std.bytes.of_str("bfd-silence-reset!"),
+    }
+    let sess: Session = Session.new(SessionConfig {
+        local_disc: 303, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })
+    let replay: AuthReplayState = AuthReplayState.new(0u32, true)
+    let p_a: ControlPacket = ControlPacket {
+        state: .Down, my_discriminator: 404, your_discriminator: 0,
+        desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    }
+    let w_a: Vec<u8> = sign_control(p_a, key, 10_000u32)?
+    let _ = sess.receive_authenticated(w_a.view_of(), key, mut replay, 1_000_000)?
+    assert replay.auth_seq_known && replay.rcv_auth_seq == 10_000u32
+
+    // Peer restarts with random seq 555_555 (far outside window): rejected before 2*detect_time silence.
+    let w_restart: Vec<u8> = sign_control(p_a, key, 555_555u32)?
+    assert (try sess.receive_authenticated(w_restart.view_of(), key, mut replay, 1_200_000)) is .Err(.ReplayDetected)
+
+    // After silence >= 2 * detect_time_us (detect_time = 3 * 100_000 = 300_000 -> 2x = 600_000),
+    // tick_with_auth clears auth_seq_known while preserving rcv_auth_seq, and restarted peer resynchronizes!
+    let _ = sess.tick_with_auth(mut replay, 2_000_000)
+    assert !replay.auth_seq_known && replay.rcv_auth_seq == 10_000u32
+    let _ = sess.receive_authenticated(w_restart.view_of(), key, mut replay, 2_000_001)?
+    assert replay.auth_seq_known && replay.rcv_auth_seq == 555_555u32
+}
