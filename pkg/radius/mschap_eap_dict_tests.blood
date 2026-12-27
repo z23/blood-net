@@ -157,6 +157,32 @@ test "rfc 5216 eap-tls framer handles start, ack, multi-fragment tx/rx, and max 
     // Hostile declared length > max_message_len is rejected immediately
     let hostile: [u8; 6] = [EAP_TLS_FLAG_LENGTH | EAP_TLS_FLAG_MORE, 0x00, 0x10, 0x00, 0x00, 0xaa]
     assert (try rx.receive_fragment(hostile)) is .Err(.BufferOverflow)
+
+    // Zero-length M=1 fragment rejected (prevents infinite NeedMoreAck loop)
+    assert (try rx.receive_fragment([EAP_TLS_FLAG_MORE])) is .Err(.BadEap)
+
+    // Exceeding declared length fails immediately (not only after hitting max_message_len) and resets RX state
+    assert rx.receive_fragment([EAP_TLS_FLAG_LENGTH | EAP_TLS_FLAG_MORE, 0, 0, 0, 4, 1, 2])? is .NeedMoreAck
+    assert (try rx.receive_fragment([0u8, 3, 4, 5])) is .Err(.BadEap)
+    // RX state was reset cleanly after error: fresh unfragmented message succeeds
+    let clean: EapTlsRx = rx.receive_fragment([0u8, 0xde, 0xad])?
+    assert clean is .Complete(v) && std.bytes.eq(v.view_of(), [0xdeu8, 0xad])
+
+    // Mid-stream L=1 when initial fragment omitted L is rejected and resets RX state
+    assert rx.receive_fragment([EAP_TLS_FLAG_MORE, 1, 2])? is .NeedMoreAck
+    assert (try rx.receive_fragment([EAP_TLS_FLAG_LENGTH, 0, 0, 0, 4, 3, 4])) is .Err(.BadEap)
+
+    // Start frame clears any prior in-progress RX buffer
+    assert rx.receive_fragment([EAP_TLS_FLAG_MORE, 9, 9])? is .NeedMoreAck
+    assert rx.receive_fragment(tx.start_payload().view_of())? is .Start { version: 0u8 }
+    let after_start: EapTlsRx = rx.receive_fragment([0u8, 0x42])?
+    assert after_start is .Complete(v) && std.bytes.eq(v.view_of(), [0x42u8])
+
+    // Struct-literal fragment_size: 0 is clamped safely and never loops forever
+    let zero_tx: EapTlsFramer = EapTlsFramer { fragment_size: 0 }
+    zero_tx.queue_tx([1u8, 2, 3])
+    assert zero_tx.next_tx_fragment() is .Some(f) && !f.more
+    assert zero_tx.next_tx_fragment() is .None
 }
 
 test "property: eap-tls framer round-trips arbitrary payloads and fragment sizes" (seed: u64, mut random: std.Tape) {
@@ -188,17 +214,31 @@ test "dictionary iana standard registry and clean-room text parser work end-to-e
     assert d.find_value_name("Service-Type", 2) is .Some(n) && n == "Framed-User"
     assert d.find_value_int("Acct-Status-Type", "Interim-Update") == .Some(3)
 
-    // Formatting values via dictionary
+    // Formatting values via dictionary (including tagged and encrypted attributes)
     assert d.format_attr_value(Attribute.u32(ATTR_SERVICE_TYPE, 2)) == "Framed-User"
     assert d.format_attr_value(Attribute.ipv4(ATTR_FRAMED_IP_ADDRESS, std.sys.Ipv4Addr.from_octets([100, 64, 0, 1]))) == "100.64.0.1"
     assert d.format_attr_value(Attribute.text(ATTR_USER_NAME, "alice")) == "alice"
+    assert d.format_attr_value(Attribute.tagged_u24(ATTR_TUNNEL_TYPE, .Some(1u8), 13u32)?) == "1:13"
+    assert d.format_attr_value(Attribute.tagged_u24(ATTR_TUNNEL_TYPE, .None, 3u32)?) == "3"
+    assert d.format_attr_value(Attribute.tagged_text(ATTR_TUNNEL_PRIVATE_GROUP_ID, .Some(2u8), "vlan100")?) == "2:vlan100"
+    assert d.format_attr_value(Attribute.bytes(ATTR_USER_PASSWORD, [0xaa; 16])) == "<encrypted>"
 
-    let custom_dict: str = "# Clean-room test vendor dictionary\n$$INCLUDE dictionary.rfc6929\nVENDOR Example-BNG 65001 format=2,2\nBEGIN-VENDOR Example-BNG\nATTRIBUTE BNG-Profile 100 string\nATTRIBUTE BNG-Secret 101 string has_tag,encrypt=2\nVALUE BNG-Profile Gold 0x0a\nEND-VENDOR Example-BNG\nATTRIBUTE Ext-Custom 241.5 integer\nATTRIBUTE Evs-Custom 241.26.65001.7 octets[16]\n"
+    let custom_dict: str = "# Clean-room test vendor dictionary\n$$INCLUDE dictionary.rfc6929\nVENDOR Example-BNG 65001 format=2,2\nBEGIN-VENDOR Example-BNG\nATTRIBUTE BNG-Top 1 string\nATTRIBUTE BNG-Tlv 10 tlv\nBEGIN-TLV BNG-Tlv\nATTRIBUTE BNG-Tlv-Child 1 integer\nEND-TLV BNG-Tlv\nATTRIBUTE BNG-Wide-Child 497.2 integer\nATTRIBUTE BNG-Vendor241-Child 241.2 integer\nATTRIBUTE BNG-Profile 100 string\nATTRIBUTE BNG-Secret 101 string has_tag,encrypt=2\nVALUE BNG-Profile Gold 0x0a\nEND-VENDOR Example-BNG\nATTRIBUTE Ext-Custom 241.5 integer\nATTRIBUTE Evs-Custom 241.26.65001.7 octets[16]\n"
     let includes: Vec<str> = d.parse(custom_dict)?
     assert includes.len() == 1 && includes[0] == "dictionary.rfc6929"
 
     let .Some(v) = d.find_vendor_by_id(65001u32) else { assert false; return }
     assert v.name == "Example-BNG" && v.format.type_len == 2u8 && v.format.length_len == 2u8
+
+    // find_vsa_attr returns top-level VSA 1, not BEGIN-TLV child 10.1
+    let .Some(bng_top) = d.find_vsa_attr(65001u32, 1u32) else { assert false; return }
+    assert bng_top.name == "BNG-Top" && bng_top.tlv_parent is .None
+
+    // Vendor dotted OIDs 497.2 (low byte 241) and 241.2 inside BEGIN-VENDOR stay TLV children, not RFC 6929 Extended
+    let .Some(wide_child) = d.find_attr_by_name("BNG-Wide-Child") else { assert false; return }
+    assert wide_child.ext_space is .None && wide_child.tlv_parent == .Some(497u32)
+    let .Some(v241_child) = d.find_attr_by_name("BNG-Vendor241-Child") else { assert false; return }
+    assert v241_child.ext_space is .None && v241_child.tlv_parent == .Some(241u32)
 
     let .Some(bng_sec) = d.find_vsa_attr(65001u32, 101u32) else { assert false; return }
     assert bng_sec.name == "BNG-Secret" && bng_sec.flags.has_tag && bng_sec.flags.encrypt == .TunnelPassword
@@ -210,6 +250,7 @@ test "dictionary iana standard registry and clean-room text parser work end-to-e
     let .Some(evs7) = d.find_extended_attr(ATTR_EXTENDED_1, 7u32, .Some(65001u32)) else { assert false; return }
     assert evs7.name == "Evs-Custom" && evs7.data_type == .Octets
 
-    // Bad dictionary syntax reports 1-based line number
+    // Bad dictionary syntax and out-of-range EVS extended space report 1-based line numbers
     assert (try d.parse("VENDOR Ok 1\nATTRIBUTE Broken 99 bogus_type\n")) is .Err(.BadDictionary { line: 2 })
+    assert (try d.parse("ATTRIBUTE Bad-Evs 999.26.9.1 integer\n")) is .Err(.BadDictionary { line: 1 })
 }

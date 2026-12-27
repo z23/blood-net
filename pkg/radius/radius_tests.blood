@@ -76,6 +76,20 @@ test "chap verification supports explicit chap-challenge and request-authenticat
     }
     assert chap_verify_packet(pkt2, b"secret-pw")
     assert !chap_verify_packet(pkt2, b"wrong-pw")
+
+    // RFC 2865 §5.40: CHAP-Challenge shorter than 5 octets must be rejected
+    let short_ch: [u8; 4] = [1u8, 2, 3, 4]
+    let chap_pw_short: [u8; 17] = chap_response(8u8, b"secret-pw", short_ch)
+    let pkt_short: Packet = Packet {
+        code: .AccessRequest,
+        id: 3,
+        authenticator: req_auth,
+        attrs: [
+            Attribute.bytes(ATTR_CHAP_PASSWORD, chap_pw_short),
+            Attribute.bytes(ATTR_CHAP_CHALLENGE, short_ch),
+        ],
+    }
+    assert !chap_verify_packet(pkt_short, b"secret-pw")
 }
 
 test "rfc 2868 tunnel-password and rfc 2548 mppe key salt encryption round-trip" {
@@ -221,6 +235,16 @@ test "rfc 6929 extended and long-extended attributes fragment and reassemble" {
         attrs: [Attribute { kind: ATTR_LONG_EXTENDED_1, value: [5u8, 0x80u8, 1u8, 2u8] }],
     }
     assert (try bad.extended_attrs()) is .Err(.BadExtendedAttr)
+
+    // RFC 6929 §2.1 / §2.2: reserved Extended-Type 0 must be rejected on encode and decode
+    let zero_ext: ExtendedAttr = ExtendedAttr { space: ATTR_EXTENDED_1, ext_type: 0u8, value: [1u8] }
+    assert (try zero_ext.to_attributes()) is .Err(.BadExtendedAttr)
+    let bad_zero: Packet = Packet {
+        code: .AccessAccept,
+        id: 11,
+        attrs: [Attribute { kind: ATTR_EXTENDED_1, value: [0u8, 1u8] }],
+    }
+    assert (try bad_zero.extended_attrs()) is .Err(.BadExtendedAttr)
 }
 
 test "eap-message multi-chunk splitting and reassembly preserves order" {
@@ -262,7 +286,7 @@ test "blastradius, rfc 2869 eap, rfc 5997 status-server, and duplicate ma policy
     let ss_wire: Vec<u8> = encode_request(ss_req, secret, false)?
     assert (try decode_request(ss_wire.view_of(), secret, false)) is .Err(.MissingMessageAuthenticator)
 
-    // Duplicate Message-Authenticator rejected on encode
+    // Duplicate Message-Authenticator rejected on encode regardless of include_message_authenticator
     let dup_req: Packet = Packet {
         code: .AccessRequest,
         id: 4,
@@ -273,6 +297,20 @@ test "blastradius, rfc 2869 eap, rfc 5997 status-server, and duplicate ma policy
         ],
     }
     assert (try encode_request(dup_req, secret, false)) is .Err(.DuplicateMessageAuthenticator)
+    assert (try encode_request(dup_req, secret, true)) is .Err(.DuplicateMessageAuthenticator)
+
+    // Malformed Message-Authenticator length rejected even when include_message_authenticator=true
+    let bad_ma_req: Packet = Packet {
+        code: .AccessRequest,
+        id: 4,
+        authenticator: auth,
+        attrs: [Attribute.bytes(ATTR_MESSAGE_AUTHENTICATOR, [0u8; 8])],
+    }
+    assert (try encode_request(bad_ma_req, secret, true)) is .Err(.BadMessageAuthenticator)
+
+    // compute_message_authenticator handles near-u64::MAX offsets without integer-overflow trap
+    let small_pkt: [u8; 20] = [0u8; 20]
+    assert (try compute_message_authenticator(small_pkt, auth, 0xffff_ffff_ffff_fffau64, secret)) is .Err(.BadMessageAuthenticator)
 
     // require_ma_first rejects MA placed after other attributes
     let late_ma: Packet = Packet {
@@ -413,6 +451,20 @@ test "rfc 5080 dedup cache tracks inflight, cached reply, expiry, abandon, and c
     assert cache.len() == 2
     // k1 was oldest (7100) so it was evicted
     assert cache.check_or_insert(k1, 7400) is .New
+
+    // Seeded cache and saturating u64::MAX TTL never trap
+    let seeded: DedupCache = DedupCache.with_seed(
+        DedupConfig { reply_ttl_ms: 0xffff_ffff_ffff_ffffu64, inflight_ttl_ms: 0xffff_ffff_ffff_ffffu64, max_entries: 4 },
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+    )
+    assert seeded.check_or_insert(k1, 1000) is .New
+    seeded.complete(k1, [2u8, 1u8, 0u8, 20u8], 2000)
+    assert seeded.check_or_insert(k1, 3000) is .CachedReply(_)
+    for step in 0..200u64 {
+        seeded.abandon(k1)
+        assert seeded.check_or_insert(k1, 4000 + step) is .New
+    }
+    assert seeded.len() == 1
 }
 
 test "proxy forwarding re-encrypts pap, tunnel-password, mppe keys and preserves proxy-state stack" {
@@ -503,13 +555,122 @@ test "proxy forwarding re-encrypts pap, tunnel-password, mppe keys and preserves
     // Wrong Proxy-State cookie rejected
     assert (try proxy_forward_response(up_resp, ProxyResponseConfig {
         upstream_req_auth: upstream_auth,
-        upstream_secret,
+        upstream_secret: upstream_secret.clone(),
         client_req_id: 11,
         client_req_auth: client_auth,
-        client_secret,
+        client_secret: client_secret.clone(),
         expected_cookie: std.bytes.of_str("wrong-cookie"),
         salt: 0x6666u16,
     })) is .Err(.ProxyStateMismatch)
+
+    // CHAP without explicit CHAP-Challenge: proxy preserves client Request Authenticator as CHAP-Challenge
+    let chap_pw: [u8; 17] = chap_response(5u8, b"chap-secret", client_auth)
+    let chap_req: Packet = Packet {
+        code: .AccessRequest,
+        id: 12,
+        authenticator: client_auth,
+        attrs: [
+            Attribute.text(ATTR_USER_NAME, "bob"),
+            Attribute.bytes(ATTR_CHAP_PASSWORD, chap_pw),
+        ],
+    }
+    let chap_up_wire: Vec<u8> = proxy_forward_request(chap_req, ProxyRequestConfig {
+        client_secret: client_secret.clone(),
+        upstream_secret: upstream_secret.clone(),
+        upstream_id: 78,
+        upstream_auth,
+        proxy_state_cookie: std.bytes.of_str("chap-hop"),
+        salt: 0x1000u16,
+    })?
+    let chap_up_pkt: Packet = decode_request(chap_up_wire.view_of(), upstream_secret.view_of(), true)?
+    assert chap_up_pkt.find_attr(ATTR_CHAP_CHALLENGE) is .Some(cc) && std.bytes.eq(cc.value.view_of(), client_auth)
+    assert chap_verify_packet(chap_up_pkt, b"chap-secret")
+
+    // Multi-MPPE Microsoft VSA with 3 keys + Tunnel-Password produces strictly unique salts across 0x7fff wrap
+    let k3: [u8; 16] = [0xccu8; 16]
+    let up_send3: Vec<u8> = mppe_key_encrypt(send_key, upstream_secret.view_of(), upstream_auth, 0x4445u16)?
+    let up_recv3: Vec<u8> = mppe_key_encrypt(recv_key, upstream_secret.view_of(), upstream_auth, 0x5555u16)?
+    let up_k3_enc: Vec<u8> = mppe_key_encrypt(k3, upstream_secret.view_of(), upstream_auth, 0x5556u16)?
+    let up_tpw3: Vec<u8> = tunnel_password_encrypt(b"tun-pw", upstream_secret.view_of(), upstream_auth, 0x3334u16, .Some(1u8))?
+    let ms_vsa3: Attribute = Attribute.vsa_multi(VENDOR_MICROSOFT, [
+        VsaSubAttr { vendor_type: MS_ATTR_MPPE_SEND_KEY.to_u32(), value: up_send3 },
+        VsaSubAttr { vendor_type: MS_ATTR_MPPE_RECV_KEY.to_u32(), value: up_recv3 },
+        VsaSubAttr { vendor_type: MS_ATTR_MPPE_SEND_KEY.to_u32(), value: up_k3_enc },
+    ])?
+    let resp3: Packet = Packet {
+        code: .AccessAccept,
+        id: 77,
+        attrs: [
+            move ms_vsa3,
+            Attribute { kind: ATTR_TUNNEL_PASSWORD, value: up_tpw3 },
+            Attribute.bytes(ATTR_PROXY_STATE, b"proxy-hop-1"),
+        ],
+    }
+    let down3_wire: Vec<u8> = proxy_forward_response(resp3, ProxyResponseConfig {
+        upstream_req_auth: upstream_auth,
+        upstream_secret: upstream_secret.clone(),
+        client_req_id: 11,
+        client_req_auth: client_auth,
+        client_secret: client_secret.clone(),
+        expected_cookie: std.bytes.of_str("proxy-hop-1"),
+        salt: 0x7ffeu16,
+    })?
+    let down3: Packet = decode_response(down3_wire.view_of(), client_auth, client_secret.view_of(), true)?
+    let down3_send: Vec<Vsa> = down3.find_vsas(VENDOR_MICROSOFT, MS_ATTR_MPPE_SEND_KEY)
+    let down3_recv: Vec<Vsa> = down3.find_vsas(VENDOR_MICROSOFT, MS_ATTR_MPPE_RECV_KEY)
+    let .Some(down3_tpw) = down3.find_attr(ATTR_TUNNEL_PASSWORD) else { assert false; return }
+    assert down3_send.len() == 2 && down3_recv.len() == 1
+    let s0: u16 = std.bytes.load_u16_be(down3_send[0].value.view_of(), 0)
+    let s1: u16 = std.bytes.load_u16_be(down3_recv[0].value.view_of(), 0)
+    let s2: u16 = std.bytes.load_u16_be(down3_send[1].value.view_of(), 0)
+    let s3: u16 = std.bytes.load_u16_be(down3_tpw.value.view_of(), 1)
+    assert s0 == 0xfffeu16 && s1 == 0xffffu16 && s2 == 0x8000u16 && s3 == 0x8001u16
+    assert std.bytes.eq(mppe_key_decrypt(down3_send[1].value.view_of(), client_secret.view_of(), client_auth)?.view_of(), k3)
+
+    // Reject encrypted attributes on MD5-authenticator request (CoA) and malformed Microsoft VSAs
+    let bad_coa: Packet = Packet {
+        code: .CoaRequest,
+        id: 20,
+        authenticator: client_auth,
+        attrs: [Attribute { kind: ATTR_USER_PASSWORD, value: pap_hide_password(b"pw", client_secret.view_of(), client_auth)? }],
+    }
+    assert (try proxy_forward_request(bad_coa, ProxyRequestConfig {
+        client_secret: client_secret.clone(),
+        upstream_secret: upstream_secret.clone(),
+        upstream_id: 21,
+        upstream_auth,
+        proxy_state_cookie: std.bytes.of_str("c"),
+        salt: 1u16,
+    })) is .Err(.BadEncryptedAttr)
+
+    let bad_ms_resp: Packet = Packet {
+        code: .AccessAccept,
+        id: 77,
+        attrs: [
+            Attribute.raw_vsa(VENDOR_MICROSOFT, [MS_ATTR_MPPE_SEND_KEY, 99u8, 0u8])?,
+            Attribute.bytes(ATTR_PROXY_STATE, b"proxy-hop-1"),
+        ],
+    }
+    assert (try proxy_forward_response(bad_ms_resp, ProxyResponseConfig {
+        upstream_req_auth: upstream_auth,
+        upstream_secret: upstream_secret.clone(),
+        client_req_id: 11,
+        client_req_auth: client_auth,
+        client_secret: client_secret.clone(),
+        expected_cookie: std.bytes.of_str("proxy-hop-1"),
+        salt: 1u16,
+    })) is .Err(.BadAttribute { .. })
+
+    // All-zero upstream_auth rejected for Access-Request
+    let zero_auth_req: Packet = Packet { code: .AccessRequest, id: 22, authenticator: client_auth }
+    assert (try proxy_forward_request(zero_auth_req, ProxyRequestConfig {
+        client_secret,
+        upstream_secret,
+        upstream_id: 23,
+        upstream_auth: [0u8; 16],
+        proxy_state_cookie: std.bytes.of_str("c"),
+        salt: 1u16,
+    })) is .Err(.BadAuthenticator)
 }
 
 test "mock radius layer handles coa, disconnect, chap, accounting, and status-server deterministically" {
@@ -646,6 +807,108 @@ test "live udp loopback verifies Radius.Live service layer" {
             r_res?
         }
         assert resp.code is .CoaAck && resp.id == 5
+    }
+}
+
+priv fn serve_accounting_and_status_no_resp_ma(srv_fd: std.os.Fd, secret: str) -> u8 needs { std.sys.Net } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_PACKET_LEN)
+
+    // 1) Accounting-Request: must NOT carry Message-Authenticator per RFC 2869 §5.19; reply without MA.
+    buf.clear()
+    let info1: std.sys.DatagramInfo = std.sys.Net.recv_from(srv_fd, mut buf, MAX_PACKET_LEN) catch {
+        e => fail .Io(e)
+    }
+    let req1: Packet = decode_request(buf.view_of(), secret, false)?
+    assert req1.code is .AccountingRequest
+    assert !req1.has_message_authenticator()
+    let reply1: Vec<u8> = encode_response(Packet { code: .AccountingResponse, id: req1.id }, req1.authenticator, secret, false)?
+    let _ = std.sys.Net.send_to(srv_fd, info1.addr, reply1.view_of()) catch { e => fail .Io(e) }
+
+    // 2) Status-Server to accounting port: request MUST carry Message-Authenticator per RFC 5997; reply Accounting-Response without MA.
+    buf.clear()
+    let info2: std.sys.DatagramInfo = std.sys.Net.recv_from(srv_fd, mut buf, MAX_PACKET_LEN) catch {
+        e => fail .Io(e)
+    }
+    let req2: Packet = decode_request(buf.view_of(), secret, true)?
+    assert req2.code is .StatusServer
+    assert req2.has_message_authenticator()
+    let reply2: Vec<u8> = encode_response(Packet { code: .AccountingResponse, id: req2.id }, req2.authenticator, secret, false)?
+    let _ = std.sys.Net.send_to(srv_fd, info2.addr, reply2.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "live udp accounting_request and accounting-port status_server interop without response ma" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, Radius.Live, std.tasks.PoolTasks } {
+        let secret: str = "acct-interop-secret"
+        let srv_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move srv_fd)
+        let port: u16 = std.sys.Net.local_port(srv_fd)?
+
+        let (r1, r2) = scope {
+            let srv_task = fork { serve_accounting_and_status_no_resp_ma(srv_fd, secret)? }
+
+            // Default ClientOptions (require_message_authenticator: true) works cleanly with standard accounting servers
+            let acct_opts: ClientOptions = ClientOptions {
+                server: std.sys.SocketAddr.localhost(port),
+                secret: secret.clone(),
+                timeout_ms: 2000,
+                attempts: 2,
+            }
+            let res1 = try accounting_request(acct_opts, 10, ACCT_STATUS_START, "sess-acct-1", [])
+
+            // Status-Server with require_message_authenticator: false still sends MA on request and accepts Accounting-Response
+            let ss_opts: ClientOptions = ClientOptions {
+                server: std.sys.SocketAddr.localhost(port),
+                secret: secret.clone(),
+                timeout_ms: 2000,
+                attempts: 2,
+                require_message_authenticator: false,
+            }
+            let res2 = try status_server(ss_opts, 11, [])
+            let _ = srv_task.join()?
+            (res1?, res2?)
+        }
+        assert r1.code is .AccountingResponse && r1.id == 10
+        assert r2.code is .AccountingResponse && r2.id == 11
+    }
+}
+
+priv fn flood_stray_datagrams(srv_fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_PACKET_LEN)
+    let info: std.sys.DatagramInfo = std.sys.Net.recv_from(srv_fd, mut buf, MAX_PACKET_LEN) catch {
+        e => fail .Io(e)
+    }
+    let junk: [u8; 20] = [0xffu8; 20]
+    let stop_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), 250_000_000u64)
+    while std.perf.now_ns() < stop_ns {
+        let _ = try std.sys.Net.send_to(srv_fd, info.addr, junk)
+    }
+    0u8
+}
+
+test "live udp exchange enforces per-attempt timeout even under continuous stray traffic" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, Radius.Live, std.tasks.PoolTasks } {
+        let srv_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move srv_fd)
+        let port: u16 = std.sys.Net.local_port(srv_fd)?
+
+        let opts: ClientOptions = ClientOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            secret: "flood-secret",
+            timeout_ms: 80,
+            attempts: 1,
+            require_message_authenticator: true,
+        }
+        let client: UdpClient = UdpClient.open(opts)?
+        defer UdpClient.close(move client)
+
+        let res = scope {
+            let flood_task = fork { flood_stray_datagrams(srv_fd)? }
+            let ex = try client.exchange(Packet { code: .CoaRequest, id: 1 })
+            let _ = flood_task.join()?
+            ex
+        }
+        assert res is .Err(.Timeout)
     }
 }
 
