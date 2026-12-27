@@ -1,4 +1,5 @@
-/// SNMPv1/SNMPv2c UDP client service, MIB walker, live `std.sys.Net` layer, and mock MIB layer.
+/// Hardened pooled SNMPv1/v2c [[UdpClient]], SNMPv3 USM [[V3Client]], mockable [[Snmp]] service,
+/// and MIB table walker (`namespace net.snmp`).
 namespace net.snmp
 
 /// Options for SNMPv1/SNMPv2c UDP polling.
@@ -13,79 +14,135 @@ pub struct ClientOptions {
     pub max_repetitions: u16 = 25,
 }
 
-priv fn random_req_id() -> i32 needs { std.sys.Random } fails { Error } {
+/// Options for SNMPv3 USM UDP sessions ([[V3Client]]).
+@derive(std.Eq, std.Show)
+pub struct V3Options {
+    pub agent: std.sys.SocketAddr,
+    pub credentials: V3Credentials,
+    pub context_engine_id: Vec<u8> = [],
+    pub context_name: str = "",
+    pub timeout_ms: u32 = 2000,
+    pub attempts: u8 = 2,
+    pub max_repetitions: u16 = 25,
+    pub max_msg_size: i32 = 65_507,
+}
+
+priv fn random_positive_i32() -> i32 needs { std.sys.Random } fails { Error } {
     let raw: Vec<u8> = std.sys.Random.bytes(4) catch { e => fail .RandomFailed(e) }
     if raw.len() != 4 { fail .Truncated }
     let u: u32 = std.bytes.load_u32_be(raw.view_of(), 0) & 0x7fff_ffffu32
     if u == 0 { 1i32 } else { u.to_i32() }
 }
 
-priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { std.sys.Poll } fails { Error } {
-    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+priv fn random_u64() -> u64 needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(8) catch { e => fail .RandomFailed(e) }
+    if raw.len() != 8 { fail .Truncated }
+    std.bytes.load_u64_be(raw.view_of(), 0)
+}
+
+priv fn wait_on_poller(
+    mut poller: std.sys.Poller,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
+        e => fail .Io(e)
+    }
+    ready > 0
+}
+
+priv fn open_udp_and_poller(
+    target: std.sys.SocketAddr,
+) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let bind_addr: std.sys.SocketAddr = match target {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0),
+        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
+    let nb_res = try std.sys.Net.set_nonblocking(fd, true)
+    if nb_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let poller_res = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io(e)
+        },
+    }
     let reg_res = try std.sys.Poll.register_fd(
         mut poller,
-        fd,
+        fd.borrow(),
         std.sys.Token { raw: 1 },
         std.sys.Interest.of(.Readable),
     )
     if reg_res is .Err(e) {
         let close_res = try std.sys.Poll.close(mut poller)
+        std.sys.Net.close_quiet(move fd)
         if close_res is .Err(ce) { fail .Io(ce) }
         fail .Io(e)
     }
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms.to_u64() * 1_000_000))
-    std.sys.Poll.close(mut poller) catch { e => fail .Io(e) }
-    match wait_res {
-        .Ok(ready) => ready > 0,
-        .Err(e) => fail .Io(e),
-    }
+    (fd, poller)
 }
 
-priv fn exchange_udp(
-    options: ClientOptions,
-    kind: PduKind,
-    err_status: i32,
-    err_index: i32,
-    move varbinds: Vec<VarBind>,
-) -> Pdu needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
-    let req_id: i32 = random_req_id()?
-    let msg: Message = Message {
-        version: options.version,
-        community: options.community.clone(),
-        pdu: Pdu { kind, request_id: req_id, error_status: err_status, error_index: err_index, varbinds },
+priv fn close_udp_and_poller(move fd: std.os.Fd, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(_) => (),
+        .Err(_) => (),
     }
-    let wire: Vec<u8> = encode_message(msg)?
+    std.sys.Net.close_quiet(move fd)
+}
 
-    let bind_addr: std.sys.SocketAddr = match options.agent {
-        .V4 { .. } => std.sys.SocketAddr.unspecified(0),
-        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
-    }
-    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
-    defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.set_nonblocking(fd, true) catch { e => fail .Io(e) }
-
-    let max_tries: u64 = if options.attempts == 0 { 1 } else { options.attempts.to_u64() }
+/// Sends `wire` on an existing non-blocking UDP socket + poller and returns the first valid
+/// SNMPv1/v2c response from `agent` matching `want_req_id`, enforcing per-attempt deadlines even
+/// under continuous stray/spoofed datagrams.
+priv fn exchange_v12_on_socket(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    agent: std.sys.SocketAddr,
+    timeout_ms: u32,
+    attempts: u8,
+    wire: [u8],
+    want_req_id: i32,
+) -> Pdu needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let max_tries: u64 = if attempts == 0 { 1 } else { attempts.to_u64() }
+    let eff_ms: u64 = if timeout_ms == 0 { 1 } else { timeout_ms.to_u64() }
+    let attempt_ns: u64 = eff_ms * 1_000_000
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
 
     for _ in 0..max_tries {
-        let _ = std.sys.Net.send_to(fd, options.agent, wire.view_of()) catch { e => fail .Io(e) }
-        if !wait_readable(fd.borrow(), options.timeout_ms)? { continue }
-        rx.clear()
-        let got: bool = try {
-            let _ = std.sys.Net.recv_from(fd, mut rx, MAX_PACKET_LEN)?
-            true
-        } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => false,
-            e => fail .Io(e),
+        let _ = std.sys.Net.send_to(fd, agent, wire) catch { e => fail .Io(e) }
+        let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), attempt_ns)
+
+        loop {
+            let now: u64 = std.perf.now_ns()
+            if now >= deadline_ns { break }
+            let rem_ns: u64 = deadline_ns - now
+            if !wait_on_poller(mut poller, rem_ns)? { break }
+
+            loop {
+                if std.perf.now_ns() >= deadline_ns { break }
+                rx.clear()
+                let recv_res = try std.sys.Net.recv_from(fd, mut rx, MAX_PACKET_LEN)
+                let info: std.sys.DatagramInfo = match recv_res {
+                    .Ok(di) => di,
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                    .Err(e) => fail .Io(e),
+                }
+                if info.addr != agent { continue }
+                let dec_res = try decode_message(rx.view_of())
+                let .Ok(resp) = dec_res else { continue }
+                if !(resp.pdu.kind is .Response) || resp.pdu.request_id != want_req_id {
+                    continue
+                }
+                if resp.pdu.error_status != 0 {
+                    fail .SnmpStatus { status: resp.pdu.error_status, index: resp.pdu.error_index }
+                }
+                return resp.pdu
+            }
         }
-        if !got { continue }
-        let resp: Message = decode_message(rx.view_of())?
-        if resp.pdu.request_id != req_id { continue }
-        if resp.pdu.error_status != 0 {
-            fail .SnmpStatus { status: resp.pdu.error_status, index: resp.pdu.error_index }
-        }
-        return resp.pdu
     }
     fail .Timeout
 }
@@ -98,11 +155,625 @@ priv fn oids_to_null_vbs(oids: Vec<Oid>) -> Vec<VarBind> {
     out
 }
 
+priv linear struct SnmpClientGuard {}
+priv fn SnmpClientGuard.close(move g: SnmpClientGuard) { let SnmpClientGuard {} = g }
+
+/// Reusable, structurally linear SNMPv1/SNMPv2c UDP client holding a persistent socket, poller,
+/// and request-ID counter (avoiding per-request socket/poller churn during walks and polling).
+///
+/// Must be explicitly released via [[UdpClient.close]].
+pub struct UdpClient {
+    priv guard: SnmpClientGuard,
+    pub options: ClientOptions,
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv next_req_id: i32,
+}
+
+/// Opens a reusable SNMPv1/SNMPv2c [[UdpClient]] bound to an ephemeral local port.
+pub fn UdpClient.open(
+    options: ClientOptions,
+) -> UdpClient needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if options.version is .V3 { fail .BadVersion }
+    let (fd, poller) = open_udp_and_poller(options.agent)?
+    let start_id: i32 = random_positive_i32() catch {
+        e => {
+            close_udp_and_poller(move fd, mut poller)
+            fail e
+        }
+    }
+    UdpClient {
+        guard: SnmpClientGuard {},
+        options: options.clone(),
+        fd,
+        poller,
+        next_req_id: start_id,
+    }
+}
+
+/// Allocates the next positive 31-bit SNMP request identifier (`1..=2147483647`).
+pub fn UdpClient.next_request_id(mut c: UdpClient) -> i32 {
+    let id: i32 = c.next_req_id
+    c.next_req_id = if c.next_req_id >= 2_147_483_646i32 { 1i32 } else { c.next_req_id + 1i32 }
+    id
+}
+
+priv fn UdpClient.exchange_pdu(
+    mut c: UdpClient,
+    kind: PduKind,
+    err_status: i32,
+    err_index: i32,
+    move varbinds: Vec<VarBind>,
+) -> Pdu needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let req_id: i32 = c.next_request_id()
+    let msg: Message = Message {
+        version: c.options.version,
+        community: c.options.community.clone(),
+        pdu: Pdu { kind, request_id: req_id, error_status: err_status, error_index: err_index, varbinds },
+    }
+    let wire: Vec<u8> = encode_message(msg)?
+    exchange_v12_on_socket(
+        c.fd,
+        mut c.poller,
+        c.options.agent,
+        c.options.timeout_ms,
+        c.options.attempts,
+        wire.view_of(),
+        req_id,
+    )?
+}
+
+/// Sends an SNMPv1/v2c `GetRequest` over `c`.
+pub fn UdpClient.get(
+    mut c: UdpClient,
+    oids: Vec<Oid>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.exchange_pdu(.GetRequest, 0, 0, move oids_to_null_vbs(oids))?.varbinds
+}
+
+/// Sends an SNMPv1/v2c `GetNextRequest` over `c`.
+pub fn UdpClient.get_next(
+    mut c: UdpClient,
+    oids: Vec<Oid>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.exchange_pdu(.GetNextRequest, 0, 0, move oids_to_null_vbs(oids))?.varbinds
+}
+
+/// Sends an SNMPv2c `GetBulkRequest` over `c`.
+pub fn UdpClient.get_bulk(
+    mut c: UdpClient,
+    non_repeaters: u16,
+    max_repetitions: u16,
+    oids: Vec<Oid>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.exchange_pdu(
+        .GetBulkRequest,
+        non_repeaters.to_i32(),
+        max_repetitions.to_i32(),
+        move oids_to_null_vbs(oids),
+    )?.varbinds
+}
+
+/// Sends an SNMPv1/v2c `SetRequest` over `c`.
+pub fn UdpClient.set(
+    mut c: UdpClient,
+    move varbinds: Vec<VarBind>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.exchange_pdu(.SetRequest, 0, 0, move varbinds)?.varbinds
+}
+
+/// Sends an unacknowledged SNMPv2c `TrapV2` (RFC 3416 §4.2.6) over `c` (fire-and-forget).
+pub fn UdpClient.send_trap(
+    mut c: UdpClient,
+    uptime_ticks: u32,
+    trap_oid: Oid,
+    move extra_varbinds: Vec<VarBind>,
+) needs { std.sys.Net } fails { Error } {
+    let vbs: Vec<VarBind> = Vec.with_capacity(extra_varbinds.len() + 2)
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.2.1.1.3.0")?, value: .TimeTicks(uptime_ticks) })
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.6.3.1.1.4.1.0")?, value: .Oid(trap_oid.copy_owned()) })
+    for vb in move extra_varbinds { vbs.push(move vb) }
+    let req_id: i32 = c.next_request_id()
+    let msg: Message = Message {
+        version: .V2c,
+        community: c.options.community.clone(),
+        pdu: Pdu { kind: .TrapV2, request_id: req_id, varbinds: vbs },
+    }
+    let wire: Vec<u8> = encode_message(msg)?
+    let _ = std.sys.Net.send_to(c.fd, c.options.agent, wire.view_of()) catch { e => fail .Io(e) }
+}
+
+/// Sends an unacknowledged SNMPv1 `Trap` (RFC 1157 §4.1.6) over `c` (fire-and-forget).
+pub fn UdpClient.send_v1_trap(
+    c: UdpClient,
+    move trap: TrapV1Pdu,
+) needs { std.sys.Net } fails { Error } {
+    let wire: Vec<u8> = encode_trap_v1(TrapV1Message { community: c.options.community.clone(), trap })?
+    let _ = std.sys.Net.send_to(c.fd, c.options.agent, wire.view_of()) catch { e => fail .Io(e) }
+}
+
+/// Sends an acknowledged SNMPv2c `InformRequest` (RFC 3416 §4.2.7) over `c` and waits for `Response`.
+pub fn UdpClient.send_inform(
+    mut c: UdpClient,
+    uptime_ticks: u32,
+    trap_oid: Oid,
+    move extra_varbinds: Vec<VarBind>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let vbs: Vec<VarBind> = Vec.with_capacity(extra_varbinds.len() + 2)
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.2.1.1.3.0")?, value: .TimeTicks(uptime_ticks) })
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.6.3.1.1.4.1.0")?, value: .Oid(trap_oid.copy_owned()) })
+    for vb in move extra_varbinds { vbs.push(move vb) }
+    c.exchange_pdu(.InformRequest, 0, 0, move vbs)?.varbinds
+}
+
+/// Walks every entry strictly under `root` reusing `c`'s persistent socket.
+pub fn UdpClient.walk(
+    mut c: UdpClient,
+    root: Oid,
+    max_entries: u64,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let out: Vec<VarBind> = []
+    let cursor: Oid = root.copy_owned()
+    while out.len() < max_entries {
+        let batch: Vec<VarBind> = match c.options.version {
+            .V2c => c.get_bulk(0, c.options.max_repetitions, [cursor.copy_owned()])?,
+            .V1 => c.get_next([cursor.copy_owned()])?,
+            .V3 => fail .BadVersion,
+        }
+        if batch.len() == 0 { break }
+        let progressed: bool = false
+        for vb in move batch {
+            if vb.value.is_exception() { return out }
+            if !root.is_prefix_of(vb.oid) { return out }
+            if !(Oid.compare(vb.oid, cursor) is .Greater) { return out }
+            cursor = vb.oid.copy_owned()
+            out.push(move vb)
+            progressed = true
+            if out.len() >= max_entries { return out }
+        }
+        if !progressed { break }
+    }
+    out
+}
+
+/// Closes `c`'s poller and UDP socket.
+pub fn UdpClient.close(move c: UdpClient) needs { std.sys.Net, std.sys.Poll } {
+    let UdpClient { guard, options: _, fd, poller, next_req_id: _ } = move c
+    close_udp_and_poller(move fd, mut poller)
+    SnmpClientGuard.close(move guard)
+}
+
+// --- Linear Reusable SNMPv3 USM UDP Client ---
+
+priv fn exchange_v3_on_socket(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    agent: std.sys.SocketAddr,
+    timeout_ms: u32,
+    attempts: u8,
+    wire: [u8],
+    want_msg_id: i32,
+    creds: V3Credentials,
+    known_engine: Option<UsmEngineState>,
+    allow_unauth_report: bool,
+) -> V3Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let max_tries: u64 = if attempts == 0 { 1 } else { attempts.to_u64() }
+    let eff_ms: u64 = if timeout_ms == 0 { 1 } else { timeout_ms.to_u64() }
+    let attempt_ns: u64 = eff_ms * 1_000_000
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+
+    for _ in 0..max_tries {
+        let _ = std.sys.Net.send_to(fd, agent, wire) catch { e => fail .Io(e) }
+        let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), attempt_ns)
+
+        loop {
+            let now: u64 = std.perf.now_ns()
+            if now >= deadline_ns { break }
+            let rem_ns: u64 = deadline_ns - now
+            if !wait_on_poller(mut poller, rem_ns)? { break }
+
+            loop {
+                if std.perf.now_ns() >= deadline_ns { break }
+                rx.clear()
+                let recv_res = try std.sys.Net.recv_from(fd, mut rx, MAX_PACKET_LEN)
+                let info: std.sys.DatagramInfo = match recv_res {
+                    .Ok(di) => di,
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                    .Err(e) => fail .Io(e),
+                }
+                if info.addr != agent { continue }
+                let dec_res = try decode_v3_message(rx.view_of(), creds, known_engine, allow_unauth_report)
+                let .Ok(resp) = dec_res else { continue }
+                if resp.header.msg_id != want_msg_id { continue }
+                return resp
+            }
+        }
+    }
+    fail .Timeout
+}
+
+/// Reusable, structurally linear SNMPv3 USM UDP client supporting automatic RFC 3414 §4 engine
+/// discovery, localized key caching, AES-128/192/256 privacy, and automatic `NotInTimeWindows` sync.
+///
+/// Must be explicitly released via [[V3Client.close]].
+pub struct V3Client {
+    priv guard: SnmpClientGuard,
+    pub options: V3Options,
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv next_id: i32,
+    priv salt_counter: u64,
+    priv engine: Option<UsmEngineState>,
+    priv cached_creds: V3Credentials,
+}
+
+/// Opens a reusable SNMPv3 [[V3Client]]. Call [[V3Client.discover]] before requests (or let the
+/// first request auto-discover the authoritative engine ID and boots/time).
+pub fn V3Client.open(
+    options: V3Options,
+) -> V3Client needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    validate_creds(options.credentials)?
+    let (fd, poller) = open_udp_and_poller(options.agent)?
+    let start_id: i32 = random_positive_i32() catch {
+        e => {
+            close_udp_and_poller(move fd, mut poller)
+            fail e
+        }
+    }
+    let salt_init: u64 = random_u64() catch {
+        e => {
+            close_udp_and_poller(move fd, mut poller)
+            fail e
+        }
+    }
+    V3Client {
+        guard: SnmpClientGuard {},
+        options: options.clone(),
+        fd,
+        poller,
+        next_id: start_id,
+        salt_counter: salt_init,
+        engine: .None,
+        cached_creds: options.credentials.clone(),
+    }
+}
+
+priv fn V3Client.alloc_id(mut c: V3Client) -> i32 {
+    let id: i32 = c.next_id
+    c.next_id = if c.next_id >= 2_147_483_646i32 { 1i32 } else { c.next_id + 1i32 }
+    id
+}
+
+@overflow(wrap)
+priv fn V3Client.next_salt(mut c: V3Client) -> [u8; 8] {
+    c.salt_counter = c.salt_counter + 1u64
+    let out: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_be_slice(mut out, 0, c.salt_counter)
+    out
+}
+
+/// Returns the currently discovered authoritative engine state, if discovered.
+pub fn V3Client.engine_state(c: V3Client) -> Option<UsmEngineState> {
+    match c.engine {
+        .Some(e) => .Some(UsmEngineState {
+            engine_id: e.engine_id.clone(),
+            engine_boots: e.engine_boots,
+            engine_time: e.engine_time,
+        }),
+        .None => .None,
+    }
+}
+
+/// Performs RFC 3414 §4 SNMPv3 engine discovery and caches localized auth/priv keys for the engine.
+pub fn V3Client.discover(
+    mut c: V3Client,
+) -> UsmEngineState needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let mid: i32 = c.alloc_id()
+    let wire: Vec<u8> = build_v3_discovery_request(mid, mid)?
+    let disc_creds: V3Credentials = V3Credentials {
+        user_name: "",
+        security_level: .NoAuthNoPriv,
+        auth_protocol: .None,
+        priv_protocol: .None,
+    }
+    let rep: V3Message = exchange_v3_on_socket(
+        c.fd,
+        mut c.poller,
+        c.options.agent,
+        c.options.timeout_ms,
+        c.options.attempts,
+        wire.view_of(),
+        mid,
+        disc_creds,
+        .None,
+        true,
+    )?
+    if rep.usm.engine_id.len() == 0 { fail .UnknownEngineId }
+
+    // Pre-localize keys once per discovered engine ID to avoid 1 MiB key expansion on every packet.
+    let base: V3Credentials = c.options.credentials
+    let loc_auth: Vec<u8> = if base.security_level is .NoAuthNoPriv {
+        []
+    } else if base.localized_auth_key.len() > 0 {
+        base.localized_auth_key.clone()
+    } else {
+        let ku: Vec<u8> = password_to_key(base.auth_protocol, base.auth_password)?
+        let kul_res = try localize_key(base.auth_protocol, ku.view_of(), rep.usm.engine_id.view_of())
+        std.crypto.Wipe.wipe_in_place(mut ku)
+        kul_res?
+    }
+    let loc_priv: Vec<u8> = if base.security_level is .AuthPriv {
+        if base.localized_priv_key.len() > 0 {
+            base.localized_priv_key.clone()
+        } else {
+            derive_localized_priv_key(
+                base.auth_protocol,
+                base.priv_protocol,
+                base.priv_password,
+                rep.usm.engine_id.view_of(),
+            )?
+        }
+    } else {
+        []
+    }
+
+    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_auth_key)
+    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_priv_key)
+    c.cached_creds = V3Credentials {
+        user_name: base.user_name.clone(),
+        security_level: base.security_level,
+        auth_protocol: base.auth_protocol,
+        priv_protocol: base.priv_protocol,
+        localized_auth_key: move loc_auth,
+        localized_priv_key: move loc_priv,
+    }
+
+    let state: UsmEngineState = UsmEngineState {
+        engine_id: rep.usm.engine_id.clone(),
+        engine_boots: rep.usm.engine_boots,
+        engine_time: rep.usm.engine_time,
+    }
+    c.engine = .Some(UsmEngineState {
+        engine_id: state.engine_id.clone(),
+        engine_boots: state.engine_boots,
+        engine_time: state.engine_time,
+    })
+    state
+}
+
+priv fn is_not_in_time_windows_report(pdu: Pdu) -> bool {
+    if !(pdu.kind is .Report) { return false }
+    for i in 0..pdu.varbinds.len() {
+        if std.text.show(pdu.varbinds[i].oid) == OID_USM_STATS_NOT_IN_TIME_WINDOWS {
+            return true
+        }
+    }
+    false
+}
+
+priv fn V3Client.exchange_pdu(
+    mut c: V3Client,
+    kind: PduKind,
+    err_status: i32,
+    err_index: i32,
+    move varbinds: Vec<VarBind>,
+) -> Pdu needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.engine is .None {
+        let _ = c.discover()?
+    }
+
+    for retry in 0..2u64 {
+        let .Some(eng) = c.engine_state() else { fail .UnknownEngineId }
+        let mid: i32 = c.alloc_id()
+        let rid: i32 = c.alloc_id()
+        let ctx_eid: Vec<u8> = if c.options.context_engine_id.len() > 0 {
+            c.options.context_engine_id.clone()
+        } else {
+            eng.engine_id.clone()
+        }
+        let cloned_vbs: Vec<VarBind> = Vec.with_capacity(varbinds.len())
+        for i in 0..varbinds.len() {
+            cloned_vbs.push(clone_vb(varbinds[i]))
+        }
+        let msg: V3Message = V3Message {
+            header: V3Header {
+                msg_id: mid,
+                max_size: c.options.max_msg_size,
+                auth: !(c.cached_creds.security_level is .NoAuthNoPriv),
+                priv_flag: c.cached_creds.security_level is .AuthPriv,
+                reportable: true,
+            },
+            usm: UsmParams {
+                engine_id: eng.engine_id.clone(),
+                engine_boots: eng.engine_boots,
+                engine_time: eng.engine_time,
+                user_name: c.cached_creds.user_name.clone(),
+            },
+            scoped: ScopedPdu {
+                context_engine_id: ctx_eid,
+                context_name: c.options.context_name.clone(),
+                pdu: Pdu { kind, request_id: rid, error_status: err_status, error_index: err_index, varbinds: cloned_vbs },
+            },
+        }
+        let salt: [u8; 8] = c.next_salt()
+        let wire: Vec<u8> = encode_v3_message(msg, c.cached_creds, salt)?
+
+        let check_eng: Option<UsmEngineState> = if retry == 0 {
+            .None
+        } else {
+            .Some(UsmEngineState {
+                engine_id: eng.engine_id.clone(),
+                engine_boots: eng.engine_boots,
+                engine_time: eng.engine_time,
+            })
+        }
+        let resp: V3Message = exchange_v3_on_socket(
+            c.fd,
+            mut c.poller,
+            c.options.agent,
+            c.options.timeout_ms,
+            c.options.attempts,
+            wire.view_of(),
+            mid,
+            c.cached_creds,
+            check_eng,
+            false,
+        )?
+
+        if resp.scoped.pdu.kind is .Report {
+            if resp.usm.engine_id.len() > 0 {
+                c.engine = .Some(UsmEngineState {
+                    engine_id: resp.usm.engine_id.clone(),
+                    engine_boots: resp.usm.engine_boots,
+                    engine_time: resp.usm.engine_time,
+                })
+            }
+            if retry == 0 && is_not_in_time_windows_report(resp.scoped.pdu) {
+                continue
+            }
+            fail .BadReport
+        }
+
+        // Enforce timeliness window on normal responses too (even on retry == 0).
+        if !(c.cached_creds.security_level is .NoAuthNoPriv) {
+            if !std.bytes.eq(resp.usm.engine_id.view_of(), eng.engine_id.view_of()) {
+                fail .UnknownEngineId
+            }
+            if !check_time_window(eng.engine_boots, eng.engine_time, resp.usm.engine_boots, resp.usm.engine_time) {
+                fail .NotInTimeWindow
+            }
+        }
+        if resp.usm.engine_id.len() > 0 {
+            c.engine = .Some(UsmEngineState {
+                engine_id: resp.usm.engine_id.clone(),
+                engine_boots: resp.usm.engine_boots,
+                engine_time: resp.usm.engine_time,
+            })
+        }
+
+        if !(resp.scoped.pdu.kind is .Response) || resp.scoped.pdu.request_id != rid {
+            fail .UnexpectedRequestId { expected: rid, got: resp.scoped.pdu.request_id }
+        }
+        if resp.scoped.pdu.error_status != 0 {
+            fail .SnmpStatus { status: resp.scoped.pdu.error_status, index: resp.scoped.pdu.error_index }
+        }
+        return resp.scoped.pdu
+    }
+    fail .NotInTimeWindow
+}
+
+/// Sends an SNMPv3 `GetRequest` over `c`.
+pub fn V3Client.get(
+    mut c: V3Client,
+    oids: Vec<Oid>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.exchange_pdu(.GetRequest, 0, 0, move oids_to_null_vbs(oids))?.varbinds
+}
+
+/// Sends an SNMPv3 `GetNextRequest` over `c`.
+pub fn V3Client.get_next(
+    mut c: V3Client,
+    oids: Vec<Oid>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.exchange_pdu(.GetNextRequest, 0, 0, move oids_to_null_vbs(oids))?.varbinds
+}
+
+/// Sends an SNMPv3 `GetBulkRequest` over `c`.
+pub fn V3Client.get_bulk(
+    mut c: V3Client,
+    non_repeaters: u16,
+    max_repetitions: u16,
+    oids: Vec<Oid>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.exchange_pdu(
+        .GetBulkRequest,
+        non_repeaters.to_i32(),
+        max_repetitions.to_i32(),
+        move oids_to_null_vbs(oids),
+    )?.varbinds
+}
+
+/// Sends an SNMPv3 `SetRequest` over `c`.
+pub fn V3Client.set(
+    mut c: V3Client,
+    move varbinds: Vec<VarBind>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.exchange_pdu(.SetRequest, 0, 0, move varbinds)?.varbinds
+}
+
+/// Sends an acknowledged SNMPv3 `InformRequest` over `c`.
+pub fn V3Client.send_inform(
+    mut c: V3Client,
+    uptime_ticks: u32,
+    trap_oid: Oid,
+    move extra_varbinds: Vec<VarBind>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let vbs: Vec<VarBind> = Vec.with_capacity(extra_varbinds.len() + 2)
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.2.1.1.3.0")?, value: .TimeTicks(uptime_ticks) })
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.6.3.1.1.4.1.0")?, value: .Oid(trap_oid.copy_owned()) })
+    for vb in move extra_varbinds { vbs.push(move vb) }
+    c.exchange_pdu(.InformRequest, 0, 0, move vbs)?.varbinds
+}
+
+/// Walks every entry strictly under `root` over SNMPv3 `GETBULK`, reusing `c`'s socket & keys.
+pub fn V3Client.walk(
+    mut c: V3Client,
+    root: Oid,
+    max_entries: u64,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let out: Vec<VarBind> = []
+    let cursor: Oid = root.copy_owned()
+    while out.len() < max_entries {
+        let batch: Vec<VarBind> = c.get_bulk(0, c.options.max_repetitions, [cursor.copy_owned()])?
+        if batch.len() == 0 { break }
+        let progressed: bool = false
+        for vb in move batch {
+            if vb.value.is_exception() { return out }
+            if !root.is_prefix_of(vb.oid) { return out }
+            if !(Oid.compare(vb.oid, cursor) is .Greater) { return out }
+            cursor = vb.oid.copy_owned()
+            out.push(move vb)
+            progressed = true
+            if out.len() >= max_entries { return out }
+        }
+        if !progressed { break }
+    }
+    out
+}
+
+/// Wipes cached localized keys and closes `c`'s poller and UDP socket.
+pub fn V3Client.close(move c: V3Client) needs { std.sys.Net, std.sys.Poll } {
+    let V3Client { guard, options: _, fd, poller, next_id: _, salt_counter: _, engine: _, cached_creds } = move c
+    std.crypto.Wipe.wipe_in_place(mut cached_creds.localized_auth_key)
+    std.crypto.Wipe.wipe_in_place(mut cached_creds.localized_priv_key)
+    close_udp_and_poller(move fd, mut poller)
+    SnmpClientGuard.close(move guard)
+}
+
+// --- High-level mockable Snmp service (v1/v2c backwards-compatible) ---
+
+priv fn exchange_udp(
+    options: ClientOptions,
+    kind: PduKind,
+    err_status: i32,
+    err_index: i32,
+    move varbinds: Vec<VarBind>,
+) -> Pdu needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let c: UdpClient = UdpClient.open(options)?
+    let res = try c.exchange_pdu(kind, err_status, err_index, move varbinds)
+    UdpClient.close(move c)
+    match res {
+        .Ok(pdu) => pdu,
+        .Err(e) => fail e,
+    }
+}
+
 /// High-level, mockable SNMP client service.
 pub shareable service Snmp {
     fn get(options: ClientOptions, oids: Vec<Oid>) -> Vec<VarBind> fails { Error }
     fn get_next(options: ClientOptions, oids: Vec<Oid>) -> Vec<VarBind> fails { Error }
     fn get_bulk(options: ClientOptions, non_repeaters: u16, max_repetitions: u16, oids: Vec<Oid>) -> Vec<VarBind> fails { Error }
+    fn set(options: ClientOptions, varbinds: Vec<VarBind>) -> Vec<VarBind> fails { Error }
 }
 
 /// Live UDP layer for [[Snmp]] over `std.sys.Net` + `std.sys.Poll` + `std.sys.Random`.
@@ -121,6 +792,11 @@ pub layer Snmp.Live: Snmp needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
             max_repetitions.to_i32(),
             move oids_to_null_vbs(oids),
         )?.varbinds
+    }
+    fn set(options: ClientOptions, varbinds: Vec<VarBind>) -> Vec<VarBind> fails { Error } {
+        let owned: Vec<VarBind> = Vec.with_capacity(varbinds.len())
+        for i in 0..varbinds.len() { owned.push(clone_vb(varbinds[i])) }
+        exchange_udp(options, .SetRequest, 0, 0, move owned)?.varbinds
     }
 }
 
@@ -146,7 +822,17 @@ priv fn clone_vb(vb: VarBind) -> VarBind {
     VarBind { oid: vb.oid.copy_owned(), value: clone_value(vb.value) }
 }
 
-/// Pure in-memory sorted MIB layer for [[Snmp]] (supports `get`, `get_next`, `get_bulk`, and `walk`).
+priv fn mock_find_next(mib: Vec<VarBind>, after: Oid) -> Option<VarBind> {
+    for j in 0..mib.len() {
+        if Oid.compare(mib[j].oid, after) is .Greater {
+            return .Some(clone_vb(mib[j]))
+        }
+    }
+    .None
+}
+
+/// Pure in-memory sorted MIB layer for [[Snmp]] (supports `get`, `get_next`, RFC 3416 `get_bulk`
+/// with `non_repeaters` and multiple repeaters, `set`, and `walk`).
 ///
 /// Provide entries sorted by ascending [[Oid.compare]] order.
 pub layer Snmp.Mock(mib: Vec<VarBind>): Snmp {
@@ -170,44 +856,54 @@ pub layer Snmp.Mock(mib: Vec<VarBind>): Snmp {
     fn get_next(_options: ClientOptions, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
         let out: Vec<VarBind> = Vec.with_capacity(oids.len())
         for i in 0..oids.len() {
-            let found: Option<VarBind> = .None
-            for j in 0..mib.len() {
-                if Oid.compare(mib[j].oid, oids[i]) is .Greater {
-                    found = .Some(clone_vb(mib[j]))
-                    break
-                }
-            }
-            match move found {
+            match mock_find_next(mib, oids[i]) {
                 .Some(vb) => out.push(move vb),
                 .None => out.push(VarBind { oid: oids[i].copy_owned(), value: .EndOfMibView }),
             }
         }
         out
     }
-    fn get_bulk(_options: ClientOptions, _non_repeaters: u16, max_repetitions: u16, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
+    fn get_bulk(_options: ClientOptions, non_repeaters: u16, max_repetitions: u16, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
         let out: Vec<VarBind> = []
-        if oids.len() == 0 { return out }
-        let cursor: Oid = oids[0].copy_owned()
-        let reps: u64 = if max_repetitions == 0 { 1 } else { max_repetitions.to_u64() }
-        for _ in 0..reps {
-            let found: Option<VarBind> = .None
-            for j in 0..mib.len() {
-                if Oid.compare(mib[j].oid, cursor) is .Greater {
-                    found = .Some(clone_vb(mib[j]))
-                    break
-                }
-            }
-            match move found {
-                .Some(vb) => {
-                    cursor = vb.oid.copy_owned()
-                    out.push(move vb)
-                },
-                .None => {
-                    out.push(VarBind { oid: cursor.copy_owned(), value: .EndOfMibView })
-                    break
-                },
+        let n: u64 = if non_repeaters.to_u64() > oids.len() { oids.len() } else { non_repeaters.to_u64() }
+        for i in 0..n {
+            match mock_find_next(mib, oids[i]) {
+                .Some(vb) => out.push(move vb),
+                .None => out.push(VarBind { oid: oids[i].copy_owned(), value: .EndOfMibView }),
             }
         }
+        let r: u64 = oids.len() - n
+        if r == 0 || max_repetitions == 0 { return out }
+        let cursors: Vec<Oid> = Vec.with_capacity(r)
+        let exhausted: Vec<bool> = Vec.filled(r, false)
+        for i in n..oids.len() { cursors.push(oids[i].copy_owned()) }
+
+        for _ in 0..max_repetitions.to_u64() {
+            let any_live: bool = false
+            for k in 0..r {
+                if exhausted[k] {
+                    out.push(VarBind { oid: cursors[k].copy_owned(), value: .EndOfMibView })
+                    continue
+                }
+                match mock_find_next(mib, cursors[k]) {
+                    .Some(vb) => {
+                        cursors[k] = vb.oid.copy_owned()
+                        out.push(move vb)
+                        any_live = true
+                    },
+                    .None => {
+                        exhausted[k] = true
+                        out.push(VarBind { oid: cursors[k].copy_owned(), value: .EndOfMibView })
+                    },
+                }
+            }
+            if !any_live { break }
+        }
+        out
+    }
+    fn set(_options: ClientOptions, varbinds: Vec<VarBind>) -> Vec<VarBind> fails { Error } {
+        let out: Vec<VarBind> = Vec.with_capacity(varbinds.len())
+        for i in 0..varbinds.len() { out.push(clone_vb(varbinds[i])) }
         out
     }
 }
@@ -227,6 +923,7 @@ pub fn walk(
         let batch: Vec<VarBind> = match options.version {
             .V2c => Snmp.get_bulk(options, 0, options.max_repetitions, [cursor.copy_owned()])?,
             .V1 => Snmp.get_next(options, [cursor.copy_owned()])?,
+            .V3 => fail .BadVersion,
         }
         if batch.len() == 0 { break }
         let progressed: bool = false

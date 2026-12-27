@@ -151,9 +151,9 @@ const PACKAGES = [
     cat: "telemetry",
     badge: "caps: Net, Random",
     badgeClass: "badge-caps",
-    rfcs: "RFC 1157 · RFC 3416 (SNMPv1/v2c)",
-    desc: "Strict ASN.1 BER SNMPv1/v2c codec (Counter64, IpAddress, TimeTicks, OID compare/prefix), GET/GETNEXT/GETBULK client with walk(), and sorted MIB mock layer.",
-    apis: ["Oid.parse", "encode_message", "decode_message", "Snmp.Live", "Snmp.Mock", "walk"],
+    rfcs: "RFC 1157 · 3412 · 3414 · 3416 · 3826 · 7860",
+    desc: "Clean-room SNMPv1/v2c/v3 (USM) protocol library and pooled UDP clients: strict ASN.1 BER, SNMPv3 auth/priv (AES-128/192/256 CFB-128, HMAC-MD5/SHA-1/SHA-256/384/512, engine discovery & time-window replay checks), GET/GETNEXT/GETBULK/SET/Trap/Inform, MIB registry & table pivoting, and mockable Snmp service.",
+    apis: ["Oid.parse", "encode_message", "encode_v3_message", "decode_v3_message", "UdpClient", "V3Client", "MibRegistry", "pivot_table", "Snmp.Live", "Snmp.Mock", "walk"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/snmp --name net.snmp --caps Net,Random`,
   },
   {

@@ -41,8 +41,9 @@ test "ber codec round-trips all smi value types including 64-bit counters and ne
     assert dec.pdu.varbinds[7].value is .EndOfMibView
 }
 
-test "mock snmp mib walks subtree with getbulk pagination and stops at boundary" {
+test "mock snmp mib walks subtree with getbulk pagination, non-repeaters, set, and stops at boundary" {
     let mib: Vec<VarBind> = [
+        VarBind { oid: Oid.parse("1.3.6.1.2.1.1.3.0")?, value: .TimeTicks(4200u32) },
         VarBind { oid: Oid.parse("1.3.6.1.2.1.2.2.1.2.1")?, value: .OctetString(std.bytes.of_str("et-0/0/0")) },
         VarBind { oid: Oid.parse("1.3.6.1.2.1.2.2.1.2.2")?, value: .OctetString(std.bytes.of_str("et-0/0/1")) },
         VarBind { oid: Oid.parse("1.3.6.1.2.1.2.2.1.2.3")?, value: .OctetString(std.bytes.of_str("lo0")) },
@@ -57,6 +58,81 @@ test "mock snmp mib walks subtree with getbulk pagination and stops at boundary"
         assert rows.len() == 3
         assert rows[0].value == Value.OctetString(std.bytes.of_str("et-0/0/0"))
         assert rows[2].value == Value.OctetString(std.bytes.of_str("lo0"))
+
+        // RFC 3416 non_repeaters=1 + 1 repeater with max_repetitions=2
+        let bulk: Vec<VarBind> = Snmp.get_bulk(
+            opts,
+            1,
+            2,
+            [Oid.parse("1.3.6.1.2.1.1.3")?, Oid.parse("1.3.6.1.2.1.2.2.1.2")?],
+        )?
+        assert bulk.len() == 3
+        assert bulk[0].value == Value.TimeTicks(4200u32)
+        assert bulk[1].value == Value.OctetString(std.bytes.of_str("et-0/0/0"))
+        assert bulk[2].value == Value.OctetString(std.bytes.of_str("et-0/0/1"))
+
+        let set_out: Vec<VarBind> = Snmp.set(
+            opts,
+            [VarBind { oid: Oid.parse("1.3.6.1.2.1.1.5.0")?, value: .OctetString(std.bytes.of_str("new-host")) }],
+        )?
+        assert set_out.len() == 1 && set_out[0].value.as_str() == .Some("new-host")
+    }
+}
+
+priv fn serve_snmp_pooled_with_stray(fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    for _ in 0..2u64 {
+        rx.clear()
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut rx, 2048) catch { e => fail .Io(e) }
+        let req: Message = decode_message(rx.view_of())?
+        // Send corrupt bytes + wrong-ID response before the real response to verify resilience.
+        let _ = std.sys.Net.send_to(fd, info.addr, [0x30u8, 0x01, 0xff]) catch { e => fail .Io(e) }
+        let wrong: Vec<u8> = encode_message(Message {
+            version: req.version,
+            community: req.community.clone(),
+            pdu: Pdu { kind: .Response, request_id: req.pdu.request_id + 99 },
+        })?
+        let _ = std.sys.Net.send_to(fd, info.addr, wrong.view_of()) catch { e => fail .Io(e) }
+
+        let resp_vbs: Vec<VarBind> = match req.pdu.kind {
+            .SetRequest | .InformRequest => req.pdu.varbinds,
+            _ => [VarBind { oid: Oid.parse("1.3.6.1.2.1.1.5.0")?, value: .OctetString(std.bytes.of_str("bng1.syd.isp")) }],
+        }
+        let wire: Vec<u8> = encode_message(Message {
+            version: req.version,
+            community: req.community,
+            pdu: Pdu { kind: .Response, request_id: req.pdu.request_id, varbinds: resp_vbs },
+        })?
+        let _ = std.sys.Net.send_to(fd, info.addr, wire.view_of()) catch { e => fail .Io(e) }
+    }
+    0u8
+}
+
+test "live udp loopback verifies pooled UdpClient set, inform, and stray datagram resilience" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port: u16 = std.sys.Net.local_port(fd)?
+
+        let client: UdpClient = UdpClient.open(ClientOptions {
+            agent: std.sys.SocketAddr.localhost(port),
+            community: "rw-secret",
+            timeout_ms: 2000,
+            attempts: 2,
+        })?
+        defer UdpClient.close(move client)
+
+        let sys_name_oid: Oid = Oid.parse("1.3.6.1.2.1.1.5.0")?
+        let link_up_oid: Oid = Oid.parse("1.3.6.1.6.3.1.1.5.4")?
+        let (set_res, inf_res) = scope {
+            let srv = fork { serve_snmp_pooled_with_stray(fd)? }
+            let r1 = try client.set([VarBind { oid: sys_name_oid.copy_owned(), value: .OctetString(std.bytes.of_str("core-syd1")) }])
+            let r2 = try client.send_inform(55500u32, link_up_oid.copy_owned(), [])
+            let _ = srv.join()?
+            (r1?, r2?)
+        }
+        assert set_res.len() == 1 && set_res[0].value.as_str() == .Some("core-syd1")
+        assert inf_res.len() == 2 && inf_res[0].value == Value.TimeTicks(55500u32)
     }
 }
 
@@ -125,4 +201,66 @@ test "property: snmp messages with arbitrary counter64 and integer values round-
     assert dec.pdu.request_id == rid
     assert dec.pdu.varbinds[0].value == Value.Counter64(c64)
     assert dec.pdu.varbinds[1].value == Value.Integer(signed_v)
+}
+
+test "ber rejects trailing garbage bytes and encodes large 2.x oid arcs without overflow" {
+    let big_oid: Oid = Oid { arcs: [2u32, std.u32.MAX, 7u32] }
+    let msg: Message = Message {
+        pdu: Pdu {
+            kind: .GetRequest,
+            request_id: 99,
+            varbinds: [VarBind { oid: big_oid.copy_owned(), value: .Null }],
+        },
+    }
+    let wire: Vec<u8> = encode_message(msg)?
+    let dec: Message = decode_message(wire.view_of())?
+    assert dec.pdu.varbinds[0].oid == big_oid
+
+    let mut_wire: Vec<u8> = wire.clone()
+    mut_wire.push(0x00u8)
+    let bad = try decode_message(mut_wire.view_of())
+    assert bad is .Err(.BadLength)
+}
+
+priv fn flood_stray_datagrams(fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut rx, 2048) catch { e => fail .Io(e) }
+    let req: Message = decode_message(rx.view_of())?
+    let wrong: Message = Message {
+        version: req.version,
+        community: req.community,
+        pdu: Pdu { kind: .Response, request_id: req.pdu.request_id + 1234 },
+    }
+    let wire: Vec<u8> = encode_message(wrong)?
+    // Blast stray wrong-request-id packets while client waits for its deadline.
+    let stop_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), 220_000_000u64)
+    while std.perf.now_ns() < stop_ns {
+        let _ = try std.sys.Net.send_to(fd, info.addr, wire.view_of())
+    }
+    0u8
+}
+
+test "live udp client respects timeout deadline under continuous stray traffic" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let port: u16 = std.sys.Net.local_port(fd)?
+
+        let client: UdpClient = UdpClient.open(ClientOptions {
+            agent: std.sys.SocketAddr.localhost(port),
+            community: "public",
+            timeout_ms: 80,
+            attempts: 1,
+        })?
+        defer UdpClient.close(move client)
+
+        let oid: Oid = Oid.parse("1.3.6.1.2.1.1.1.0")?
+        let res = scope {
+            let srv = fork { flood_stray_datagrams(fd)? }
+            let r = try client.get([oid.copy_owned()])
+            let _ = srv.join()?
+            r
+        }
+        assert res is .Err(.Timeout)
+    }
 }
