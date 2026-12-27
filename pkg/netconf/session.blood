@@ -44,6 +44,7 @@ pub struct Session {
     priv peer_hello: Hello,
     priv next_id: u64,
     priv timeout_ns: u64,
+    priv pending_notifications: Vec<Notification>,
 }
 
 priv fn read_framed_msg(
@@ -118,6 +119,7 @@ pub fn Session.connect_command(
         peer_hello,
         next_id: 1,
         timeout_ns,
+        pending_notifications: [],
     }
 }
 
@@ -135,6 +137,8 @@ pub fn Session.framing(s: Session) -> Framing { s.decoder.framing() }
 
 /// Sends an RPC body XML fragment and returns the parsed [[RpcReply]].
 ///
+/// Any RFC 5277 interleaved `<notification>` frames arriving before the `<rpc-reply>` are queued
+/// internally and returned by [[Session.read_notification]] / [[Session.take_notifications]].
 /// Fails [[Error.UnexpectedMessageId]] if the peer's `message-id` does not match.
 pub fn Session.rpc(mut s: Session, body_xml: str) -> RpcReply fails { Error } {
     let msg_id: str = std.text.show(s.next_id)
@@ -142,12 +146,19 @@ pub fn Session.rpc(mut s: Session, body_xml: str) -> RpcReply fails { Error } {
     let rpc_xml: str = build_rpc(msg_id, body_xml)
     let frame: Vec<u8> = encode_frame(rpc_xml, s.decoder.framing())
     s.child.write_all(frame.view_of()) catch { e => fail .Io(e) }
-    let reply_xml: str = read_framed_msg(mut s.child, mut s.decoder, s.timeout_ns)?
-    let reply: RpcReply = parse_rpc_reply(reply_xml)?
-    if !reply.message_id.is_empty() && reply.message_id != msg_id {
-        fail .UnexpectedMessageId { expected: msg_id, got: reply.message_id }
+    loop {
+        let reply_xml: str = read_framed_msg(mut s.child, mut s.decoder, s.timeout_ns)?
+        if is_notification_xml(reply_xml) {
+            let notif: Notification = parse_notification(reply_xml)?
+            s.pending_notifications.push(move notif)
+            continue
+        }
+        let reply: RpcReply = parse_rpc_reply(reply_xml)?
+        if !reply.message_id.is_empty() && reply.message_id != msg_id {
+            fail .UnexpectedMessageId { expected: msg_id, got: reply.message_id }
+        }
+        return reply
     }
-    reply
 }
 
 /// Sends `<get>` with optional `filter`.
@@ -196,6 +207,72 @@ pub fn Session.validate(mut s: Session, source: Datastore) -> RpcReply fails { E
     s.rpc(body_validate(source))?
 }
 
+/// Sends RFC 6241 `<copy-config>`.
+pub fn Session.copy_config(mut s: Session, target: Datastore, source: ConfigSource) -> RpcReply fails { Error } {
+    s.rpc(body_copy_config(target, source))?
+}
+
+/// Sends RFC 6241 `<delete-config>`.
+pub fn Session.delete_config(mut s: Session, target: Datastore) -> RpcReply fails { Error } {
+    s.rpc(body_delete_config(target))?
+}
+
+/// Sends RFC 6241 `<kill-session>`.
+pub fn Session.kill_session(mut s: Session, session_id: u64) -> RpcReply fails { Error } {
+    s.rpc(body_kill_session(session_id))?
+}
+
+/// Sends RFC 6241 `<commit>` with full confirmed/persist options.
+pub fn Session.commit_with(mut s: Session, options: CommitOptions) -> RpcReply fails { Error } {
+    s.rpc(body_commit_with(options))?
+}
+
+/// Sends RFC 6241 `<cancel-commit>`.
+pub fn Session.cancel_commit(mut s: Session, persist_id: Option<str>) -> RpcReply fails { Error } {
+    s.rpc(body_cancel_commit(persist_id))?
+}
+
+/// Sends RFC 8526 NMDA `<get-data>`.
+pub fn Session.get_data(mut s: Session, options: GetDataOptions) -> RpcReply fails { Error } {
+    s.rpc(body_get_data(options))?
+}
+
+/// Sends RFC 8526 NMDA `<edit-data>`.
+pub fn Session.edit_data(
+    mut s: Session,
+    datastore: NmdaDatastore,
+    config_xml: str,
+    default_op: Option<DefaultOperation>,
+) -> RpcReply fails { Error } {
+    s.rpc(body_edit_data(datastore, config_xml, default_op))?
+}
+
+/// Sends RFC 5277 `<create-subscription>` to begin streaming asynchronous `<notification>` events.
+pub fn Session.create_subscription(mut s: Session, options: SubscriptionOptions) -> RpcReply fails { Error } {
+    s.rpc(body_create_subscription(options))?
+}
+
+/// Drains and returns any RFC 5277 notifications buffered during interleaved RPC calls.
+pub fn Session.take_notifications(mut s: Session) -> Vec<Notification> {
+    std.mem.take(mut s.pending_notifications)
+}
+
+/// Returns the next RFC 5277 `<notification>` (draining buffered interleaved notifications first,
+/// then reading the next framed message from the session).
+pub fn Session.read_notification(mut s: Session) -> Notification fails { Error } {
+    if !s.pending_notifications.is_empty() {
+        let first: Notification = s.pending_notifications[0].clone()
+        let rest: Vec<Notification> = Vec.with_capacity(s.pending_notifications.len() - 1)
+        for i in 1..s.pending_notifications.len() {
+            rest.push(s.pending_notifications[i].clone())
+        }
+        s.pending_notifications = rest
+        return first
+    }
+    let raw: str = read_framed_msg(mut s.child, mut s.decoder, s.timeout_ns)?
+    parse_notification(raw)?
+}
+
 /// Sends `<close-session/>`, closes stdin, and reaps the underlying subprocess.
 pub fn Session.close(move s: Session) needs { std.sys.Process } fails { Error } {
     match s {
@@ -206,11 +283,9 @@ pub fn Session.close(move s: Session) needs { std.sys.Process } fails { Error } 
             let send_res = try child.write_all(frame.view_of())
             if send_res is .Ok(_) {
                 let read_res = try read_framed_msg(mut child, mut decoder, timeout_ns)
-                if read_res is .Err(_) {
-                    // Best-effort close reply read; peer may close immediately after <close-session/>.
-                    child.close_stdin()
-                }
+                if read_res is .Err(_) { () }
             }
+            child.close_stdin()
             let close_res = try child.close_exit()
             if close_res is .Err(e) { fail .Io(e) }
         },
@@ -236,6 +311,7 @@ priv fn clone_errors(errs: Vec<RpcError>) -> Vec<RpcError> {
             error_type: errs[i].error_type.clone(),
             error_tag: errs[i].error_tag.clone(),
             error_severity: errs[i].error_severity.clone(),
+            error_app_tag: errs[i].error_app_tag.clone(),
             error_path: errs[i].error_path.clone(),
             error_message: errs[i].error_message.clone(),
             error_info: errs[i].error_info.clone(),
