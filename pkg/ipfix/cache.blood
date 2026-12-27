@@ -1,0 +1,295 @@
+/// Exporter-scoped, HashDoS-safe, TTL-expiring IPFIX / NetFlow v9 `TemplateCache` (`namespace net.ipfix`).
+/// Pure `needs {}`, zero FFI.
+namespace net.ipfix
+
+priv const DEFAULT_EXPORTER: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.UNSPECIFIED)
+priv const DEFAULT_SIP_SEED: [u8; 16] = [
+    0x49, 0x50, 0x46, 0x49, 0x58, 0x2d, 0x54, 0x4d,
+    0x50, 0x4c, 0x2d, 0x43, 0x41, 0x43, 0x48, 0x45,
+]
+
+/// RFC 7011 §8 / §8.4 transport-session scope key (`version`, exporter IP:port, collector IP:port).
+/// Isolates IPFIX (v10) from NetFlow v9 and prevents collisions between multiple UDP sessions
+/// sharing an exporter IP and Observation Domain ID (e.g. behind NAT or multiple exporter processes).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct TransportSession {
+    pub version: u16 = VERSION_IPFIX,
+    pub exporter_ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.UNSPECIFIED),
+    pub exporter_port: u16 = 0,
+    pub collector_ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.UNSPECIFIED),
+    pub collector_port: u16 = 0,
+}
+
+/// Convenience constructor for a [[TransportSession]] scoped by protocol `version` and `exporter_ip`.
+pub fn TransportSession.for_exporter(version: u16, exporter_ip: std.sys.IpAddr) -> TransportSession {
+    TransportSession {
+        version,
+        exporter_ip,
+        exporter_port: 0,
+        collector_ip: DEFAULT_EXPORTER,
+        collector_port: 0,
+    }
+}
+
+priv fn push_ip_key(ip: std.sys.IpAddr, mut out: std.bytes.Bytes) {
+    match ip {
+        .V4(v4) => { out.push_byte(4u8); out.push_bytes(v4.octets()) },
+        .V6(v6) => { out.push_byte(6u8); out.push_bytes(v6.octets()) },
+    }
+}
+
+priv fn encode_session_key(session: TransportSession, domain_id: u32, template_id: u16) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(46)
+    out.push_u16_be(session.version)
+    push_ip_key(session.exporter_ip, mut out)
+    out.push_u16_be(session.exporter_port)
+    push_ip_key(session.collector_ip, mut out)
+    out.push_u16_be(session.collector_port)
+    out.push_u32_be(domain_id)
+    out.push_u16_be(template_id)
+    out.into_vec()
+}
+
+priv struct CachedTemplateEntry {
+    session: TransportSession,
+    domain_id: u32,
+    template: Template,
+    expires_at_secs: u64,
+    order_seq: u64,
+}
+
+/// Stateful, transport-session-scoped IPFIX / NetFlow v9 template cache backed by SipHash-1-3 `std.SecureMap`.
+///
+/// Supports per-session `(version, exporter_ip, exporter_port, collector_ip, collector_port, domain_id, template_id)`
+/// isolation per RFC 7011 §8/§8.4, RFC 7011 §8.1 template withdrawals, optional TTL expiration (`ttl_secs > 0`),
+/// and bounded capacity with expired-first eviction (`min_expires_at_secs` watermark).
+pub struct TemplateCache {
+    priv map: std.SecureMap<Vec<u8>, CachedTemplateEntry>,
+    priv max_entries: u64,
+    priv ttl_secs: u64,
+    priv next_seq: u64,
+    priv min_expires_at_secs: u64,
+}
+
+/// Creates a default `TemplateCache` (`max_entries = 4096`, no TTL expiry).
+pub fn TemplateCache.new() -> TemplateCache {
+    TemplateCache.with_options(DEFAULT_SIP_SEED, DEFAULT_MAX_TEMPLATES, 0u64)
+}
+
+/// Creates a `TemplateCache` with caller-provided SipHash key, capacity cap, and optional TTL (`0` = no expiry).
+pub fn TemplateCache.with_options(seed: [u8; 16], max_entries: u64, ttl_secs: u64) -> TemplateCache {
+    let cap: u64 = if max_entries == 0 { 1 } else { max_entries }
+    TemplateCache {
+        map: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)),
+        max_entries: cap,
+        ttl_secs,
+        next_seq: 1,
+        min_expires_at_secs: std.u64.MAX,
+    }
+}
+
+/// Purges all templates expired at or before `now_secs`, returning the number removed.
+pub fn TemplateCache.purge_expired(mut cache: TemplateCache, now_secs: u64) -> u64 {
+    if cache.ttl_secs == 0 || now_secs == 0 { return 0 }
+    let before: u64 = cache.map.len()
+    let next_min: u64 = std.u64.MAX
+    cache.map.retain({ _k, entry =>
+        let expired: bool = entry.expires_at_secs != 0 && entry.expires_at_secs <= now_secs
+        if !expired && entry.expires_at_secs != 0 && entry.expires_at_secs < next_min {
+            next_min = entry.expires_at_secs
+        }
+        !expired
+    })
+    cache.min_expires_at_secs = next_min
+    before - cache.map.len()
+}
+
+priv fn TemplateCache.evict_oldest(mut cache: TemplateCache) {
+    let keys: Vec<Vec<u8>> = cache.map.keys()
+    let oldest_seq: u64 = std.u64.MAX
+    let oldest_key: Option<Vec<u8>> = .None
+    for i in 0..keys.len() {
+        if cache.map.get_view(keys[i]) is .Some(e) {
+            if e.order_seq < oldest_seq {
+                oldest_seq = e.order_seq
+                oldest_key = .Some(keys[i].clone())
+            }
+        }
+    }
+    if oldest_key is .Some(ok) {
+        let _ = cache.map.remove(ok)
+    }
+}
+
+/// Inserts or refreshes a template scoped by `(session, domain_id, template.id)` at `now_secs`.
+pub fn TemplateCache.insert_session(
+    mut cache: TemplateCache,
+    session: TransportSession,
+    domain_id: u32,
+    template: Template,
+    now_secs: u64,
+) {
+    let key: Vec<u8> = encode_session_key(session, domain_id, template.id)
+    let is_new: bool = !cache.map.contains(key)
+    if is_new && cache.map.len() >= cache.max_entries {
+        if cache.ttl_secs > 0 && now_secs >= cache.min_expires_at_secs {
+            let _ = cache.purge_expired(now_secs)
+        }
+        if cache.map.len() >= cache.max_entries {
+            cache.evict_oldest()
+        }
+    }
+    let exp: u64 = if cache.ttl_secs > 0 && now_secs > 0 {
+        std.u64.saturating_add(now_secs, cache.ttl_secs)
+    } else {
+        0u64
+    }
+    if exp != 0 && exp < cache.min_expires_at_secs {
+        cache.min_expires_at_secs = exp
+    }
+    let seq: u64 = cache.next_seq
+    cache.next_seq = std.u64.saturating_add(cache.next_seq, 1u64)
+    cache.map.insert(
+        move key,
+        CachedTemplateEntry {
+            session,
+            domain_id,
+            template: template.clone(),
+            expires_at_secs: exp,
+            order_seq: seq,
+        },
+    )
+}
+
+/// Looks up `(session, domain_id, template_id)` at `now_secs`, returning `.None` if missing or expired.
+pub fn TemplateCache.lookup_session(
+    cache: TemplateCache,
+    session: TransportSession,
+    domain_id: u32,
+    template_id: u16,
+    now_secs: u64,
+) -> Option<Template> {
+    let key: Vec<u8> = encode_session_key(session, domain_id, template_id)
+    match cache.map.get_view(key) {
+        .Some(e) => {
+            if cache.ttl_secs > 0 && now_secs > 0 && e.expires_at_secs != 0 && e.expires_at_secs <= now_secs {
+                .None
+            } else {
+                .Some(e.template.clone())
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Returns `true` if `(session, domain_id, template_id)` is stored as an Options Template
+/// (`scope_count > 0`), ignoring TTL expiry so withdrawal encoders always select Set ID 3.
+pub fn TemplateCache.is_options_template_stored(
+    cache: TemplateCache,
+    session: TransportSession,
+    domain_id: u32,
+    template_id: u16,
+) -> bool {
+    let key: Vec<u8> = encode_session_key(session, domain_id, template_id)
+    match cache.map.get_view(key) {
+        .Some(e) => e.template.scope_count > 0,
+        .None => false,
+    }
+}
+
+/// Withdraws one template `(session, domain_id, template_id)` per RFC 7011 §8.1.
+/// When `options_only` is `.Some(flag)`, removes the entry only if its kind (`scope_count > 0`) matches `flag`.
+pub fn TemplateCache.withdraw_session(
+    mut cache: TemplateCache,
+    session: TransportSession,
+    domain_id: u32,
+    template_id: u16,
+    options_only: Option<bool>,
+) -> bool {
+    let key: Vec<u8> = encode_session_key(session, domain_id, template_id)
+    if options_only is .Some(want_opt) {
+        match cache.map.get_view(key) {
+            .Some(e) => {
+                let is_opt: bool = e.template.scope_count > 0
+                if is_opt != want_opt { return false }
+            },
+            .None => return false,
+        }
+    }
+    cache.map.remove(key) is .Some(_)
+}
+
+/// Withdraws all regular (`options_only = false`) or all options (`options_only = true`) templates
+/// for `(session, domain_id)` per RFC 7011 §8.1.
+pub fn TemplateCache.withdraw_all_session(
+    mut cache: TemplateCache,
+    session: TransportSession,
+    domain_id: u32,
+    options_only: bool,
+) -> u64 {
+    let before: u64 = cache.map.len()
+    cache.map.retain({ _k, entry =>
+        let same_scope: bool = entry.session == session && entry.domain_id == domain_id
+        let is_opt: bool = entry.template.scope_count > 0
+        !(same_scope && is_opt == options_only)
+    })
+    before - cache.map.len()
+}
+
+/// Inserts or refreshes an IPFIX template scoped by `(exporter, domain_id, template.id)` at `now_secs`.
+pub fn TemplateCache.insert_for(
+    mut cache: TemplateCache,
+    exporter: std.sys.IpAddr,
+    domain_id: u32,
+    template: Template,
+    now_secs: u64,
+) {
+    cache.insert_session(TransportSession.for_exporter(VERSION_IPFIX, exporter), domain_id, template, now_secs)
+}
+
+/// Looks up an IPFIX template `(exporter, domain_id, template_id)` at `now_secs`, returning `.None` if missing or expired.
+pub fn TemplateCache.lookup_for(
+    cache: TemplateCache,
+    exporter: std.sys.IpAddr,
+    domain_id: u32,
+    template_id: u16,
+    now_secs: u64,
+) -> Option<Template> {
+    cache.lookup_session(TransportSession.for_exporter(VERSION_IPFIX, exporter), domain_id, template_id, now_secs)
+}
+
+/// Withdraws one IPFIX template `(exporter, domain_id, template_id)` per RFC 7011 §8.1.
+pub fn TemplateCache.withdraw(
+    mut cache: TemplateCache,
+    exporter: std.sys.IpAddr,
+    domain_id: u32,
+    template_id: u16,
+) -> bool {
+    cache.withdraw_session(TransportSession.for_exporter(VERSION_IPFIX, exporter), domain_id, template_id, .None)
+}
+
+/// Withdraws all regular (`options_only = false`) or all options (`options_only = true`) IPFIX templates
+/// for `(exporter, domain_id)` per RFC 7011 §8.1.
+pub fn TemplateCache.withdraw_all(
+    mut cache: TemplateCache,
+    exporter: std.sys.IpAddr,
+    domain_id: u32,
+    options_only: bool,
+) -> u64 {
+    cache.withdraw_all_session(TransportSession.for_exporter(VERSION_IPFIX, exporter), domain_id, options_only)
+}
+
+/// Backwards-compatible insert scoped by `(domain_id, template.id)` on the default exporter.
+pub fn TemplateCache.insert(mut cache: TemplateCache, domain_id: u32, template: Template) {
+    cache.insert_for(DEFAULT_EXPORTER, domain_id, template, 0u64)
+}
+
+/// Backwards-compatible lookup scoped by `(domain_id, template_id)` on the default exporter.
+pub fn TemplateCache.lookup(cache: TemplateCache, domain_id: u32, template_id: u16) -> Option<Template> {
+    cache.lookup_for(DEFAULT_EXPORTER, domain_id, template_id, 0u64)
+}
+
+/// Number of templates currently stored in `cache`.
+pub fn TemplateCache.len(cache: TemplateCache) -> u64 {
+    cache.map.len()
+}

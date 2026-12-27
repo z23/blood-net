@@ -1,0 +1,306 @@
+/// Tunnel-aware L2/QinQ/MPLS/GRE/VXLAN/Geneve/IPv4/IPv6-ext/TCP/UDP/ICMP sampled packet header parser
+/// (`namespace net.sflow`). Pure `needs {}`, zero FFI.
+namespace net.sflow
+
+priv struct L3Parsed {
+    src_ip: Option<std.sys.IpAddr>,
+    dst_ip: Option<std.sys.IpAddr>,
+    ip_proto: Option<u8>,
+    dscp: Option<u8>,
+    ttl: Option<u8>,
+    l4_off: Option<u64>,
+}
+
+priv fn walk_ipv6_ext_headers(raw: [u8], start: u64, init_nh: u8) -> (u8, Option<u64>) {
+    let proto: u8 = init_nh
+    let off: u64 = start
+    for _ in 0..8u64 {
+        if proto == 0u8 || proto == 43u8 || proto == 60u8 {
+            if raw.len() - off < 2 { return (proto, .None) }
+            let next_hdr: u8 = raw[off]
+            let ext_len: u64 = (raw[off + 1].to_u64() + 1) * 8
+            if ext_len > raw.len() - off { return (proto, .None) }
+            proto = next_hdr
+            off += ext_len
+        } else if proto == 44u8 {
+            if raw.len() - off < 8 { return (proto, .None) }
+            let next_hdr: u8 = raw[off]
+            // RFC 8200 §4.5: non-zero 13-bit fragment offset (bytes 2..4, top 13 bits) has no L4 header.
+            let frag_off: u16 = std.bytes.load_u16_be(raw, off + 2) & 0xfff8u16
+            if frag_off != 0u16 {
+                return (next_hdr, .None)
+            }
+            proto = next_hdr
+            off += 8
+        } else if proto == 51u8 {
+            if raw.len() - off < 2 { return (proto, .None) }
+            let next_hdr: u8 = raw[off]
+            let ext_len: u64 = (raw[off + 1].to_u64() + 2) * 4
+            if ext_len > raw.len() - off { return (proto, .None) }
+            proto = next_hdr
+            off += ext_len
+        } else {
+            return (proto, .Some(off))
+        }
+    }
+    if proto == 0u8 || proto == 43u8 || proto == 44u8 || proto == 51u8 || proto == 60u8 {
+        (proto, .None)
+    } else {
+        (proto, .Some(off))
+    }
+}
+
+priv fn parse_l3(raw: [u8], pos: u64, ethertype: u16) -> L3Parsed {
+    if ethertype == 0x0800u16 && raw.len() - pos >= 20 {
+        let ihl: u64 = (raw[pos] & 0x0fu8).to_u64() * 4
+        if ihl >= 20 && ihl <= raw.len() - pos {
+            // RFC 791: non-zero 13-bit fragment offset means payload does not start with an L4 header.
+            let frag_off: u16 = std.bytes.load_u16_be(raw, pos + 6) & 0x1fffu16
+            let l4_off: Option<u64> = if frag_off == 0u16 { .Some(pos + ihl) } else { .None }
+            return L3Parsed {
+                src_ip: .Some(.V4(std.sys.Ipv4Addr.from_octets([raw[pos + 12], raw[pos + 13], raw[pos + 14], raw[pos + 15]]))),
+                dst_ip: .Some(.V4(std.sys.Ipv4Addr.from_octets([raw[pos + 16], raw[pos + 17], raw[pos + 18], raw[pos + 19]]))),
+                ip_proto: .Some(raw[pos + 9]),
+                dscp: .Some(raw[pos + 1] >> 2u8),
+                ttl: .Some(raw[pos + 8]),
+                l4_off,
+            }
+        }
+    } else if ethertype == 0x86ddu16 && raw.len() - pos >= 40 {
+        let s6: [u8; 16] = [0u8; 16]
+        let d6: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 {
+            s6[i] = raw[pos + 8 + i]
+            d6[i] = raw[pos + 24 + i]
+        }
+        let tc: u8 = ((raw[pos] & 0x0fu8) << 4u8) | (raw[pos + 1] >> 4u8)
+        let (final_proto, l4_off) = walk_ipv6_ext_headers(raw, pos + 40, raw[pos + 6])
+        return L3Parsed {
+            src_ip: .Some(.V6(std.sys.Ipv6Addr.from_octets(s6))),
+            dst_ip: .Some(.V6(std.sys.Ipv6Addr.from_octets(d6))),
+            ip_proto: .Some(final_proto),
+            dscp: .Some(tc >> 2u8),
+            ttl: .Some(raw[pos + 7]),
+            l4_off,
+        }
+    }
+    L3Parsed { src_ip: .None, dst_ip: .None, ip_proto: .None, dscp: .None, ttl: .None, l4_off: .None }
+}
+
+priv fn peel_mpls(raw: [u8], mut pos: u64, mut labels: Vec<u32>) -> u16 {
+    for _ in 0..12u64 {
+        if raw.len() - pos < 4 { return 0u16 }
+        let entry: u32 = std.bytes.load_u32_be(raw, pos)
+        pos += 4
+        labels.push(entry >> 12u32)
+        if (entry & 0x0100u32) != 0u32 { break }
+    }
+    if pos < raw.len() {
+        let ver: u8 = raw[pos] >> 4u8
+        if ver == 4u8 { return 0x0800u16 }
+        if ver == 6u8 { return 0x86ddu16 }
+    }
+    0u16
+}
+
+/// Parses an RFC 7348 VXLAN header following an 8-byte UDP header at `udp_off`, returning `(vni, inner_off)`.
+priv fn try_parse_vxlan(raw: [u8], udp_off: u64) -> Option<(u32, u64)> {
+    if raw.len() - udp_off < 16 { return .None }
+    let vx: u64 = udp_off + 8
+    if (raw[vx] & 0x08u8) == 0u8 { return .None }
+    let vni: u32 = (raw[vx + 4].to_u32() << 16u32)
+        | (raw[vx + 5].to_u32() << 8u32)
+        | raw[vx + 6].to_u32()
+    .Some((vni, vx + 8))
+}
+
+/// Parses an RFC 8926 Geneve header following an 8-byte UDP header at `udp_off`, returning `(vni, proto, inner_off)`.
+priv fn try_parse_geneve(raw: [u8], udp_off: u64) -> Option<(u32, u16, u64)> {
+    if raw.len() - udp_off < 16 { return .None }
+    let g: u64 = udp_off + 8
+    // Version is top 2 bits of byte 0 and MUST be 0 per RFC 8926 §3.4.
+    if (raw[g] >> 6u8) != 0u8 { return .None }
+    let opt_len: u64 = (raw[g] & 0x3fu8).to_u64() * 4u64
+    let g_len: u64 = 8u64 + opt_len
+    if g_len > raw.len() - g { return .None }
+    let proto_type: u16 = std.bytes.load_u16_be(raw, g + 2)
+    let vni: u32 = (raw[g + 4].to_u32() << 16u32)
+        | (raw[g + 5].to_u32() << 8u32)
+        | raw[g + 6].to_u32()
+    .Some((vni, proto_type, g + g_len))
+}
+
+/// Parses an RFC 2784/2890 GRE header at `off`, returning `(gre_proto, inner_off_opt)`.
+priv fn try_parse_gre(raw: [u8], off: u64) -> Option<(u16, Option<u64>)> {
+    if raw.len() - off < 4 { return .None }
+    let gre_flags: u16 = std.bytes.load_u16_be(raw, off)
+    let gre_proto: u16 = std.bytes.load_u16_be(raw, off + 2)
+    let hdr_len: u64 = 4
+    if (gre_flags & 0x8000u16) != 0u16 { hdr_len += 4 }
+    if (gre_flags & 0x2000u16) != 0u16 { hdr_len += 4 }
+    if (gre_flags & 0x1000u16) != 0u16 { hdr_len += 4 }
+    if hdr_len <= raw.len() - off {
+        .Some((gre_proto, .Some(off + hdr_len)))
+    } else {
+        .Some((gre_proto, .None))
+    }
+}
+
+priv fn parse_inner_eth_or_ip(
+    raw: [u8],
+    start: u64,
+    inner_ethertype: u16,
+    depth: u8,
+    mut summary: HeaderSummary,
+) {
+    if depth >= 4u8 { return }
+    let pos: u64 = start
+    let et: u16 = inner_ethertype
+    if et == 0x6558u16 {
+        // Transparent Ethernet Bridging (VXLAN, Geneve TEB, or GRE TEB)
+        if raw.len() - pos < 14 { return }
+        et = std.bytes.load_u16_be(raw, pos + 12)
+        pos += 14
+        for _ in 0..2u64 {
+            if (et == 0x8100u16 || et == 0x88a8u16) && raw.len() - pos >= 4 {
+                et = std.bytes.load_u16_be(raw, pos + 2)
+                pos += 4
+            } else {
+                break
+            }
+        }
+    }
+    if et == 0x8847u16 || et == 0x8848u16 {
+        et = peel_mpls(raw, mut pos, mut summary.mpls_labels)
+    }
+    let l3: L3Parsed = parse_l3(raw, pos, et)
+    if l3.src_ip is .None { return }
+    summary.inner_src_ip = l3.src_ip
+    summary.inner_dst_ip = l3.dst_ip
+    summary.inner_ip_proto = l3.ip_proto
+    summary.inner_src_port = .None
+    summary.inner_dst_port = .None
+    if l3.l4_off is .Some(off) && l3.ip_proto is .Some(proto) {
+        if (proto == 6u8 || proto == 17u8) && raw.len() - off >= 4 {
+            let sp: u16 = std.bytes.load_u16_be(raw, off)
+            let dp: u16 = std.bytes.load_u16_be(raw, off + 2)
+            summary.inner_src_port = .Some(sp)
+            summary.inner_dst_port = .Some(dp)
+            if proto == 17u8 && dp == 4789u16 {
+                if try_parse_vxlan(raw, off) is .Some((vni, next_off)) {
+                    if summary.vxlan_vni is .None { summary.vxlan_vni = .Some(vni) }
+                    parse_inner_eth_or_ip(raw, next_off, 0x6558u16, depth + 1u8, mut summary)
+                }
+            } else if proto == 17u8 && dp == 6081u16 {
+                if try_parse_geneve(raw, off) is .Some((vni, gproto, next_off)) {
+                    if summary.geneve_vni is .None { summary.geneve_vni = .Some(vni) }
+                    parse_inner_eth_or_ip(raw, next_off, gproto, depth + 1u8, mut summary)
+                }
+            }
+        } else if proto == 47u8 {
+            if try_parse_gre(raw, off) is .Some((gproto, next_opt)) {
+                if summary.gre_protocol is .None { summary.gre_protocol = .Some(gproto) }
+                if next_opt is .Some(next_off) {
+                    parse_inner_eth_or_ip(raw, next_off, gproto, depth + 1u8, mut summary)
+                }
+            }
+        }
+    }
+}
+
+/// Extracts L2 MAC/QinQ VLAN, MPLS label stack, IPv4/IPv6 (with extension headers and fragment
+/// safety), TCP/UDP/ICMP, and GRE/VXLAN/Geneve inner tunnel fields from a sampled raw header.
+pub fn parse_header_summary(header_protocol: u32, raw: [u8]) -> HeaderSummary fails { Error } {
+    let pos: u64 = 0
+    let ethertype: u16 = 0
+    let src_mac: Option<MacAddr> = .None
+    let dst_mac: Option<MacAddr> = .None
+    let outer_vlan_id: Option<u16> = .None
+    let vlan_id: Option<u16> = .None
+    let mpls_labels: Vec<u32> = []
+
+    if header_protocol == HEADER_ETHERNET_ISO88023 {
+        if raw.len() < 14 { fail .Truncated }
+        dst_mac = .Some(MacAddr { octets: [raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]] })
+        src_mac = .Some(MacAddr { octets: [raw[6], raw[7], raw[8], raw[9], raw[10], raw[11]] })
+        ethertype = std.bytes.load_u16_be(raw, 12)
+        pos = 14
+        let vlans: Vec<u16> = []
+        for _ in 0..2u64 {
+            if ethertype == 0x8100u16 || ethertype == 0x88a8u16 {
+                if raw.len() - pos < 4 { fail .Truncated }
+                let tci: u16 = std.bytes.load_u16_be(raw, pos)
+                vlans.push(tci & 0x0fffu16)
+                ethertype = std.bytes.load_u16_be(raw, pos + 2)
+                pos += 4
+            } else {
+                break
+            }
+        }
+        if vlans.len() == 1 {
+            vlan_id = .Some(vlans[0])
+        } else if vlans.len() >= 2 {
+            outer_vlan_id = .Some(vlans[0])
+            vlan_id = .Some(vlans[1])
+        }
+        if ethertype == 0x8847u16 || ethertype == 0x8848u16 {
+            ethertype = peel_mpls(raw, mut pos, mut mpls_labels)
+        }
+    } else if header_protocol == HEADER_IPV4 {
+        ethertype = 0x0800u16
+    } else if header_protocol == HEADER_IPV6 {
+        ethertype = 0x86ddu16
+    } else if header_protocol == HEADER_MPLS {
+        ethertype = peel_mpls(raw, mut pos, mut mpls_labels)
+    } else {
+        return HeaderSummary { ethertype: 0 }
+    }
+
+    let l3: L3Parsed = parse_l3(raw, pos, ethertype)
+    let summary: HeaderSummary = HeaderSummary {
+        ethertype,
+        src_mac,
+        dst_mac,
+        outer_vlan_id,
+        vlan_id,
+        mpls_labels,
+        src_ip: l3.src_ip,
+        dst_ip: l3.dst_ip,
+        ip_proto: l3.ip_proto,
+        dscp: l3.dscp,
+        ttl: l3.ttl,
+    }
+
+    if l3.l4_off is .Some(off) && l3.ip_proto is .Some(proto) {
+        if (proto == 6u8 || proto == 17u8) && raw.len() - off >= 4 {
+            let sp: u16 = std.bytes.load_u16_be(raw, off)
+            let dp: u16 = std.bytes.load_u16_be(raw, off + 2)
+            summary.src_port = .Some(sp)
+            summary.dst_port = .Some(dp)
+            if proto == 6u8 && raw.len() - off >= 14 {
+                summary.tcp_flags = .Some(raw[off + 13])
+            } else if proto == 17u8 && dp == 4789u16 {
+                if try_parse_vxlan(raw, off) is .Some((vni, next_off)) {
+                    summary.vxlan_vni = .Some(vni)
+                    parse_inner_eth_or_ip(raw, next_off, 0x6558u16, 1u8, mut summary)
+                }
+            } else if proto == 17u8 && dp == 6081u16 {
+                if try_parse_geneve(raw, off) is .Some((vni, gproto, next_off)) {
+                    summary.geneve_vni = .Some(vni)
+                    parse_inner_eth_or_ip(raw, next_off, gproto, 1u8, mut summary)
+                }
+            }
+        } else if (proto == 1u8 || proto == 58u8) && raw.len() - off >= 2 {
+            summary.icmp_type = .Some(raw[off])
+            summary.icmp_code = .Some(raw[off + 1])
+        } else if proto == 47u8 {
+            if try_parse_gre(raw, off) is .Some((gproto, next_opt)) {
+                summary.gre_protocol = .Some(gproto)
+                if next_opt is .Some(next_off) {
+                    parse_inner_eth_or_ip(raw, next_off, gproto, 1u8, mut summary)
+                }
+            }
+        }
+    }
+    summary
+}
