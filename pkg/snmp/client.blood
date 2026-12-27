@@ -106,6 +106,8 @@ priv fn exchange_v12_on_socket(
     attempts: u8,
     wire: [u8],
     want_req_id: i32,
+    want_version: Version,
+    want_community: str,
 ) -> Pdu needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let max_tries: u64 = if attempts == 0 { 1 } else { attempts.to_u64() }
     let eff_ms: u64 = if timeout_ms == 0 { 1 } else { timeout_ms.to_u64() }
@@ -134,6 +136,7 @@ priv fn exchange_v12_on_socket(
                 if info.addr != agent { continue }
                 let dec_res = try decode_message(rx.view_of())
                 let .Ok(resp) = dec_res else { continue }
+                if resp.version != want_version || resp.community != want_community { continue }
                 if !(resp.pdu.kind is .Response) || resp.pdu.request_id != want_req_id {
                     continue
                 }
@@ -220,6 +223,8 @@ priv fn UdpClient.exchange_pdu(
         c.options.attempts,
         wire.view_of(),
         req_id,
+        c.options.version,
+        c.options.community,
     )?
 }
 
@@ -404,6 +409,11 @@ pub struct V3Client {
     priv next_id: i32,
     priv salt_counter: u64,
     priv engine: Option<UsmEngineState>,
+    priv engine_sync_ns: u64,
+    priv auth_pw_bytes: Vec<u8>,
+    priv priv_pw_bytes: Vec<u8>,
+    priv base_loc_auth: Vec<u8>,
+    priv base_loc_priv: Vec<u8>,
     priv cached_creds: V3Credentials,
 }
 
@@ -426,15 +436,40 @@ pub fn V3Client.open(
             fail e
         }
     }
+    let auth_pw_bytes: Vec<u8> = std.bytes.of_str(options.credentials.auth_password)
+    let priv_pw_bytes: Vec<u8> = std.bytes.of_str(options.credentials.priv_password)
+    let base_loc_auth: Vec<u8> = options.credentials.localized_auth_key.clone()
+    let base_loc_priv: Vec<u8> = options.credentials.localized_priv_key.clone()
+    let redacted_creds: V3Credentials = V3Credentials {
+        user_name: options.credentials.user_name.clone(),
+        security_level: options.credentials.security_level,
+        auth_protocol: options.credentials.auth_protocol,
+        priv_protocol: options.credentials.priv_protocol,
+    }
+    let stored_opts: V3Options = V3Options {
+        agent: options.agent,
+        credentials: redacted_creds.clone(),
+        context_engine_id: options.context_engine_id.clone(),
+        context_name: options.context_name.clone(),
+        timeout_ms: options.timeout_ms,
+        attempts: options.attempts,
+        max_repetitions: options.max_repetitions,
+        max_msg_size: options.max_msg_size,
+    }
     V3Client {
         guard: SnmpClientGuard {},
-        options: options.clone(),
+        options: stored_opts,
         fd,
         poller,
         next_id: start_id,
         salt_counter: salt_init,
         engine: .None,
-        cached_creds: options.credentials.clone(),
+        engine_sync_ns: 0,
+        auth_pw_bytes,
+        priv_pw_bytes,
+        base_loc_auth,
+        base_loc_priv,
+        cached_creds: redacted_creds,
     }
 }
 
@@ -452,15 +487,99 @@ priv fn V3Client.next_salt(mut c: V3Client) -> [u8; 8] {
     out
 }
 
-/// Returns the currently discovered authoritative engine state, if discovered.
+/// Returns the currently discovered authoritative engine state, advancing `engine_time` by
+/// monotonic elapsed seconds since last synchronization per RFC 3414 §2.3.
 pub fn V3Client.engine_state(c: V3Client) -> Option<UsmEngineState> {
     match c.engine {
-        .Some(e) => .Some(UsmEngineState {
-            engine_id: e.engine_id.clone(),
-            engine_boots: e.engine_boots,
-            engine_time: e.engine_time,
-        }),
+        .Some(e) => {
+            let now_ns: u64 = std.perf.now_ns()
+            let elapsed_secs: u64 = if now_ns >= c.engine_sync_ns {
+                (now_ns - c.engine_sync_ns) / 1_000_000_000u64
+            } else {
+                0u64
+            }
+            let total_time: u64 = e.engine_time.to_u64() + elapsed_secs
+            let max_i32: u64 = 2_147_483_647u64
+            let (boots, time): (i32, i32) = if total_time < max_i32 {
+                (e.engine_boots, total_time.to_i32())
+            } else {
+                let wraps: u64 = total_time / max_i32
+                let rem: u64 = total_time % max_i32
+                let b_u64: u64 = std.u64.saturating_add(e.engine_boots.to_u64(), wraps)
+                if b_u64 >= max_i32 { (2_147_483_647i32, 0i32) } else { (b_u64.to_i32(), rem.to_i32()) }
+            }
+            .Some(UsmEngineState {
+                engine_id: e.engine_id.clone(),
+                engine_boots: boots,
+                engine_time: time,
+            })
+        },
         .None => .None,
+    }
+}
+
+priv fn is_unknown_engine_id_report(pdu: Pdu) -> bool {
+    if !(pdu.kind is .Report) { return false }
+    for i in 0..pdu.varbinds.len() {
+        if std.text.show(pdu.varbinds[i].oid) == OID_USM_STATS_UNKNOWN_ENGINE_IDS {
+            return true
+        }
+    }
+    false
+}
+
+priv fn V3Client.localize_for_engine(mut c: V3Client, engine_id: [u8]) fails { Error } {
+    let base: V3Credentials = c.options.credentials
+    let loc_auth: Vec<u8> = if base.security_level is .NoAuthNoPriv {
+        []
+    } else if c.base_loc_auth.len() > 0 {
+        if c.base_loc_auth.len() != base.auth_protocol.digest_len() { fail .BadAuthKey }
+        c.base_loc_auth.clone()
+    } else {
+        let ku: Vec<u8> = password_to_key(base.auth_protocol, c.auth_pw_bytes.view_of())?
+        let kul_res = try localize_key(base.auth_protocol, ku.view_of(), engine_id)
+        std.crypto.Wipe.wipe_in_place(mut ku)
+        let kul: Vec<u8> = kul_res?
+        if kul.len() != base.auth_protocol.digest_len() {
+            std.crypto.Wipe.wipe_in_place(mut kul)
+            fail .BadAuthKey
+        }
+        kul
+    }
+    let loc_priv_res: Result<Vec<u8>, Error> = try {
+        if base.security_level is .AuthPriv {
+            if c.base_loc_priv.len() > 0 {
+                if c.base_loc_priv.len() < base.priv_protocol.key_len() { fail .BadPrivKey }
+                c.base_loc_priv.clone()
+            } else {
+                derive_localized_priv_key(
+                    base.auth_protocol,
+                    base.priv_protocol,
+                    c.priv_pw_bytes.view_of(),
+                    engine_id,
+                )?
+            }
+        } else {
+            []
+        }
+    }
+    let loc_priv: Vec<u8> = match loc_priv_res {
+        .Ok(k) => k,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut loc_auth)
+            fail e
+        },
+    }
+
+    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_auth_key)
+    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_priv_key)
+    c.cached_creds = V3Credentials {
+        user_name: base.user_name.clone(),
+        security_level: base.security_level,
+        auth_protocol: base.auth_protocol,
+        priv_protocol: base.priv_protocol,
+        localized_auth_key: move loc_auth,
+        localized_priv_key: move loc_priv,
     }
 }
 
@@ -488,45 +607,11 @@ pub fn V3Client.discover(
         .None,
         true,
     )?
-    if rep.usm.engine_id.len() == 0 { fail .UnknownEngineId }
-
-    // Pre-localize keys once per discovered engine ID to avoid 1 MiB key expansion on every packet.
-    let base: V3Credentials = c.options.credentials
-    let loc_auth: Vec<u8> = if base.security_level is .NoAuthNoPriv {
-        []
-    } else if base.localized_auth_key.len() > 0 {
-        base.localized_auth_key.clone()
-    } else {
-        let ku: Vec<u8> = password_to_key(base.auth_protocol, base.auth_password)?
-        let kul_res = try localize_key(base.auth_protocol, ku.view_of(), rep.usm.engine_id.view_of())
-        std.crypto.Wipe.wipe_in_place(mut ku)
-        kul_res?
-    }
-    let loc_priv: Vec<u8> = if base.security_level is .AuthPriv {
-        if base.localized_priv_key.len() > 0 {
-            base.localized_priv_key.clone()
-        } else {
-            derive_localized_priv_key(
-                base.auth_protocol,
-                base.priv_protocol,
-                base.priv_password,
-                rep.usm.engine_id.view_of(),
-            )?
-        }
-    } else {
-        []
+    if !is_unknown_engine_id_report(rep.scoped.pdu) || rep.usm.engine_id.len() == 0 {
+        fail .UnknownEngineId
     }
 
-    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_auth_key)
-    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_priv_key)
-    c.cached_creds = V3Credentials {
-        user_name: base.user_name.clone(),
-        security_level: base.security_level,
-        auth_protocol: base.auth_protocol,
-        priv_protocol: base.priv_protocol,
-        localized_auth_key: move loc_auth,
-        localized_priv_key: move loc_priv,
-    }
+    c.localize_for_engine(rep.usm.engine_id.view_of())?
 
     let state: UsmEngineState = UsmEngineState {
         engine_id: rep.usm.engine_id.clone(),
@@ -538,6 +623,7 @@ pub fn V3Client.discover(
         engine_boots: state.engine_boots,
         engine_time: state.engine_time,
     })
+    c.engine_sync_ns = std.perf.now_ns()
     state
 }
 
@@ -549,6 +635,10 @@ priv fn is_not_in_time_windows_report(pdu: Pdu) -> bool {
         }
     }
     false
+}
+
+priv fn should_slide_lcd(est_boots: i32, est_time: i32, got_boots: i32, got_time: i32) -> bool {
+    got_boots > est_boots || (got_boots == est_boots && got_time > est_time)
 }
 
 priv fn V3Client.exchange_pdu(
@@ -598,15 +688,8 @@ priv fn V3Client.exchange_pdu(
         let salt: [u8; 8] = c.next_salt()
         let wire: Vec<u8> = encode_v3_message(msg, c.cached_creds, salt)?
 
-        let check_eng: Option<UsmEngineState> = if retry == 0 {
-            .None
-        } else {
-            .Some(UsmEngineState {
-                engine_id: eng.engine_id.clone(),
-                engine_boots: eng.engine_boots,
-                engine_time: eng.engine_time,
-            })
-        }
+        // Authenticate and decrypt inside the socket loop, then apply RFC 3414 §3.2 item 7b
+        // timeliness validation here so NotInTimeWindow is returned directly instead of Timing out.
         let resp: V3Message = exchange_v3_on_socket(
             c.fd,
             mut c.poller,
@@ -616,39 +699,65 @@ priv fn V3Client.exchange_pdu(
             wire.view_of(),
             mid,
             c.cached_creds,
-            check_eng,
+            .None,
             false,
         )?
 
         if resp.scoped.pdu.kind is .Report {
-            if resp.usm.engine_id.len() > 0 {
+            if retry == 0 && is_not_in_time_windows_report(resp.scoped.pdu) {
+                if resp.usm.engine_id.len() == 0 { fail .UnknownEngineId }
+                if !std.bytes.eq(resp.usm.engine_id.view_of(), eng.engine_id.view_of()) {
+                    // Engine re-initialized with a new ID: re-discover & re-localize before retrying.
+                    let _ = c.discover()?
+                    continue
+                }
+                if resp.usm.engine_boots == 2_147_483_647i32 || resp.usm.engine_boots < eng.engine_boots {
+                    fail .NotInTimeWindow
+                }
                 c.engine = .Some(UsmEngineState {
-                    engine_id: resp.usm.engine_id.clone(),
+                    engine_id: eng.engine_id.clone(),
                     engine_boots: resp.usm.engine_boots,
                     engine_time: resp.usm.engine_time,
                 })
+                c.engine_sync_ns = std.perf.now_ns()
+                continue
             }
-            if retry == 0 && is_not_in_time_windows_report(resp.scoped.pdu) {
+            if retry == 0 && is_unknown_engine_id_report(resp.scoped.pdu) {
+                let _ = c.discover()?
                 continue
             }
             fail .BadReport
         }
 
-        // Enforce timeliness window on normal responses too (even on retry == 0).
+        // RFC 3414 §3.2 item 7b non-authoritative timeliness check & LCD forward slide.
         if !(c.cached_creds.security_level is .NoAuthNoPriv) {
             if !std.bytes.eq(resp.usm.engine_id.view_of(), eng.engine_id.view_of()) {
                 fail .UnknownEngineId
             }
-            if !check_time_window(eng.engine_boots, eng.engine_time, resp.usm.engine_boots, resp.usm.engine_time) {
+            let cur_est: UsmEngineState = c.engine_state() ?? eng
+            if !check_manager_time_window(
+                cur_est.engine_boots,
+                cur_est.engine_time,
+                resp.usm.engine_boots,
+                resp.usm.engine_time,
+            ) {
                 fail .NotInTimeWindow
             }
-        }
-        if resp.usm.engine_id.len() > 0 {
+            if should_slide_lcd(cur_est.engine_boots, cur_est.engine_time, resp.usm.engine_boots, resp.usm.engine_time) {
+                c.engine = .Some(UsmEngineState {
+                    engine_id: resp.usm.engine_id.clone(),
+                    engine_boots: resp.usm.engine_boots,
+                    engine_time: resp.usm.engine_time,
+                })
+                c.engine_sync_ns = std.perf.now_ns()
+            }
+        } else if resp.usm.engine_id.len() > 0 && std.bytes.eq(resp.usm.engine_id.view_of(), eng.engine_id.view_of()) {
             c.engine = .Some(UsmEngineState {
                 engine_id: resp.usm.engine_id.clone(),
                 engine_boots: resp.usm.engine_boots,
                 engine_time: resp.usm.engine_time,
             })
+            c.engine_sync_ns = std.perf.now_ns()
         }
 
         if !(resp.scoped.pdu.kind is .Response) || resp.scoped.pdu.request_id != rid {
@@ -741,9 +850,27 @@ pub fn V3Client.walk(
     out
 }
 
-/// Wipes cached localized keys and closes `c`'s poller and UDP socket.
+/// Wipes all cached/raw credentials and closes `c`'s poller and UDP socket.
 pub fn V3Client.close(move c: V3Client) needs { std.sys.Net, std.sys.Poll } {
-    let V3Client { guard, options: _, fd, poller, next_id: _, salt_counter: _, engine: _, cached_creds } = move c
+    let V3Client {
+        guard,
+        options: _,
+        fd,
+        poller,
+        next_id: _,
+        salt_counter: _,
+        engine: _,
+        engine_sync_ns: _,
+        auth_pw_bytes,
+        priv_pw_bytes,
+        base_loc_auth,
+        base_loc_priv,
+        cached_creds,
+    } = move c
+    std.crypto.Wipe.wipe_in_place(mut auth_pw_bytes)
+    std.crypto.Wipe.wipe_in_place(mut priv_pw_bytes)
+    std.crypto.Wipe.wipe_in_place(mut base_loc_auth)
+    std.crypto.Wipe.wipe_in_place(mut base_loc_priv)
     std.crypto.Wipe.wipe_in_place(mut cached_creds.localized_auth_key)
     std.crypto.Wipe.wipe_in_place(mut cached_creds.localized_priv_key)
     close_udp_and_poller(move fd, mut poller)
