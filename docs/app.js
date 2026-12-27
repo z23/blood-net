@@ -63,9 +63,9 @@ const PACKAGES = [
     cat: "aaa-cli",
     badge: "caps: Net, Random",
     badgeClass: "badge-caps",
-    rfcs: "RFC 2131 · RFC 3046 (Opt 82) · RFC 3442 · RFC 4388 · RFC 8415 · IA_PD",
-    desc: "DHCPv4 (Option 82 Circuit/Remote/Link/VRF, Option 121 routes, Option 119 search, Leasequery, DORA) and DHCPv6 (DUIDs, IA_NA, IA_PD prefix delegation, Relay-Forw/Repl, SARR).",
-    apis: ["encode_v4", "decode_v4", "encode_v6", "decode_v6", "Dhcp.Live", "Dhcp.Mock"],
+    rfcs: "RFC 2131 · 3046 · 3118 · 3442 · 3925 · 4388 · 5007 · 5460 · 6926 · 8415",
+    desc: "DHCPv4 (Option 82 Circuit/Remote/Link/VRF, Option 43 & 124/125 vendor TLVs, RFC 3118 Delayed Auth HMAC-MD5, Option 121 routes, Option 119 search, Leasequery & Bulk TCP stream, sans-I/O T1/T2 LeaseFsmV4, DORA) and DHCPv6 (DUIDs, IA_NA, IA_PD, Relay-Forw/Repl, Renew/Rebind/Release/Confirm/Decline/InfoReq/Leasequery & Bulk TCP stream, SARR) with hardened pooled UdpClient.",
+    apis: ["encode_v4", "decode_v4", "encode_v6", "decode_v6", "LeaseFsmV4", "sign_v4_delayed_auth", "BulkLeasequeryV4Stream", "UdpClient", "Dhcp.Live", "Dhcp.Mock"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/dhcp --name net.dhcp --caps Net,Random`,
   },
   {
