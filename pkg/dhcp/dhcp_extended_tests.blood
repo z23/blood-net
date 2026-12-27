@@ -1,0 +1,434 @@
+/// Extended tests for `net.dhcp`: RFC 2131 §4.4 `LeaseFsmV4`, DHCPv4/v6 lifecycle & Leasequery builders,
+/// RFC 3118 Delayed Auth (HMAC-MD5), Option 43 & RFC 3925 Option 124/125 vendor TLVs,
+/// RFC 6926 / RFC 5460 Bulk Leasequery TCP framers, and hardened pooled `UdpClient` stray-flood immunity.
+namespace net.dhcp
+
+test "lease_fsm_v4 drives init -> selecting -> requesting -> bound -> t1 renew -> t2 rebind -> expiry and release" {
+    let mac: [u8; 6] = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]
+    let giaddr: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 1, 1])
+    let srv_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 5])
+    let lease_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 1, 50])
+
+    // Start at u32.MAX to verify wrap-safe XID increment.
+    let fsm: LeaseFsmV4 = LeaseFsmV4.new(mac, 0xffff_ffffu32, giaddr, [.SubscriberId("sub-1")])
+    let start_actions: Vec<LeaseActionV4> = fsm.start()
+    assert fsm.state == .Selecting
+    assert start_actions.len() == 2
+
+    // Offer -> Request
+    let offer: V4Packet = V4Packet {
+        op: .BootReply,
+        xid: fsm.current_xid,
+        yiaddr: lease_ip,
+        giaddr,
+        chaddr: mac_to_chaddr(mac),
+        options: [
+            .MessageType(.Offer),
+            .ServerId(srv_ip),
+            .LeaseTime(1000),
+            .RenewalTime(500),
+            .RebindingTime(875),
+        ],
+    }
+    let offer_actions: Vec<LeaseActionV4> = fsm.on_packet(offer, 100u64)
+    assert fsm.state == .Requesting
+    assert offer_actions.len() == 2
+
+    // Wrong XID is ignored
+    let bad_ack: V4Packet = V4Packet {
+        op: .BootReply,
+        xid: 12345u32,
+        yiaddr: lease_ip,
+        options: [.MessageType(.Ack), .ServerId(srv_ip), .LeaseTime(1000)],
+    }
+    assert fsm.on_packet(bad_ack, 100u64).is_empty()
+    assert fsm.state == .Requesting
+
+    // RFC 2131: ACK missing Option 51 (LeaseTime) is rejected; stays in Requesting with no lease installed
+    let no_opt51_ack: V4Packet = V4Packet {
+        op: .BootReply,
+        xid: fsm.current_xid,
+        yiaddr: lease_ip,
+        options: [.MessageType(.Ack), .ServerId(srv_ip)],
+    }
+    assert fsm.on_packet(no_opt51_ack, 100u64).is_empty()
+    assert fsm.state == .Requesting && fsm.lease is .None
+
+    // Valid ACK -> Bound
+    let ack: V4Packet = V4Packet {
+        op: .BootReply,
+        xid: fsm.current_xid,
+        yiaddr: lease_ip,
+        giaddr,
+        chaddr: mac_to_chaddr(mac),
+        options: [
+            .MessageType(.Ack),
+            .ServerId(srv_ip),
+            .LeaseTime(1000),
+            .RenewalTime(500),
+            .RebindingTime(875),
+        ],
+    }
+    let ack_actions: Vec<LeaseActionV4> = fsm.on_packet(ack, 100u64)
+    assert fsm.state == .Bound
+    assert fsm.t1_at_secs == 600u64 && fsm.t2_at_secs == 975u64 && fsm.expires_at_secs == 1100u64
+    assert ack_actions[1] is .LeaseAcquired(_)
+
+    // Before T1: no action
+    assert fsm.on_tick(599u64).is_empty()
+
+    // At T1: Renewing via unicast to srv_ip (XID wraps cleanly from u32.MAX to 0)
+    let t1_actions: Vec<LeaseActionV4> = fsm.on_tick(600u64)
+    assert fsm.state == .Renewing
+    assert fsm.current_xid == 0u32
+    assert t1_actions[1] is .SendUnicast { server_id, .. } && server_id == srv_ip
+
+    // At T2: Rebinding via broadcast
+    let t2_actions: Vec<LeaseActionV4> = fsm.on_tick(975u64)
+    assert fsm.state == .Rebinding
+    assert fsm.current_xid == 1u32
+    assert t2_actions[1] is .SendBroadcast(_)
+
+    // Renew ACK succeeds -> Bound with LeaseRenewed
+    let renew_ack: V4Packet = V4Packet {
+        op: .BootReply,
+        xid: fsm.current_xid,
+        yiaddr: lease_ip,
+        options: [.MessageType(.Ack), .ServerId(srv_ip), .LeaseTime(2000)],
+    }
+    let ren_actions: Vec<LeaseActionV4> = fsm.on_packet(renew_ack, 980u64)
+    assert fsm.state == .Bound
+    assert fsm.expires_at_secs == 2980u64
+    assert ren_actions[1] is .LeaseRenewed(_)
+
+    // Jump straight past expiry on skipped tick -> LeaseExpired + restart Discover
+    let exp_actions: Vec<LeaseActionV4> = fsm.on_tick(3000u64)
+    assert fsm.state == .Selecting
+    assert fsm.lease is .None
+    assert exp_actions[1] == .LeaseExpired
+
+    // Re-bind then NAK during renewing -> reset to Selecting
+    let offer2: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: lease_ip,
+        options: [.MessageType(.Offer), .ServerId(srv_ip)],
+    }
+    let _ = fsm.on_packet(offer2, 3001u64)
+    let nak: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid,
+        options: [.MessageType(.Nak), .ServerId(srv_ip)],
+    }
+    let nak_actions: Vec<LeaseActionV4> = fsm.on_packet(nak, 3002u64)
+    assert fsm.state == .Selecting
+    assert nak_actions[1] == .LeaseExpired
+
+    // Re-acquire and release cleanly
+    let offer3: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: lease_ip,
+        options: [.MessageType(.Offer), .ServerId(srv_ip)],
+    }
+    let _ = fsm.on_packet(offer3, 3010u64)
+    let ack3: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: lease_ip,
+        options: [.MessageType(.Ack), .ServerId(srv_ip), .LeaseTime(600)],
+    }
+    let _ = fsm.on_packet(ack3, 3011u64)
+    assert fsm.state == .Bound
+    let rel_actions: Vec<LeaseActionV4> = fsm.release()
+    assert fsm.state == .Init && fsm.lease is .None
+    assert rel_actions[1] is .SendUnicast { server_id, .. } && server_id == srv_ip
+}
+
+test "dhcpv4 decline/renew/rebind and dhcpv6 renew/rebind/release/confirm/decline/info/leasequery round-trip" {
+    let mac: [u8; 6] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55]
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([10, 1, 2, 3])
+    let srv: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([10, 1, 2, 1])
+
+    let dec4: V4Packet = build_v4_decline(0x1111, mac, ip, srv)
+    assert decode_v4(encode_v4(dec4)?.view_of())? == dec4
+    assert dec4.message_type() == .Some(.Decline)
+
+    let ren4: V4Packet = build_v4_renew(0x2222, mac, ip, srv, [])
+    assert !ren4.broadcast && ren4.ciaddr == ip
+    assert decode_v4(encode_v4(ren4)?.view_of())? == ren4
+
+    let reb4: V4Packet = build_v4_rebind(0x3333, mac, ip, std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]), [])
+    assert reb4.broadcast && reb4.hops == 0u8
+    assert decode_v4(encode_v4(reb4)?.view_of())? == reb4
+
+    let cid: Duid = Duid.ethernet(mac)
+    let sid: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("dhcp6-srv") }
+    let ia: Vec<V6Option> = [.IaNa { iaid: 1, t1: 0, t2: 0, options: [] }]
+
+    let m_ren: V6Message = build_v6_renew(0x10, cid, sid, ia, [OPT6_DNS_SERVERS])
+    let m_reb: V6Message = build_v6_rebind(0x11, cid, ia, [OPT6_DNS_SERVERS])
+    let m_rel: V6Message = build_v6_release(0x12, cid, sid, ia)
+    let m_cfm: V6Message = build_v6_confirm(0x13, cid, ia)
+    let m_dcl: V6Message = build_v6_decline(0x14, cid, sid, ia)
+    let m_inf: V6Message = build_v6_info_request(0x15, .Some(cid.clone()), [OPT6_DNS_SERVERS, OPT6_DOMAIN_SEARCH])
+    let m_lqa: V6Message = build_v6_leasequery_by_addr(
+        0x16, cid, std.sys.Ipv6Addr.parse("2001:db8::1")?, std.sys.Ipv6Addr.parse("2001:db8::42")?,
+    )
+    let m_lqd: V6Message = build_v6_leasequery_by_duid(
+        0x17, cid, std.sys.Ipv6Addr.parse("2001:db8::1")?, cid,
+    )?
+
+    assert decode_v6(encode_v6(m_ren)?.view_of())? == m_ren
+    assert decode_v6(encode_v6(m_reb)?.view_of())? == m_reb
+    assert decode_v6(encode_v6(m_rel)?.view_of())? == m_rel
+    assert decode_v6(encode_v6(m_cfm)?.view_of())? == m_cfm
+    assert decode_v6(encode_v6(m_dcl)?.view_of())? == m_dcl
+    assert decode_v6(encode_v6(m_inf)?.view_of())? == m_inf
+    assert decode_v6(encode_v6(m_lqa)?.view_of())? == m_lqa
+    assert decode_v6(encode_v6(m_lqd)?.view_of())? == m_lqd
+}
+
+test "rfc3118 delayed auth enforces 11B discover/inform, 31B mac without realm, opt82 exclusion, rdm/replay, and opt52+rfc3396 split" {
+    let mac: [u8; 6] = [0x02, 0xde, 0xad, 0xbe, 0xef, 0x01]
+    let zero_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
+    let req_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 1, 50])
+    let srv_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 5])
+    let key: [u8] = b"rfc3118-shared-key-for-dhcp"
+
+    // 1. RFC 3118 §5.2: Discover emits 11-byte Option 90 auth request (no secret_id, no HMAC)
+    let disc: V4Packet = build_v4_discover(0x55aa_0001, mac, zero_ip, [])
+    let disc_wire: Vec<u8> = sign_v4_delayed_auth(disc, 42u32, key, 1000u64)?
+    let disc_res: VerifiedDelayedAuthV4 = verify_v4_delayed_auth(disc_wire.view_of(), 42u32, key, .None)?
+    assert disc_res is .AuthRequest { replay_detection: 1000u64, .. }
+
+    // 2. RFC 3118 §5.2: Request emits 31-byte Option 90 (secret_id || HMAC-MD5, NO realm)
+    let req: V4Packet = build_v4_request(0x55aa_1234, mac, req_ip, srv_ip, zero_ip, [])
+    let wire: Vec<u8> = sign_v4_delayed_auth(req, 42u32, key, 1001u64)?
+    let ver1: VerifiedDelayedAuthV4 = verify_v4_delayed_auth(wire.view_of(), 42u32, key, .Some(1000u64))?
+    assert ver1 is .Authenticated { secret_id: 42u32, replay_detection: 1001u64, .. }
+
+    // 3. Replay detection rejects equal or older counter (RFC 3118 §5.3 / §5.6.1)
+    assert (try verify_v4_delayed_auth(wire.view_of(), 42u32, key, .Some(1001u64))) is .Err(.BadAuth)
+    assert (try verify_v4_delayed_auth(wire.view_of(), 42u32, key, .Some(1002u64))) is .Err(.BadAuth)
+
+    // 4. Per RFC 3118 §3 & §5.2: a relay updating hops, giaddr, AND appending Option 82 preserves MAC validity!
+    let relayed_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Copy everything up to the trailing 0xFF End option
+    relayed_buf.push_bytes(wire.view_of()[0..wire.len() - 1])
+    // Append Option 82 (code=82, len=8: subopt 1 circuit-id "eth0" = [1, 4, 'e', 't', 'h', '0'])
+    relayed_buf.push_bytes([OPT4_RELAY_AGENT_INFO, 6u8, 1u8, 4u8, 'e', 't', 'h', '0', 0xffu8])
+    let relayed: Vec<u8> = relayed_buf.into_vec()
+    relayed[3] = 2u8
+    relayed[24] = 100u8; relayed[25] = 64u8; relayed[26] = 1u8; relayed[27] = 1u8
+    let rel_ver: VerifiedDelayedAuthV4 = verify_v4_delayed_auth(relayed.view_of(), 42u32, key, .Some(1000u64))?
+    assert rel_ver is .Authenticated { packet, secret_id: 42u32, replay_detection: 1001u64 }
+        && packet.hops == 2u8
+        && packet.giaddr == std.sys.Ipv4Addr.from_octets([100, 64, 1, 1])
+        && !packet.relay_agent_info().is_empty()
+
+    // 5. Server echoing Option 82 in signed Offer verifies cleanly too
+    let offer_with_82: V4Packet = V4Packet {
+        op: .BootReply, xid: 0x55aa_1234, yiaddr: req_ip,
+        options: [.MessageType(.Offer), .ServerId(srv_ip), .LeaseTime(600), .RelayAgentInfo([.SubscriberId("sub-9")])],
+    }
+    let offer_wire: Vec<u8> = sign_v4_delayed_auth(offer_with_82, 42u32, key, 1002u64)?
+    assert verify_v4_delayed_auth(offer_wire.view_of(), 42u32, key, .Some(1001u64))? is .Authenticated { secret_id: 42u32, .. }
+
+    // 6. Non-zero RDM is rejected (RFC 3118 §2/§6)
+    let bad_rdm_wire: Vec<u8> = wire.clone()
+    let scan_rdm: AuthScanV4 = scan_v4_auth(bad_rdm_wire.view_of())?
+    bad_rdm_wire[scan_rdm.opt90_offsets[2]] = 1u8
+    assert (try verify_v4_delayed_auth(bad_rdm_wire.view_of(), 42u32, key, .None)) is .Err(.BadAuth)
+
+    // 7. Wrong secret_id, wrong key, or tampered XID fail with BadAuth
+    assert (try verify_v4_delayed_auth(wire.view_of(), 99u32, key, .None)) is .Err(.BadAuth)
+    assert (try verify_v4_delayed_auth(wire.view_of(), 42u32, b"wrong-key", .None)) is .Err(.BadAuth)
+    let tampered: Vec<u8> = wire.clone()
+    tampered[4] = tampered[4] ^ 0x01u8
+    assert (try verify_v4_delayed_auth(tampered.view_of(), 42u32, key, .None)) is .Err(.BadAuth)
+
+    // 8. Option 52 (`file` overload) + RFC 3396 split Option 90 (20B in main + 11B in overloaded `file`)
+    let split_wire: Vec<u8> = Vec.filled(240, 0u8)
+    split_wire[0] = 2u8; split_wire[1] = 1u8; split_wire[2] = 6u8 // BootReply
+    std.bytes.store_u32_be_slice(mut split_wire.slice_mut(4, 8), 0, 0x7777_8888u32)
+    std.bytes.store_u32_be_slice(mut split_wire.slice_mut(236, 240), 0, MAGIC_COOKIE)
+    // Put second fragment of Option 90 (11 zero bytes) inside `file` (bytes 108..236) + 0xFF
+    split_wire[108] = OPT4_AUTH
+    split_wire[109] = 11u8
+    split_wire[121] = 0xffu8
+    // Main options: MsgType=Ack, ServerId, LeaseTime, Option 52 = 1 (`file`), first 20B fragment of Option 90
+    let mopts: std.bytes.Bytes = std.bytes.Bytes.new()
+    mopts.push_bytes([OPT4_MESSAGE_TYPE, 1u8, 5u8]) // Ack
+    mopts.push_bytes([OPT4_SERVER_ID, 4u8, 198u8, 51u8, 100u8, 5u8])
+    mopts.push_bytes([OPT4_LEASE_TIME, 4u8, 0u8, 0u8, 0x02u8, 0x58u8])
+    mopts.push_bytes([OPT4_OVERLOAD, 1u8, 1u8]) // file overloaded
+    mopts.push_bytes([OPT4_AUTH, 20u8]) // first 20B: 11B hdr + 4B secret_id + first 5B of MAC
+    mopts.push_bytes([AUTH_PROTO_DELAYED, AUTH_ALG_HMAC_MD5, AUTH_RDM_MONOTONIC])
+    mopts.push_u64_be(2005u64)
+    mopts.push_u32_be(42u32)
+    mopts.push_bytes([0u8; 5])
+    mopts.push_byte(0xffu8)
+    let mraw: [u8] = mopts.view_of()
+    for i in 0..mraw.len() { split_wire.push(mraw[i]) }
+    // Compute HMAC across the split packet and write 16 MAC bytes across main + file offsets
+    let split_scan: AuthScanV4 = scan_v4_auth(split_wire.view_of())?
+    let split_hmac_in: Vec<u8> = build_v4_hmac_input(split_wire.view_of(), split_scan)?
+    let split_mac: [u8; 16] = dhcp_hmac_md5(key, split_hmac_in.view_of())
+    for i in 0..16u64 { split_wire[split_scan.opt90_offsets[15 + i]] = split_mac[i] }
+    assert verify_v4_delayed_auth(split_wire.view_of(), 42u32, key, .Some(2004u64))?
+        is .Authenticated { secret_id: 42u32, replay_detection: 2005u64, .. }
+}
+
+test "option 43 vendor tlvs (with pad/end) and rfc3925 option 124/125 vi-vendor round-trip" {
+    let tlvs: Vec<VendorTlv> = [
+        VendorTlv { code: 1, data: std.bytes.of_str("http://acs.isp.example:7547/cwmp") },
+        VendorTlv { code: 2, data: [0x01, 0x02, 0x03, 0x04] },
+    ]
+    let raw43: Vec<u8> = encode_option43_tlvs(tlvs)?
+    assert decode_option43_tlvs(raw43.view_of())? == tlvs
+
+    // Verify pad (0x00) and end (0xff) handling
+    let padded: Vec<u8> = [0x00, 0x01, 0x02, 0xaa, 0xbb, 0x00, 0xff, 0x99, 0x99]
+    let dec_pad: Vec<VendorTlv> = decode_option43_tlvs(padded.view_of())?
+    assert dec_pad.len() == 1 && dec_pad[0].code == 1u8 && dec_pad[0].data == [0xaa, 0xbb]
+
+    // RFC 3925 Option 124/125
+    let entries: Vec<ViVendorEntry> = [
+        ViVendorEntry { enterprise_id: 3561, data: raw43 },
+        ViVendorEntry { enterprise_id: 9, data: [0x05, 0x01, 0x0a] },
+    ]
+    let raw125: Vec<u8> = encode_vi_vendor(entries)?
+    assert decode_vi_vendor(raw125.view_of())? == entries
+}
+
+test "rfc6926 dhcpv4 and rfc5460 dhcpv6 bulk leasequery tcp streams frame chunks and enforce max_buf" {
+    assert V4MessageType.BulkLeaseQuery.to_u8() == 14u8 && V4MessageType.from_u8(14u8) == .BulkLeaseQuery
+    assert V4MessageType.LeaseQueryDone.to_u8() == 15u8 && V4MessageType.from_u8(15u8) == .LeaseQueryDone
+    let p1: V4Packet = V4Packet {
+        op: .BootRequest, xid: 1, giaddr: std.sys.Ipv4Addr.from_octets([10, 0, 0, 254]),
+        options: [.MessageType(.BulkLeaseQuery)],
+    }
+    let p2: V4Packet = V4Packet { op: .BootReply, xid: 1, options: [.MessageType(.LeaseQueryDone)] }
+    let wire4: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire4.push_bytes(frame_bulk_v4(p1)?.view_of())
+    wire4.push_bytes(frame_bulk_v4(p2)?.view_of())
+
+    let s4: BulkLeasequeryV4Stream = BulkLeasequeryV4Stream.new()
+    let raw4: [u8] = wire4.view_of()
+    // Feed byte-by-byte / small chunks
+    let off: u64 = 0
+    while off < raw4.len() {
+        let end: u64 = if off + 17 < raw4.len() { off + 17 } else { raw4.len() }
+        s4.push(raw4[off..end])?
+        off = end
+    }
+    assert s4.next_packet()? == .Some(p1)
+    assert s4.next_packet()? == .Some(p2)
+    assert s4.next_packet()? is .None
+
+    let tiny4: BulkLeasequeryV4Stream = BulkLeasequeryV4Stream.with_max_buffer(8)
+    assert (try tiny4.push(b"0123456789")) is .Err(.BufferOverflow)
+
+    // DHCPv6 Bulk Leasequery framing
+    let cid: Duid = Duid.ethernet([0x02, 1, 2, 3, 4, 5])
+    let m1: V6Message = build_v6_leasequery_by_addr(
+        0x77, cid, std.sys.Ipv6Addr.parse("2001:db8::1")?, std.sys.Ipv6Addr.parse("2001:db8::2")?,
+    )
+    let m2: V6Message = .ClientServer { msg_type: .LeaseQueryDone, transaction_id: 0x77, options: [] }
+    let wire6: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire6.push_bytes(frame_bulk_v6(m1)?.view_of())
+    wire6.push_bytes(frame_bulk_v6(m2)?.view_of())
+
+    let s6: BulkLeasequeryV6Stream = BulkLeasequeryV6Stream.new()
+    s6.push(wire6.view_of())?
+    assert s6.next_message()? == .Some(m1)
+    assert s6.next_message()? == .Some(m2)
+    assert s6.next_message()? is .None
+
+    let tiny6: BulkLeasequeryV6Stream = BulkLeasequeryV6Stream.with_max_buffer(4)
+    assert (try tiny6.push(b"12345")) is .Err(.BufferOverflow)
+}
+
+priv fn serve_v4_with_stray_noise(srv_fd: std.os.Fd, rogue_fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let srv_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 7])
+    let lease_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 99, 5])
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+
+    for _ in 0..2u64 {
+        rx.clear()
+        let info = std.sys.Net.recv_from(srv_fd, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+        let req: V4Packet = decode_v4(rx.view_of())?
+
+        // Inject (1) corrupt bytes from server, (2) wrong-XID reply from server, (3) spoofed valid-XID reply from rogue port
+        let _ = std.sys.Net.send_to(srv_fd, info.addr, b"not-dhcp") catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+        let wrong_xid: Vec<u8> = encode_v4(V4Packet {
+            op: .BootReply, xid: req.xid ^ 0xffu32, yiaddr: lease_ip,
+            options: [.MessageType(.Offer), .ServerId(srv_ip)],
+        })?
+        let _ = std.sys.Net.send_to(srv_fd, info.addr, wrong_xid.view_of()) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+
+        let mtype: V4MessageType = if req.message_type() == .Some(.Discover) { .Offer } else { .Ack }
+        let valid_reply: Vec<u8> = encode_v4(V4Packet {
+            op: .BootReply, xid: req.xid, yiaddr: lease_ip, chaddr: req.chaddr,
+            options: [.MessageType(mtype), .ServerId(srv_ip), .LeaseTime(1800)],
+        })?
+        let _ = std.sys.Net.send_to(rogue_fd, info.addr, valid_reply.view_of()) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+        let _ = std.sys.Net.send_to(srv_fd, info.addr, valid_reply.view_of()) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    }
+    0u8
+}
+
+test "pooled udp_client ignores corrupt, wrong-xid, and spoofed-source packets and completes dora" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let srv_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move srv_fd)
+        let rogue_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move rogue_fd)
+        let srv_port: u16 = std.sys.Net.local_port(srv_fd)?
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(srv_port)
+
+        let client: UdpClient = UdpClient.open(srv_addr, 2000)?
+        defer UdpClient.close(move client)
+        let disc: V4Packet = build_v4_discover(0xbeef_0001, [0x02, 1, 2, 3, 4, 5], std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]), [])
+
+        let lease: LeaseV4 = scope {
+            let t = fork { serve_v4_with_stray_noise(srv_fd, rogue_fd)? }
+            let res: Result<LeaseV4, Error> = try client.dora_v4(disc)
+            let srv_res = t.join()
+            let _ = srv_res?
+            res?
+        }
+        assert lease.ip == std.sys.Ipv4Addr.from_octets([100, 64, 99, 5])
+        assert lease.lease_time_secs == .Some(1800)
+    }
+}
+
+priv fn flood_wrong_xid_v4(srv_fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    let info = std.sys.Net.recv_from(srv_fd, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    let bogus: Vec<u8> = encode_v4(V4Packet {
+        op: .BootReply, xid: 0x9999_9999,
+        options: [.MessageType(.Offer)],
+    })?
+    let stop_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), 300_000_000u64)
+    while std.perf.now_ns() < stop_ns {
+        let send_res = try std.sys.Net.send_to(srv_fd, info.addr, bogus.view_of())
+        if send_res is .Err(_) { break }
+    }
+    0u8
+}
+
+test "pooled udp_client enforces cumulative deadline under continuous wrong-xid flood" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let srv_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move srv_fd)
+        let srv_port: u16 = std.sys.Net.local_port(srv_fd)?
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(srv_port)
+
+        let client: UdpClient = UdpClient.open(srv_addr, 120)?
+        defer UdpClient.close(move client)
+        let disc: V4Packet = build_v4_discover(0x1122_3344, [0x02, 9, 8, 7, 6, 5], std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]), [])
+
+        let res: Result<V4Packet, Error> = scope {
+            let t = fork { flood_wrong_xid_v4(srv_fd)? }
+            let r: Result<V4Packet, Error> = try client.exchange_v4(disc)
+            let _ = t.join()
+            r
+        }
+        assert res is .Err(.Timeout)
+    }
+}

@@ -1,0 +1,572 @@
+/// Comprehensive tests for `net.dns`: DNSSEC/HTTPS/SVCB/NAPTR/TLSA/SSHFP RDATA, EDNS0 sub-options,
+/// RFC 8945 TSIG signing/verification, `/etc/resolv.conf` parser, sans-I/O TcpStream, pooled
+/// UdpClient stray/question/flood hardening, and persistent TcpClient + AXFR/IXFR.
+namespace net.dns
+
+test "dnssec, https/svcb, naptr, tlsa, and sshfp rdata codecs and key tag round-trip" {
+    let key_bytes: Vec<u8> = [0x01, 0x03, 0x01, 0x00, 0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]
+    let tag: u16 = dnskey_key_tag(257u16, 3u8, 13u8, key_bytes.view_of())
+    assert tag != 0u16
+
+    let msg: Message = Message {
+        header: Header { id: 0x4242, is_response: true, authoritative: true, authentic_data: true },
+        questions: [Question { name: "example.net", qtype: .Any }],
+        answers: [
+            Record {
+                name: "example.net", rtype: .Dnskey, ttl: 3600,
+                rdata: .Dnskey { flags: 257, protocol: 3, algorithm: 13, public_key: key_bytes },
+            },
+            Record {
+                name: "example.net", rtype: .Ds, ttl: 3600,
+                rdata: .Ds { key_tag: tag, algorithm: 13, digest_type: 2, digest: [0xde, 0xad, 0xbe, 0xef] },
+            },
+            Record {
+                name: "example.net", rtype: .Rrsig, ttl: 3600,
+                rdata: .Rrsig {
+                    type_covered: .A, algorithm: 13, labels: 2, original_ttl: 300,
+                    sig_expiration: 1_800_000_000, sig_inception: 1_760_000_000,
+                    key_tag: tag, signer_name: "example.net", signature: [1, 2, 3, 4, 5, 6],
+                },
+            },
+            Record {
+                name: "example.net", rtype: .Nsec, ttl: 300,
+                rdata: .Nsec { next_domain: "www.example.net", types: [.A, .Aaaa, .Rrsig, .Nsec, .Https, .Caa] },
+            },
+            Record {
+                name: "abc.example.net", rtype: .Nsec3, ttl: 300,
+                rdata: .Nsec3 {
+                    hash_alg: 1, flags: 0, iterations: 0,
+                    salt: [0xab, 0xcd], next_hashed: [1, 2, 3, 4, 5, 6, 7, 8],
+                    types: [.A, .Rrsig],
+                },
+            },
+            Record {
+                name: "example.net", rtype: .Https, ttl: 300,
+                rdata: .Svcb {
+                    priority: 1, target: ".",
+                    params: [
+                        SvcbParam { key: SVCB_PARAM_ALPN, value: [2, 0x68, 0x32] },
+                        SvcbParam { key: SVCB_PARAM_PORT, value: [0x01, 0xbb] },
+                        SvcbParam { key: SVCB_PARAM_IPV4HINT, value: [198, 51, 100, 1] },
+                    ],
+                },
+            },
+            Record {
+                name: "_443._tcp.example.net", rtype: .Tlsa, ttl: 300,
+                rdata: .Tlsa { usage: 3, selector: 1, matching_type: 1, cert_data: [0x11, 0x22, 0x33, 0x44] },
+            },
+            Record {
+                name: "bastion.example.net", rtype: .Sshfp, ttl: 300,
+                rdata: .Sshfp { algorithm: 4, fp_type: 2, fingerprint: [0xaa, 0xbb, 0xcc, 0xdd] },
+            },
+            Record {
+                name: "sip.example.net", rtype: .Naptr, ttl: 300,
+                rdata: .Naptr {
+                    order: 100, preference: 10, flags: "s", service: "SIP+D2T",
+                    regexp: "", replacement: "_sip._tcp.example.net",
+                },
+            },
+        ],
+    }
+
+    let wire: Vec<u8> = encode_message(msg)?
+    let dec: Message = decode_message(wire.view_of())?
+    assert dec.answers.len() == 9
+    assert dec.answers[0] == msg.answers[0]
+    assert dec.answers[1] == msg.answers[1]
+    assert dec.answers[2] == msg.answers[2]
+    assert dec.answers[3] == msg.answers[3]
+    assert dec.answers[4] == msg.answers[4]
+    assert dec.answers[5] == msg.answers[5]
+    assert dec.answers[6] == msg.answers[6]
+    assert dec.answers[7] == msg.answers[7]
+    assert dec.answers[8] == msg.answers[8]
+
+    // Out-of-order SVCB params rejected per RFC 9460 §2.2.
+    let bad_svcb: Message = Message {
+        header: Header { id: 1, is_response: true },
+        answers: [
+            Record {
+                name: "x.example", rtype: .Svcb, ttl: 60,
+                rdata: .Svcb {
+                    priority: 1, target: ".",
+                    params: [
+                        SvcbParam { key: SVCB_PARAM_PORT, value: [0, 80] },
+                        SvcbParam { key: SVCB_PARAM_ALPN, value: [2, 0x68, 0x32] },
+                    ],
+                },
+            },
+        ],
+    }
+    assert (try encode_message(bad_svcb)) is .Err(.BadRdata)
+}
+
+test "edns0 sub-options (ecs, cookie, tcp-keepalive, padding, extended-error) round-trip" {
+    let opts: Vec<EdnsOption> = [
+        .ClientSubnet { family: 1, source_prefix_len: 24, scope_prefix_len: 0, address: [198, 51, 100] },
+        .Cookie { client: [1, 2, 3, 4, 5, 6, 7, 8], server: [9, 10, 11, 12, 13, 14, 15, 16] },
+        .TcpKeepalive { timeout_ds: .Some(300) },
+        .Padding(16),
+        .ExtendedError { info_code: 18, extra_text: "prohibited by policy" },
+    ]
+    let raw: Vec<u8> = encode_edns_options(opts)?
+    let dec: Vec<EdnsOption> = decode_edns_options(raw.view_of())?
+    assert dec == opts
+}
+
+test "rfc 8945 tsig signs and verifies request/response chain and rejects tamper or stale fudge" {
+    let key: TsigKey = TsigKey {
+        name: "axfr-key.isp.example",
+        algorithm: .HmacSha256,
+        secret: std.bytes.of_str("super-secret-tsig-key-material-32b"),
+    }
+    let req: Message = build_query(0x7788, "isp.example", .Soa, QueryFlags { edns_udp_size: 1232 })
+    let (signed_req, req_mac) = sign_tsig_message(req, key, 1_766_800_000u64, 300u16, .None)?
+    let (v_req, v_req_mac) = verify_tsig_message(signed_req.view_of(), key, 1_766_800_120u64, .None)?
+    assert v_req.header.id == 0x7788
+    assert std.bytes.eq(v_req_mac.view_of(), req_mac.view_of())
+
+    // Response chained to req_mac
+    let resp: Message = Message {
+        header: Header { id: 0x7788, is_response: true, authoritative: true },
+        questions: [Question { name: "isp.example", qtype: .Soa }],
+    }
+    let (signed_resp, _) = sign_tsig_message(resp, key, 1_766_800_001u64, 300u16, .Some(req_mac.clone()))?
+    let (v_resp, _) = verify_tsig_message(signed_resp.view_of(), key, 1_766_800_002u64, .Some(req_mac.clone()))?
+    assert v_resp.header.is_response
+
+    // Missing or wrong request_mac fails response verification
+    assert (try verify_tsig_message(signed_resp.view_of(), key, 1_766_800_002u64, .None)) is .Err(.BadTsig)
+    // Expired outside fudge window fails
+    assert (try verify_tsig_message(signed_req.view_of(), key, 1_766_801_000u64, .None)) is .Err(.BadTsig)
+    // Tampered byte fails
+    let tampered: Vec<u8> = signed_req.clone()
+    tampered[2] = tampered[2] ^ 0x01u8
+    assert (try verify_tsig_message(tampered.view_of(), key, 1_766_800_000u64, .None)) is .Err(.BadTsig)
+}
+
+test "parse_resolv_conf parses nameservers, ipv6 zone ids, search domains, and options" {
+    let text: str = "# Generated by systemd-resolved\nnameserver 1.1.1.1 # primary\nnameserver 2606:4700:4700::1111\nnameserver fe80::1%eth0\nsearch corp.example.net isp.example\noptions ndots:3 timeout:2 attempts:4 rotate edns0\n"
+    let rc: ResolvConf = parse_resolv_conf(text)
+    assert rc.nameservers.len() == 3
+    assert rc.nameservers[0] == std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([1, 1, 1, 1]))
+    assert rc.nameservers[1] == std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("2606:4700:4700::1111")?)
+    assert rc.nameservers[2] == std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("fe80::1")?)
+    assert rc.search == ["corp.example.net", "isp.example"]
+    assert rc.ndots == 3 && rc.timeout_secs == 2 && rc.attempts == 4 && rc.rotate && rc.edns0
+}
+
+test "sans-io tcp stream framer reassembles arbitrarily chunked dns messages" {
+    let m1: Vec<u8> = frame_tcp_message(encode_message(build_query(1, "a.example", .A, QueryFlags {}))?.view_of())?
+    let m2: Vec<u8> = frame_tcp_message(encode_message(build_query(2, "b.example", .Aaaa, QueryFlags {}))?.view_of())?
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    all.push_bytes(m1.view_of())
+    all.push_bytes(m2.view_of())
+
+    let st: TcpStream = TcpStream.new()
+    let got: Vec<Message> = []
+    let raw: [u8] = all.view_of()
+    let at: u64 = 0
+    while at < raw.len() {
+        let end: u64 = if at + 5 < raw.len() { at + 5 } else { raw.len() }
+        st.push(raw[at..end])?
+        while st.next_message()? is .Some(m) { got.push(move m) }
+        at = end
+    }
+    assert got.len() == 2 && got[0].header.id == 1 && got[1].header.id == 2
+
+    let tiny: TcpStream = TcpStream.with_max_buffer(16)
+    assert (try tiny.push([0u8; 20])) is .Err(.BufferOverflow)
+}
+
+priv fn serve_udp_spoof_then_real(udp_fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    let info: std.sys.DatagramInfo = std.sys.Net.recv_from(udp_fd, mut rx, 2048) catch { e => fail .Io(e) }
+    let req: Message = decode_message(rx.view_of())?
+
+    // 1. Send wrong-ID response
+    let w1: Vec<u8> = encode_message(Message {
+        header: Header { id: req.header.id ^ 0xffffu16, is_response: true },
+        questions: req.questions,
+    })?
+    let _ = std.sys.Net.send_to(udp_fd, info.addr, w1.view_of()) catch { e => fail .Io(e) }
+
+    // 2. Send matching-ID response with QDCOUNT=0 (RFC 5452 §9.1 must reject!)
+    let w2a: Vec<u8> = encode_message(Message {
+        header: Header { id: req.header.id, is_response: true },
+        questions: [],
+        answers: [Record { name: "evil.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([7, 7, 7, 7])) }],
+    })?
+    let _ = std.sys.Net.send_to(udp_fd, info.addr, w2a.view_of()) catch { e => fail .Io(e) }
+
+    // 3. Send matching-ID response with WRONG question name (RFC 5452 spoof attempt!)
+    let w2: Vec<u8> = encode_message(Message {
+        header: Header { id: req.header.id, is_response: true },
+        questions: [Question { name: "evil.example", qtype: .A }],
+        answers: [Record { name: "evil.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([6, 6, 6, 6])) }],
+    })?
+    let _ = std.sys.Net.send_to(udp_fd, info.addr, w2.view_of()) catch { e => fail .Io(e) }
+
+    // 3. Send authentic case-varied response (RFC 4343 case-insensitive match!)
+    let w3: Vec<u8> = encode_message(Message {
+        header: Header { id: req.header.id, is_response: true, recursion_available: true },
+        questions: [Question { name: "CORE.ISP.EXAMPLE", qtype: .A }],
+        answers: [Record { name: "core.isp.example", rtype: .A, ttl: 120, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 77])) }],
+    })?
+    let _ = std.sys.Net.send_to(udp_fd, info.addr, w3.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "live pooled UdpClient ignores wrong-id and wrong-question spoofs and matches case-insensitively" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let udp_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp_fd)
+        let port: u16 = std.sys.Net.local_port(udp_fd)?
+
+        let client: UdpClient = UdpClient.open(QueryOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            timeout_ms: 2000,
+            attempts: 1,
+        })?
+        defer UdpClient.close(move client)
+
+        let resp: Message = scope {
+            let srv = fork { serve_udp_spoof_then_real(udp_fd)? }
+            let r = try client.query("core.isp.example", .A)
+            let _ = srv.join()?
+            r?
+        }
+        assert resp.answers.len() == 1
+        assert resp.answers[0].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 77]))
+    }
+}
+
+priv fn serve_tcp_axfr_two_chunks(listener: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+    while hdr.len() < 2 {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut hdr, 2 - hdr.len()) catch { e => fail .Io(e) }
+        if n == 0 { fail .ConnectionClosed }
+    }
+    let qlen: u64 = std.bytes.load_u16_be(hdr.view_of(), 0).to_u64()
+    let qbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(qlen)
+    while qbuf.len() < qlen {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut qbuf, qlen - qbuf.len()) catch { e => fail .Io(e) }
+        if n == 0 { fail .ConnectionClosed }
+    }
+    let req: Message = decode_message(qbuf.view_of())?
+    let soa: Record = Record {
+        name: "zone.example", rtype: .Soa, ttl: 3600,
+        rdata: .Soa {
+            mname: "ns1.zone.example", rname: "ops.zone.example",
+            serial: 2026122701, refresh: 3600, retry: 600, expire: 86400, minimum: 300,
+        },
+    }
+    let m1: Message = Message {
+        header: Header { id: req.header.id, is_response: true, authoritative: true },
+        questions: req.questions,
+        answers: [
+            clone_record(soa),
+            Record { name: "zone.example", rtype: .Ns, ttl: 3600, rdata: .Ns("ns1.zone.example") },
+        ],
+    }
+    let m2: Message = Message {
+        header: Header { id: req.header.id, is_response: true, authoritative: true },
+        answers: [
+            Record { name: "www.zone.example", rtype: .A, ttl: 300, rdata: .A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 44])) },
+            soa,
+        ],
+    }
+    let f1: Vec<u8> = frame_tcp_message(encode_message(m1)?.view_of())?
+    let f2: Vec<u8> = frame_tcp_message(encode_message(m2)?.view_of())?
+    std.sys.Net.send(conn, f1.view_of()) catch { e => fail .Io(e) }
+    std.sys.Net.send(conn, f2.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "live TcpClient streams multi-message RFC 5936 AXFR zone transfer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let tcp_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tcp_l)
+        let port: u16 = std.sys.Net.local_port(tcp_l)?
+
+        let client: TcpClient = TcpClient.open(QueryOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            timeout_ms: 2000,
+        })?
+        defer TcpClient.close(move client)
+
+        let recs: Vec<Record> = scope {
+            let srv = fork { serve_tcp_axfr_two_chunks(tcp_l)? }
+            let r = try client.axfr("zone.example")
+            let _ = srv.join()?
+            r?
+        }
+        assert recs.len() == 4
+        assert recs[0].rtype is .Soa && recs[3].rtype is .Soa
+        assert recs[2].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 44]))
+    }
+}
+
+priv fn flood_dns_stray(udp_fd: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    let info: std.sys.DatagramInfo = std.sys.Net.recv_from(udp_fd, mut rx, 512) catch { e => fail .Io(e) }
+    let junk: [u8; 16] = [0u8; 16]
+    let stop_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), 220_000_000u64)
+    while std.perf.now_ns() < stop_ns {
+        let _ = try std.sys.Net.send_to(udp_fd, info.addr, junk)
+    }
+    0u8
+}
+
+test "live UdpClient enforces timeout under continuous stray udp flood" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let udp_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp_fd)
+        let port: u16 = std.sys.Net.local_port(udp_fd)?
+
+        let client: UdpClient = UdpClient.open(QueryOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            timeout_ms: 80,
+            attempts: 1,
+        })?
+        defer UdpClient.close(move client)
+
+        let res = scope {
+            let srv = fork { flood_dns_stray(udp_fd)? }
+            let r = try client.query("flood.example", .A)
+            let _ = srv.join()?
+            r
+        }
+        assert res is .Err(.Timeout)
+    }
+}
+
+priv fn make_soa_rec(zone: str, serial: u32) -> Record {
+    Record {
+        name: zone.clone(), rtype: .Soa, ttl: 3600,
+        rdata: .Soa {
+            mname: "ns1.zone.example", rname: "ops.zone.example",
+            serial, refresh: 3600, retry: 600, expire: 86400, minimum: 300,
+        },
+    }
+}
+
+priv fn serve_tcp_ixfr_answers(listener: std.os.Fd, answers: Vec<Record>) -> u8 needs { std.sys.Net } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+    while hdr.len() < 2 {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut hdr, 2 - hdr.len()) catch { e => fail .Io(e) }
+        if n == 0 { fail .ConnectionClosed }
+    }
+    let qlen: u64 = std.bytes.load_u16_be(hdr.view_of(), 0).to_u64()
+    let qbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(qlen)
+    while qbuf.len() < qlen {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut qbuf, qlen - qbuf.len()) catch { e => fail .Io(e) }
+        if n == 0 { fail .ConnectionClosed }
+    }
+    let req: Message = decode_message(qbuf.view_of())?
+    let resp: Message = Message {
+        header: Header { id: req.header.id, is_response: true, authoritative: true },
+        questions: req.questions,
+        answers: answers.clone(),
+    }
+    let f: Vec<u8> = frame_tcp_message(encode_message(resp)?.view_of())?
+    std.sys.Net.send(conn, f.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "extended 12-bit rcode round-trips, decode_name enforces 255-byte wire cap, truncated tsig verifies, and ixfr collects full diff" {
+    // 1. Extended RCODE (BadCookie = 23) encodes into OPT ext_rcode and survives re-encode without double-shift
+    let bad_cookie: Message = Message {
+        header: Header { id: 0x1234, is_response: true, rcode: .BadCookie },
+        questions: [Question { name: "example.org", qtype: .A }],
+    }
+    let bc_wire1: Vec<u8> = encode_message(bad_cookie)?
+    let bc_dec1: Message = decode_message(bc_wire1.view_of())?
+    assert bc_dec1.header.rcode == Rcode.BadCookie
+    let bc_wire2: Vec<u8> = encode_message(bc_dec1)?
+    let bc_dec2: Message = decode_message(bc_wire2.view_of())?
+    assert bc_dec2.header.rcode == Rcode.BadCookie
+
+    // 2. 256-octet wire name (4 labels of 63 bytes = 256 including root 0x00) rejected by decode_name
+    let long_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..4u64 {
+        long_wire.push_byte(63u8)
+        for _ in 0..63u64 { long_wire.push_byte('a') }
+    }
+    long_wire.push_byte(0u8)
+    assert long_wire.len() == 257
+    assert (try decode_name(long_wire.view_of(), 0)) is .Err(.BadName { .. })
+    // 255-octet wire name: 63 + 1 + 63 + 1 + 63 + 1 + 62 + 1 + 1 = 256 (invalid), while 61+1 gives 255 (valid)
+    let wire_256: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..3u64 {
+        wire_256.push_byte(63u8)
+        for _ in 0..63u64 { wire_256.push_byte('a') }
+    }
+    wire_256.push_byte(62u8)
+    for _ in 0..62u64 { wire_256.push_byte('b') }
+    wire_256.push_byte(0u8)
+    assert wire_256.len() == 256
+    assert (try decode_name(wire_256.view_of(), 0)) is .Err(.BadName { .. })
+
+    // 3. RFC 8945 §5.2.2.1 truncated TSIG MAC (16 bytes of HMAC-SHA256) verifies cleanly
+    let key: TsigKey = TsigKey { name: "trunc.key.", algorithm: .HmacSha256, secret: std.bytes.of_str("top-secret-tsig") }
+    let q: Message = build_query(0x4242, "example.net", .A, QueryFlags {})
+    let (full_wire, full_mac) = sign_tsig_message(q, key, 1_700_000_000u64, 300u16, .None)?
+    let full_dec: Message = decode_message(full_wire.view_of())?
+    let trunc_mac: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16u64 { trunc_mac.push(full_mac[i]) }
+    let trunc_adds: Vec<Record> = []
+    for i in 0..full_dec.additionals.len() - 1 { trunc_adds.push(full_dec.additionals[i].clone()) }
+    trunc_adds.push(Record {
+        name: key.name.clone(), rtype: .Tsig, rclass: CLASS_ANY, ttl: 0,
+        rdata: .Tsig {
+            algorithm: key.algorithm.wire_name(), time_signed: 1_700_000_000u64, fudge: 300u16,
+            mac: trunc_mac.clone(), original_id: 0x4242, error: 0u16, other_data: [],
+        },
+    })
+    let trunc_msg: Message = Message {
+        header: full_dec.header,
+        questions: full_dec.questions.clone(),
+        answers: full_dec.answers.clone(),
+        authorities: full_dec.authorities.clone(),
+        additionals: trunc_adds,
+    }
+    let trunc_wire: Vec<u8> = encode_message(trunc_msg)?
+    let (_, got_mac) = verify_tsig_message(trunc_wire.view_of(), key, 1_700_000_010u64, .None)?
+    assert got_mac == trunc_mac
+    // Chained response using the truncated request MAC verifies
+    let resp_msg: Message = Message {
+        header: Header { id: 0x4242, is_response: true, authoritative: true },
+        questions: [Question { name: "example.net", qtype: .A }],
+    }
+    let (resp_wire, _) = sign_tsig_message(resp_msg, key, 1_700_000_011u64, 300u16, .Some(got_mac.clone()))?
+    let (_, _) = verify_tsig_message(resp_wire.view_of(), key, 1_700_000_012u64, .Some(got_mac))?
+    // Under-minimum truncated MAC (15 bytes < 32/2 = 16) is rejected
+    let short_mac: Vec<u8> = Vec.with_capacity(15)
+    for i in 0..15u64 { short_mac.push(full_mac[i]) }
+    let short_adds: Vec<Record> = []
+    for i in 0..full_dec.additionals.len() - 1 { short_adds.push(full_dec.additionals[i].clone()) }
+    short_adds.push(Record {
+        name: key.name.clone(), rtype: .Tsig, rclass: CLASS_ANY, ttl: 0,
+        rdata: .Tsig {
+            algorithm: key.algorithm.wire_name(), time_signed: 1_700_000_000u64, fudge: 300u16,
+            mac: short_mac, original_id: 0x4242, error: 0u16, other_data: [],
+        },
+    })
+    let short_msg: Message = Message {
+        header: full_dec.header,
+        questions: full_dec.questions,
+        answers: full_dec.answers,
+        authorities: full_dec.authorities,
+        additionals: short_adds,
+    }
+    let short_wire: Vec<u8> = encode_message(short_msg)?
+    assert (try verify_tsig_message(short_wire.view_of(), key, 1_700_000_010u64, .None)) is .Err(.BadTsig)
+
+    // 3b. RFC 8945 §5.3.2 unsigned BADSIG (16) and BADKEY (17) server responses (MAC Size = 0)
+    //     surface Error.TsigError { code } instead of failing as truncated/BadTsig.
+    let badsig_resp: Message = Message {
+        header: Header { id: 0x4242, is_response: true, rcode: .NotAuth },
+        questions: [Question { name: "example.net", qtype: .A }],
+        additionals: [Record {
+            name: key.name.clone(), rtype: .Tsig, rclass: CLASS_ANY, ttl: 0,
+            rdata: .Tsig {
+                algorithm: key.algorithm.wire_name(), time_signed: 1_700_000_000u64, fudge: 300u16,
+                mac: [], original_id: 0x4242, error: TSIG_ERROR_BADSIG, other_data: [],
+            },
+        }],
+    }
+    let badsig_wire: Vec<u8> = encode_message(badsig_resp)?
+    assert (try verify_tsig_message(badsig_wire.view_of(), key, 1_700_000_010u64, .None)) is .Err(.TsigError { code: 16u16 })
+    let badkey_resp: Message = Message {
+        header: Header { id: 0x4242, is_response: true, rcode: .NotAuth },
+        questions: [Question { name: "example.net", qtype: .A }],
+        additionals: [Record {
+            name: key.name.clone(), rtype: .Tsig, rclass: CLASS_ANY, ttl: 0,
+            rdata: .Tsig {
+                algorithm: key.algorithm.wire_name(), time_signed: 1_700_000_000u64, fudge: 300u16,
+                mac: [], original_id: 0x4242, error: TSIG_ERROR_BADKEY, other_data: [],
+            },
+        }],
+    }
+    let badkey_wire: Vec<u8> = encode_message(badkey_resp)?
+    assert (try verify_tsig_message(badkey_wire.view_of(), key, 1_700_000_010u64, .None)) is .Err(.TsigError { code: 17u16 })
+
+    // 3c. Synthesized OPT for 12-bit extended RCODE MUST precede trailing TSIG RR (RFC 8945 §5.2).
+    let ext_tsig_msg: Message = Message {
+        header: Header { id: 0x5555, is_response: true, rcode: .BadCookie },
+        questions: [Question { name: "example.net", qtype: .A }],
+        additionals: [Record {
+            name: key.name.clone(), rtype: .Tsig, rclass: CLASS_ANY, ttl: 0,
+            rdata: .Tsig {
+                algorithm: key.algorithm.wire_name(), time_signed: 1_700_000_000u64, fudge: 300u16,
+                mac: [], original_id: 0x5555, error: TSIG_ERROR_BADSIG, other_data: [],
+            },
+        }],
+    }
+    let ext_tsig_wire: Vec<u8> = encode_message(ext_tsig_msg)?
+    let ext_tsig_dec: Message = decode_message(ext_tsig_wire.view_of())?
+    assert ext_tsig_dec.header.rcode == Rcode.BadCookie
+    assert ext_tsig_dec.additionals.len() == 2
+    assert ext_tsig_dec.additionals[0].rtype is .Opt
+    assert ext_tsig_dec.additionals[1].rtype is .Tsig
+
+    // 4. Live RFC 1995 IXFR: incremental 6-RR diff, empty full-zone (SOA 3, SOA 3), and older server serial (SOA 1)
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let tcp_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tcp_l)
+        let port: u16 = std.sys.Net.local_port(tcp_l)?
+
+        // 4a. RFC 1995 §7 condensed incremental diff: SOA(3), SOA(1), del A, SOA(3), add A, SOA(3)
+        let inc_answers: Vec<Record> = [
+            make_soa_rec("zone.example", 3u32),
+            make_soa_rec("zone.example", 1u32),
+            Record { name: "old.zone.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])) },
+            make_soa_rec("zone.example", 3u32),
+            Record { name: "new.zone.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])) },
+            make_soa_rec("zone.example", 3u32),
+        ]
+        let c1: TcpClient = TcpClient.open(QueryOptions { server: std.sys.SocketAddr.localhost(port), timeout_ms: 2000 })?
+        defer TcpClient.close(move c1)
+        let recs: Vec<Record> = scope {
+            let srv = fork { serve_tcp_ixfr_answers(tcp_l, inc_answers)? }
+            let r = try c1.ixfr("zone.example", 1u32)
+            let _ = srv.join()?
+            r?
+        }
+        assert recs.len() == 6
+        assert recs[4].name == "new.zone.example"
+        assert recs[5].rdata is .Soa { serial: 3u32, .. }
+
+        // 4b. Empty AXFR-style full-zone fallback: (SOA 3, SOA 3)
+        let empty_answers: Vec<Record> = [make_soa_rec("zone.example", 3u32), make_soa_rec("zone.example", 3u32)]
+        let c2: TcpClient = TcpClient.open(QueryOptions { server: std.sys.SocketAddr.localhost(port), timeout_ms: 2000 })?
+        defer TcpClient.close(move c2)
+        let empty_recs: Vec<Record> = scope {
+            let srv = fork { serve_tcp_ixfr_answers(tcp_l, empty_answers)? }
+            let r = try c2.ixfr("zone.example", 1u32)
+            let _ = srv.join()?
+            r?
+        }
+        assert empty_recs.len() == 2
+
+        // 4c. Older server serial (SOA 1 when client has serial 2): returns immediately with 1 SOA
+        let older_answers: Vec<Record> = [make_soa_rec("zone.example", 1u32)]
+        let c3: TcpClient = TcpClient.open(QueryOptions { server: std.sys.SocketAddr.localhost(port), timeout_ms: 2000 })?
+        defer TcpClient.close(move c3)
+        let older_recs: Vec<Record> = scope {
+            let srv = fork { serve_tcp_ixfr_answers(tcp_l, older_answers)? }
+            let r = try c3.ixfr("zone.example", 2u32)
+            let _ = srv.join()?
+            r?
+        }
+        assert older_recs.len() == 1
+        assert older_recs[0].rdata is .Soa { serial: 1u32, .. }
+    }
+}

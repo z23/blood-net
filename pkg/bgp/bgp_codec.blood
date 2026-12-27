@@ -1,4 +1,5 @@
-/// RFC 4271 / RFC 4760 / RFC 6793 / RFC 8092 BGP-4 wire codec and streaming framer.
+/// RFC 4271 / 4360 / 4724 / 4760 / 5065 / 6793 / 7313 / 7606 / 7911 / 8092 / 9072 / 9494
+/// BGP-4 wire codec, ADD-PATH & RFC 7606 helpers, and bounded streaming framer.
 namespace net.bgp
 
 priv const MSG_OPEN: u8 = 1
@@ -10,7 +11,11 @@ priv const MSG_ROUTE_REFRESH: u8 = 5
 priv const CAP_MP_EXT: u8 = 1
 priv const CAP_ROUTE_REFRESH: u8 = 2
 priv const CAP_EXTENDED_MSG: u8 = 6
+priv const CAP_GRACEFUL_RESTART: u8 = 64
 priv const CAP_FOUR_OCTET_ASN: u8 = 65
+priv const CAP_ADD_PATH: u8 = 69
+priv const CAP_ENHANCED_RR: u8 = 70
+priv const CAP_LLGR: u8 = 71
 
 priv const ATTR_FLAG_OPTIONAL: u8 = 0x80
 priv const ATTR_FLAG_TRANSITIVE: u8 = 0x40
@@ -28,6 +33,9 @@ priv const ATTR_ORIGINATOR_ID: u8 = 9
 priv const ATTR_CLUSTER_LIST: u8 = 10
 priv const ATTR_MP_REACH_NLRI: u8 = 14
 priv const ATTR_MP_UNREACH_NLRI: u8 = 15
+priv const ATTR_EXT_COMMUNITIES: u8 = 16
+priv const ATTR_AS4_PATH: u8 = 17
+priv const ATTR_AS4_AGGREGATOR: u8 = 18
 priv const ATTR_LARGE_COMMUNITIES: u8 = 32
 
 priv fn encode_prefix(p: Prefix, mut out: std.bytes.Bytes) fails { Error } {
@@ -58,7 +66,7 @@ priv fn decode_prefixes(data: [u8], ipv6: bool) -> Vec<Prefix> fails { Error } {
         at += 1
         if bits > max_bits { fail .BadPrefix }
         let nbytes: u64 = (bits.to_u64() + 7u64) / 8u64
-        if at + nbytes > data.len() { fail .Truncated }
+        if nbytes > data.len() - at { fail .Truncated }
         if ipv6 {
             let octs: [u8; 16] = [0u8; 16]
             for i in 0..nbytes { octs[i] = data[at + i] }
@@ -71,6 +79,21 @@ priv fn decode_prefixes(data: [u8], ipv6: bool) -> Vec<Prefix> fails { Error } {
         at += nbytes
     }
     out
+}
+
+/// Decodes an RFC 2545 IPv6 `MP_REACH_NLRI` next-hop field (`16B` global or `32B` global + link-local).
+pub fn decode_ipv6_next_hop(raw: [u8]) -> (std.sys.Ipv6Addr, Option<std.sys.Ipv6Addr>) fails { Error } {
+    if raw.len() != 16 && raw.len() != 32 { fail .BadAttribute { code: ATTR_MP_REACH_NLRI } }
+    let g: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { g[i] = raw[i] }
+    let global: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets(g)
+    if raw.len() == 32 {
+        let ll: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { ll[i] = raw[16 + i] }
+        (global, .Some(std.sys.Ipv6Addr.from_octets(ll)))
+    } else {
+        (global, .None)
+    }
 }
 
 priv fn write_attr_tlv(flags: u8, code: u8, body: [u8], mut out: std.bytes.Bytes) fails { Error } {
@@ -87,6 +110,60 @@ priv fn write_attr_tlv(flags: u8, code: u8, body: [u8], mut out: std.bytes.Bytes
     out.push_bytes(body)
 }
 
+priv fn encode_as_segments(segs: Vec<AsSegment>, four_byte_asn: bool, attr_code: u8, mut body: std.bytes.Bytes) fails { Error } {
+    for i in 0..segs.len() {
+        let kind_b: u8 = match segs[i].kind {
+            .AsSet => 1u8,
+            .AsSequence => 2u8,
+            .AsConfedSequence => 3u8,
+            .AsConfedSet => 4u8,
+        }
+        if segs[i].asns.len() > 255 { fail .BadAttribute { code: attr_code } }
+        body.push_byte(kind_b)
+        body.push_byte(segs[i].asns.len().to_u8())
+        for j in 0..segs[i].asns.len() {
+            if four_byte_asn {
+                body.push_u32_be(segs[i].asns[j])
+            } else {
+                let a: u16 = if segs[i].asns[j] > 65535 { AS_TRANS } else { segs[i].asns[j].to_u16() }
+                body.push_u16_be(a)
+            }
+        }
+    }
+}
+
+priv fn decode_as_segments(val: [u8], four_byte_asn: bool, code: u8) -> Vec<AsSegment> fails { Error } {
+    let segs: Vec<AsSegment> = []
+    let width: u64 = if four_byte_asn { 4 } else { 2 }
+    let at: u64 = 0
+    while at < val.len() {
+        if val.len() - at < 2 { fail .BadAttribute { code } }
+        let kind: AsSegmentKind = match val[at] {
+            1u8 => .AsSet,
+            2u8 => .AsSequence,
+            3u8 => .AsConfedSequence,
+            4u8 => .AsConfedSet,
+            _ => fail .BadAttribute { code },
+        }
+        let count: u64 = val[at + 1].to_u64()
+        at += 2
+        // RFC 7606 §7.2: a Path Segment Length of zero is malformed.
+        if count == 0 || count * width > val.len() - at { fail .BadAttribute { code } }
+        let asns: Vec<u32> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let a: u32 = if four_byte_asn {
+                std.bytes.load_u32_be(val, at)
+            } else {
+                std.bytes.load_u16_be(val, at).to_u32()
+            }
+            asns.push(a)
+            at += width
+        }
+        segs.push(AsSegment { kind, asns })
+    }
+    segs
+}
+
 priv fn encode_path_attr(attr: PathAttr, four_byte_asn: bool, mut out: std.bytes.Bytes) fails { Error } {
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     match attr {
@@ -96,20 +173,7 @@ priv fn encode_path_attr(attr: PathAttr, four_byte_asn: bool, mut out: std.bytes
             write_attr_tlv(ATTR_FLAG_TRANSITIVE, ATTR_ORIGIN, body.view_of(), mut out)?
         },
         .AsPath(segs) => {
-            for i in 0..segs.len() {
-                let kind_b: u8 = match segs[i].kind { .AsSet => 1u8, .AsSequence => 2u8 }
-                if segs[i].asns.len() > 255 { fail .BadAttribute { code: ATTR_AS_PATH } }
-                body.push_byte(kind_b)
-                body.push_byte(segs[i].asns.len().to_u8())
-                for j in 0..segs[i].asns.len() {
-                    if four_byte_asn {
-                        body.push_u32_be(segs[i].asns[j])
-                    } else {
-                        let a: u16 = if segs[i].asns[j] > 65535 { AS_TRANS } else { segs[i].asns[j].to_u16() }
-                        body.push_u16_be(a)
-                    }
-                }
-            }
+            encode_as_segments(segs, four_byte_asn, ATTR_AS_PATH, mut body)?
             write_attr_tlv(ATTR_FLAG_TRANSITIVE, ATTR_AS_PATH, body.view_of(), mut out)?
         },
         .NextHop(ip) => {
@@ -128,7 +192,12 @@ priv fn encode_path_attr(attr: PathAttr, four_byte_asn: bool, mut out: std.bytes
             write_attr_tlv(ATTR_FLAG_TRANSITIVE, ATTR_ATOMIC_AGGREGATE, body.view_of(), mut out)?
         },
         .Aggregator { asn, addr } => {
-            if four_byte_asn { body.push_u32_be(asn) } else { body.push_u16_be(asn.to_u16()) }
+            if four_byte_asn {
+                body.push_u32_be(asn)
+            } else {
+                let a2: u16 = if asn > 65535 { AS_TRANS } else { asn.to_u16() }
+                body.push_u16_be(a2)
+            }
             body.push_bytes(addr.octets())
             write_attr_tlv(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_AGGREGATOR, body.view_of(), mut out)?
         },
@@ -163,6 +232,35 @@ priv fn encode_path_attr(attr: PathAttr, four_byte_asn: bool, mut out: std.bytes
             for i in 0..withdrawn.len() { encode_prefix(withdrawn[i], mut body)? }
             write_attr_tlv(ATTR_FLAG_OPTIONAL, ATTR_MP_UNREACH_NLRI, body.view_of(), mut out)?
         },
+        .MpReachRaw { afi, safi, next_hop, raw_nlri } => {
+            if next_hop.len() > 255 { fail .BadAttribute { code: ATTR_MP_REACH_NLRI } }
+            body.push_u16_be(afi.to_u16())
+            body.push_byte(safi.to_u8())
+            body.push_byte(next_hop.len().to_u8())
+            body.push_bytes(next_hop.view_of())
+            body.push_byte(0u8)
+            body.push_bytes(raw_nlri.view_of())
+            write_attr_tlv(ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, body.view_of(), mut out)?
+        },
+        .MpUnreachRaw { afi, safi, raw_withdrawn } => {
+            body.push_u16_be(afi.to_u16())
+            body.push_byte(safi.to_u8())
+            body.push_bytes(raw_withdrawn.view_of())
+            write_attr_tlv(ATTR_FLAG_OPTIONAL, ATTR_MP_UNREACH_NLRI, body.view_of(), mut out)?
+        },
+        .ExtendedCommunities(exts) => {
+            for i in 0..exts.len() { body.push_bytes(exts[i].to_bytes()) }
+            write_attr_tlv(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_EXT_COMMUNITIES, body.view_of(), mut out)?
+        },
+        .As4Path(segs) => {
+            encode_as_segments(segs, true, ATTR_AS4_PATH, mut body)?
+            write_attr_tlv(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_AS4_PATH, body.view_of(), mut out)?
+        },
+        .As4Aggregator { asn, addr } => {
+            body.push_u32_be(asn)
+            body.push_bytes(addr.octets())
+            write_attr_tlv(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, ATTR_AS4_AGGREGATOR, body.view_of(), mut out)?
+        },
         .LargeCommunities(comms) => {
             for i in 0..comms.len() {
                 body.push_u32_be(comms[i].global_admin)
@@ -177,31 +275,68 @@ priv fn encode_path_attr(attr: PathAttr, four_byte_asn: bool, mut out: std.bytes
     }
 }
 
-priv fn encode_capabilities(caps: Vec<Capability>, mut out: std.bytes.Bytes) fails { Error } {
+priv fn encode_one_capability(cap: Capability, mut cap_body: std.bytes.Bytes) -> u8 fails { Error } {
+    match cap {
+        .MultiProtocol { afi, safi } => {
+            cap_body.push_u16_be(afi.to_u16())
+            cap_body.push_byte(0u8)
+            cap_body.push_byte(safi.to_u8())
+            CAP_MP_EXT
+        },
+        .RouteRefresh => CAP_ROUTE_REFRESH,
+        .FourOctetAsn(asn) => {
+            cap_body.push_u32_be(asn)
+            CAP_FOUR_OCTET_ASN
+        },
+        .ExtendedMessage => CAP_EXTENDED_MSG,
+        .GracefulRestart { restart_state, restart_time, families } => {
+            if restart_time > 4095u16 { fail .BadCapability }
+            let hdr: u16 = (if restart_state { 0x8000u16 } else { 0u16 }) | (restart_time & 0x0fffu16)
+            cap_body.push_u16_be(hdr)
+            for i in 0..families.len() {
+                cap_body.push_u16_be(families[i].afi.to_u16())
+                cap_body.push_byte(families[i].safi.to_u8())
+                cap_body.push_byte(if families[i].forwarding_preserved { 0x80u8 } else { 0u8 })
+            }
+            CAP_GRACEFUL_RESTART
+        },
+        .AddPath(families) => {
+            for i in 0..families.len() {
+                cap_body.push_u16_be(families[i].afi.to_u16())
+                cap_body.push_byte(families[i].safi.to_u8())
+                cap_body.push_byte(families[i].mode.to_u8())
+            }
+            CAP_ADD_PATH
+        },
+        .EnhancedRouteRefresh => CAP_ENHANCED_RR,
+        .LongLivedGracefulRestart(families) => {
+            for i in 0..families.len() {
+                if families[i].stale_time_secs > 0x00ff_ffffu32 { fail .BadCapability }
+                cap_body.push_u16_be(families[i].afi.to_u16())
+                cap_body.push_byte(families[i].safi.to_u8())
+                cap_body.push_byte(if families[i].forwarding_preserved { 0x80u8 } else { 0u8 })
+                cap_body.push_u24_be(families[i].stale_time_secs)
+            }
+            CAP_LLGR
+        },
+        .Unknown { code, data } => {
+            cap_body.push_bytes(data.view_of())
+            code
+        },
+    }
+}
+
+priv fn encode_capabilities(caps: Vec<Capability>, extended_opt: bool, mut out: std.bytes.Bytes) fails { Error } {
     for i in 0..caps.len() {
         let cap_body: std.bytes.Bytes = std.bytes.Bytes.new()
-        let code: u8 = match caps[i] {
-            .MultiProtocol { afi, safi } => {
-                cap_body.push_u16_be(afi.to_u16())
-                cap_body.push_byte(0u8)
-                cap_body.push_byte(safi.to_u8())
-                CAP_MP_EXT
-            },
-            .RouteRefresh => CAP_ROUTE_REFRESH,
-            .FourOctetAsn(asn) => {
-                cap_body.push_u32_be(asn)
-                CAP_FOUR_OCTET_ASN
-            },
-            .ExtendedMessage => CAP_EXTENDED_MSG,
-            .Unknown { code, data } => {
-                cap_body.push_bytes(data.view_of())
-                code
-            },
-        }
+        let code: u8 = encode_one_capability(caps[i], mut cap_body)?
         if cap_body.len() > 253 { fail .BadCapability }
-        // Optional Parameter type 2 (Capability), length = 2 + cap_body.len()
         out.push_byte(2u8)
-        out.push_byte((2 + cap_body.len()).to_u8())
+        if extended_opt {
+            out.push_u16_be((2 + cap_body.len()).to_u16())
+        } else {
+            out.push_byte((2 + cap_body.len()).to_u8())
+        }
         out.push_byte(code)
         out.push_byte(cap_body.len().to_u8())
         out.push_bytes(cap_body.view_of())
@@ -209,19 +344,30 @@ priv fn encode_capabilities(caps: Vec<Capability>, mut out: std.bytes.Bytes) fai
 }
 
 /// Encodes a BGP-4 [[Message]] with 16-byte 0xff marker, length, and type header.
+/// Automatically uses RFC 9072 extended OPEN optional parameters when capabilities exceed 255 bytes.
 pub fn encode_message(msg: Message, four_byte_asn: bool) -> Vec<u8> fails { Error } {
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
     let mtype: u8 = match msg {
         .Open { version, my_asn, hold_time, bgp_id, capabilities } => {
             let opt_params: std.bytes.Bytes = std.bytes.Bytes.new()
-            encode_capabilities(capabilities, mut opt_params)?
-            if opt_params.len() > 255 { fail .BadCapability }
+            encode_capabilities(capabilities, false, mut opt_params)?
             body.push_byte(version)
             body.push_u16_be(my_asn)
             body.push_u16_be(hold_time)
             body.push_bytes(bgp_id.octets())
-            body.push_byte(opt_params.len().to_u8())
-            body.push_bytes(opt_params.view_of())
+            if opt_params.len() <= 255 {
+                body.push_byte(opt_params.len().to_u8())
+                body.push_bytes(opt_params.view_of())
+            } else {
+                // RFC 9072 §3: Non-Ext Opt. Parm Length = 255, Ext Opt. Parm Type = 255, 2-byte length.
+                let ext_params: std.bytes.Bytes = std.bytes.Bytes.with_capacity(opt_params.len() + capabilities.len())
+                encode_capabilities(capabilities, true, mut ext_params)?
+                if ext_params.len() > 65500 { fail .MessageTooLarge }
+                body.push_byte(255u8)
+                body.push_byte(255u8)
+                body.push_u16_be(ext_params.len().to_u16())
+                body.push_bytes(ext_params.view_of())
+            }
             MSG_OPEN
         },
         .Update { withdrawn, attrs, nlri } => {
@@ -265,54 +411,139 @@ pub fn encode_message(msg: Message, four_byte_asn: bool) -> Vec<u8> fails { Erro
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// RFC 7911 ADD-PATH IPv4 BGP `UPDATE` representation (4-byte Path IDs on withdrawn & NLRI).
+@derive(std.Eq, std.Show)
+pub struct AddPathUpdate {
+    pub withdrawn: Vec<AddPathPrefix> = [],
+    pub attrs: Vec<PathAttr> = [],
+    pub nlri: Vec<AddPathPrefix> = [],
+}
+
+/// Encodes an RFC 7911 ADD-PATH IPv4 BGP `UPDATE` message into wire bytes.
+pub fn encode_add_path_update(upd: AddPathUpdate, four_byte_asn: bool) -> Vec<u8> fails { Error } {
+    let wbytes: Vec<u8> = encode_add_path_prefixes(upd.withdrawn)?
+    if wbytes.len() > 65535 { fail .MessageTooLarge }
+    let abuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..upd.attrs.len() { encode_path_attr(upd.attrs[i], four_byte_asn, mut abuf)? }
+    if abuf.len() > 65535 { fail .MessageTooLarge }
+    let nbytes: Vec<u8> = encode_add_path_prefixes(upd.nlri)?
+
+    let body_len: u64 = 4 + wbytes.len() + abuf.len() + nbytes.len()
+    let total: u64 = BGP_HEADER_LEN + body_len
+    if total > BGP_MAX_EXTENDED_LEN { fail .MessageTooLarge }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    for _ in 0..16u64 { out.push_byte(0xffu8) }
+    out.push_u16_be(total.to_u16())
+    out.push_byte(MSG_UPDATE)
+    out.push_u16_be(wbytes.len().to_u16())
+    out.push_bytes(wbytes.view_of())
+    out.push_u16_be(abuf.len().to_u16())
+    out.push_bytes(abuf.view_of())
+    out.push_bytes(nbytes.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
 priv fn copy_slice(s: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(s.len())
     for i in 0..s.len() { out.push(s[i]) }
     out
 }
 
-priv fn decode_capabilities(opt_bytes: [u8]) -> Vec<Capability> fails { Error } {
+priv fn decode_capability_block(block: [u8], mut out: Vec<Capability>) fails { Error } {
+    let cat: u64 = 0
+    while cat < block.len() {
+        if block.len() - cat < 2 { fail .BadCapability }
+        let code: u8 = block[cat]
+        let clen: u64 = block[cat + 1].to_u64()
+        cat += 2
+        if clen > block.len() - cat { fail .BadCapability }
+        let cdata: [u8] = block[cat..cat + clen]
+        if code == CAP_MP_EXT && clen == 4 {
+            out.push(.MultiProtocol {
+                afi: Afi.from_u16(std.bytes.load_u16_be(cdata, 0)),
+                safi: Safi.from_u8(cdata[3]),
+            })
+        } else if code == CAP_ROUTE_REFRESH && clen == 0 {
+            out.push(.RouteRefresh)
+        } else if code == CAP_EXTENDED_MSG && clen == 0 {
+            out.push(.ExtendedMessage)
+        } else if code == CAP_ENHANCED_RR && clen == 0 {
+            out.push(.EnhancedRouteRefresh)
+        } else if code == CAP_FOUR_OCTET_ASN && clen == 4 {
+            out.push(.FourOctetAsn(std.bytes.load_u32_be(cdata, 0)))
+        } else if code == CAP_GRACEFUL_RESTART && clen >= 2 && ((clen - 2) % 4 == 0) {
+            let hdr: u16 = std.bytes.load_u16_be(cdata, 0)
+            let restart_state: bool = (hdr & 0x8000u16) != 0u16
+            let restart_time: u16 = hdr & 0x0fffu16
+            let fams: Vec<GracefulRestartFamily> = []
+            let off: u64 = 2
+            while off < clen {
+                fams.push(GracefulRestartFamily {
+                    afi: Afi.from_u16(std.bytes.load_u16_be(cdata, off)),
+                    safi: Safi.from_u8(cdata[off + 2]),
+                    forwarding_preserved: (cdata[off + 3] & 0x80u8) != 0u8,
+                })
+                off += 4
+            }
+            out.push(.GracefulRestart { restart_state, restart_time, families: fams })
+        } else if code == CAP_ADD_PATH && (clen % 4 == 0) {
+            let fams: Vec<AddPathFamily> = []
+            let off: u64 = 0
+            while off < clen {
+                fams.push(AddPathFamily {
+                    afi: Afi.from_u16(std.bytes.load_u16_be(cdata, off)),
+                    safi: Safi.from_u8(cdata[off + 2]),
+                    mode: AddPathMode.from_u8(cdata[off + 3])?,
+                })
+                off += 4
+            }
+            out.push(.AddPath(fams))
+        } else if code == CAP_LLGR && (clen % 7 == 0) {
+            let fams: Vec<LlgrFamily> = []
+            let off: u64 = 0
+            while off < clen {
+                let stale: u32 = (cdata[off + 4].to_u32() << 16u32)
+                    | (cdata[off + 5].to_u32() << 8u32)
+                    | cdata[off + 6].to_u32()
+                fams.push(LlgrFamily {
+                    afi: Afi.from_u16(std.bytes.load_u16_be(cdata, off)),
+                    safi: Safi.from_u8(cdata[off + 2]),
+                    forwarding_preserved: (cdata[off + 3] & 0x80u8) != 0u8,
+                    stale_time_secs: stale,
+                })
+                off += 7
+            }
+            out.push(.LongLivedGracefulRestart(fams))
+        } else {
+            out.push(.Unknown { code, data: copy_slice(cdata) })
+        }
+        cat += clen
+    }
+}
+
+priv fn decode_capabilities(opt_bytes: [u8], extended_opt: bool) -> Vec<Capability> fails { Error } {
     let out: Vec<Capability> = []
     let at: u64 = 0
     while at < opt_bytes.len() {
-        if at + 2 > opt_bytes.len() { fail .Truncated }
+        let hdr_len: u64 = if extended_opt { 3 } else { 2 }
+        if opt_bytes.len() - at < hdr_len { fail .Truncated }
         let ptype: u8 = opt_bytes[at]
-        let plen: u64 = opt_bytes[at + 1].to_u64()
-        at += 2
-        if at + plen > opt_bytes.len() { fail .Truncated }
+        let plen: u64 = if extended_opt {
+            std.bytes.load_u16_be(opt_bytes, at + 1).to_u64()
+        } else {
+            opt_bytes[at + 1].to_u64()
+        }
+        at += hdr_len
+        if plen > opt_bytes.len() - at { fail .Truncated }
         if ptype == 2u8 {
-            let end: u64 = at + plen
-            let cat: u64 = at
-            while cat < end {
-                if cat + 2 > end { fail .BadCapability }
-                let code: u8 = opt_bytes[cat]
-                let clen: u64 = opt_bytes[cat + 1].to_u64()
-                cat += 2
-                if cat + clen > end { fail .BadCapability }
-                let cdata: [u8] = opt_bytes[cat..cat + clen]
-                if code == CAP_MP_EXT && clen == 4 {
-                    out.push(.MultiProtocol {
-                        afi: Afi.from_u16(std.bytes.load_u16_be(cdata, 0)),
-                        safi: Safi.from_u8(cdata[3]),
-                    })
-                } else if code == CAP_ROUTE_REFRESH && clen == 0 {
-                    out.push(.RouteRefresh)
-                } else if code == CAP_EXTENDED_MSG && clen == 0 {
-                    out.push(.ExtendedMessage)
-                } else if code == CAP_FOUR_OCTET_ASN && clen == 4 {
-                    out.push(.FourOctetAsn(std.bytes.load_u32_be(cdata, 0)))
-                } else {
-                    out.push(.Unknown { code, data: copy_slice(cdata) })
-                }
-                cat += clen
-            }
+            decode_capability_block(opt_bytes[at..at + plen], mut out)?
         }
         at += plen
     }
     out
 }
 
-priv fn decode_path_attr(flags: u8, code: u8, val: [u8], four_byte_asn: bool) -> PathAttr fails { Error } {
+priv fn decode_path_attr_opts(flags: u8, code: u8, val: [u8], opts: DecodeOptions) -> PathAttr fails { Error } {
     match code {
         ATTR_ORIGIN => {
             if val.len() != 1 { fail .BadAttribute { code } }
@@ -324,34 +555,7 @@ priv fn decode_path_attr(flags: u8, code: u8, val: [u8], four_byte_asn: bool) ->
             }
             .Origin(o)
         },
-        ATTR_AS_PATH => {
-            let segs: Vec<AsSegment> = []
-            let width: u64 = if four_byte_asn { 4 } else { 2 }
-            let at: u64 = 0
-            while at < val.len() {
-                if at + 2 > val.len() { fail .BadAttribute { code } }
-                let kind: AsSegmentKind = match val[at] {
-                    1u8 => .AsSet,
-                    2u8 => .AsSequence,
-                    _ => fail .BadAttribute { code },
-                }
-                let count: u64 = val[at + 1].to_u64()
-                at += 2
-                if at + count * width > val.len() { fail .BadAttribute { code } }
-                let asns: Vec<u32> = Vec.with_capacity(count)
-                for _ in 0..count {
-                    let a: u32 = if four_byte_asn {
-                        std.bytes.load_u32_be(val, at)
-                    } else {
-                        std.bytes.load_u16_be(val, at).to_u32()
-                    }
-                    asns.push(a)
-                    at += width
-                }
-                segs.push(AsSegment { kind, asns })
-            }
-            .AsPath(segs)
-        },
+        ATTR_AS_PATH => .AsPath(decode_as_segments(val, opts.four_byte_asn, code)?),
         ATTR_NEXT_HOP => {
             if val.len() != 4 { fail .BadAttribute { code } }
             .NextHop(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(val, 0)))
@@ -364,11 +568,14 @@ priv fn decode_path_attr(flags: u8, code: u8, val: [u8], four_byte_asn: bool) ->
             if val.len() != 4 { fail .BadAttribute { code } }
             .LocalPref(std.bytes.load_u32_be(val, 0))
         },
-        ATTR_ATOMIC_AGGREGATE => .AtomicAggregate,
+        ATTR_ATOMIC_AGGREGATE => {
+            if val.len() != 0 { fail .BadAttribute { code } }
+            .AtomicAggregate
+        },
         ATTR_AGGREGATOR => {
-            let need: u64 = if four_byte_asn { 8 } else { 6 }
+            let need: u64 = if opts.four_byte_asn { 8 } else { 6 }
             if val.len() != need { fail .BadAttribute { code } }
-            let (asn, ip_off): (u32, u64) = if four_byte_asn {
+            let (asn, ip_off): (u32, u64) = if opts.four_byte_asn {
                 (std.bytes.load_u32_be(val, 0), 4)
             } else {
                 (std.bytes.load_u16_be(val, 0).to_u32(), 2)
@@ -376,7 +583,7 @@ priv fn decode_path_attr(flags: u8, code: u8, val: [u8], four_byte_asn: bool) ->
             .Aggregator { asn, addr: std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(val, ip_off)) }
         },
         ATTR_COMMUNITIES => {
-            if (val.len() % 4) != 0 { fail .BadAttribute { code } }
+            if val.len() == 0 || (val.len() % 4) != 0 { fail .BadAttribute { code } }
             let comms: Vec<Community> = Vec.with_capacity(val.len() / 4)
             let at: u64 = 0
             while at < val.len() {
@@ -393,7 +600,7 @@ priv fn decode_path_attr(flags: u8, code: u8, val: [u8], four_byte_asn: bool) ->
             .OriginatorId(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(val, 0)))
         },
         ATTR_CLUSTER_LIST => {
-            if (val.len() % 4) != 0 { fail .BadAttribute { code } }
+            if val.len() == 0 || (val.len() % 4) != 0 { fail .BadAttribute { code } }
             let ips: Vec<std.sys.Ipv4Addr> = Vec.with_capacity(val.len() / 4)
             let at: u64 = 0
             while at < val.len() {
@@ -407,29 +614,51 @@ priv fn decode_path_attr(flags: u8, code: u8, val: [u8], four_byte_asn: bool) ->
             let afi: Afi = Afi.from_u16(std.bytes.load_u16_be(val, 0))
             let safi: Safi = Safi.from_u8(val[2])
             let nh_len: u64 = val[3].to_u64()
-            if 5 + nh_len > val.len() { fail .BadAttribute { code } }
+            if nh_len > val.len() - 5 { fail .BadAttribute { code } }
             let next_hop: Vec<u8> = copy_slice(val[4..4 + nh_len])
             let nlri_start: u64 = 5 + nh_len
-            let nlri: Vec<Prefix> = if (afi is .Ipv4 | .Ipv6) && (safi is .Unicast | .Multicast) {
-                decode_prefixes(val[nlri_start..val.len()], afi is .Ipv6)?
+            let use_add_path: bool = (afi is .Ipv4 && opts.add_path_ipv4) || (afi is .Ipv6 && opts.add_path_ipv6)
+            if (afi is .Ipv4 | .Ipv6) && (safi is .Unicast | .Multicast) && !use_add_path {
+                let nlri: Vec<Prefix> = decode_prefixes(val[nlri_start..val.len()], afi is .Ipv6)?
+                .MpReachNlri { afi, safi, next_hop, nlri }
             } else {
-                []
+                .MpReachRaw { afi, safi, next_hop, raw_nlri: copy_slice(val[nlri_start..val.len()]) }
             }
-            .MpReachNlri { afi, safi, next_hop, nlri }
         },
         ATTR_MP_UNREACH_NLRI => {
             if val.len() < 3 { fail .BadAttribute { code } }
             let afi: Afi = Afi.from_u16(std.bytes.load_u16_be(val, 0))
             let safi: Safi = Safi.from_u8(val[2])
-            let withdrawn: Vec<Prefix> = if (afi is .Ipv4 | .Ipv6) && (safi is .Unicast | .Multicast) {
-                decode_prefixes(val[3..val.len()], afi is .Ipv6)?
+            let use_add_path: bool = (afi is .Ipv4 && opts.add_path_ipv4) || (afi is .Ipv6 && opts.add_path_ipv6)
+            if (afi is .Ipv4 | .Ipv6) && (safi is .Unicast | .Multicast) && !use_add_path {
+                let withdrawn: Vec<Prefix> = decode_prefixes(val[3..val.len()], afi is .Ipv6)?
+                .MpUnreachNlri { afi, safi, withdrawn }
             } else {
-                []
+                .MpUnreachRaw { afi, safi, raw_withdrawn: copy_slice(val[3..val.len()]) }
             }
-            .MpUnreachNlri { afi, safi, withdrawn }
+        },
+        ATTR_EXT_COMMUNITIES => {
+            if val.len() == 0 || (val.len() % 8) != 0 { fail .BadAttribute { code } }
+            let exts: Vec<ExtCommunity> = Vec.with_capacity(val.len() / 8)
+            let at: u64 = 0
+            while at < val.len() {
+                let raw: [u8; 8] = [0u8; 8]
+                for i in 0..8u64 { raw[i] = val[at + i] }
+                exts.push(ExtCommunity.from_bytes(raw))
+                at += 8
+            }
+            .ExtendedCommunities(exts)
+        },
+        ATTR_AS4_PATH => .As4Path(decode_as_segments(val, true, code)?),
+        ATTR_AS4_AGGREGATOR => {
+            if val.len() != 8 { fail .BadAttribute { code } }
+            .As4Aggregator {
+                asn: std.bytes.load_u32_be(val, 0),
+                addr: std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(val, 4)),
+            }
         },
         ATTR_LARGE_COMMUNITIES => {
-            if (val.len() % 12) != 0 { fail .BadAttribute { code } }
+            if val.len() == 0 || (val.len() % 12) != 0 { fail .BadAttribute { code } }
             let comms: Vec<LargeCommunity> = Vec.with_capacity(val.len() / 12)
             let at: u64 = 0
             while at < val.len() {
@@ -448,6 +677,11 @@ priv fn decode_path_attr(flags: u8, code: u8, val: [u8], four_byte_asn: bool) ->
 
 /// Decodes one BGP-4 message from the front of `bytes`, returning `(message, consumed_len)`.
 pub fn decode_message(bytes: [u8], four_byte_asn: bool) -> (Message, u64) fails { Error } {
+    decode_message_with(bytes, DecodeOptions { four_byte_asn })?
+}
+
+/// Decodes one BGP-4 message using explicit session [[DecodeOptions]].
+pub fn decode_message_with(bytes: [u8], options: DecodeOptions) -> (Message, u64) fails { Error } {
     if bytes.len() < BGP_HEADER_LEN { fail .Truncated }
     for i in 0..16u64 {
         if bytes[i] != 0xffu8 { fail .BadMarker }
@@ -467,36 +701,47 @@ pub fn decode_message(bytes: [u8], four_byte_asn: bool) -> (Message, u64) fails 
             let hold_time: u16 = std.bytes.load_u16_be(body, 3)
             let bgp_id: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(body, 5))
             let opt_len: u64 = body[9].to_u64()
-            if 10 + opt_len != body.len() { fail .BadLength }
-            let capabilities: Vec<Capability> = decode_capabilities(body[10..body.len()])?
+            // RFC 9072 §2: when Non-Ext OP Len != 0 and following octet is 255, use extended format
+            // and ignore the 1-octet Non-Ext OP Len.
+            let capabilities: Vec<Capability> = if opt_len != 0 && body.len() > 10 && body[10] == 255u8 {
+                if body.len() < 13 { fail .Truncated }
+                let ext_len: u64 = std.bytes.load_u16_be(body, 11).to_u64()
+                if 13 + ext_len != body.len() { fail .BadLength }
+                decode_capabilities(body[13..body.len()], true)?
+            } else {
+                if 10 + opt_len != body.len() { fail .BadLength }
+                decode_capabilities(body[10..body.len()], false)?
+            }
             .Open { version, my_asn, hold_time, bgp_id, capabilities }
         },
         MSG_UPDATE => {
             if body.len() < 4 { fail .Truncated }
             let wlen: u64 = std.bytes.load_u16_be(body, 0).to_u64()
-            if 4 + wlen > body.len() { fail .BadLength }
+            if wlen > body.len() - 4 { fail .BadLength }
+            if options.add_path_ipv4 && wlen > 0 { fail .BadPrefix }
             let withdrawn: Vec<Prefix> = decode_prefixes(body[2..2 + wlen], false)?
             let alen: u64 = std.bytes.load_u16_be(body, 2 + wlen).to_u64()
             let astart: u64 = 4 + wlen
+            if alen > body.len() - astart { fail .BadLength }
             let aend: u64 = astart + alen
-            if aend > body.len() { fail .BadLength }
 
             let attrs: Vec<PathAttr> = []
             let at: u64 = astart
             while at < aend {
-                if at + 3 > aend { fail .Truncated }
+                if aend - at < 3 { fail .Truncated }
                 let flags: u8 = body[at]
                 let code: u8 = body[at + 1]
                 let (vstart, vlen): (u64, u64) = if (flags & ATTR_FLAG_EXTLEN) != 0u8 {
-                    if at + 4 > aend { fail .Truncated }
+                    if aend - at < 4 { fail .Truncated }
                     (at + 4, std.bytes.load_u16_be(body, at + 2).to_u64())
                 } else {
                     (at + 3, body[at + 2].to_u64())
                 }
-                if vstart + vlen > aend { fail .Truncated }
-                attrs.push(decode_path_attr(flags, code, body[vstart..vstart + vlen], four_byte_asn)?)
+                if vlen > aend - vstart { fail .Truncated }
+                attrs.push(decode_path_attr_opts(flags, code, body[vstart..vstart + vlen], options)?)
                 at = vstart + vlen
             }
+            if options.add_path_ipv4 && aend < body.len() { fail .BadPrefix }
             let nlri: Vec<Prefix> = decode_prefixes(body[aend..body.len()], false)?
             .Update { withdrawn, attrs, nlri }
         },
@@ -521,6 +766,311 @@ pub fn decode_message(bytes: [u8], four_byte_asn: bool) -> (Message, u64) fails 
     (msg, total)
 }
 
+/// Decodes an RFC 7911 ADD-PATH IPv4 BGP `UPDATE` message.
+pub fn decode_add_path_update(bytes: [u8], options: DecodeOptions) -> (AddPathUpdate, u64) fails { Error } {
+    if bytes.len() < BGP_HEADER_LEN { fail .Truncated }
+    for i in 0..16u64 {
+        if bytes[i] != 0xffu8 { fail .BadMarker }
+    }
+    let total: u64 = std.bytes.load_u16_be(bytes, 16).to_u64()
+    if total < BGP_HEADER_LEN { fail .BadLength }
+    if total > bytes.len() { fail .Truncated }
+    if bytes[18] != MSG_UPDATE { fail .BadMessageType { got: bytes[18] } }
+    let body: [u8] = bytes[BGP_HEADER_LEN..total]
+    if body.len() < 4 { fail .Truncated }
+
+    let wlen: u64 = std.bytes.load_u16_be(body, 0).to_u64()
+    if wlen > body.len() - 4 { fail .BadLength }
+    let withdrawn: Vec<AddPathPrefix> = decode_add_path_prefixes(body[2..2 + wlen], false)?
+    let alen: u64 = std.bytes.load_u16_be(body, 2 + wlen).to_u64()
+    let astart: u64 = 4 + wlen
+    if alen > body.len() - astart { fail .BadLength }
+    let aend: u64 = astart + alen
+
+    let attrs: Vec<PathAttr> = []
+    let at: u64 = astart
+    while at < aend {
+        if aend - at < 3 { fail .Truncated }
+        let flags: u8 = body[at]
+        let code: u8 = body[at + 1]
+        let (vstart, vlen): (u64, u64) = if (flags & ATTR_FLAG_EXTLEN) != 0u8 {
+            if aend - at < 4 { fail .Truncated }
+            (at + 4, std.bytes.load_u16_be(body, at + 2).to_u64())
+        } else {
+            (at + 3, body[at + 2].to_u64())
+        }
+        if vlen > aend - vstart { fail .Truncated }
+        attrs.push(decode_path_attr_opts(flags, code, body[vstart..vstart + vlen], options)?)
+        at = vstart + vlen
+    }
+    let nlri: Vec<AddPathPrefix> = decode_add_path_prefixes(body[aend..body.len()], false)?
+    (AddPathUpdate { withdrawn, attrs, nlri }, total)
+}
+
+priv fn is_discardable_attr(code: u8) -> bool {
+    code == ATTR_ATOMIC_AGGREGATE || code == ATTR_AGGREGATOR || code == ATTR_AS4_PATH || code == ATTR_AS4_AGGREGATOR
+}
+
+/// Validates RFC 4271 / RFC 7606 §3(c) Optional (`0x80`) and Transitive (`0x40`) flag bits for
+/// recognized BGP path attributes.
+priv fn attr_flags_valid(flags: u8, code: u8) -> bool {
+    let opt: bool = (flags & ATTR_FLAG_OPTIONAL) != 0u8
+    let tr: bool = (flags & ATTR_FLAG_TRANSITIVE) != 0u8
+    match code {
+        ATTR_ORIGIN | ATTR_AS_PATH | ATTR_NEXT_HOP | ATTR_LOCAL_PREF | ATTR_ATOMIC_AGGREGATE => !opt && tr,
+        ATTR_MED | ATTR_ORIGINATOR_ID | ATTR_CLUSTER_LIST | ATTR_MP_REACH_NLRI | ATTR_MP_UNREACH_NLRI => opt && !tr,
+        ATTR_AGGREGATOR | ATTR_COMMUNITIES | ATTR_EXT_COMMUNITIES | ATTR_AS4_PATH | ATTR_AS4_AGGREGATOR | ATTR_LARGE_COMMUNITIES => opt && tr,
+        _ => true,
+    }
+}
+
+/// Decodes a BGP `UPDATE` message using RFC 7606 revised error handling (attribute discard,
+/// treat-as-withdraw, or session reset) instead of blindly resetting the BGP session on malformed
+/// optional/transitive attributes.
+pub fn decode_update_rfc7606(bytes: [u8], options: DecodeOptions) -> (UpdateOutcome, u64) fails { Error } {
+    if bytes.len() < BGP_HEADER_LEN { fail .Truncated }
+    for i in 0..16u64 {
+        if bytes[i] != 0xffu8 { fail .BadMarker }
+    }
+    let total: u64 = std.bytes.load_u16_be(bytes, 16).to_u64()
+    if total < BGP_HEADER_LEN { fail .BadLength }
+    if total > bytes.len() { fail .Truncated }
+    if bytes[18] != MSG_UPDATE { fail .BadMessageType { got: bytes[18] } }
+
+    let body: [u8] = bytes[BGP_HEADER_LEN..total]
+    if body.len() < 4 {
+        return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 1, reason: .Truncated }, total)
+    }
+    let wlen: u64 = std.bytes.load_u16_be(body, 0).to_u64()
+    if wlen > body.len() - 4 {
+        return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 1, reason: .BadLength }, total)
+    }
+    let withdrawn: Vec<Prefix> = []
+    let ap_withdrawn: Vec<AddPathPrefix> = []
+    if options.add_path_ipv4 {
+        match (try decode_add_path_prefixes(body[2..2 + wlen], false)) {
+            .Ok(apw) => ap_withdrawn = apw,
+            .Err(e) => return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 1, reason: e }, total),
+        }
+    } else {
+        match (try decode_prefixes(body[2..2 + wlen], false)) {
+            .Ok(w) => withdrawn = w,
+            .Err(e) => return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 1, reason: e }, total),
+        }
+    }
+
+    let alen: u64 = std.bytes.load_u16_be(body, 2 + wlen).to_u64()
+    let astart: u64 = 4 + wlen
+    if alen > body.len() - astart {
+        return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 1, reason: .BadLength }, total)
+    }
+    let aend: u64 = astart + alen
+
+    let nlri: Vec<Prefix> = []
+    let ap_nlri: Vec<AddPathPrefix> = []
+    if options.add_path_ipv4 {
+        match (try decode_add_path_prefixes(body[aend..body.len()], false)) {
+            .Ok(apn) => ap_nlri = apn,
+            .Err(e) => return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 10, reason: e }, total),
+        }
+    } else {
+        match (try decode_prefixes(body[aend..body.len()], false)) {
+            .Ok(n) => nlri = n,
+            .Err(e) => return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 10, reason: e }, total),
+        }
+    }
+
+    let seen: [bool; 256] = [false; 256]
+    let attrs: Vec<PathAttr> = []
+    let discarded: Vec<u8> = []
+    let taw_reason: Option<Error> = .None
+    let has_origin: bool = false
+    let has_as_path: bool = false
+    let has_mp_reach: bool = false
+    let at: u64 = astart
+    while at < aend {
+        if aend - at < 3 {
+            return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 4, reason: .Truncated }, total)
+        }
+        let flags: u8 = body[at]
+        let code: u8 = body[at + 1]
+        let (vstart, vlen): (u64, u64) = if (flags & ATTR_FLAG_EXTLEN) != 0u8 {
+            if aend - at < 4 {
+                return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 4, reason: .Truncated }, total)
+            }
+            (at + 4, std.bytes.load_u16_be(body, at + 2).to_u64())
+        } else {
+            (at + 3, body[at + 2].to_u64())
+        }
+        if vlen > aend - vstart {
+            return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 5, reason: .Truncated }, total)
+        }
+        at = vstart + vlen
+
+        // RFC 7606 §3(g): duplicate MP_REACH/MP_UNREACH -> session reset; other duplicates -> discard.
+        if seen[code.to_u64()] {
+            if code == ATTR_MP_REACH_NLRI || code == ATTR_MP_UNREACH_NLRI {
+                return (.SessionReset {
+                    notification_code: NOTIF_UPDATE_MSG,
+                    notification_subcode: 1,
+                    reason: .BadAttribute { code },
+                }, total)
+            }
+            discarded.push(code)
+            continue
+        }
+        seen[code.to_u64()] = true
+
+        // RFC 7606 §3(c): Optional/Transitive flags conflict -> treat-as-withdraw.
+        // For MP_REACH/MP_UNREACH, still decode the body so reachable/withdrawn NLRIs are
+        // extracted for treat-as-withdraw (only failing to SessionReset if body parsing fails
+        // or no reachable NLRI exists per RFC 7606 §5.2 / §7.11 / §7.12).
+        if !attr_flags_valid(flags, code) {
+            if taw_reason is .None { taw_reason = .Some(.BadAttribute { code }) }
+            if code != ATTR_MP_REACH_NLRI && code != ATTR_MP_UNREACH_NLRI {
+                continue
+            }
+        }
+
+        let dec_res = try decode_path_attr_opts(flags, code, body[vstart..vstart + vlen], options)
+        match dec_res {
+            .Ok(attr) => {
+                if code == ATTR_ORIGIN { has_origin = true }
+                if code == ATTR_AS_PATH { has_as_path = true }
+                match attr {
+                    .MpReachNlri { nlri: mp_nlri, .. } => {
+                        if !mp_nlri.is_empty() { has_mp_reach = true }
+                    },
+                    .MpReachRaw { raw_nlri, .. } => {
+                        if !raw_nlri.is_empty() { has_mp_reach = true }
+                    },
+                    _ => (),
+                }
+                attrs.push(move attr)
+            },
+            .Err(err) => {
+                if code == ATTR_MP_REACH_NLRI || code == ATTR_MP_UNREACH_NLRI {
+                    return (.SessionReset {
+                        notification_code: NOTIF_UPDATE_MSG,
+                        notification_subcode: 9,
+                        reason: err,
+                    }, total)
+                }
+                if is_discardable_attr(code) {
+                    discarded.push(code)
+                } else if taw_reason is .None {
+                    taw_reason = .Some(err)
+                }
+            },
+        }
+    }
+
+    let has_reachable: bool = !nlri.is_empty() || !ap_nlri.is_empty() || has_mp_reach
+    // RFC 7606 §3(d): missing well-known mandatory ORIGIN or AS_PATH when reachable NLRI exists.
+    if has_reachable && taw_reason is .None {
+        if !has_origin {
+            taw_reason = .Some(.BadAttribute { code: ATTR_ORIGIN })
+        } else if !has_as_path {
+            taw_reason = .Some(.BadAttribute { code: ATTR_AS_PATH })
+        }
+    }
+
+    if taw_reason is .Some(reason) {
+        // RFC 7606 §5.2: if no reachable NLRI is present, cannot treat-as-withdraw -> session reset.
+        if !has_reachable {
+            return (.SessionReset {
+                notification_code: NOTIF_UPDATE_MSG,
+                notification_subcode: 1,
+                reason,
+            }, total)
+        }
+        let mp_unreach: Vec<PathAttr> = []
+        for i in 0..attrs.len() {
+            match attrs[i] {
+                .MpReachNlri { afi, safi, nlri: mp_nlri, .. } => {
+                    if !mp_nlri.is_empty() {
+                        mp_unreach.push(.MpUnreachNlri { afi, safi, withdrawn: mp_nlri.clone() })
+                    }
+                },
+                .MpReachRaw { afi, safi, raw_nlri, .. } => {
+                    if !raw_nlri.is_empty() {
+                        mp_unreach.push(.MpUnreachRaw { afi, safi, raw_withdrawn: raw_nlri.clone() })
+                    }
+                },
+                .MpUnreachNlri { afi, safi, withdrawn: mp_w } => {
+                    mp_unreach.push(.MpUnreachNlri { afi, safi, withdrawn: mp_w.clone() })
+                },
+                .MpUnreachRaw { afi, safi, raw_withdrawn } => {
+                    mp_unreach.push(.MpUnreachRaw { afi, safi, raw_withdrawn: raw_withdrawn.clone() })
+                },
+                _ => (),
+            }
+        }
+        if options.add_path_ipv4 {
+            let all_ap_withdrawn: Vec<AddPathPrefix> = ap_withdrawn
+            for i in 0..ap_nlri.len() { all_ap_withdrawn.push(ap_nlri[i]) }
+            return (.TreatAsWithdrawAddPath { withdrawn: all_ap_withdrawn, mp_unreach, reason }, total)
+        }
+        let all_withdrawn: Vec<Prefix> = withdrawn
+        for i in 0..nlri.len() { all_withdrawn.push(nlri[i]) }
+        return (.TreatAsWithdraw { withdrawn: all_withdrawn, mp_unreach, reason }, total)
+    }
+
+    if options.add_path_ipv4 {
+        return (.ValidAddPath {
+            update: AddPathUpdate { withdrawn: ap_withdrawn, attrs, nlri: ap_nlri },
+            discarded_attr_codes: discarded,
+        }, total)
+    }
+
+    (.Valid { msg: .Update { withdrawn, attrs, nlri }, discarded_attr_codes: discarded }, total)
+}
+
+/// Reconstructs a full 4-byte `AS_PATH` by merging a 2-byte `AS_PATH` and an `AS4_PATH`
+/// per RFC 6793 §4.2.3.
+pub fn merge_as4_path(as_path: Vec<AsSegment>, as4_path: Vec<AsSegment>) -> Vec<AsSegment> {
+    let n_as: u64 = as_path_len(as_path)
+    let n_as4: u64 = as_path_len(as4_path)
+    if n_as4 == 0 || n_as < n_as4 {
+        return as_path.clone()
+    }
+    let keep: u64 = n_as - n_as4
+    let merged: Vec<AsSegment> = []
+    let taken: u64 = 0
+    for i in 0..as_path.len() {
+        match as_path[i].kind {
+            .AsConfedSequence | .AsConfedSet => {
+                merged.push(AsSegment { kind: as_path[i].kind, asns: as_path[i].asns.clone() })
+            },
+            .AsSet => {
+                if taken < keep {
+                    merged.push(AsSegment { kind: .AsSet, asns: as_path[i].asns.clone() })
+                    if as_path[i].asns.len() > 0 { taken += 1 }
+                }
+            },
+            .AsSequence => {
+                if taken < keep {
+                    let rem: u64 = keep - taken
+                    let take_n: u64 = if as_path[i].asns.len() < rem { as_path[i].asns.len() } else { rem }
+                    let part: Vec<u32> = Vec.with_capacity(take_n)
+                    for j in 0..take_n { part.push(as_path[i].asns[j]) }
+                    if part.len() > 0 {
+                        merged.push(AsSegment { kind: .AsSequence, asns: part })
+                        taken += take_n
+                    }
+                }
+            },
+        }
+    }
+    for i in 0..as4_path.len() {
+        match as4_path[i].kind {
+            .AsConfedSequence | .AsConfedSet => (),
+            kind => merged.push(AsSegment { kind, asns: as4_path[i].asns.clone() }),
+        }
+    }
+    merged
+}
+
 priv fn shift_front(mut b: std.bytes.Bytes, count: u64) {
     let total: u64 = b.len()
     if count >= total { b.clear(); return }
@@ -534,13 +1084,26 @@ priv fn shift_front(mut b: std.bytes.Bytes, count: u64) {
 pub struct Stream {
     priv buf: std.bytes.Bytes,
     priv four_byte_asn: bool,
+    priv max_buf: u64,
 }
 
 pub fn Stream.new(four_byte_asn: bool) -> Stream {
-    Stream { buf: std.bytes.Bytes.new(), four_byte_asn }
+    Stream { buf: std.bytes.Bytes.new(), four_byte_asn, max_buf: DEFAULT_STREAM_MAX_BUF }
+}
+
+pub fn Stream.with_max_buffer(four_byte_asn: bool, max_buf: u64) -> Stream {
+    Stream { buf: std.bytes.Bytes.new(), four_byte_asn, max_buf }
 }
 
 pub fn Stream.push(mut s: Stream, chunk: [u8]) {
+    s.buf.push_bytes(chunk)
+}
+
+/// Appends bytes to the BGP stream framer, failing with `Error.BufferOverflow` if `max_buf` would be exceeded.
+pub fn Stream.push_checked(mut s: Stream, chunk: [u8]) fails { Error } {
+    if chunk.len() > s.max_buf || s.buf.len() > s.max_buf - chunk.len() {
+        fail .BufferOverflow
+    }
     s.buf.push_bytes(chunk)
 }
 

@@ -1,4 +1,4 @@
-/// Live unicast / relay-simulated UDP DHCPv4 & DHCPv6 client and mockable `Dhcp` service (`namespace net.dhcp`).
+/// Hardened pooled UDP DHCPv4 & DHCPv6 client (`UdpClient`) and mockable `Dhcp` service (`namespace net.dhcp`).
 namespace net.dhcp
 
 /// Service interface for DHCPv4 and DHCPv6 exchanges and full DORA/SARR handshakes.
@@ -14,7 +14,7 @@ pub shareable service Dhcp {
     fn sarr_v6(server: std.sys.SocketAddr, solicit: V6Message, timeout_ms: u32) -> LeaseV6 fails { Error }
 }
 
-priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { std.sys.Poll } fails { Error } {
+priv fn wait_readable_ns(fd: std.os.BorrowedFd, wait_ns: u64) -> bool needs { std.sys.Poll } fails { Error } {
     let poller: std.sys.Poller = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
     let reg_res = try std.sys.Poll.register_fd(
         mut poller,
@@ -23,11 +23,12 @@ priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { st
         std.sys.Interest.of(.Readable),
     )
     if reg_res is .Err(std.sys.IoError { kind, .. }) {
-        let _c = try std.sys.Poll.close(mut poller)
+        let close_res = try std.sys.Poll.close(mut poller)
+        if close_res is .Err(std.sys.IoError { kind: ck, .. }) { fail .Io { kind: ck } }
         fail .Io { kind }
     }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ms.to_u64() * 1_000_000))
+    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
     std.sys.Poll.close(mut poller) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
     match wait_res {
         .Ok(ready) => ready > 0,
@@ -35,42 +36,42 @@ priv fn wait_readable(fd: std.os.BorrowedFd, timeout_ms: u32) -> bool needs { st
     }
 }
 
-priv fn udp_exchange_v4(
+priv fn exchange_v4_on_fd(
+    fd: std.os.Fd,
     server: std.sys.SocketAddr,
     packet: V4Packet,
     timeout_ms: u32,
 ) -> V4Packet needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let bind_addr: std.sys.SocketAddr = match server {
-        .V4 { .. } => std.sys.SocketAddr.unspecified(0),
-        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
-    }
-    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
-    defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
-
     let wire: Vec<u8> = encode_v4(packet)?
     let _sent: u64 = std.sys.Net.send_to(fd, server, wire.view_of()) catch {
         std.sys.IoError { kind, .. } => fail .Io { kind }
     }
-
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000)
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
-    for _ in 0..8u64 {
-        if !wait_readable(fd.borrow(), timeout_ms)? { fail .Timeout }
-        rx.clear()
-        let got: bool = try {
-            let _ = std.sys.Net.recv_from(fd, mut rx, 4096)?
-            true
-        } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => false,
-            std.sys.IoError { kind, .. } => fail .Io { kind },
-        }
-        if !got { continue }
-        let dec: V4Packet = decode_v4(rx.view_of())?
-        if dec.op == .BootReply && dec.xid == packet.xid {
-            return dec
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        if !wait_readable_ns(fd.borrow(), deadline_ns - now)? { fail .Timeout }
+        loop {
+            if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+            rx.clear()
+            let recv_res = try std.sys.Net.recv_from(fd, mut rx, 4096)
+            let info: std.sys.DatagramInfo = match recv_res {
+                .Ok(i) => i,
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+            }
+            if info.addr != server { continue }
+            let dec_res = try decode_v4(rx.view_of())
+            let dec: V4Packet = match dec_res {
+                .Ok(p) => p,
+                .Err(_) => continue,
+            }
+            if dec.op == .BootReply && dec.xid == packet.xid {
+                return dec
+            }
         }
     }
-    fail .Timeout
 }
 
 priv fn inner_txid(msg: V6Message) -> Option<u32> {
@@ -81,43 +82,56 @@ priv fn inner_txid(msg: V6Message) -> Option<u32> {
     }
 }
 
-priv fn udp_exchange_v6(
+priv fn is_v6_server_reply(msg: V6Message) -> bool {
+    if msg is .Relay { msg_type: .RelayForw, .. } { return false }
+    let inner_res = try unwrap_v6_inner(msg)
+    match inner_res {
+        .Ok(.ClientServer { msg_type, .. }) => match msg_type {
+            .Advertise | .Reply | .Reconfigure | .LeaseQueryReply | .LeaseQueryData | .LeaseQueryDone | .Other(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn exchange_v6_on_fd(
+    fd: std.os.Fd,
     server: std.sys.SocketAddr,
     message: V6Message,
     timeout_ms: u32,
 ) -> V6Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let want_txid: Option<u32> = inner_txid(message)
-    let bind_addr: std.sys.SocketAddr = match server {
-        .V4 { .. } => std.sys.SocketAddr.unspecified(0),
-        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
-    }
-    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
-    defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
-
     let wire: Vec<u8> = encode_v6(message)?
     let _sent: u64 = std.sys.Net.send_to(fd, server, wire.view_of()) catch {
         std.sys.IoError { kind, .. } => fail .Io { kind }
     }
-
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000)
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
-    for _ in 0..8u64 {
-        if !wait_readable(fd.borrow(), timeout_ms)? { fail .Timeout }
-        rx.clear()
-        let got: bool = try {
-            let _ = std.sys.Net.recv_from(fd, mut rx, 4096)?
-            true
-        } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => false,
-            std.sys.IoError { kind, .. } => fail .Io { kind },
-        }
-        if !got { continue }
-        let dec: V6Message = decode_v6(rx.view_of())?
-        if want_txid is .None || inner_txid(dec) == want_txid {
-            return dec
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        if !wait_readable_ns(fd.borrow(), deadline_ns - now)? { fail .Timeout }
+        loop {
+            if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+            rx.clear()
+            let recv_res = try std.sys.Net.recv_from(fd, mut rx, 4096)
+            let info: std.sys.DatagramInfo = match recv_res {
+                .Ok(i) => i,
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+            }
+            if info.addr != server { continue }
+            let dec_res = try decode_v6(rx.view_of())
+            let dec: V6Message = match dec_res {
+                .Ok(m) => m,
+                .Err(_) => continue,
+            }
+            if !is_v6_server_reply(dec) { continue }
+            if want_txid is .None || inner_txid(dec) == want_txid {
+                return dec
+            }
         }
     }
-    fail .Timeout
 }
 
 priv fn rewrap_like_solicit(template: V6Message, inner_req: V6Message) -> V6Message fails { Error } {
@@ -135,69 +149,138 @@ priv fn rewrap_like_solicit(template: V6Message, inner_req: V6Message) -> V6Mess
     }
 }
 
+/// Reusable linear pooled UDP DHCPv4 / DHCPv6 client with cumulative deadlines, source-address
+/// validation, and stray/corrupt packet immunity.
+pub linear struct UdpClient {
+    priv fd: std.os.Fd,
+    priv server: std.sys.SocketAddr,
+    priv timeout_ms: u32,
+}
+
+/// Opens a reusable non-blocking UDP socket targeting `server`.
+pub fn UdpClient.open(server: std.sys.SocketAddr, timeout_ms: u32) -> UdpClient needs { std.sys.Net } fails { Error } {
+    let bind_addr: std.sys.SocketAddr = match server {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0),
+        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { kind }
+    }
+    UdpClient { fd, server, timeout_ms }
+}
+
+pub fn UdpClient.exchange_v4(
+    mut client: UdpClient,
+    packet: V4Packet,
+) -> V4Packet needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    exchange_v4_on_fd(client.fd, client.server, packet, client.timeout_ms)?
+}
+
+pub fn UdpClient.dora_v4(
+    mut client: UdpClient,
+    discover: V4Packet,
+) -> LeaseV4 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let offer: V4Packet = exchange_v4_on_fd(client.fd, client.server, discover, client.timeout_ms)?
+    match offer.message_type() {
+        .Some(.Offer) => (),
+        .Some(.Nak) => fail .NakReceived,
+        _ => fail .NoOffer,
+    }
+    let .Some(server_id) = offer.server_id() else { fail .BadReply }
+    let .Some(mac) = discover.mac() else { fail .BadReply }
+    let req: V4Packet = build_v4_request(
+        discover.xid,
+        mac,
+        offer.yiaddr,
+        server_id,
+        discover.giaddr,
+        discover.relay_agent_info(),
+    )
+    let ack: V4Packet = exchange_v4_on_fd(client.fd, client.server, req, client.timeout_ms)?
+    match ack.message_type() {
+        .Some(.Ack) => extract_lease_v4(ack),
+        .Some(.Nak) => fail .NakReceived,
+        _ => fail .BadReply,
+    }
+}
+
+pub fn UdpClient.exchange_v6(
+    mut client: UdpClient,
+    message: V6Message,
+) -> V6Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    exchange_v6_on_fd(client.fd, client.server, message, client.timeout_ms)?
+}
+
+pub fn UdpClient.sarr_v6(
+    mut client: UdpClient,
+    solicit: V6Message,
+) -> LeaseV6 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let first_reply: V6Message = exchange_v6_on_fd(client.fd, client.server, solicit, client.timeout_ms)?
+    let inner_first: V6Message = unwrap_v6_inner(first_reply)?
+    match inner_first {
+        .ClientServer { msg_type: .Reply, .. } => return extract_lease_v6(first_reply)?,
+        .ClientServer { msg_type: .Advertise, .. } => (),
+        _ => fail .NoOffer,
+    }
+
+    let inner_sol: V6Message = unwrap_v6_inner(solicit)?
+    let .ClientServer { transaction_id, options: sol_opts, .. } = inner_sol else { fail .BadReply }
+    let client_id: Option<Duid> = .None
+    let oro: Vec<u16> = []
+    for i in 0..sol_opts.len() {
+        match sol_opts[i] {
+            .ClientId(d) => client_id = .Some(d.clone()),
+            .Oro(codes) => oro = codes.clone(),
+            _ => (),
+        }
+    }
+    let .Some(cid) = client_id else { fail .BadReply }
+
+    let req_inner: V6Message = build_v6_request_from_advertise(transaction_id, cid, first_reply, oro)?
+    let req_msg: V6Message = rewrap_like_solicit(solicit, req_inner)?
+    let final_reply: V6Message = exchange_v6_on_fd(client.fd, client.server, req_msg, client.timeout_ms)?
+    let inner_final: V6Message = unwrap_v6_inner(final_reply)?
+    if !(inner_final is .ClientServer { msg_type: .Reply, .. }) { fail .BadReply }
+    extract_lease_v6(final_reply)?
+}
+
+/// Returns the ephemeral local UDP port bound by this client socket.
+pub fn UdpClient.local_port(client: UdpClient) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(client.fd) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+}
+
+pub fn UdpClient.close(move client: UdpClient) needs { std.sys.Net } {
+    let UdpClient { fd, .. } = move client
+    std.sys.Net.close_quiet(move fd)
+}
+
 /// Live UDP DHCPv4 & DHCPv6 client over `std.sys.Net` + `std.sys.Poll`.
 pub layer Dhcp.Live: Dhcp needs { std.sys.Net, std.sys.Poll } {
     fn exchange_v4(server: std.sys.SocketAddr, packet: V4Packet, timeout_ms: u32) -> V4Packet fails { Error } {
-        udp_exchange_v4(server, packet, timeout_ms)?
+        let c: UdpClient = UdpClient.open(server, timeout_ms)?
+        defer UdpClient.close(move c)
+        c.exchange_v4(packet)?
     }
 
     fn dora_v4(server: std.sys.SocketAddr, discover: V4Packet, timeout_ms: u32) -> LeaseV4 fails { Error } {
-        let offer: V4Packet = udp_exchange_v4(server, discover, timeout_ms)?
-        match offer.message_type() {
-            .Some(.Offer) => (),
-            .Some(.Nak) => fail .NakReceived,
-            _ => fail .NoOffer,
-        }
-        let .Some(server_id) = offer.server_id() else { fail .BadReply }
-        let .Some(mac) = discover.mac() else { fail .BadReply }
-        let req: V4Packet = build_v4_request(
-            discover.xid,
-            mac,
-            offer.yiaddr,
-            server_id,
-            discover.giaddr,
-            discover.relay_agent_info(),
-        )
-        let ack: V4Packet = udp_exchange_v4(server, req, timeout_ms)?
-        match ack.message_type() {
-            .Some(.Ack) => extract_lease_v4(ack),
-            .Some(.Nak) => fail .NakReceived,
-            _ => fail .BadReply,
-        }
+        let c: UdpClient = UdpClient.open(server, timeout_ms)?
+        defer UdpClient.close(move c)
+        c.dora_v4(discover)?
     }
 
     fn exchange_v6(server: std.sys.SocketAddr, message: V6Message, timeout_ms: u32) -> V6Message fails { Error } {
-        udp_exchange_v6(server, message, timeout_ms)?
+        let c: UdpClient = UdpClient.open(server, timeout_ms)?
+        defer UdpClient.close(move c)
+        c.exchange_v6(message)?
     }
 
     fn sarr_v6(server: std.sys.SocketAddr, solicit: V6Message, timeout_ms: u32) -> LeaseV6 fails { Error } {
-        let first_reply: V6Message = udp_exchange_v6(server, solicit, timeout_ms)?
-        let inner_first: V6Message = unwrap_v6_inner(first_reply)?
-        match inner_first {
-            .ClientServer { msg_type: .Reply, .. } => return extract_lease_v6(first_reply)?,
-            .ClientServer { msg_type: .Advertise, .. } => (),
-            _ => fail .NoOffer,
-        }
-
-        let inner_sol: V6Message = unwrap_v6_inner(solicit)?
-        let .ClientServer { transaction_id, options: sol_opts, .. } = inner_sol else { fail .BadReply }
-        let client_id: Option<Duid> = .None
-        let oro: Vec<u16> = []
-        for i in 0..sol_opts.len() {
-            match sol_opts[i] {
-                .ClientId(d) => client_id = .Some(d.clone()),
-                .Oro(codes) => oro = codes.clone(),
-                _ => (),
-            }
-        }
-        let .Some(cid) = client_id else { fail .BadReply }
-
-        let req_inner: V6Message = build_v6_request_from_advertise(transaction_id, cid, first_reply, oro)?
-        let req_msg: V6Message = rewrap_like_solicit(solicit, req_inner)?
-        let final_reply: V6Message = udp_exchange_v6(server, req_msg, timeout_ms)?
-        let inner_final: V6Message = unwrap_v6_inner(final_reply)?
-        if !(inner_final is .ClientServer { msg_type: .Reply, .. }) { fail .BadReply }
-        extract_lease_v6(final_reply)?
+        let c: UdpClient = UdpClient.open(server, timeout_ms)?
+        defer UdpClient.close(move c)
+        c.sarr_v6(solicit)?
     }
 }
 
