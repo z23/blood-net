@@ -191,7 +191,15 @@ priv fn serve_udp_spoof_then_real(udp_fd: std.os.Fd) -> u8 needs { std.sys.Net }
     })?
     let _ = std.sys.Net.send_to(udp_fd, info.addr, w1.view_of()) catch { e => fail .Io(e) }
 
-    // 2. Send matching-ID response with WRONG question name (RFC 5452 spoof attempt!)
+    // 2. Send matching-ID response with QDCOUNT=0 (RFC 5452 §9.1 must reject!)
+    let w2a: Vec<u8> = encode_message(Message {
+        header: Header { id: req.header.id, is_response: true },
+        questions: [],
+        answers: [Record { name: "evil.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([7, 7, 7, 7])) }],
+    })?
+    let _ = std.sys.Net.send_to(udp_fd, info.addr, w2a.view_of()) catch { e => fail .Io(e) }
+
+    // 3. Send matching-ID response with WRONG question name (RFC 5452 spoof attempt!)
     let w2: Vec<u8> = encode_message(Message {
         header: Header { id: req.header.id, is_response: true },
         questions: [Question { name: "evil.example", qtype: .A }],
@@ -333,5 +341,184 @@ test "live UdpClient enforces timeout under continuous stray udp flood" {
             r
         }
         assert res is .Err(.Timeout)
+    }
+}
+
+priv fn make_soa_rec(zone: str, serial: u32) -> Record {
+    Record {
+        name: zone.clone(), rtype: .Soa, ttl: 3600,
+        rdata: .Soa {
+            mname: "ns1.zone.example", rname: "ops.zone.example",
+            serial, refresh: 3600, retry: 600, expire: 86400, minimum: 300,
+        },
+    }
+}
+
+priv fn serve_tcp_ixfr_answers(listener: std.os.Fd, answers: Vec<Record>) -> u8 needs { std.sys.Net } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2)
+    while hdr.len() < 2 {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut hdr, 2 - hdr.len()) catch { e => fail .Io(e) }
+        if n == 0 { fail .ConnectionClosed }
+    }
+    let qlen: u64 = std.bytes.load_u16_be(hdr.view_of(), 0).to_u64()
+    let qbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(qlen)
+    while qbuf.len() < qlen {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut qbuf, qlen - qbuf.len()) catch { e => fail .Io(e) }
+        if n == 0 { fail .ConnectionClosed }
+    }
+    let req: Message = decode_message(qbuf.view_of())?
+    let resp: Message = Message {
+        header: Header { id: req.header.id, is_response: true, authoritative: true },
+        questions: req.questions,
+        answers: answers.clone(),
+    }
+    let f: Vec<u8> = frame_tcp_message(encode_message(resp)?.view_of())?
+    std.sys.Net.send(conn, f.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "extended 12-bit rcode round-trips, decode_name enforces 255-byte wire cap, truncated tsig verifies, and ixfr collects full diff" {
+    // 1. Extended RCODE (BadCookie = 23) encodes into OPT ext_rcode and survives re-encode without double-shift
+    let bad_cookie: Message = Message {
+        header: Header { id: 0x1234, is_response: true, rcode: .BadCookie },
+        questions: [Question { name: "example.org", qtype: .A }],
+    }
+    let bc_wire1: Vec<u8> = encode_message(bad_cookie)?
+    let bc_dec1: Message = decode_message(bc_wire1.view_of())?
+    assert bc_dec1.header.rcode == Rcode.BadCookie
+    let bc_wire2: Vec<u8> = encode_message(bc_dec1)?
+    let bc_dec2: Message = decode_message(bc_wire2.view_of())?
+    assert bc_dec2.header.rcode == Rcode.BadCookie
+
+    // 2. 256-octet wire name (4 labels of 63 bytes = 256 including root 0x00) rejected by decode_name
+    let long_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..4u64 {
+        long_wire.push_byte(63u8)
+        for _ in 0..63u64 { long_wire.push_byte('a') }
+    }
+    long_wire.push_byte(0u8)
+    assert long_wire.len() == 257
+    assert (try decode_name(long_wire.view_of(), 0)) is .Err(.BadName { .. })
+    // 255-octet wire name: 63 + 1 + 63 + 1 + 63 + 1 + 62 + 1 + 1 = 256 (invalid), while 61+1 gives 255 (valid)
+    let wire_256: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..3u64 {
+        wire_256.push_byte(63u8)
+        for _ in 0..63u64 { wire_256.push_byte('a') }
+    }
+    wire_256.push_byte(62u8)
+    for _ in 0..62u64 { wire_256.push_byte('b') }
+    wire_256.push_byte(0u8)
+    assert wire_256.len() == 256
+    assert (try decode_name(wire_256.view_of(), 0)) is .Err(.BadName { .. })
+
+    // 3. RFC 8945 §5.2.2.1 truncated TSIG MAC (16 bytes of HMAC-SHA256) verifies cleanly
+    let key: TsigKey = TsigKey { name: "trunc.key.", algorithm: .HmacSha256, secret: std.bytes.of_str("top-secret-tsig") }
+    let q: Message = build_query(0x4242, "example.net", .A, QueryFlags {})
+    let (full_wire, full_mac) = sign_tsig_message(q, key, 1_700_000_000u64, 300u16, .None)?
+    let full_dec: Message = decode_message(full_wire.view_of())?
+    let trunc_mac: Vec<u8> = Vec.with_capacity(16)
+    for i in 0..16u64 { trunc_mac.push(full_mac[i]) }
+    let trunc_adds: Vec<Record> = []
+    for i in 0..full_dec.additionals.len() - 1 { trunc_adds.push(full_dec.additionals[i].clone()) }
+    trunc_adds.push(Record {
+        name: key.name.clone(), rtype: .Tsig, rclass: CLASS_ANY, ttl: 0,
+        rdata: .Tsig {
+            algorithm: key.algorithm.wire_name(), time_signed: 1_700_000_000u64, fudge: 300u16,
+            mac: trunc_mac.clone(), original_id: 0x4242, error: 0u16, other_data: [],
+        },
+    })
+    let trunc_msg: Message = Message {
+        header: full_dec.header,
+        questions: full_dec.questions.clone(),
+        answers: full_dec.answers.clone(),
+        authorities: full_dec.authorities.clone(),
+        additionals: trunc_adds,
+    }
+    let trunc_wire: Vec<u8> = encode_message(trunc_msg)?
+    let (_, got_mac) = verify_tsig_message(trunc_wire.view_of(), key, 1_700_000_010u64, .None)?
+    assert got_mac == trunc_mac
+    // Chained response using the truncated request MAC verifies
+    let resp_msg: Message = Message {
+        header: Header { id: 0x4242, is_response: true, authoritative: true },
+        questions: [Question { name: "example.net", qtype: .A }],
+    }
+    let (resp_wire, _) = sign_tsig_message(resp_msg, key, 1_700_000_011u64, 300u16, .Some(got_mac.clone()))?
+    let (_, _) = verify_tsig_message(resp_wire.view_of(), key, 1_700_000_012u64, .Some(got_mac))?
+    // Under-minimum truncated MAC (15 bytes < 32/2 = 16) is rejected
+    let short_mac: Vec<u8> = Vec.with_capacity(15)
+    for i in 0..15u64 { short_mac.push(full_mac[i]) }
+    let short_adds: Vec<Record> = []
+    for i in 0..full_dec.additionals.len() - 1 { short_adds.push(full_dec.additionals[i].clone()) }
+    short_adds.push(Record {
+        name: key.name.clone(), rtype: .Tsig, rclass: CLASS_ANY, ttl: 0,
+        rdata: .Tsig {
+            algorithm: key.algorithm.wire_name(), time_signed: 1_700_000_000u64, fudge: 300u16,
+            mac: short_mac, original_id: 0x4242, error: 0u16, other_data: [],
+        },
+    })
+    let short_msg: Message = Message {
+        header: full_dec.header,
+        questions: full_dec.questions,
+        answers: full_dec.answers,
+        authorities: full_dec.authorities,
+        additionals: short_adds,
+    }
+    let short_wire: Vec<u8> = encode_message(short_msg)?
+    assert (try verify_tsig_message(short_wire.view_of(), key, 1_700_000_010u64, .None)) is .Err(.BadTsig)
+
+    // 4. Live RFC 1995 IXFR: incremental 6-RR diff, empty full-zone (SOA 3, SOA 3), and older server serial (SOA 1)
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let tcp_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tcp_l)
+        let port: u16 = std.sys.Net.local_port(tcp_l)?
+
+        // 4a. RFC 1995 §7 condensed incremental diff: SOA(3), SOA(1), del A, SOA(3), add A, SOA(3)
+        let inc_answers: Vec<Record> = [
+            make_soa_rec("zone.example", 3u32),
+            make_soa_rec("zone.example", 1u32),
+            Record { name: "old.zone.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])) },
+            make_soa_rec("zone.example", 3u32),
+            Record { name: "new.zone.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])) },
+            make_soa_rec("zone.example", 3u32),
+        ]
+        let c1: TcpClient = TcpClient.open(QueryOptions { server: std.sys.SocketAddr.localhost(port), timeout_ms: 2000 })?
+        defer TcpClient.close(move c1)
+        let recs: Vec<Record> = scope {
+            let srv = fork { serve_tcp_ixfr_answers(tcp_l, inc_answers)? }
+            let r = try c1.ixfr("zone.example", 1u32)
+            let _ = srv.join()?
+            r?
+        }
+        assert recs.len() == 6
+        assert recs[4].name == "new.zone.example"
+        assert recs[5].rdata is .Soa { serial: 3u32, .. }
+
+        // 4b. Empty AXFR-style full-zone fallback: (SOA 3, SOA 3)
+        let empty_answers: Vec<Record> = [make_soa_rec("zone.example", 3u32), make_soa_rec("zone.example", 3u32)]
+        let c2: TcpClient = TcpClient.open(QueryOptions { server: std.sys.SocketAddr.localhost(port), timeout_ms: 2000 })?
+        defer TcpClient.close(move c2)
+        let empty_recs: Vec<Record> = scope {
+            let srv = fork { serve_tcp_ixfr_answers(tcp_l, empty_answers)? }
+            let r = try c2.ixfr("zone.example", 1u32)
+            let _ = srv.join()?
+            r?
+        }
+        assert empty_recs.len() == 2
+
+        // 4c. Older server serial (SOA 1 when client has serial 2): returns immediately with 1 SOA
+        let older_answers: Vec<Record> = [make_soa_rec("zone.example", 1u32)]
+        let c3: TcpClient = TcpClient.open(QueryOptions { server: std.sys.SocketAddr.localhost(port), timeout_ms: 2000 })?
+        defer TcpClient.close(move c3)
+        let older_recs: Vec<Record> = scope {
+            let srv = fork { serve_tcp_ixfr_answers(tcp_l, older_answers)? }
+            let r = try c3.ixfr("zone.example", 2u32)
+            let _ = srv.join()?
+            r?
+        }
+        assert older_recs.len() == 1
+        assert older_recs[0].rdata is .Soa { serial: 1u32, .. }
     }
 }
