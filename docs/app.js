@@ -41,9 +41,9 @@ const PACKAGES = [
     cat: "probing",
     badge: "caps: Net",
     badgeClass: "badge-caps",
-    rfcs: "RFC 5880 · RFC 5881 · RFC 5883",
-    desc: "BFD Control packet codec (with Simple/MD5/SHA1 auth sections), deterministic RFC 5880 §6.8.6 state machine (Poll/Final, detect timer), and UDP transport.",
-    apis: ["Session", "encode_control", "decode_control", "Bfd.Live", "Bfd.Mock"],
+    rfcs: "RFC 5880 · RFC 5881 (GTSM/Echo) · RFC 5883 · RFC 7880 · RFC 7881 (S-BFD)",
+    desc: "Clean-room BFD & Seamless BFD (S-BFD): Control & Echo codecs, MD5/SHA-1 signing & replay-window verification, GTSM TTL checks, async & S-BFD Initiator/Reflector FSMs, SipHash SessionTable demuxer, and reusable UdpEndpoint.",
+    apis: ["Session", "SbfdInitiator", "SbfdReflector", "SessionTable", "sign_control", "verify_control_with_replay", "encode_echo", "UdpEndpoint", "Bfd.Live"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/bfd --name net.bfd --caps Net`,
   },
   {
