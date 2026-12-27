@@ -1,0 +1,424 @@
+/* macOS (Darwin) unprivileged ICMP datagram socket shim for `net.icmp`.
+ *
+ * Uses `SOCK_DGRAM` with `IPPROTO_ICMP` / `IPPROTO_ICMPV6`, `FD_CLOEXEC`, `O_NONBLOCK`,
+ * `IP_BOUND_IF` / `IPV6_BOUND_IF`, `IP_TOS` / `IPV6_TCLASS`, `IP_DONTFRAG` (IPv4), and
+ * 1 MiB default socket buffers (Darwin defaults ICMP datagram queues to 8 KiB).
+ * IPv4 replies include the outer IPv4 header (`has_outer_ipv4 = 1`); IPv6 replies start
+ * directly at ICMPv6 (`has_outer_ipv4 = 0`), and all wire decoding runs in pure Blood via
+ * `net.wire`. */
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+
+#include "icmp_abi.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct {
+    int      fd;
+    uint8_t  family;
+    uint8_t  last_ttl;
+    uint32_t if_index;
+} darwin_icmp_handle_t;
+
+static int64_t clock_ns(clockid_t clk) {
+    struct timespec ts;
+    if (clock_gettime(clk, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static int addr_to_sockaddr(
+    const blood_icmp_addr_t *in,
+    uint16_t port_host,
+    struct sockaddr_storage *out,
+    socklen_t *out_len
+) {
+    memset(out, 0, sizeof(*out));
+    if (in->family == BLOOD_ICMP_FAM_V4) {
+        struct sockaddr_in *v4 = (struct sockaddr_in *)out;
+        v4->sin_len = (uint8_t)sizeof(*v4);
+        v4->sin_family = AF_INET;
+        v4->sin_port = htons(port_host);
+        memcpy(&v4->sin_addr, in->ip, 4);
+        *out_len = (socklen_t)sizeof(*v4);
+        return 0;
+    }
+    if (in->family == BLOOD_ICMP_FAM_V6) {
+        struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)out;
+        v6->sin6_len = (uint8_t)sizeof(*v6);
+        v6->sin6_family = AF_INET6;
+        v6->sin6_port = htons(port_host);
+        v6->sin6_scope_id = in->scope_id;
+        memcpy(&v6->sin6_addr, in->ip, 16);
+        *out_len = (socklen_t)sizeof(*v6);
+        return 0;
+    }
+    return EINVAL;
+}
+
+static void sockaddr_to_addr(const struct sockaddr *sa, blood_icmp_addr_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (sa == NULL) return;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *v4 = (const struct sockaddr_in *)sa;
+        out->family = BLOOD_ICMP_FAM_V4;
+        memcpy(out->ip, &v4->sin_addr, 4);
+    } else if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)sa;
+        out->family = BLOOD_ICMP_FAM_V6;
+        memcpy(out->ip, &v6->sin6_addr, 16);
+        if (IN6_IS_ADDR_LINKLOCAL(&v6->sin6_addr)) {
+            out->scope_id = v6->sin6_scope_id;
+        }
+    }
+}
+
+static int copy_iface_cstr(const uint8_t *ptr, size_t len, char out[IF_NAMESIZE]) {
+    if (len == 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    if (ptr == NULL || len >= IF_NAMESIZE) return EINVAL;
+    for (size_t i = 0; i < len; ++i) {
+        if (ptr[i] == 0) return EINVAL;
+    }
+    memcpy(out, ptr, len);
+    out[len] = '\0';
+    return 0;
+}
+
+int32_t blood_icmp_open(
+    const blood_icmp_open_opts_t *opts,
+    const uint8_t *iface_ptr,
+    size_t iface_len,
+    int64_t *out_handle,
+    int32_t *out_fd,
+    uint16_t *out_local_id
+) {
+    if (opts == NULL || out_handle == NULL || out_fd == NULL || out_local_id == NULL) return EINVAL;
+    if (opts->family != BLOOD_ICMP_FAM_V4 && opts->family != BLOOD_ICMP_FAM_V6) return EAFNOSUPPORT;
+    if (opts->dscp > 63u) return EINVAL;
+
+    const int v6 = (opts->family == BLOOD_ICMP_FAM_V6);
+    if (v6 && opts->dont_fragment != 0) {
+        /* macOS does not support IP_DONTFRAG on IPv6 ICMP datagram sockets. */
+        return ENOTSUP;
+    }
+
+    uint32_t if_index = opts->if_index;
+    if (iface_len > 0) {
+        char ifname[IF_NAMESIZE];
+        int rc = copy_iface_cstr(iface_ptr, iface_len, ifname);
+        if (rc != 0) return rc;
+        unsigned idx = if_nametoindex(ifname);
+        if (idx == 0) return errno ? errno : ENODEV;
+        if_index = (uint32_t)idx;
+    }
+
+    const int af = v6 ? AF_INET6 : AF_INET;
+    const int proto = v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP;
+    const int level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
+
+    int fd = socket(af, SOCK_DGRAM, proto);
+    if (fd < 0) return errno;
+
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+        int err = errno;
+        close(fd);
+        return err;
+    }
+
+    if (if_index != 0) {
+        unsigned int idx = (unsigned int)if_index;
+        if (setsockopt(fd, level, v6 ? IPV6_BOUND_IF : IP_BOUND_IF, &idx, (socklen_t)sizeof(idx)) < 0) {
+            int err = errno;
+            close(fd);
+            return err;
+        }
+    }
+
+    if (opts->dscp != 0) {
+        int tos = (int)(opts->dscp << 2);
+        if (setsockopt(fd, level, v6 ? IPV6_TCLASS : IP_TOS, &tos, (socklen_t)sizeof(tos)) < 0) {
+            int err = errno;
+            close(fd);
+            return err;
+        }
+    }
+
+    if (!v6 && opts->dont_fragment != 0) {
+        int one = 1;
+        if (setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &one, (socklen_t)sizeof(one)) < 0) {
+            int err = errno;
+            close(fd);
+            return err;
+        }
+    }
+
+    int send_buf = (opts->send_buf_bytes != 0) ? (int)opts->send_buf_bytes : (1 << 20);
+    int recv_buf = (opts->recv_buf_bytes != 0) ? (int)opts->recv_buf_bytes : (1 << 20);
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_buf, (socklen_t)sizeof(send_buf));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &recv_buf, (socklen_t)sizeof(recv_buf));
+
+    darwin_icmp_handle_t *h = (darwin_icmp_handle_t *)calloc(1, sizeof(*h));
+    if (h == NULL) {
+        close(fd);
+        return ENOMEM;
+    }
+    h->fd = fd;
+    h->family = opts->family;
+    h->last_ttl = 0;
+    h->if_index = if_index;
+
+    *out_handle = (int64_t)(intptr_t)h;
+    *out_fd = fd;
+    *out_local_id = 0;
+    return 0;
+}
+
+int32_t blood_icmp_close(int64_t handle) {
+    if (handle == 0) return 0;
+    darwin_icmp_handle_t *h = (darwin_icmp_handle_t *)(intptr_t)handle;
+    int fd = h->fd;
+    free(h);
+    if (fd >= 0 && close(fd) < 0) return errno;
+    return 0;
+}
+
+int32_t blood_icmp_send_echo(
+    int64_t handle,
+    const blood_icmp_addr_t *dst,
+    uint8_t ttl,
+    uint16_t ident,
+    uint16_t seq,
+    const uint8_t *packet_ptr,
+    size_t packet_len,
+    blood_icmp_send_info_t *out_info
+) {
+    (void)seq;
+    if (handle == 0 || dst == NULL || out_info == NULL) return EINVAL;
+    if (packet_len == 0 || packet_ptr == NULL) return EINVAL;
+
+    darwin_icmp_handle_t *h = (darwin_icmp_handle_t *)(intptr_t)handle;
+    if (dst->family != h->family) return EAFNOSUPPORT;
+
+    struct sockaddr_storage ss;
+    socklen_t slen = 0;
+    int rc = addr_to_sockaddr(dst, 0, &ss, &slen);
+    if (rc != 0) return rc;
+
+    if (ttl != 0 && ttl != h->last_ttl) {
+        const int v6 = (h->family == BLOOD_ICMP_FAM_V6);
+        int val = (int)ttl;
+        if (setsockopt(h->fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP,
+                       v6 ? IPV6_UNICAST_HOPS : IP_TTL, &val, (socklen_t)sizeof(val)) < 0) {
+            return errno;
+        }
+        h->last_ttl = ttl;
+    }
+
+    int64_t wall_ns = clock_ns(CLOCK_REALTIME);
+    int64_t mono_ns = clock_ns(CLOCK_MONOTONIC);
+    ssize_t sent = -1;
+    do {
+        sent = sendto(h->fd, packet_ptr, packet_len, 0, (const struct sockaddr *)&ss, slen);
+    } while (sent < 0 && errno == EINTR);
+
+    if (sent < 0) return errno;
+
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->sent_mono_ns = mono_ns;
+    out_info->sent_wall_ns = wall_ns;
+    out_info->bytes_sent = (uint64_t)sent;
+    out_info->local_id = ident;
+    return 0;
+}
+
+int32_t blood_icmp_recv(
+    int64_t handle,
+    uint8_t *buf_ptr,
+    size_t buf_len,
+    blood_icmp_rx_t *out_rx
+) {
+    if (handle == 0 || buf_ptr == NULL || buf_len == 0 || out_rx == NULL) return EINVAL;
+    darwin_icmp_handle_t *h = (darwin_icmp_handle_t *)(intptr_t)handle;
+
+    struct sockaddr_storage peer_ss;
+    socklen_t peer_len = (socklen_t)sizeof(peer_ss);
+    memset(&peer_ss, 0, sizeof(peer_ss));
+
+    ssize_t n = -1;
+    do {
+        n = recvfrom(h->fd, buf_ptr, buf_len, MSG_DONTWAIT, (struct sockaddr *)&peer_ss, &peer_len);
+    } while (n < 0 && errno == EINTR);
+
+    if (n < 0) return (errno == EWOULDBLOCK) ? EAGAIN : errno;
+
+    const int v6 = (h->family == BLOOD_ICMP_FAM_V6);
+    memset(out_rx, 0, sizeof(*out_rx));
+    out_rx->kind = BLOOD_ICMP_RX_PACKET;
+    out_rx->origin = v6 ? BLOOD_ICMP_ORIGIN_ICMP6 : BLOOD_ICMP_ORIGIN_ICMP4;
+    out_rx->rx_mono_ns = clock_ns(CLOCK_MONOTONIC);
+    out_rx->rx_wall_ns = clock_ns(CLOCK_REALTIME);
+    out_rx->rtt_ns_override = -1;
+    out_rx->packet_len = (uint64_t)n;
+    out_rx->has_kernel_ts = 0;
+    out_rx->has_outer_ipv4 = v6 ? 0u : 1u;
+    sockaddr_to_addr((const struct sockaddr *)&peer_ss, &out_rx->peer);
+    return 0;
+}
+
+int32_t blood_icmp_wait(int64_t handle, int32_t timeout_ms, int32_t *out_ready) {
+    if (handle == 0 || out_ready == NULL) return EINVAL;
+    darwin_icmp_handle_t *h = (darwin_icmp_handle_t *)(intptr_t)handle;
+    *out_ready = 0;
+
+    int64_t deadline = (timeout_ms >= 0) ? (clock_ns(CLOCK_MONOTONIC) + (int64_t)timeout_ms * 1000000LL) : -1;
+    for (;;) {
+        int wait_ms = timeout_ms;
+        if (deadline >= 0) {
+            int64_t rem_ns = deadline - clock_ns(CLOCK_MONOTONIC);
+            if (rem_ns <= 0) {
+                wait_ms = 0;
+            } else {
+                int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+                wait_ms = (rem_ms > INT32_MAX) ? INT32_MAX : (int)rem_ms;
+            }
+        }
+        struct pollfd pfd;
+        pfd.fd = h->fd;
+        pfd.events = POLLIN | POLLERR;
+        pfd.revents = 0;
+        int rc = poll(&pfd, 1, wait_ms);
+        if (rc > 0) {
+            *out_ready = 1;
+            return 0;
+        }
+        if (rc == 0) {
+            *out_ready = 0;
+            return 0;
+        }
+        if (errno != EINTR) return errno;
+        if (deadline >= 0 && clock_ns(CLOCK_MONOTONIC) >= deadline) {
+            *out_ready = 0;
+            return 0;
+        }
+    }
+}
+
+int32_t blood_icmp_route_source(
+    const blood_icmp_addr_t *dst,
+    const uint8_t *iface_ptr,
+    size_t iface_len,
+    blood_icmp_addr_t *out_src,
+    uint32_t *out_if_index,
+    uint8_t *out_if_name,
+    size_t out_if_name_len,
+    uint64_t *out_if_name_written
+) {
+    if (dst == NULL || out_src == NULL || out_if_index == NULL || out_if_name_written == NULL) return EINVAL;
+    if (dst->family != BLOOD_ICMP_FAM_V4 && dst->family != BLOOD_ICMP_FAM_V6) return EAFNOSUPPORT;
+
+    uint32_t if_index = 0;
+    char ifname[IF_NAMESIZE];
+    ifname[0] = '\0';
+    if (iface_len > 0) {
+        int rc = copy_iface_cstr(iface_ptr, iface_len, ifname);
+        if (rc != 0) return rc;
+        unsigned idx = if_nametoindex(ifname);
+        if (idx == 0) return errno ? errno : ENODEV;
+        if_index = (uint32_t)idx;
+    }
+
+    struct sockaddr_storage dest_ss;
+    socklen_t dest_len = 0;
+    int rc = addr_to_sockaddr(dst, 33434, &dest_ss, &dest_len);
+    if (rc != 0) return rc;
+
+    const int v6 = (dst->family == BLOOD_ICMP_FAM_V6);
+    int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) return errno;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+    if (if_index != 0) {
+        unsigned int idx = (unsigned int)if_index;
+        if (setsockopt(fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP,
+                       v6 ? IPV6_BOUND_IF : IP_BOUND_IF, &idx, (socklen_t)sizeof(idx)) < 0) {
+            int err = errno;
+            close(fd);
+            return err;
+        }
+    }
+
+    if (connect(fd, (const struct sockaddr *)&dest_ss, dest_len) < 0) {
+        int err = errno;
+        close(fd);
+        return err;
+    }
+
+    struct sockaddr_storage local_ss;
+    socklen_t local_len = (socklen_t)sizeof(local_ss);
+    memset(&local_ss, 0, sizeof(local_ss));
+    if (getsockname(fd, (struct sockaddr *)&local_ss, &local_len) < 0) {
+        int err = errno;
+        close(fd);
+        return err;
+    }
+    close(fd);
+
+    sockaddr_to_addr((const struct sockaddr *)&local_ss, out_src);
+    uint32_t idx = if_index ? if_index : out_src->scope_id;
+    *out_if_index = idx;
+    *out_if_name_written = 0;
+    if (ifname[0] == '\0' && idx != 0) {
+        if (if_indextoname(idx, ifname) == NULL) ifname[0] = '\0';
+    }
+    if (ifname[0] != '\0' && out_if_name != NULL && out_if_name_len > 0) {
+        size_t n = strlen(ifname);
+        if (n > out_if_name_len) n = out_if_name_len;
+        memcpy(out_if_name, ifname, n);
+        *out_if_name_written = (uint64_t)n;
+    }
+    return 0;
+}
+
+int32_t blood_icmp_if_index(const uint8_t *name_ptr, size_t name_len, uint32_t *out_index) {
+    if (out_index == NULL) return EINVAL;
+    *out_index = 0;
+    char ifname[IF_NAMESIZE];
+    int rc = copy_iface_cstr(name_ptr, name_len, ifname);
+    if (rc != 0 || ifname[0] == '\0') return EINVAL;
+    unsigned idx = if_nametoindex(ifname);
+    if (idx == 0) return errno ? errno : ENODEV;
+    *out_index = (uint32_t)idx;
+    return 0;
+}
+
+int32_t blood_icmp_if_name(uint32_t index, uint8_t *out_ptr, size_t out_len, uint64_t *out_written) {
+    if (out_written == NULL || out_ptr == NULL || out_len == 0 || index == 0) return EINVAL;
+    *out_written = 0;
+    char ifname[IF_NAMESIZE];
+    if (if_indextoname(index, ifname) == NULL) return errno ? errno : ENODEV;
+    size_t n = strlen(ifname);
+    if (n > out_len) return ENOBUFS;
+    memcpy(out_ptr, ifname, n);
+    *out_written = (uint64_t)n;
+    return 0;
+}
+
+int32_t blood_icmp_now_ns(int64_t *out_mono_ns, int64_t *out_wall_ns) {
+    if (out_mono_ns == NULL || out_wall_ns == NULL) return EINVAL;
+    *out_mono_ns = clock_ns(CLOCK_MONOTONIC);
+    *out_wall_ns = clock_ns(CLOCK_REALTIME);
+    return 0;
+}

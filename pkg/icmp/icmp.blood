@@ -1,0 +1,601 @@
+/// Linear unprivileged ICMP socket handle, mockable `Icmp` service, and probing helpers.
+namespace net.icmp
+
+/// Linear guard ensuring every opened [[Socket]] is explicitly closed via [[Socket.close]].
+priv linear struct SocketGuard {}
+priv fn SocketGuard.close(move g: SocketGuard) { let SocketGuard {} = g }
+
+/// An owned, non-blocking, unprivileged ICMPv4 or ICMPv6 datagram socket.
+///
+/// Structurally linear: forgetting to call [[Socket.close]] is a compile-time error.
+pub struct Socket {
+    priv guard: SocketGuard,
+    priv handle: i64,
+    priv fd: i32,
+    priv family: std.sys.IpFamily,
+    priv local_id: u16,
+}
+
+priv fn ensure_native_target() fails { Error } {
+    if std.os.target() is .Wasm {
+        fail .Unsupported { why: "ICMP sockets are unavailable on WebAssembly" }
+    }
+}
+
+priv fn origin_from_raw(raw: u8) -> ErrorOrigin {
+    if raw == ORIGIN_ICMP4 { return .Icmp4 }
+    if raw == ORIGIN_ICMP6 { return .Icmp6 }
+    if raw == ORIGIN_IPHELPER { return .IpHelper }
+    .Local
+}
+
+priv fn win_class_from_raw(raw: u8) -> net.wire.ErrorClass {
+    if raw == WIN_CLASS_TIME_EXCEEDED { return .TimeExceeded }
+    if raw == WIN_CLASS_TOO_BIG { return .PacketTooBig }
+    if raw == WIN_CLASS_FILTERED { return .Filtered }
+    if raw == WIN_CLASS_UNREACHABLE { return .Unreachable }
+    .Other
+}
+
+/// Resolves a network interface name (such as `"eth0"` or `"lo"`) to its OS interface index.
+pub fn if_index(name: str) -> u32 needs { Sys } fails { Error } {
+    ensure_native_target()?
+    let idx: u32 = 0
+    let rc: i32 = if std.os.target() is .Wasm {
+        std.os.ENOSYS
+    } else {
+        Sys.if_index(name, mut idx)
+    }
+    if rc != 0 { fail .Os { code: rc, op: "if_nametoindex" } }
+    idx
+}
+
+/// Resolves an OS interface index to its name (such as `"eth0"` or `"lo"`).
+pub fn if_name(index: u32) -> str needs { Sys } fails { Error } {
+    ensure_native_target()?
+    let buf: [u8; 64] = [0u8; 64]
+    let written: u64 = 0
+    let rc: i32 = if std.os.target() is .Wasm {
+        std.os.ENOSYS
+    } else {
+        Sys.if_name(index, mut buf, mut written)
+    }
+    if rc != 0 { fail .Os { code: rc, op: "if_indextoname" } }
+    std.text.from_utf8_slice(buf[0..written]) catch {
+        std.Malformed { .. } => fail .InvalidOption { why: "interface name is not valid UTF-8" }
+    }
+}
+
+/// Parses an IPv4 or IPv6 address literal, resolving named IPv6 zones such as `fe80::1%eth0`
+/// through [[if_index]].
+pub fn Peer.resolve(s: str) -> Peer needs { Sys } fails { Error } {
+    let pct: u64 = s.find("%") catch {
+        NotFound => {
+            let addr: std.sys.IpAddr = std.sys.IpAddr.parse(s) catch {
+                std.Malformed { .. } => fail .InvalidOption { why: "invalid IP address literal" }
+            }
+            return Peer { addr, scope_id: 0 }
+        }
+    }
+    let head: view str = s[0..pct]
+    let zone: view str = s[pct + 1..s.len()]
+    if zone.is_empty() { fail .InvalidOption { why: "empty IPv6 zone identifier" } }
+    let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse(head) catch {
+        std.Malformed { .. } => fail .InvalidOption { why: "invalid IPv6 address literal" }
+    }
+    let numeric: Option<u64> = (try std.num.parse_u64(zone)).ok()
+    let scope_id: u32 = match numeric {
+        .Some(n) if n > 0 && n <= std.u32.MAX.to_u64() => n.to_u32(),
+        .Some(_) => fail .InvalidOption { why: "IPv6 zone index out of range" },
+        .None => if_index(zone.to_owned())?,
+    }
+    Peer.v6_scoped(v6, scope_id)
+}
+
+/// Opens a non-blocking, unprivileged ICMP socket for `family` with `options`.
+pub fn Socket.open(family: std.sys.IpFamily, options: OpenOptions) -> Socket needs { Sys } fails { Error } {
+    ensure_native_target()?
+    if options.dscp > 63 {
+        fail .InvalidOption { why: "DSCP must be in 0..=63" }
+    }
+    let raw_opts: RawOpenOpts = RawOpenOpts {
+        recv_buf_bytes: options.recv_buf_bytes,
+        send_buf_bytes: options.send_buf_bytes,
+        if_index: options.if_index,
+        family: match family { .V4 => FAM_V4, .V6 => FAM_V6 },
+        dscp: options.dscp,
+        dont_fragment: if options.dont_fragment { 1u8 } else { 0u8 },
+        pad: 0,
+    }
+    let handle: i64 = 0
+    let fd: i32 = -1
+    let local_id: u16 = 0
+    let rc: i32 = if std.os.target() is .Wasm {
+        std.os.ENOSYS
+    } else {
+        Sys.open(raw_opts, options.interface, mut handle, mut fd, mut local_id)
+    }
+    if rc != 0 { fail .Os { code: rc, op: "open" } }
+    Socket {
+        guard: SocketGuard {},
+        handle,
+        fd,
+        family,
+        local_id,
+    }
+}
+
+/// Returns the IP family (`V4` or `V6`) of `sock`.
+pub fn Socket.family(sock: Socket) -> std.sys.IpFamily { sock.family }
+
+/// Returns the underlying POSIX file descriptor for readiness polling (`poll`/`epoll`/`kqueue`),
+/// or `.None` on Windows (which uses IP Helper event handles).
+pub fn Socket.raw_fd(sock: Socket) -> Option<i32> {
+    if sock.fd >= 0 { .Some(sock.fd) } else { .None }
+}
+
+/// Returns the kernel-assigned ICMP Echo Identifier on Linux `SOCK_DGRAM` sockets (available
+/// once bound or after the first [[Socket.send_echo]]), or `0` when the OS preserves caller IDs.
+pub fn Socket.local_id(sock: Socket) -> u16 { sock.local_id }
+
+/// Sends one ICMPv4 or ICMPv6 Echo Request to `target` with `ttl` (`0` keeps the OS default),
+/// `ident`, `seq`, and `payload`.
+pub fn Socket.send_echo(
+    mut sock: Socket,
+    target: Peer,
+    ttl: u8,
+    ident: u16,
+    seq: u16,
+    payload: [u8],
+) -> SendInfo needs { Sys } fails { Error } {
+    ensure_native_target()?
+    if target.family() != sock.family {
+        fail .InvalidOption { why: "target IP family does not match socket family" }
+    }
+    let pkt: Vec<u8> = match sock.family {
+        .V4 => net.wire.encode_echo_v4(ident, seq, payload),
+        .V6 => net.wire.encode_echo_v6(ident, seq, payload),
+    }
+    let raw_dst: RawAddr = raw_addr_from_peer(target)
+    let raw_info: RawSendInfo = RawSendInfo {
+        sent_mono_ns: 0,
+        sent_wall_ns: 0,
+        bytes_sent: 0,
+        local_id: 0,
+        pad0: 0,
+        pad1: 0,
+    }
+    let rc: i32 = if std.os.target() is .Wasm {
+        std.os.ENOSYS
+    } else {
+        Sys.send_echo(sock.handle, raw_dst, ttl, ident, seq, pkt.view_of(), mut raw_info)
+    }
+    if rc != 0 { fail .Os { code: rc, op: "send_echo" } }
+    if raw_info.local_id != 0 {
+        sock.local_id = raw_info.local_id
+    }
+    SendInfo {
+        bytes_sent: raw_info.bytes_sent,
+        sent_mono_ns: raw_info.sent_mono_ns,
+        sent_wall_ns: raw_info.sent_wall_ns,
+        local_id: if raw_info.local_id != 0 { raw_info.local_id } else { ident },
+    }
+}
+
+priv fn decode_rx_event(
+    family: std.sys.IpFamily,
+    raw: RawRx,
+    packet: [u8],
+) -> Option<Event> fails { Error } {
+    if raw.kind == RX_NONE { return .None }
+    let responder: Peer = raw_addr_to_peer(raw.peer) ?? match family {
+        .V4 => Peer.v4(std.sys.Ipv4Addr.UNSPECIFIED),
+        .V6 => Peer.v6(std.sys.Ipv6Addr.UNSPECIFIED),
+    }
+    let has_kts: bool = raw.has_kernel_ts != 0
+
+    if raw.kind == RX_WIN_REPLY {
+        return .Some(.EchoReply {
+            responder,
+            ident: raw.ident,
+            seq: raw.seq,
+            payload_offset: 0,
+            payload_len: raw.packet_len,
+            rx_mono_ns: raw.rx_mono_ns,
+            rx_wall_ns: raw.rx_wall_ns,
+            has_kernel_ts: has_kts,
+            rtt_ns_override: raw.rtt_ns_override,
+        })
+    }
+
+    if raw.kind == RX_WIN_ERROR {
+        let quoted_dst: Option<std.sys.IpAddr> = match raw_addr_to_peer(raw.target) {
+            .Some(t) => .Some(t.addr),
+            .None => .None,
+        }
+        return .Some(.Error {
+            responder,
+            origin: .IpHelper,
+            kind: raw.icmp_type,
+            code: raw.icmp_code,
+            class: win_class_from_raw(raw.win_class),
+            mtu: raw.mtu,
+            os_errno: raw.os_errno,
+            quoted_dst,
+            quoted: .Some(.IcmpEcho { ident: raw.ident, seq: raw.seq }),
+            rx_mono_ns: raw.rx_mono_ns,
+            rx_wall_ns: raw.rx_wall_ns,
+            has_kernel_ts: has_kts,
+            rtt_ns_override: raw.rtt_ns_override,
+        })
+    }
+
+    if raw.kind == RX_ERRQUEUE {
+        // On Linux `SOCK_DGRAM` `IPPROTO_ICMP`/`IPPROTO_ICMPV6`, `MSG_ERRQUEUE` delivers the
+        // original ICMP Echo Request header (starting at type 8/128) in `packet`.
+        let quoted: Option<net.wire.QuotedProbe> = match family {
+            .V4 => match try net.wire.decode_echo_v4(packet) {
+                .Ok(hdr) if !hdr.is_reply => .Some(.IcmpEcho { ident: hdr.ident, seq: hdr.seq }),
+                _ => .None,
+            },
+            .V6 => match try net.wire.decode_echo_v6(packet) {
+                .Ok(hdr) if !hdr.is_reply => .Some(.IcmpEcho { ident: hdr.ident, seq: hdr.seq }),
+                _ => .None,
+            },
+        }
+        let quoted_dst: Option<std.sys.IpAddr> = match raw_addr_to_peer(raw.target) {
+            .Some(t) => .Some(t.addr),
+            .None => .None,
+        }
+        let class: net.wire.ErrorClass = match family {
+            .V4 => net.wire.classify_icmp4(raw.icmp_type, raw.icmp_code),
+            .V6 => net.wire.classify_icmp6(raw.icmp_type, raw.icmp_code),
+        }
+        return .Some(.Error {
+            responder,
+            origin: origin_from_raw(raw.origin),
+            kind: raw.icmp_type,
+            code: raw.icmp_code,
+            class,
+            mtu: raw.mtu,
+            os_errno: raw.os_errno,
+            quoted_dst,
+            quoted,
+            rx_mono_ns: raw.rx_mono_ns,
+            rx_wall_ns: raw.rx_wall_ns,
+            has_kernel_ts: has_kts,
+            rtt_ns_override: raw.rtt_ns_override,
+        })
+    }
+
+    // Standard received packet (Linux Echo Reply, or Darwin Echo Reply / quoted ICMP error).
+    let decoded: net.wire.DecodedIcmp = match family {
+        .V4 => net.wire.decode_icmpv4(packet, raw.has_outer_ipv4 != 0) catch {
+            e => fail .Wire(e)
+        },
+        .V6 => net.wire.decode_icmpv6(packet) catch {
+            e => fail .Wire(e)
+        },
+    }
+    match decoded {
+        .EchoReply { ident, seq, payload_offset } => {
+            let pay_len: u64 = if packet.len() >= payload_offset {
+                packet.len() - payload_offset
+            } else {
+                0
+            }
+            .Some(.EchoReply {
+                responder,
+                ident,
+                seq,
+                payload_offset,
+                payload_len: pay_len,
+                rx_mono_ns: raw.rx_mono_ns,
+                rx_wall_ns: raw.rx_wall_ns,
+                has_kernel_ts: has_kts,
+                rtt_ns_override: raw.rtt_ns_override,
+            })
+        },
+        .Error { kind, code, class, mtu, quoted_dst, quoted } => .Some(.Error {
+            responder,
+            origin: origin_from_raw(raw.origin),
+            kind,
+            code,
+            class,
+            mtu,
+            os_errno: raw.os_errno,
+            quoted_dst: .Some(quoted_dst),
+            quoted: .Some(quoted),
+            rx_mono_ns: raw.rx_mono_ns,
+            rx_wall_ns: raw.rx_wall_ns,
+            has_kernel_ts: has_kts,
+            rtt_ns_override: raw.rtt_ns_override,
+        }),
+    }
+}
+
+/// Attempts one non-blocking receive from `sock` into `buf` (draining the Linux error queue
+/// before normal echo replies).
+///
+/// Returns `.None` when no event is currently queued (`EAGAIN`/`EWOULDBLOCK`).
+pub fn Socket.recv(mut sock: Socket, mut buf: [u8]) -> Option<Event> needs { Sys } fails { Error } {
+    ensure_native_target()?
+    if buf.len() == 0 {
+        fail .InvalidOption { why: "receive buffer must be non-empty" }
+    }
+    let raw: RawRx = raw_rx_empty()
+    let rc: i32 = if std.os.target() is .Wasm {
+        std.os.ENOSYS
+    } else {
+        Sys.recv(sock.handle, mut buf, mut raw)
+    }
+    if rc == std.os.EAGAIN {
+        return .None
+    }
+    if rc != 0 {
+        fail .Os { code: rc, op: "recv" }
+    }
+    let pkt_len: u64 = if raw.packet_len <= buf.len() { raw.packet_len } else { buf.len() }
+    decode_rx_event(sock.family, raw, buf[0..pkt_len])?
+}
+
+/// Waits up to `timeout_ms` milliseconds (`< 0` waits indefinitely) for `sock` to become
+/// readable or have an error-queue event ready.
+pub fn Socket.wait_readable(sock: Socket, timeout_ms: i32) -> bool needs { Sys } fails { Error } {
+    ensure_native_target()?
+    let ready: i32 = 0
+    let rc: i32 = if std.os.target() is .Wasm {
+        std.os.ENOSYS
+    } else {
+        Sys.wait(sock.handle, timeout_ms, mut ready)
+    }
+    if rc != 0 { fail .Os { code: rc, op: "wait" } }
+    ready != 0
+}
+
+/// Closes `sock` and releases its OS descriptor/handle.
+pub fn Socket.close(move sock: Socket) needs { Sys } {
+    match sock {
+        Socket { guard, handle, .. } => {
+            SocketGuard.close(move guard)
+            if !(std.os.target() is .Wasm) && handle != 0 {
+                let _ = Sys.close(handle)
+            }
+        },
+    }
+}
+
+/// Queries the OS routing table for the egress source address and interface that would reach
+/// `target` (sending zero packets onto the wire).
+pub fn route_source(target: Peer, interface: str) -> RouteInfo needs { Sys } fails { Error } {
+    ensure_native_target()?
+    let raw_dst: RawAddr = raw_addr_from_peer(target)
+    let raw_src: RawAddr = raw_addr_empty()
+    let if_idx: u32 = 0
+    let name_buf: [u8; 64] = [0u8; 64]
+    let name_len: u64 = 0
+    let rc: i32 = if std.os.target() is .Wasm {
+        std.os.ENOSYS
+    } else {
+        Sys.route_source(raw_dst, interface, mut raw_src, mut if_idx, mut name_buf, mut name_len)
+    }
+    if rc != 0 { fail .Os { code: rc, op: "route_source" } }
+    let source: Peer = raw_addr_to_peer(raw_src) ?? fail .Os { code: std.os.ENETUNREACH, op: "route_source" }
+    let interface_name: str = if name_len > 0 {
+        std.text.from_utf8_slice(name_buf[0..name_len]) catch {
+            std.Malformed { .. } => fail .InvalidOption { why: "interface name is not valid UTF-8" }
+        }
+    } else {
+        ""
+    }
+    RouteInfo { source, interface_index: if_idx, interface_name }
+}
+
+priv fn now_mono_ns() -> i64 needs { Sys } {
+    if std.os.target() is .Wasm { return 0 }
+    let mono: i64 = 0
+    let wall: i64 = 0
+    let _ = Sys.now_ns(mut mono, mut wall)
+    mono
+}
+
+priv fn event_matches_probe(
+    ev: Event,
+    target: Peer,
+    want_id: u16,
+    want_seq: u16,
+    strict_id: bool,
+) -> bool {
+    match ev {
+        .EchoReply { responder, ident, seq, .. } => {
+            if responder.addr != target.addr { return false }
+            if seq != want_seq { return false }
+            if strict_id && ident != want_id { return false }
+            true
+        },
+        .Error { quoted_dst, quoted, .. } => {
+            if quoted_dst is .Some(qdst) && qdst != target.addr { return false }
+            match quoted {
+                .Some(.IcmpEcho { ident, seq }) => {
+                    if seq != want_seq { return false }
+                    if strict_id && ident != want_id { return false }
+                    true
+                },
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn probe_live_once(target: Peer, req: ProbeRequest) -> ProbeOutcome needs { Sys } fails { Error } {
+    let sock: Socket = Socket.open(target.family(), req.open)?
+    let buf: [u8; 2048] = [0u8; 2048]
+    let sent: SendInfo = try {
+        sock.send_echo(target, req.ttl, req.ident, req.seq, req.payload.view_of())?
+    } catch {
+        e => {
+            Socket.close(move sock)
+            fail e
+        }
+    }
+    let want_id: u16 = if sent.local_id != 0 { sent.local_id } else { req.ident }
+    let strict_id: bool = !(std.os.target() is .Linux) || want_id != 0
+    let deadline: i64 = sent.sent_mono_ns + req.timeout_ms.to_i64() * 1_000_000
+
+    let outcome: ProbeOutcome = loop {
+        let now: i64 = now_mono_ns()
+        let rem_ns: i64 = deadline - now
+        if rem_ns <= 0 { break .Timeout }
+        let rem_ms_i64: i64 = (rem_ns + 999_999) / 1_000_000
+        let wait_ms: i32 = if rem_ms_i64 > std.i32.MAX.to_i64() {
+            std.i32.MAX
+        } else {
+            rem_ms_i64.to_i32()
+        }
+        let ready: bool = try {
+            sock.wait_readable(wait_ms)?
+        } catch {
+            e => {
+                Socket.close(move sock)
+                fail e
+            }
+        }
+        if !ready { break .Timeout }
+
+        let matched: Option<ProbeOutcome> = loop {
+            let ev_opt: Option<Event> = try {
+                sock.recv(mut buf)?
+            } catch {
+                Error.Wire(_) => continue,
+                e => {
+                    Socket.close(move sock)
+                    fail e
+                }
+            }
+            let .Some(ev) = ev_opt else { break .None }
+            if !event_matches_probe(ev, target, want_id, req.seq, strict_id) { continue }
+            match ev {
+                .EchoReply {
+                    responder, ident, seq, payload_offset, payload_len,
+                    rx_mono_ns, rx_wall_ns, has_kernel_ts, rtt_ns_override,
+                } => {
+                    let rtt_ns: u64 = compute_rtt_ns(
+                        sent.sent_mono_ns, sent.sent_wall_ns,
+                        rx_mono_ns, rx_wall_ns, has_kernel_ts, rtt_ns_override,
+                    )
+                    let out_pay: Vec<u8> = Vec.with_capacity(payload_len)
+                    let end: u64 = payload_offset + payload_len
+                    if end <= buf.len() {
+                        for i in payload_offset..end { out_pay.push(buf[i]) }
+                    }
+                    break .Some(.Reply { responder, rtt_ns, ident, seq, payload: move out_pay })
+                },
+                .Error {
+                    responder, kind, code, class, mtu,
+                    rx_mono_ns, rx_wall_ns, has_kernel_ts, rtt_ns_override, ..
+                } => {
+                    let rtt_ns: u64 = compute_rtt_ns(
+                        sent.sent_mono_ns, sent.sent_wall_ns,
+                        rx_mono_ns, rx_wall_ns, has_kernel_ts, rtt_ns_override,
+                    )
+                    if class is .TimeExceeded && req.ttl != 0 && req.ttl != 255 {
+                        break .Some(.Hop { responder, rtt_ns, kind, code })
+                    }
+                    break .Some(.Error { responder, rtt_ns, kind, code, class, mtu })
+                },
+            }
+        }
+        if matched is .Some(result) { break result }
+    }
+
+    Socket.close(move sock)
+    outcome
+}
+
+/// High-level, mockable ICMP probing service.
+///
+/// Production code wires [[Icmp.Live]] (requiring [[Sys]]); tests wire [[Icmp.Mock]] for
+/// deterministic, privilege-free path and failure testing.
+pub shareable service Icmp {
+    /// Sends one ICMP Echo probe to `target` and waits up to `req.timeout_ms` for a matching
+    /// reply, transit Time Exceeded hop, or ICMP error.
+    fn probe(target: Peer, req: ProbeRequest) -> ProbeOutcome fails { Error }
+    /// Resolves the OS egress source address and interface for `target`.
+    fn route_source(target: Peer, interface: str) -> RouteInfo fails { Error }
+}
+
+/// Live OS-backed layer for [[Icmp]], executing real unprivileged ICMP probes via [[Sys]].
+pub layer Icmp.Live: Icmp needs { Sys } {
+    fn probe(target: Peer, req: ProbeRequest) -> ProbeOutcome fails { Error } {
+        probe_live_once(target, req)?
+    }
+    fn route_source(target: Peer, interface: str) -> RouteInfo fails { Error } {
+        route_source(target, interface)?
+    }
+}
+
+/// One scripted response rule for [[Icmp.Mock]].
+///
+/// Optional selectors (`target`, `ttl`, `seq`) match any value when `.None`; the first matching
+/// rule in the list wins, and unmatched probes return [[ProbeOutcome.Timeout]].
+@derive(std.Eq, std.Show)
+pub struct MockRule {
+    pub target: Option<Peer> = .None,
+    pub ttl: Option<u8> = .None,
+    pub seq: Option<u16> = .None,
+    pub outcome: ProbeOutcome,
+}
+
+/// Scripted egress route entry for [[Icmp.Mock]].
+@derive(std.Eq, std.Show)
+pub struct MockRoute {
+    pub target: Option<Peer> = .None,
+    pub interface: Option<str> = .None,
+    pub route: RouteInfo,
+}
+
+priv fn clone_outcome(o: ProbeOutcome) -> ProbeOutcome {
+    match o {
+        .Reply { responder, rtt_ns, ident, seq, payload } =>
+            .Reply { responder, rtt_ns, ident, seq, payload: payload.clone() },
+        .Hop { responder, rtt_ns, kind, code } => .Hop { responder, rtt_ns, kind, code },
+        .Error { responder, rtt_ns, kind, code, class, mtu } =>
+            .Error { responder, rtt_ns, kind, code, class, mtu },
+        .Timeout => .Timeout,
+    }
+}
+
+/// Pure, deterministic in-memory layer for [[Icmp]] (zero FFI, safe under concurrent `fork`/`race`).
+pub layer Icmp.Mock(rules: Vec<MockRule>, routes: Vec<MockRoute>): Icmp {
+    fn probe(target: Peer, req: ProbeRequest) -> ProbeOutcome fails { Error } {
+        for r in rules {
+            if r.target is .Some(t) && t != target { continue }
+            if r.ttl is .Some(want_ttl) && want_ttl != req.ttl { continue }
+            if r.seq is .Some(want_seq) && want_seq != req.seq { continue }
+            return clone_outcome(r.outcome)
+        }
+        .Timeout
+    }
+    fn route_source(target: Peer, interface: str) -> RouteInfo fails { Error } {
+        for entry in routes {
+            if entry.target is .Some(t) && t != target { continue }
+            if entry.interface is .Some(iface) && iface != interface { continue }
+            return RouteInfo {
+                source: entry.route.source,
+                interface_index: entry.route.interface_index,
+                interface_name: entry.route.interface_name.clone(),
+            }
+        }
+        fail .Os { code: std.os.ENETUNREACH, op: "route_source" }
+    }
+}
+
+/// Sends a single Echo probe to `target` with default options through the active [[Icmp]] layer.
+pub fn ping(target: Peer, seq: u16, timeout_ms: u32) -> ProbeOutcome needs { Icmp } fails { Error } {
+    Icmp.probe(target, ProbeRequest { seq, timeout_ms })?
+}
+
+/// Sends a single TTL-limited hop probe (`ttl` in `1..=255`) through the active [[Icmp]] layer.
+pub fn probe_hop(target: Peer, ttl: u8, seq: u16, timeout_ms: u32) -> ProbeOutcome needs { Icmp } fails { Error } {
+    Icmp.probe(target, ProbeRequest { ttl, seq, timeout_ms })?
+}
