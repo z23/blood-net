@@ -147,7 +147,8 @@ priv fn decode_as_segments(val: [u8], four_byte_asn: bool, code: u8) -> Vec<AsSe
         }
         let count: u64 = val[at + 1].to_u64()
         at += 2
-        if count * width > val.len() - at { fail .BadAttribute { code } }
+        // RFC 7606 §7.2: a Path Segment Length of zero is malformed.
+        if count == 0 || count * width > val.len() - at { fail .BadAttribute { code } }
         let asns: Vec<u32> = Vec.with_capacity(count)
         for _ in 0..count {
             let a: u32 = if four_byte_asn {
@@ -700,7 +701,10 @@ pub fn decode_message_with(bytes: [u8], options: DecodeOptions) -> (Message, u64
             let hold_time: u16 = std.bytes.load_u16_be(body, 3)
             let bgp_id: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(body, 5))
             let opt_len: u64 = body[9].to_u64()
-            let capabilities: Vec<Capability> = if opt_len == 255 && body.len() >= 13 && body[10] == 255u8 {
+            // RFC 9072 §2: when Non-Ext OP Len != 0 and following octet is 255, use extended format
+            // and ignore the 1-octet Non-Ext OP Len.
+            let capabilities: Vec<Capability> = if opt_len != 0 && body.len() > 10 && body[10] == 255u8 {
+                if body.len() < 13 { fail .Truncated }
                 let ext_len: u64 = std.bytes.load_u16_be(body, 11).to_u64()
                 if 13 + ext_len != body.len() { fail .BadLength }
                 decode_capabilities(body[13..body.len()], true)?
@@ -714,6 +718,7 @@ pub fn decode_message_with(bytes: [u8], options: DecodeOptions) -> (Message, u64
             if body.len() < 4 { fail .Truncated }
             let wlen: u64 = std.bytes.load_u16_be(body, 0).to_u64()
             if wlen > body.len() - 4 { fail .BadLength }
+            if options.add_path_ipv4 && wlen > 0 { fail .BadPrefix }
             let withdrawn: Vec<Prefix> = decode_prefixes(body[2..2 + wlen], false)?
             let alen: u64 = std.bytes.load_u16_be(body, 2 + wlen).to_u64()
             let astart: u64 = 4 + wlen
@@ -736,6 +741,7 @@ pub fn decode_message_with(bytes: [u8], options: DecodeOptions) -> (Message, u64
                 attrs.push(decode_path_attr_opts(flags, code, body[vstart..vstart + vlen], options)?)
                 at = vstart + vlen
             }
+            if options.add_path_ipv4 && aend < body.len() { fail .BadPrefix }
             let nlri: Vec<Prefix> = decode_prefixes(body[aend..body.len()], false)?
             .Update { withdrawn, attrs, nlri }
         },
@@ -805,6 +811,19 @@ priv fn is_discardable_attr(code: u8) -> bool {
     code == ATTR_ATOMIC_AGGREGATE || code == ATTR_AGGREGATOR || code == ATTR_AS4_PATH || code == ATTR_AS4_AGGREGATOR
 }
 
+/// Validates RFC 4271 / RFC 7606 §3(c) Optional (`0x80`) and Transitive (`0x40`) flag bits for
+/// recognized BGP path attributes.
+priv fn attr_flags_valid(flags: u8, code: u8) -> bool {
+    let opt: bool = (flags & ATTR_FLAG_OPTIONAL) != 0u8
+    let tr: bool = (flags & ATTR_FLAG_TRANSITIVE) != 0u8
+    match code {
+        ATTR_ORIGIN | ATTR_AS_PATH | ATTR_NEXT_HOP | ATTR_LOCAL_PREF | ATTR_ATOMIC_AGGREGATE => !opt && tr,
+        ATTR_MED | ATTR_ORIGINATOR_ID | ATTR_CLUSTER_LIST | ATTR_MP_REACH_NLRI | ATTR_MP_UNREACH_NLRI => opt && !tr,
+        ATTR_AGGREGATOR | ATTR_COMMUNITIES | ATTR_EXT_COMMUNITIES | ATTR_AS4_PATH | ATTR_AS4_AGGREGATOR | ATTR_LARGE_COMMUNITIES => opt && tr,
+        _ => true,
+    }
+}
+
 /// Decodes a BGP `UPDATE` message using RFC 7606 revised error handling (attribute discard,
 /// treat-as-withdraw, or session reset) instead of blindly resetting the BGP session on malformed
 /// optional/transitive attributes.
@@ -826,10 +845,22 @@ pub fn decode_update_rfc7606(bytes: [u8], options: DecodeOptions) -> (UpdateOutc
     if wlen > body.len() - 4 {
         return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 1, reason: .BadLength }, total)
     }
-    let withdrawn_res = try decode_prefixes(body[2..2 + wlen], false)
-    let withdrawn: Vec<Prefix> = match withdrawn_res {
-        .Ok(w) => w,
-        .Err(e) => return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 1, reason: e }, total),
+    let withdrawn: Vec<Prefix> = if options.add_path_ipv4 {
+        let apw_res = try decode_add_path_prefixes(body[2..2 + wlen], false)
+        match apw_res {
+            .Ok(apw) => {
+                let ps: Vec<Prefix> = Vec.with_capacity(apw.len())
+                for i in 0..apw.len() { ps.push(apw[i].prefix) }
+                ps
+            },
+            .Err(e) => return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 1, reason: e }, total),
+        }
+    } else {
+        let withdrawn_res = try decode_prefixes(body[2..2 + wlen], false)
+        match withdrawn_res {
+            .Ok(w) => w,
+            .Err(e) => return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 1, reason: e }, total),
+        }
     }
 
     let alen: u64 = std.bytes.load_u16_be(body, 2 + wlen).to_u64()
@@ -839,16 +870,31 @@ pub fn decode_update_rfc7606(bytes: [u8], options: DecodeOptions) -> (UpdateOutc
     }
     let aend: u64 = astart + alen
 
-    let nlri_res = try decode_prefixes(body[aend..body.len()], false)
-    let nlri: Vec<Prefix> = match nlri_res {
-        .Ok(n) => n,
-        .Err(e) => return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 10, reason: e }, total),
+    let nlri: Vec<Prefix> = if options.add_path_ipv4 {
+        let apn_res = try decode_add_path_prefixes(body[aend..body.len()], false)
+        match apn_res {
+            .Ok(apn) => {
+                let ps: Vec<Prefix> = Vec.with_capacity(apn.len())
+                for i in 0..apn.len() { ps.push(apn[i].prefix) }
+                ps
+            },
+            .Err(e) => return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 10, reason: e }, total),
+        }
+    } else {
+        let nlri_res = try decode_prefixes(body[aend..body.len()], false)
+        match nlri_res {
+            .Ok(n) => n,
+            .Err(e) => return (.SessionReset { notification_code: NOTIF_UPDATE_MSG, notification_subcode: 10, reason: e }, total),
+        }
     }
 
     let seen: [bool; 256] = [false; 256]
     let attrs: Vec<PathAttr> = []
     let discarded: Vec<u8> = []
     let taw_reason: Option<Error> = .None
+    let has_origin: bool = false
+    let has_as_path: bool = false
+    let has_mp_reach: bool = false
     let at: u64 = astart
     while at < aend {
         if aend - at < 3 {
@@ -883,9 +929,27 @@ pub fn decode_update_rfc7606(bytes: [u8], options: DecodeOptions) -> (UpdateOutc
         }
         seen[code.to_u64()] = true
 
+        // RFC 7606 §3(c): Optional/Transitive flags conflict -> treat-as-withdraw (or session reset for MP).
+        if !attr_flags_valid(flags, code) {
+            if code == ATTR_MP_REACH_NLRI || code == ATTR_MP_UNREACH_NLRI {
+                return (.SessionReset {
+                    notification_code: NOTIF_UPDATE_MSG,
+                    notification_subcode: 4,
+                    reason: .BadAttribute { code },
+                }, total)
+            }
+            if taw_reason is .None { taw_reason = .Some(.BadAttribute { code }) }
+            continue
+        }
+
         let dec_res = try decode_path_attr_opts(flags, code, body[vstart..vstart + vlen], options)
         match dec_res {
-            .Ok(attr) => attrs.push(move attr),
+            .Ok(attr) => {
+                if code == ATTR_ORIGIN { has_origin = true }
+                if code == ATTR_AS_PATH { has_as_path = true }
+                if code == ATTR_MP_REACH_NLRI { has_mp_reach = true }
+                attrs.push(move attr)
+            },
             .Err(err) => {
                 if code == ATTR_MP_REACH_NLRI || code == ATTR_MP_UNREACH_NLRI {
                     return (.SessionReset {
@@ -903,7 +967,25 @@ pub fn decode_update_rfc7606(bytes: [u8], options: DecodeOptions) -> (UpdateOutc
         }
     }
 
+    let has_reachable: bool = !nlri.is_empty() || has_mp_reach
+    // RFC 7606 §3(d): missing well-known mandatory ORIGIN or AS_PATH when reachable NLRI exists.
+    if has_reachable && taw_reason is .None {
+        if !has_origin {
+            taw_reason = .Some(.BadAttribute { code: ATTR_ORIGIN })
+        } else if !has_as_path {
+            taw_reason = .Some(.BadAttribute { code: ATTR_AS_PATH })
+        }
+    }
+
     if taw_reason is .Some(reason) {
+        // RFC 7606 §5.2: if no reachable NLRI is present, cannot treat-as-withdraw -> session reset.
+        if !has_reachable {
+            return (.SessionReset {
+                notification_code: NOTIF_UPDATE_MSG,
+                notification_subcode: 1,
+                reason,
+            }, total)
+        }
         let all_withdrawn: Vec<Prefix> = withdrawn
         for i in 0..nlri.len() { all_withdrawn.push(nlri[i]) }
         let mp_unreach: Vec<PathAttr> = []
@@ -925,6 +1007,10 @@ pub fn decode_update_rfc7606(bytes: [u8], options: DecodeOptions) -> (UpdateOutc
             }
         }
         return (.TreatAsWithdraw { withdrawn: all_withdrawn, mp_unreach, reason }, total)
+    }
+
+    if options.add_path_ipv4 && (wlen > 0 || aend < body.len()) {
+        fail .BadPrefix
     }
 
     (.Valid { msg: .Update { withdrawn, attrs, nlri }, discarded_attr_codes: discarded }, total)
