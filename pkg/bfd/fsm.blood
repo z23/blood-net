@@ -1,0 +1,210 @@
+/// Pure deterministic RFC 5880 §6.8.6 BFD finite state machine (`namespace net.bfd`).
+namespace net.bfd
+
+priv const SLOW_INTERVAL_US: u64 = 1_000_000
+
+/// RFC 5880 BFD asynchronous-mode session state machine (sans-I/O, microsecond timestamps).
+@derive(std.Eq, std.Show, Copy)
+pub struct Session {
+    pub state: State,
+    pub remote_state: State,
+    pub local_diag: Diag,
+    pub local_disc: u32,
+    pub remote_disc: u32,
+    pub desired_min_tx_us: u32,
+    pub required_min_rx_us: u32,
+    pub required_min_echo_rx_us: u32,
+    pub remote_min_tx_us: u32,
+    pub remote_min_rx_us: u32,
+    pub detect_mult: u8,
+    pub remote_detect_mult: u8,
+    pub control_plane_independent: bool,
+    pub poll_active: bool,
+    pub last_rx_us: Option<u64>,
+    pub next_tx_us: u64,
+}
+
+/// Creates a new BFD session starting in `State.Down` with slow initial intervals per RFC 5880 §6.8.3.
+pub fn Session.new(config: SessionConfig) -> Session {
+    let mult: u8 = if config.detect_mult == 0u8 { 3u8 } else { config.detect_mult }
+    Session {
+        state: .Down,
+        remote_state: .Down,
+        local_diag: .None,
+        local_disc: config.local_disc,
+        remote_disc: 0,
+        desired_min_tx_us: config.desired_min_tx_us,
+        required_min_rx_us: config.required_min_rx_us,
+        required_min_echo_rx_us: config.required_min_echo_rx_us,
+        remote_min_tx_us: 1_000_000,
+        remote_min_rx_us: 1_000_000,
+        detect_mult: mult,
+        remote_detect_mult: mult,
+        control_plane_independent: config.control_plane_independent,
+        poll_active: false,
+        last_rx_us: .None,
+        next_tx_us: 0,
+    }
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+/// Current negotiated transmit interval in microseconds (RFC 5880 §6.8.3 / §6.8.7).
+pub fn Session.tx_interval_us(s: Session) -> u64 {
+    let local_tx: u64 = if s.state == .Up {
+        s.desired_min_tx_us.to_u64()
+    } else {
+        max_u64(s.desired_min_tx_us.to_u64(), SLOW_INTERVAL_US)
+    }
+    let remote_rx: u64 = s.remote_min_rx_us.to_u64()
+    if remote_rx == 0u64 { return 0u64 }
+    max_u64(local_tx, remote_rx)
+}
+
+/// Current detection timeout in microseconds (`remote_detect_mult * max(required_min_rx, remote_min_tx)`).
+pub fn Session.detect_time_us(s: Session) -> u64 {
+    let mult: u64 = if s.remote_detect_mult == 0u8 { 1u64 } else { s.remote_detect_mult.to_u64() }
+    let base: u64 = max_u64(s.required_min_rx_us.to_u64(), s.remote_min_tx_us.to_u64())
+    mult * base
+}
+
+/// Builds an outgoing BFD Control packet reflecting the current session state.
+pub fn Session.build_packet(s: Session, flag: PollFlag) -> ControlPacket {
+    let tx_us: u32 = if s.state == .Up {
+        s.desired_min_tx_us
+    } else if s.desired_min_tx_us < 1_000_000u32 {
+        1_000_000u32
+    } else {
+        s.desired_min_tx_us
+    }
+    ControlPacket {
+        version: VERSION_1,
+        diag: s.local_diag,
+        state: s.state,
+        poll: flag == .Poll,
+        final_bit: flag == .Final,
+        control_plane_independent: s.control_plane_independent,
+        demand: false,
+        multipoint: false,
+        detect_mult: s.detect_mult,
+        my_discriminator: s.local_disc,
+        your_discriminator: s.remote_disc,
+        desired_min_tx_us: tx_us,
+        required_min_rx_us: s.required_min_rx_us,
+        required_min_echo_rx_us: s.required_min_echo_rx_us,
+        auth: .None,
+    }
+}
+
+priv fn set_state(mut s: Session, next: State, diag: Diag, mut events: Vec<SessionEvent>) {
+    if s.state == next { return }
+    let prev: State = s.state
+    s.state = next
+    s.local_diag = diag
+    events.push(.StateChanged(Transition { from: prev, to: next, diag }))
+}
+
+/// Initiates a Poll sequence (e.g. after updating timing intervals) and emits the Poll packet.
+pub fn Session.start_poll(mut s: Session, new_min_tx_us: u32, new_min_rx_us: u32) -> Vec<SessionEvent> {
+    s.desired_min_tx_us = new_min_tx_us
+    s.required_min_rx_us = new_min_rx_us
+    s.poll_active = true
+    [.Send(s.build_packet(.Poll))]
+}
+
+/// Administratively brings the session down (`State.AdminDown`).
+pub fn Session.admin_down(mut s: Session) -> Vec<SessionEvent> {
+    let events: Vec<SessionEvent> = []
+    s.poll_active = false
+    set_state(mut s, .AdminDown, .AdminDown, mut events)
+    events.push(.Send(s.build_packet(.None)))
+    events
+}
+
+/// Re-enables an administratively down session into `State.Down`.
+pub fn Session.admin_up(mut s: Session) -> Vec<SessionEvent> {
+    let events: Vec<SessionEvent> = []
+    if s.state == .AdminDown {
+        s.remote_disc = 0
+        s.last_rx_us = .None
+        set_state(mut s, .Down, .None, mut events)
+        events.push(.Send(s.build_packet(.None)))
+    }
+    events
+}
+
+/// Processes a received BFD Control packet at timestamp `now_us` per RFC 5880 §6.8.6.
+pub fn Session.receive(mut s: Session, pkt: ControlPacket, now_us: u64) -> Vec<SessionEvent> {
+    let events: Vec<SessionEvent> = []
+    if pkt.your_discriminator != 0u32 && pkt.your_discriminator != s.local_disc {
+        return events
+    }
+
+    s.remote_disc = pkt.my_discriminator
+    s.remote_state = pkt.state
+    s.remote_min_tx_us = pkt.desired_min_tx_us
+    s.remote_min_rx_us = pkt.required_min_rx_us
+    s.remote_detect_mult = pkt.detect_mult
+    s.last_rx_us = .Some(now_us)
+
+    if pkt.final_bit {
+        s.poll_active = false
+    }
+
+    if s.state == .AdminDown {
+        // RFC 5880 §6.8.6: discard in AdminDown (never transition out).
+        return events
+    }
+
+    let cur_diag: Diag = s.local_diag
+    if pkt.state == .AdminDown {
+        if s.state != .Down {
+            set_state(mut s, .Down, .NeighborSignaledSessionDown, mut events)
+        }
+    } else if s.state == .Down {
+        if pkt.state == .Down {
+            set_state(mut s, .Init, cur_diag, mut events)
+        } else if pkt.state == .Init {
+            set_state(mut s, .Up, cur_diag, mut events)
+        }
+    } else if s.state == .Init {
+        if pkt.state == .Init || pkt.state == .Up {
+            set_state(mut s, .Up, cur_diag, mut events)
+        }
+    } else if s.state == .Up {
+        if pkt.state == .Down {
+            set_state(mut s, .Down, .NeighborSignaledSessionDown, mut events)
+        }
+    }
+
+    // RFC 5880 §6.8.6: if Poll (P) is set, immediately send a packet with Final (F) set.
+    if pkt.poll {
+        events.push(.Send(s.build_packet(.Final)))
+    }
+    events
+}
+
+/// Advances timers to `now_us`: checks detection expiry and emits periodic Control packets.
+pub fn Session.tick(mut s: Session, now_us: u64) -> Vec<SessionEvent> {
+    let events: Vec<SessionEvent> = []
+
+    if (s.state == .Init || s.state == .Up) && s.last_rx_us is .Some(last) {
+        let detect: u64 = s.detect_time_us()
+        if now_us >= last && (now_us - last) >= detect {
+            s.remote_disc = 0
+            s.last_rx_us = .None
+            s.poll_active = false
+            set_state(mut s, .Down, .ControlDetectionTimeExpired, mut events)
+        }
+    }
+
+    let interval: u64 = s.tx_interval_us()
+    if interval > 0u64 && now_us >= s.next_tx_us {
+        s.next_tx_us = now_us + interval
+        let flag: PollFlag = if s.poll_active { .Poll } else { .None }
+        events.push(.Send(s.build_packet(flag)))
+    }
+    events
+}

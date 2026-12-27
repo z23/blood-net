@@ -15,10 +15,12 @@ Networking and ISP/operator protocol libraries for the [Blood](https://github.co
 | `net.snmp` | `pkg/snmp` | pure (`Net`, `Random`) | RFC 1157/3416 SNMPv1/v2c strict ASN.1 BER codec (`Counter64`, `IpAddress`, `TimeTicks`, OID compare/prefix), `GET`/`GETNEXT`/`GETBULK` + `walk()`, mockable `Snmp` service |
 | `net.bgp` | `pkg/bgp` | pure (`caps: []`) | RFC 4271/4760/6793/8092 BGP-4 (`OPEN`, `UPDATE`, `NOTIFICATION`, `KEEPALIVE`, `ROUTE_REFRESH`, 4-byte ASN, IPv4/IPv6 `MP_REACH`/`MP_UNREACH`, Standard & Large Communities) + RFC 7854 BMP v3 codec & TCP stream framers |
 | `net.netlink` | `pkg/netlink` | `ffi` (`caps: []`) | Linux `NETLINK_ROUTE` bindings: policy-aware `RTM_GETROUTE` lookups (DSCP, OIF, IP proto, L4 port, fwmark) and `RTM_GETROUTE`/`RTM_GETLINK` (`IFLA_STATS64`, VRF master)/`RTM_GETADDR`/`RTM_GETNEIGH` dumps, cross-platform stub + mockable `Netlink` service |
-
-## Roadmap
-
-- **Wave 4 (Telemetry & Modern Mgmt):** `net.syslog` (RFC 5424), `net.ipfix` / `net.sflow`, `net.bfd`, `net.restconf`, `net.gnmi`
+| `net.syslog` | `pkg/syslog` | pure (`Net`) | RFC 5424 & legacy RFC 3164 Syslog codecs, RFC 6587 octet-counted & newline TCP stream framer, mockable UDP `Syslog` service |
+| `net.ipfix` | `pkg/ipfix` | pure (`caps: []`) | RFC 7011 IPFIX (v10), RFC 3954 NetFlow v9 (stateful `TemplateCache`, enterprise PEN IEs, variable-length fields), and NetFlow v5 codecs |
+| `net.sflow` | `pkg/sflow` | pure (`caps: []`) | sFlow v5 datagram, Flow/Counter sample (compact & expanded), Extended Gateway/Router/Switch, RFC 2863 interface counters, and sampled Ethernet/802.1Q/IPv4/IPv6/TCP/UDP header parser |
+| `net.bfd` | `pkg/bfd` | pure (`Net`) | RFC 5880/5881/5883 BFD Control codec (with auth sections), deterministic RFC 5880 §6.8.6 finite state machine (Poll/Final, detection timer, AdminDown), mockable UDP `Bfd` service |
+| `net.restconf` | `pkg/restconf` | pure (`http` caps) | RFC 8040 RESTCONF & RFC 8072 YANG Patch client over `pkg/http` (`http.Client`), host-meta discovery, percent-encoded list keys, ETag/304, Basic/Bearer auth, structured `ietf-restconf:errors` *(uses unaudited pre-alpha `pkg/http` TLS 1.3)* |
+| `net.gnmi` | `pkg/gnmi` | pure (`grpc` caps) | OpenConfig gNMI v0.10.0 Protobuf codecs (`pkg/proto`), path parser/formatter, `Capabilities`/`Get`/`Set` + linear bidirectional streaming `Subscribe`/`Poll` client over `pkg/grpc`, mockable `Gnmi` service *(uses unaudited pre-alpha `pkg/grpc` TLS 1.3)* |
 
 ## Examples
 
@@ -28,23 +30,28 @@ Networking and ISP/operator protocol libraries for the [Blood](https://github.co
 
 ```sh
 # Pure packet / protocol codecs (zero FFI, zero host capabilities)
-blood pkg add github:z23/blood-net@v0.3.0 --path pkg/wire --name net.wire
-blood pkg add github:z23/blood-net@v0.3.0 --path pkg/bgp --name net.bgp
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/wire --name net.wire
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/bgp --name net.bgp
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/ipfix --name net.ipfix
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/sflow --name net.sflow
 
-# Live ICMP sockets + mockable service (automatically resolves sibling net.wire)
-blood pkg add github:z23/blood-net@v0.3.0 --path pkg/icmp --name net.icmp --allow-ffi
+# Thin C11 FFI packages (zero std.Unsafe; allow_ffi only)
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/icmp --name net.icmp --allow-ffi
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/netlink --name net.netlink --allow-ffi
 
-# Linux NETLINK_ROUTE (policy route lookups, links/stats64, addrs, ARP/NDP neighbors)
-blood pkg add github:z23/blood-net@v0.3.0 --path pkg/netlink --name net.netlink --allow-ffi
+# AAA, Management, Probing & Telemetry
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/radius --name net.radius --caps Net,Random
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/tacacs --name net.tacacs --caps Net,Random
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/netconf --name net.netconf --caps Process
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/dns --name net.dns --caps Net,Random
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/snmp --name net.snmp --caps Net,Random
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/syslog --name net.syslog --caps Net
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/bfd --name net.bfd --caps Net
 
-# AAA & Management protocols
-blood pkg add github:z23/blood-net@v0.3.0 --path pkg/radius --name net.radius --caps Net,Random
-blood pkg add github:z23/blood-net@v0.3.0 --path pkg/tacacs --name net.tacacs --caps Net,Random
-blood pkg add github:z23/blood-net@v0.3.0 --path pkg/netconf --name net.netconf --caps Process
-
-# DNS & SNMP
-blood pkg add github:z23/blood-net@v0.3.0 --path pkg/dns --name net.dns --caps Net,Random
-blood pkg add github:z23/blood-net@v0.3.0 --path pkg/snmp --name net.snmp --caps Net,Random
+# Modern Management over Blood's pkg/http and pkg/grpc
+# (blood pkg add prints the transitive `grants:` lines to add to package.blood / workspace.blood)
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/restconf --name net.restconf --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:z23/blood-net@v0.4.0 --path pkg/gnmi --name net.gnmi --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 ## Development
