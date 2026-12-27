@@ -24,11 +24,10 @@ Planned packages in this workspace (pure Blood over `std.sys.Net` where possible
 
 ```sh
 # Pure packet codecs (zero FFI, zero host capabilities)
-blood pkg add github:z23/blood-net@v0.1.0 --path pkg/wire
+blood pkg add github:z23/blood-net@v0.1.0 --path pkg/wire --name net.wire
 
-# Live ICMP sockets + mockable service
-blood pkg add github:z23/blood-net@v0.1.0 --path pkg/icmp --allow-ffi
-blood pkg lock
+# Live ICMP sockets + mockable service (automatically resolves sibling net.wire)
+blood pkg add github:z23/blood-net@v0.1.0 --path pkg/icmp --name net.icmp --allow-ffi
 ```
 
 ## Development
