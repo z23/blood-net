@@ -47,24 +47,24 @@ test "rfc 5880 simple password, keyed/meticulous md5, and keyed/meticulous sha1 
 
 test "rfc 5880 replay window enforces meticulous and non-meticulous bounds across 32-bit wraparound" {
     let met: AuthReplayState = AuthReplayState.new(10, true)
-    assert met.accept(0xffff_fffeu32, 3u8)
+    assert met.accept(0xffff_fffeu32, 3u8, 1000, 0)
     // Duplicate rejected in meticulous mode
-    assert !met.accept(0xffff_fffeu32, 3u8)
+    assert !met.accept(0xffff_fffeu32, 3u8, 1001, 0)
     // Wrapped forward by +3 (within 3 * 3 = 9) accepted!
-    assert met.accept(1u32, 3u8)
+    assert met.accept(1u32, 3u8, 1002, 0)
     // Jump by +10 (> 9) rejected
-    assert !met.accept(11u32, 3u8)
+    assert !met.accept(11u32, 3u8, 1003, 0)
     // Jump by +9 (== 9) accepted
-    assert met.accept(10u32, 3u8)
+    assert met.accept(10u32, 3u8, 1004, 0)
     // Backwards replay rejected
-    assert !met.accept(9u32, 3u8)
+    assert !met.accept(9u32, 3u8, 1005, 0)
 
     // Non-meticulous allows equal seq
     let non_met: AuthReplayState = AuthReplayState.new(5, false)
-    assert non_met.accept(50u32, 3u8)
-    assert non_met.accept(50u32, 3u8)
-    assert non_met.accept(51u32, 3u8)
-    assert !non_met.accept(50u32, 3u8)
+    assert non_met.accept(50u32, 3u8, 1000, 0)
+    assert non_met.accept(50u32, 3u8, 1001, 0)
+    assert non_met.accept(51u32, 3u8, 1002, 0)
+    assert !non_met.accept(50u32, 3u8, 1003, 0)
 }
 
 test "gtsm ttl validation and echo packet round-trip" {
@@ -157,11 +157,14 @@ test "live udp loopback authenticated bfd exchange with UdpEndpoint and replay p
         tx_ep.send_signed_control(std.sys.SocketAddr.localhost(port), pkt, key, seq1)?
 
         let .Some((_, raw1, _)) = rx_ep.recv_control(2000)? else { assert false; return }
-        let verified1: ControlPacket = verify_control_with_replay(raw1.view_of(), key, mut rx_replay, 3u8)?
+        let verified1: ControlPacket = verify_control_with_replay(raw1.view_of(), key, mut rx_replay, 3u8, 1_000_000, 150_000)?
         assert verified1.my_discriminator == 700
 
-        // Replaying the identical packet fails with ReplayDetected!
-        assert (try verify_control_with_replay(raw1.view_of(), key, mut rx_replay, 3u8)) is .Err(.ReplayDetected)
+        // Replaying the identical packet within 2*detect_time fails with ReplayDetected!
+        assert (try verify_control_with_replay(raw1.view_of(), key, mut rx_replay, 3u8, 1_100_000, 150_000)) is .Err(.ReplayDetected)
+        // After >= 2 * detect_time_us (300_000us) of silence, verify_control_with_replay resets auth_seq_known automatically!
+        let verified2: ControlPacket = verify_control_with_replay(raw1.view_of(), key, mut rx_replay, 3u8, 1_350_000, 150_000)?
+        assert verified2.my_discriminator == 700
     }
 }
 
@@ -237,10 +240,14 @@ test "sbfd initiator loop-brake, admindown 1s backoff, poll/final, and reflector
     assert ev_ad.len() == 1
     assert init.tx_interval_us() == 1_000_000
     assert init.tick(120_000).len() == 0
-    assert init.tick(1_070_000).len() == 1
-    // Returning Up clears remote_admin_down backoff.
-    let _ = init.receive(up_no_final, 1_080_000)
+
+    // Receiving Up BEFORE the 1s backoff deadline clears backoff AND pulls next_tx_us back into
+    // the unclamped 50ms interval so probes resume BEFORE the 150ms detection timer expires!
+    let _ = init.receive(up_no_final, 150_000)
     assert init.state == .Up && !init.remote_admin_down && init.tx_interval_us() == 50_000
+    assert init.next_tx_us == 200_000
+    let ev_resumed: Vec<SessionEvent> = init.tick(200_000)
+    assert init.state == .Up && ev_resumed.len() == 1 && ev_resumed[0] is .Send(_)
 }
 
 test "session table demux enforces rfc 5880 §6.8.6 multipoint and your_discriminator=0 rules, and auth replay resets after 2*detect_time silence" {
@@ -272,23 +279,34 @@ test "session table demux enforces rfc 5880 §6.8.6 multipoint and your_discrimi
     let sess: Session = Session.new(SessionConfig {
         local_disc: 303, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
     })
-    let replay: AuthReplayState = AuthReplayState.new(0u32, true)
     let p_a: ControlPacket = ControlPacket {
         state: .Down, my_discriminator: 404, your_discriminator: 0,
         desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
     }
     let w_a: Vec<u8> = sign_control(p_a, key, 10_000u32)?
-    let _ = sess.receive_authenticated(w_a.view_of(), key, mut replay, 1_000_000)?
-    assert replay.auth_seq_known && replay.rcv_auth_seq == 10_000u32
+    let _ = sess.receive_authenticated(w_a.view_of(), key, 1_000_000)?
+    assert sess.auth_replay is .Some(AuthReplayState { auth_seq_known: true, rcv_auth_seq: 10_000u32, .. })
 
     // Peer restarts with random seq 555_555 (far outside window): rejected before 2*detect_time silence.
     let w_restart: Vec<u8> = sign_control(p_a, key, 555_555u32)?
-    assert (try sess.receive_authenticated(w_restart.view_of(), key, mut replay, 1_200_000)) is .Err(.ReplayDetected)
+    assert (try sess.receive_authenticated(w_restart.view_of(), key, 1_200_000)) is .Err(.ReplayDetected)
 
     // After silence >= 2 * detect_time_us (detect_time = 3 * 100_000 = 300_000 -> 2x = 600_000),
-    // tick_with_auth clears auth_seq_known while preserving rcv_auth_seq, and restarted peer resynchronizes!
-    let _ = sess.tick_with_auth(mut replay, 2_000_000)
-    assert !replay.auth_seq_known && replay.rcv_auth_seq == 10_000u32
-    let _ = sess.receive_authenticated(w_restart.view_of(), key, mut replay, 2_000_001)?
-    assert replay.auth_seq_known && replay.rcv_auth_seq == 555_555u32
+    // Session.tick clears auth_seq_known on the default path while preserving rcv_auth_seq!
+    let _ = sess.tick(2_000_000)
+    assert sess.auth_replay is .Some(AuthReplayState { auth_seq_known: false, rcv_auth_seq: 10_000u32, .. })
+    let _ = sess.receive_authenticated(w_restart.view_of(), key, 2_000_001)?
+    assert sess.auth_replay is .Some(AuthReplayState { auth_seq_known: true, rcv_auth_seq: 555_555u32, .. })
+
+    // Same default-path silence reset on SbfdInitiator.tick + receive_authenticated!
+    let sinit: SbfdInitiator = SbfdInitiator.new(1001, 9001, 50_000, 3u8)
+    let sp_up: ControlPacket = ControlPacket {
+        state: .Up, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 20_000,
+    }
+    let sw1: Vec<u8> = sign_control(sp_up, key, 7_000u32)?
+    let _ = sinit.receive_authenticated(sw1.view_of(), key, 100_000)?
+    assert sinit.auth_replay is .Some(AuthReplayState { auth_seq_known: true, rcv_auth_seq: 7_000u32, .. })
+    // Silence >= 2 * 150_000 = 300_000us -> SbfdInitiator.tick clears auth_seq_known!
+    let _ = sinit.tick(500_000)
+    assert sinit.auth_replay is .Some(AuthReplayState { auth_seq_known: false, rcv_auth_seq: 7_000u32, .. })
 }
