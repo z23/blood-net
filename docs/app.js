@@ -1,4 +1,4 @@
-const VERSION = "v0.5.0";
+const VERSION = "v0.6.0";
 const REPO = "https://github.com/z23/blood-net/tree/main";
 
 const PACKAGES = [
@@ -10,7 +10,7 @@ const PACKAGES = [
     badgeClass: "badge-pure",
     rfcs: "RFC 791 · RFC 792 · RFC 1071 · RFC 4443 · RFC 8200",
     desc: "RFC 1071 ones'-complement checksums, IPv4/IPv6 + extension-header parsers, and ICMPv4/ICMPv6 packet and quoted-error codecs.",
-    apis: ["checksum", "parse_ipv4", "parse_ipv6", "encode_echo_v4", "decode_icmp_v4", "decode_icmp_v6"],
+    apis: ["internet_checksum", "parse_ipv4_header", "parse_ipv6_header", "encode_echo_v4", "decode_icmpv4", "decode_icmpv6"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/wire --name net.wire`,
   },
   {
@@ -175,7 +175,7 @@ const PACKAGES = [
     badgeClass: "badge-caps",
     rfcs: "RFC 8040 (RESTCONF & SSE) · RFC 8072 (YANG Patch JSON/XML) · RFC 8527 (NMDA)",
     desc: "RESTCONF client over http.Client + pkg/xml: host-meta discovery, percent-encoded list keys, full §4.8 query params, HEAD/OPTIONS, ETag/304, Basic/Bearer auth, JSON & XML YANG Patch and error parsing, NMDA /ds/ datastore ops, and streaming SSE EventStream.",
-    apis: ["discover_root", "get_data", "head_data", "options_data", "get_datastore", "yang_patch", "subscribe_events", "SseStream", "invoke_rpc"],
+    apis: ["discover_root", "get_data", "head_data", "options_data", "create_data_with", "get_datastore", "yang_patch", "subscribe_events", "SseStream", "invoke_rpc"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/restconf --name net.restconf --caps Clock,Fs,Net,Process,Random,Scheduler`,
   },
   {
@@ -196,15 +196,21 @@ const EXAMPLES = {
     title: "Unprivileged IPv4/IPv6 ICMP Echo via net.icmp",
     code: `provide { net.icmp.Sys, net.icmp.Icmp.Live } {
     let target = net.icmp.Peer.v4(std.sys.Ipv4Addr.from_octets([1, 1, 1, 1]))
-    let sock = net.icmp.Icmp.open(net.icmp.OpenOptions { family: .Ipv4 })?
-    defer { let _ = try net.icmp.Icmp.close(move sock) }
+    let route = net.icmp.Icmp.route_source(target, "")?
 
-    let sent = net.icmp.Icmp.send_echo(mut sock, target, 64, 1, 1, b"blood-net")?
-    if net.icmp.Icmp.wait(sock, 1000)? {
-        if net.icmp.Icmp.recv(mut sock)? is .Some(ev) {
-            let rtt_ns = net.icmp.compute_rtt_ns(sent, ev)
-            std.sys.Stdio.write_out("reply in \${rtt_ns / 1_000_000} ms\\n")?
-        }
+    match net.icmp.Icmp.probe(target, net.icmp.ProbeRequest {
+        seq: 1,
+        ttl: 64,
+        timeout_ms: 1500,
+        payload: [0x62, 0x6c, 0x6f, 0x6f, 0x64],
+    })? {
+        .Reply { responder, rtt_ns, .. } =>
+            std.sys.Stdio.write_out("reply from \${responder} via \${route.source} in \${rtt_ns / 1_000_000} ms\\n")?,
+        .Hop { responder, rtt_ns, .. } =>
+            std.sys.Stdio.write_out("hop \${responder} in \${rtt_ns / 1_000_000} ms\\n")?,
+        .Error { responder, class, .. } =>
+            std.sys.Stdio.write_out("icmp error \${class} from \${responder}\\n")?,
+        .Timeout => std.sys.Stdio.write_out("timeout\\n")?,
     }
 }`,
   },
@@ -251,6 +257,7 @@ const EXAMPLES = {
         sol,
         [.InterfaceId(std.bytes.of_str("xe-0/0/1.400"))],
     )?
+    let bng_v6 = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.parse("2001:db8:1::1")?, 547)
     let lease6 = net.dhcp.Dhcp.sarr_v6(bng_v6, relayed, 2000)?
 }`,
   },

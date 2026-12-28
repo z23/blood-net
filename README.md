@@ -34,32 +34,32 @@ Documentation & package catalog: [net.bloodpkgs.org](https://net.bloodpkgs.org) 
 
 ```sh
 # Pure packet / protocol codecs (zero FFI, zero host capabilities)
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/wire --name net.wire
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/bgp --name net.bgp
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/ipfix --name net.ipfix
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/sflow --name net.sflow
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/wire --name net.wire
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/bgp --name net.bgp
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/ipfix --name net.ipfix
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/sflow --name net.sflow
 
 # Thin C11 FFI packages (zero std.Unsafe; allow_ffi only)
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/icmp --name net.icmp --allow-ffi
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/netlink --name net.netlink --allow-ffi
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/icmp --name net.icmp --allow-ffi
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/netlink --name net.netlink --allow-ffi
 
 # Interactive SSH/PTY CLI driver (uses Blood's pkg/pty + pkg/regex)
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/cli --name net.cli --caps Clock --allow-ffi
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/cli --name net.cli --caps Clock --allow-ffi
 
 # AAA, Management, DHCP, Probing & Telemetry
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/radius --name net.radius --caps Net,Random
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/tacacs --name net.tacacs --caps Net,Random
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/netconf --name net.netconf --caps Process
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/dhcp --name net.dhcp --caps Net,Random
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/dns --name net.dns --caps Net,Random
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/snmp --name net.snmp --caps Net,Random
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/syslog --name net.syslog --caps Net
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/bfd --name net.bfd --caps Net
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/radius --name net.radius --caps Net,Random
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/tacacs --name net.tacacs --caps Net,Random
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/netconf --name net.netconf --caps Process
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/dhcp --name net.dhcp --caps Net,Random
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/dns --name net.dns --caps Net,Random
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/snmp --name net.snmp --caps Net,Random
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/syslog --name net.syslog --caps Net
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/bfd --name net.bfd --caps Net
 
 # Modern Management over Blood's pkg/http and pkg/grpc
 # (blood pkg add prints the transitive `grants:` lines to add to package.blood / workspace.blood)
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/restconf --name net.restconf --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:z23/blood-net@v0.5.0 --path pkg/gnmi --name net.gnmi --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/restconf --name net.restconf --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:z23/blood-net@v0.6.0 --path pkg/gnmi --name net.gnmi --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 ## Development
