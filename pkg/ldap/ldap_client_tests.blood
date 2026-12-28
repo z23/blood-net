@@ -1,0 +1,679 @@
+/// Mock service, live TCP loopback, pipelined multiplexing, RFC 2696 paging, LDAPS (TLS 1.3),
+/// and StartTLS upgrade integration tests for `net.ldap`.
+namespace net.ldap
+
+priv fn loopback_v4(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+}
+
+priv fn test_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(loopback_v4(0u16), std.sys.ListenOptions {})?
+    let port: u16 = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    (move listener, port)
+}
+
+priv fn srv_read_msg_plain(fd: std.os.Fd, mut s: Stream) -> Option<Message> needs { std.sys.Net } {
+    match try s.next_message() {
+        .Ok(.Some(m)) => return .Some(m),
+        .Ok(.None) => (),
+        .Err(_) => return .None,
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        tmp.clear()
+        match try std.sys.Net.recv_upto(fd, mut tmp, 4096u64) {
+            .Ok(0u64) => return .None,
+            .Ok(_) => {
+                if (try s.push(tmp.view_of())) is .Err(_) { return .None }
+                match try s.next_message() {
+                    .Ok(.Some(m)) => return .Some(m),
+                    .Ok(.None) => (),
+                    .Err(_) => return .None,
+                }
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn srv_send_msg_plain(fd: std.os.Fd, msg: Message) -> bool needs { std.sys.Net } {
+    let wire: Vec<u8> = match try encode_message(msg) {
+        .Ok(w) => w,
+        .Err(_) => return false,
+    }
+    (try std.sys.Net.send(fd, wire.view_of())) is .Ok(_)
+}
+
+priv fn handle_mock_op(msg: Message) -> Vec<Message> {
+    let id: i32 = msg.id
+    match msg.op {
+        .BindRequest(br) => {
+            let res: OpResult = match br.auth {
+                .Simple { password } => {
+                    if (br.dn == "cn=svc,dc=example,dc=com" && password == "svc-pw")
+                        || (br.dn == "uid=alice,ou=Users,dc=example,dc=com" && password == "alice-pw")
+                        || (br.dn.is_empty() && password.is_empty()) {
+                        OpResult { code: .Success }
+                    } else if br.dn == "uid=expired,ou=Users,dc=example,dc=com" {
+                        OpResult {
+                            code: .InvalidCredentials,
+                            diagnostic: "80090308: LdapErr: DSID-0C090442, comment: AcceptSecurityContext error, data 773, v4563",
+                        }
+                    } else {
+                        OpResult { code: .InvalidCredentials, diagnostic: "invalid credentials" }
+                    }
+                },
+                .Sasl { .. } => OpResult { code: .Success },
+            }
+            [Message { id, op: .BindResponse(BindResponse { result: res }) }]
+        },
+        .SearchRequest(sr) => {
+            // Root DSE query.
+            if sr.base_dn.is_empty() && sr.scope is .Base {
+                let dse: SearchEntry = SearchEntry {
+                    dn: "",
+                    attrs: [
+                        Attribute { name: "defaultNamingContext", values: [std.bytes.of_str("dc=example,dc=com")] },
+                        Attribute { name: "supportedCapabilities", values: [std.bytes.of_str(OID_AD_CAP_ACTIVE_DIRECTORY)] },
+                        Attribute { name: "supportedExtension", values: [std.bytes.of_str(OID_START_TLS), std.bytes.of_str(OID_PASSWORD_MODIFY)] },
+                        Attribute { name: "supportedControl", values: [std.bytes.of_str(OID_PAGED_RESULTS)] },
+                    ],
+                }
+                return [
+                    Message { id, op: .SearchResultEntry(dse) },
+                    Message { id, op: .SearchResultDone(OpResult { code: .Success }) },
+                ]
+            }
+            // Paged search simulation when RFC 2696 control is attached.
+            match try decode_paged_results_control(msg.controls.view_of()) {
+                .Ok(.Some(prc)) => {
+                    let page_idx: u64 = if prc.cookie.is_empty() { 0u64 } else { prc.cookie[0].to_u64() }
+                    let e1: SearchEntry = SearchEntry { dn: "uid=u${page_idx}a,dc=example,dc=com" }
+                    let e2: SearchEntry = SearchEntry { dn: "uid=u${page_idx}b,dc=example,dc=com" }
+                    let next_cookie: Vec<u8> = if page_idx < 2u64 { [(page_idx + 1u64).to_u8()] } else { [] }
+                    let resp_ctrl: Control = match try encode_paged_results_control(
+                        PagedResultsControl { size: 0, cookie: next_cookie },
+                        false,
+                    ) {
+                        .Ok(c) => c,
+                        .Err(_) => return [],
+                    }
+                    return [
+                        Message { id, op: .SearchResultEntry(e1) },
+                        Message { id, op: .SearchResultEntry(e2) },
+                        Message { id, op: .SearchResultDone(OpResult { code: .Success }), controls: [resp_ctrl] },
+                    ]
+                },
+                _ => (),
+            }
+            // Standard user lookup.
+            let filt: str = format_filter(sr.filter)
+            if filt == "(uid=alice)" {
+                let alice: SearchEntry = SearchEntry {
+                    dn: "uid=alice,ou=Users,dc=example,dc=com",
+                    attrs: [
+                        Attribute { name: "uid", values: [std.bytes.of_str("alice")] },
+                        Attribute { name: "memberOf", values: [std.bytes.of_str("cn=netops,ou=Groups,dc=example,dc=com")] },
+                    ],
+                }
+                [
+                    Message { id, op: .SearchResultEntry(alice) },
+                    Message { id, op: .SearchResultReference { uris: ["ldap://sub.example.com/"] } },
+                    Message { id, op: .SearchResultDone(OpResult { code: .Success }) },
+                ]
+            } else if filt == "(uid=bob)" {
+                let bob: SearchEntry = SearchEntry {
+                    dn: "uid=bob,ou=Users,dc=example,dc=com",
+                    attrs: [Attribute { name: "uid", values: [std.bytes.of_str("bob")] }],
+                }
+                [
+                    Message { id, op: .SearchResultEntry(bob) },
+                    Message { id, op: .SearchResultDone(OpResult { code: .Success }) },
+                ]
+            } else {
+                [Message { id, op: .SearchResultDone(OpResult { code: .Success }) }]
+            }
+        },
+        .ModifyRequest(mr) => {
+            let ok: bool = mr.changes.len() == 2u64
+                && mr.changes[0].op is .Delete
+                && mr.changes[1].op is .Add
+                && mr.changes[0].attr == "unicodePwd"
+            let code: ResultCode = if ok { .Success } else { .ConstraintViolation }
+            [Message { id, op: .ModifyResponse(OpResult { code }) }]
+        },
+        .AddRequest(_) => [Message { id, op: .AddResponse(OpResult { code: .Success }) }],
+        .DelRequest { .. } => [Message { id, op: .DelResponse(OpResult { code: .Success }) }],
+        .ModifyDnRequest(_) => [Message { id, op: .ModifyDnResponse(OpResult { code: .Success }) }],
+        .CompareRequest(cr) => {
+            let matched: bool = cr.attr == "uid" && std.bytes.eq(cr.value.view_of(), b"alice")
+            let code: ResultCode = if matched { .CompareTrue } else { .CompareFalse }
+            [Message { id, op: .CompareResponse(OpResult { code }) }]
+        },
+        .ExtendedRequest(er) => {
+            if er.oid == OID_WHOAMI {
+                [Message {
+                    id,
+                    op: .ExtendedResponse(ExtendedResponse {
+                        result: OpResult { code: .Success },
+                        oid: .Some(OID_WHOAMI),
+                        value: .Some(std.bytes.of_str("dn:uid=alice,ou=Users,dc=example,dc=com")),
+                    }),
+                }]
+            } else if er.oid == OID_PASSWORD_MODIFY {
+                let body: std.bytes.Bytes = std.bytes.Bytes.new()
+                match try ber_write_context_str(0u8, "AutoGen#99", mut body) {
+                    .Ok(_) => (),
+                    .Err(_) => return [],
+                }
+                let seq: std.bytes.Bytes = std.bytes.Bytes.new()
+                match try ber_write_tlv(TAG_SEQUENCE, body.view_of(), mut seq) {
+                    .Ok(_) => (),
+                    .Err(_) => return [],
+                }
+                [Message {
+                    id,
+                    op: .ExtendedResponse(ExtendedResponse {
+                        result: OpResult { code: .Success },
+                        oid: .None,
+                        value: .Some(seq.into_vec()),
+                    }),
+                }]
+            } else {
+                [Message {
+                    id,
+                    op: .ExtendedResponse(ExtendedResponse {
+                        result: OpResult { code: .ProtocolError, diagnostic: "unknown exop" },
+                    }),
+                }]
+            }
+        },
+        _ => [],
+    }
+}
+
+priv fn make_loopback_certs() -> (Vec<u8>, Vec<u8>, tls.TrustStore) needs { std.sys.Clock } fails { Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now.ns + 86_400_000_000_000i64 },
+    }
+    let ca_key: [u8; 32] = [0x11u8; 32]
+    let leaf_key: [u8; 32] = [0x22u8; 32]
+    let ca_serial: [u8; 16] = [0x01u8; 16]
+    let leaf_serial: [u8; 16] = [0x02u8; 16]
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood-net ldap test ca",
+        key: ca_key,
+        serial: ca_serial,
+        validity,
+    }) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        "127.0.0.1",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        leaf_serial,
+    ) catch { e => fail .TlsError { detail: std.text.show(e) } }
+
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der.view_of()) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    (move leaf_der, move ca_der, move roots)
+}
+
+priv fn make_loopback_tls_server(leaf_der: [u8], ca_der: [u8]) -> tls.TlsServer fails { Error } {
+    let leaf_key: [u8; 32] = [0x22u8; 32]
+    let skey: tls.ServerKey = tls.ServerKey.p256(leaf_key) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let id: tls.ServerIdentity = tls.ServerIdentity {
+        chain: [std.slice.to_vec(leaf_der), std.slice.to_vec(ca_der)],
+        key: move skey,
+        names: [],
+    }
+    let scfg: tls.ServerConfig = tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+    }
+    tls.TlsServer.from_config(move scfg) catch {
+        e => fail .TlsError { detail: std.text.show(e) }
+    }
+}
+
+priv fn srv_tls_handshake(
+    server: tls.TlsServer,
+    move fd: std.os.Fd,
+    deadline_ns: u64,
+) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let seed: [u8; 32] = [0x5au8; 32]
+    loop (hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, seed)) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => break .Some(move stream),
+            .Ok(.Waiting { hs: waiting }) => {
+                let rem: u64 = match try remaining_ns(deadline_ns) {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        waiting.close()
+                        return .None
+                    },
+                }
+                match try wait_fd_ns(waiting.borrow_fd(), waiting.wants_write(), rem) {
+                    .Ok(true) => continue(waiting),
+                    _ => {
+                        waiting.close()
+                        return .None
+                    },
+                }
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn srv_tls_loop(move stream: tls.io.Stream, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    let cur: tls.io.Stream = move stream
+    let framer: Stream = Stream.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        buf.clear()
+        let (next, err_opt): (tls.io.Stream, Option<Error>) = recv_some_tls(move cur, mut buf, deadline_ns)
+        cur = move next
+        if err_opt is .Some(_) { break }
+        if (try framer.push(buf.view_of())) is .Err(_) { break }
+        let stop: bool = false
+        loop {
+            match try framer.next_message() {
+                .Ok(.Some(msg)) => {
+                    if msg.op is .UnbindRequest {
+                        stop = true
+                        break
+                    }
+                    let replies: Vec<Message> = handle_mock_op(msg)
+                    for i in 0..replies.len() {
+                        match try encode_message(replies[i]) {
+                            .Ok(wire) => {
+                                let (n2, werr): (tls.io.Stream, Option<Error>) = send_bytes_tls(move cur, wire.view_of(), deadline_ns)
+                                cur = move n2
+                                if werr is .Some(_) {
+                                    stop = true
+                                    break
+                                }
+                            },
+                            .Err(_) => { stop = true; break },
+                        }
+                    }
+                },
+                _ => break,
+            }
+        }
+        if stop { break }
+    }
+    let _ = cur.shutdown_write().close()
+}
+
+test "mock Ldap service layer supports simple_bind, search, and authenticate without sockets" {
+    provide { Ldap.Mock } {
+        let opts: ClientOptions = ClientOptions { server: loopback_v4(389u16) }
+        let br: OpResult = Ldap.simple_bind(opts, "cn=svc", "pw")?
+        assert br.is_ok()
+        let bad: OpResult = Ldap.simple_bind(opts, "", "")?
+        assert bad.code is .InvalidCredentials
+
+        let sr: SearchResponse = Ldap.search(opts, "cn=svc", "pw", SearchRequest {
+            base_dn: "dc=example,dc=com",
+            filter: Filter.present("uid"),
+        })?
+        assert sr.entries.len() == 1u64
+        assert sr.entries[0].first_str("uid") == .Some("mock")
+
+        let entry: SearchEntry = Ldap.authenticate(
+            opts, "cn=svc", "pw", "dc=example,dc=com", Filter.eq_str("uid", "mock"), ["memberOf"], "userpw",
+        )?
+        assert entry.dn == "uid=mock,dc=example,dc=com"
+        assert (try Ldap.authenticate(
+            opts, "cn=svc", "pw", "dc=example,dc=com", Filter.eq_str("uid", "mock"), ["memberOf"], "",
+        )) is .Err(.Status { code: .InvalidCredentials, .. })
+    }
+}
+
+test "live tcp loopback: root dse, bind, search, paged search, modify, exops, and failover" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.tasks.PoolTasks,
+    } {
+        let (listener, port): (std.os.Fd, u16) = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        // Reserve a second unused port that refuses connections to verify connect_any failover.
+        let (dead_listener, dead_port): (std.os.Fd, u16) = test_listen()?
+        std.sys.Net.close_quiet(move dead_listener)
+
+        scope {
+            let srv = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(listener)?
+                let framer: Stream = Stream.new()
+                while srv_read_msg_plain(conn, mut framer) is .Some(msg) {
+                    if msg.op is .UnbindRequest { break }
+                    let replies: Vec<Message> = handle_mock_op(msg)
+                    for i in 0..replies.len() {
+                        if !srv_send_msg_plain(conn, replies[i]) { break }
+                    }
+                }
+                std.sys.Net.close_quiet(move conn)
+            }
+
+            let client_res = try {
+                let c: Client = Client.connect_any([
+                    ClientOptions { server: loopback_v4(dead_port), timeout_ms: 1000u32 },
+                    ClientOptions { server: loopback_v4(port), timeout_ms: 3000u32 },
+                ])?
+                defer c.unbind_and_close()
+                assert !c.is_tls()
+
+                let dse: RootDse = c.root_dse()?
+                assert dse.is_active_directory() && dse.supports_start_tls() && dse.supports_paged_results()
+
+                assert c.simple_bind("cn=svc,dc=example,dc=com", "svc-pw")?.is_ok()
+                let exp: OpResult = c.simple_bind("uid=expired,ou=Users,dc=example,dc=com", "x")?
+                assert exp.code is .InvalidCredentials
+                assert parse_ad_bind_subcode(exp.diagnostic) == .Some(.MustResetPassword)
+
+                let sr: SearchResponse = c.search(SearchRequest {
+                    base_dn: "dc=example,dc=com",
+                    filter: parse_filter("(uid=alice)")?,
+                    attributes: ["uid", "memberOf"],
+                })?
+                assert sr.result.is_ok() && sr.entries.len() == 1u64 && sr.referrals.len() == 1u64
+                assert sr.entries[0].first_str("UID") == .Some("alice")
+                assert extract_group_cn(sr.entries[0].first_str("memberof") ?? "") == .Some("netops")
+
+                // RFC 2696 paged search across 3 pages (6 entries).
+                let paged: SearchResponse = c.search_paged(
+                    SearchRequest { base_dn: "dc=example,dc=com", filter: Filter.present("uid") },
+                    2,
+                    0u64,
+                )?
+                assert paged.result.is_ok() && paged.entries.len() == 6u64
+                assert paged.entries[0].dn == "uid=u0a,dc=example,dc=com"
+                assert paged.entries[5].dn == "uid=u2b,dc=example,dc=com"
+
+                // Modify (AD unicodePwd), Add, Delete, ModifyDN, Compare, RFC 3062, RFC 4532.
+                assert c.change_ad_password("uid=alice,ou=Users,dc=example,dc=com", "old", "new")?.is_ok()
+                assert c.add(AddRequest { dn: "uid=new,dc=example,dc=com", attrs: [] })?.is_ok()
+                assert c.delete("uid=new,dc=example,dc=com")?.is_ok()
+                assert c.modify_dn(ModifyDnRequest { dn: "uid=a,dc=example,dc=com", new_rdn: "uid=b" })?.is_ok()
+                assert c.compare("uid=alice,ou=Users,dc=example,dc=com", "uid", b"alice")?
+                assert !c.compare("uid=alice,ou=Users,dc=example,dc=com", "uid", b"bob")?
+                let pm: PasswordModifyResponse = c.password_modify(PasswordModifyRequest {
+                    user_identity: .Some("uid=alice,ou=Users,dc=example,dc=com"),
+                })?
+                assert pm.result.is_ok() && pm.generated_password == .Some("AutoGen#99")
+                assert c.whoami()? == "dn:uid=alice,ou=Users,dc=example,dc=com"
+            }
+            srv.join()?
+            client_res?
+        }
+    }
+}
+
+test "live tcp loopback: pipelined out-of-order responses and Ldap.Live authenticate" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.tasks.PoolTasks,
+    } {
+        let (listener, port): (std.os.Fd, u16) = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let srv = fork {
+                // Connection 1: read two searches, intentionally reply out-of-order (id2 before id1).
+                let c1: std.os.Fd = std.sys.Net.accept(listener)?
+                let f1: Stream = Stream.new()
+                let m1_opt: Option<Message> = srv_read_msg_plain(c1, mut f1)
+                let m2_opt: Option<Message> = srv_read_msg_plain(c1, mut f1)
+                if m2_opt is .Some(m2) {
+                    let r2: Vec<Message> = handle_mock_op(m2)
+                    for i in 0..r2.len() { let _ = srv_send_msg_plain(c1, r2[i]) }
+                }
+                if m1_opt is .Some(m1) {
+                    let r1: Vec<Message> = handle_mock_op(m1)
+                    for i in 0..r1.len() { let _ = srv_send_msg_plain(c1, r1[i]) }
+                }
+                let _ = srv_read_msg_plain(c1, mut f1) // Unbind
+                std.sys.Net.close_quiet(move c1)
+
+                // Connection 2 & 3: Ldap.Live.authenticate (valid + invalid password).
+                for _ in 0..2u64 {
+                    let cx: std.os.Fd = std.sys.Net.accept(listener)?
+                    let fx: Stream = Stream.new()
+                    while srv_read_msg_plain(cx, mut fx) is .Some(msg) {
+                        if msg.op is .UnbindRequest { break }
+                        let replies: Vec<Message> = handle_mock_op(msg)
+                        for i in 0..replies.len() {
+                            if !srv_send_msg_plain(cx, replies[i]) { break }
+                        }
+                    }
+                    std.sys.Net.close_quiet(move cx)
+                }
+            }
+
+            let client_res = try {
+                // Verify pipelined out-of-order buffering.
+                {
+                    let c: Client = Client.connect_plain(loopback_v4(port), 3000u32)?
+                    defer c.unbind_and_close()
+                    let id1: i32 = c.send_request(.SearchRequest(SearchRequest {
+                        base_dn: "dc=example,dc=com", filter: Filter.eq_str("uid", "alice"),
+                    }), [])?
+                    let id2: i32 = c.send_request(.SearchRequest(SearchRequest {
+                        base_dn: "dc=example,dc=com", filter: Filter.eq_str("uid", "bob"),
+                    }), [])?
+                    // Ask for id1 first — client buffers id2's messages while waiting for id1!
+                    let r1_entry: Message = c.recv_response(id1)?
+                    let _r1_ref: Message = c.recv_response(id1)?
+                    let r1_done: Message = c.recv_response(id1)?
+                    assert r1_entry.op is .SearchResultEntry(_) && r1_done.op is .SearchResultDone(_)
+                    // Now id2's already-buffered response is served immediately.
+                    let r2_entry: Message = c.recv_response(id2)?
+                    let r2_done: Message = c.recv_response(id2)?
+                    assert r2_entry.op is .SearchResultEntry(_) && r2_done.op is .SearchResultDone(_)
+                }
+
+                // Verify Ldap.Live.authenticate search-then-bind.
+                provide { Ldap.Live } {
+                    let opts: ClientOptions = ClientOptions { server: loopback_v4(port), timeout_ms: 3000u32 }
+                    let entry: SearchEntry = Ldap.authenticate(
+                        opts,
+                        "cn=svc,dc=example,dc=com",
+                        "svc-pw",
+                        "dc=example,dc=com",
+                        Filter.eq_str("uid", "alice"),
+                        ["uid", "memberOf"],
+                        "alice-pw",
+                    )?
+                    assert entry.dn == "uid=alice,ou=Users,dc=example,dc=com"
+
+                    let wrong = try Ldap.authenticate(
+                        opts,
+                        "cn=svc,dc=example,dc=com",
+                        "svc-pw",
+                        "dc=example,dc=com",
+                        Filter.eq_str("uid", "alice"),
+                        ["uid"],
+                        "wrong-pw",
+                    )
+                    assert wrong is .Err(.Status { code: .InvalidCredentials, .. })
+                }
+            }
+            srv.join()?
+            client_res?
+        }
+    }
+}
+
+test "live ldaps loopback over tls 1.3" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+    } {
+        let (leaf_der, ca_der, roots): (Vec<u8>, Vec<u8>, tls.TrustStore) = make_loopback_certs()?
+        let (listener, port): (std.os.Fd, u16) = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let dl: u64 = deadline_from_ms(5000u32)
+
+        scope {
+            let srv = fork {
+                let tls_server: tls.TlsServer = make_loopback_tls_server(leaf_der.view_of(), ca_der.view_of())?
+                defer tls_server.close()
+                let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail Error.Io(e) }
+                match srv_tls_handshake(tls_server, move conn, dl) {
+                    .Some(stream) => srv_tls_loop(move stream, dl),
+                    .None => (),
+                }
+            }
+
+            let client_res = try {
+                let opts: ClientOptions = ClientOptions {
+                    server: loopback_v4(port),
+                    server_name: "127.0.0.1",
+                    tls_mode: .Ldaps,
+                    timeout_ms: 5000u32,
+                }
+                let c: Client = Client.connect_with_roots(opts, move roots)?
+                defer c.unbind_and_close()
+                assert c.is_tls()
+                assert c.simple_bind("cn=svc,dc=example,dc=com", "svc-pw")?.is_ok()
+                assert c.whoami()? == "dn:uid=alice,ou=Users,dc=example,dc=com"
+            }
+            srv.join()?
+            client_res?
+        }
+    }
+}
+
+test "live starttls loopback: plaintext tcp upgrades mid-connection to tls 1.3" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+    } {
+        let (leaf_der, ca_der, roots): (Vec<u8>, Vec<u8>, tls.TrustStore) = make_loopback_certs()?
+        let (listener, port): (std.os.Fd, u16) = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let dl: u64 = deadline_from_ms(5000u32)
+
+        scope {
+            let srv = fork {
+                let tls_server: tls.TlsServer = make_loopback_tls_server(leaf_der.view_of(), ca_der.view_of())?
+                defer tls_server.close()
+                let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail Error.Io(e) }
+                let framer: Stream = Stream.new()
+                let upgraded: bool = false
+                // Expect plaintext StartTLS ExtendedRequest, reply Success, then upgrade to TLS 1.3.
+                if srv_read_msg_plain(conn, mut framer) is .Some(msg) {
+                    if msg.op is .ExtendedRequest(er) && er.oid == OID_START_TLS {
+                        let ok: bool = srv_send_msg_plain(conn, Message {
+                            id: msg.id,
+                            op: .ExtendedResponse(ExtendedResponse {
+                                result: OpResult { code: .Success },
+                                oid: .Some(OID_START_TLS),
+                            }),
+                        })
+                        if ok {
+                            upgraded = true
+                        }
+                    }
+                }
+                if upgraded {
+                    match srv_tls_handshake(tls_server, move conn, dl) {
+                        .Some(stream) => srv_tls_loop(move stream, dl),
+                        .None => (),
+                    }
+                } else {
+                    std.sys.Net.close_quiet(move conn)
+                }
+            }
+
+            let client_res = try {
+                let opts: ClientOptions = ClientOptions {
+                    server: loopback_v4(port),
+                    server_name: "127.0.0.1",
+                    tls_mode: .StartTls,
+                    timeout_ms: 5000u32,
+                }
+                let c: Client = Client.connect_with_roots(opts, move roots)?
+                defer c.unbind_and_close()
+                assert c.is_tls()
+                assert c.simple_bind("uid=alice,ou=Users,dc=example,dc=com", "alice-pw")?.is_ok()
+                let sr: SearchResponse = c.search(SearchRequest {
+                    base_dn: "dc=example,dc=com",
+                    filter: Filter.eq_str("uid", "alice"),
+                })?
+                assert sr.result.is_ok() && sr.entries.len() == 1u64
+            }
+            srv.join()?
+            client_res?
+        }
+    }
+}
+
+test "live tcp loopback: unsolicited RFC 4511 Notice of Disconnection surfaces server status" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.tasks.PoolTasks,
+    } {
+        let (listener, port): (std.os.Fd, u16) = test_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+
+        scope {
+            let srv = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(listener)?
+                let framer: Stream = Stream.new()
+                let _req = srv_read_msg_plain(conn, mut framer)
+                let _ = srv_send_msg_plain(conn, Message {
+                    id: 0,
+                    op: .ExtendedResponse(ExtendedResponse {
+                        result: OpResult { code: .Unavailable, diagnostic: "directory shutting down" },
+                        oid: .Some(OID_NOTICE_OF_DISCONNECTION),
+                    }),
+                })
+                std.sys.Net.close_quiet(move conn)
+            }
+
+            let client_res = try {
+                let c: Client = Client.connect_plain(loopback_v4(port), 3000u32)?
+                defer c.close()
+                let r = try c.simple_bind("cn=svc,dc=example,dc=com", "svc-pw")
+                match r {
+                    .Err(.Status { code: .Unavailable, diagnostic, .. }) =>
+                        assert diagnostic == "directory shutting down",
+                    _ => assert false,
+                }
+            }
+            srv.join()?
+            client_res?
+        }
+    }
+}

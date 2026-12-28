@@ -1,0 +1,469 @@
+/// Pure unit, RFC wire-vector, hostile-input, and property-based tests for `net.ldap`.
+namespace net.ldap
+
+test "ber definite lengths and boundary signed integers round-trip" {
+    let vals: Vec<i32> = [
+        0, 1, -1, 127, 128, -128, -129, 255, 256, 32767, -32768,
+        65535, 65536, 1_000_000, -1_000_000, 2_147_483_647, -2_147_483_648,
+    ]
+    for i in 0..vals.len() {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        ber_write_int(vals[i], mut buf)
+        let r: BerReader = BerReader.new(buf.view_of())
+        let got: i32 = r.read_int(buf.view_of())?
+        r.expect_done()?
+        assert got == vals[i]
+    }
+
+    // Multi-byte length prefixes (128 bytes -> 0x81, 300 bytes -> 0x82).
+    let big: Vec<u8> = Vec.filled(300u64, 0x41u8)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    ber_write_octets(big.view_of(), mut out)?
+    let wire: [u8] = out.view_of()
+    assert wire[0] == TAG_OCTET_STRING && wire[1] == 0x82u8 && wire[2] == 0x01u8 && wire[3] == 0x2cu8
+    let r2: BerReader = BerReader.new(wire)
+    let decoded: Vec<u8> = r2.read_octets(wire)?
+    r2.expect_done()?
+    assert decoded.len() == 300u64 && decoded[299] == 0x41u8
+}
+
+test "ber rejects indefinite length, truncation, invalid boolean, and depth overflow" {
+    // Indefinite length 0x80 on SEQUENCE.
+    let indef: [u8] = [0x30u8, 0x80u8, 0x00u8, 0x00u8]
+    assert (try ber_peek_message_len(indef, MAX_MESSAGE_LEN)) is .Err(.IndefiniteLengthUnsupported)
+    assert (try decode_message(indef)) is .Err(.IndefiniteLengthUnsupported)
+
+    // Length octet count > 4 (0x85).
+    let huge_len: [u8] = [0x30u8, 0x85u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    assert (try ber_peek_message_len(huge_len, MAX_MESSAGE_LEN)) is .Err(.BadLength)
+
+    // Wrong outer tag.
+    let bad_tag: [u8] = [0x31u8, 0x00u8]
+    assert (try ber_peek_message_len(bad_tag, MAX_MESSAGE_LEN)) is .Err(.BadTag { expected: 0x30u8, got: 0x31u8 })
+
+    // Invalid boolean length (2 bytes).
+    let bad_bool: [u8] = [0x01u8, 0x02u8, 0x00u8, 0x00u8]
+    let br: BerReader = BerReader.new(bad_bool)
+    assert (try br.read_bool(bad_bool)) is .Err(.BadBool)
+
+    // Truncated message payload.
+    let trunc: [u8] = [0x30u8, 0x10u8, 0x02u8, 0x01u8, 0x01u8]
+    assert (try decode_message(trunc)) is .Err(.Truncated)
+
+    // Deeply nested NOT filter (> MAX_BER_DEPTH) is rejected safely.
+    let deep: str = ""
+    for _ in 0..70u64 { deep.push("(!") }
+    deep.push("(uid=a)")
+    for _ in 0..70u64 { deep.push(")") }
+    assert (try parse_filter(deep)) is .Err(.DepthExceeded)
+}
+
+test "rfc 4511 exact wire vector for simple bind request" {
+    // MessageID = 1, BindRequest(v3, dn="cn=admin", simple="secret"):
+    // 30 1a
+    //   02 01 01                          -- messageID = 1
+    //   60 15                             -- [APPLICATION 0] BindRequest
+    //     02 01 03                        -- version = 3
+    //     04 08 "cn=admin"                -- name
+    //     80 06 "secret"                  -- [0] simple
+    let msg: Message = Message {
+        id: 1,
+        op: .BindRequest(BindRequest {
+            version: 3,
+            dn: "cn=admin",
+            auth: .Simple { password: "secret" },
+        }),
+    }
+    let wire: Vec<u8> = encode_message(msg)?
+    let expected: [u8] = [
+        0x30u8, 0x1au8,
+        0x02u8, 0x01u8, 0x01u8,
+        0x60u8, 0x15u8,
+        0x02u8, 0x01u8, 0x03u8,
+        0x04u8, 0x08u8, 0x63u8, 0x6eu8, 0x3du8, 0x61u8, 0x64u8, 0x6du8, 0x69u8, 0x6eu8,
+        0x80u8, 0x06u8, 0x73u8, 0x65u8, 0x63u8, 0x72u8, 0x65u8, 0x74u8,
+    ]
+    assert std.bytes.eq(wire.view_of(), expected)
+    let decoded: Message = decode_message(wire.view_of())?
+    assert decoded == msg
+}
+
+test "all 21 rfc 4511 protocol operations and controls round-trip cleanly" {
+    let ok_res: OpResult = OpResult {
+        code: .Success,
+        matched_dn: "dc=example,dc=com",
+        diagnostic: "ok",
+        referrals: ["ldap://dc2.example.com/dc=example,dc=com"],
+    }
+    let full_filter: Filter = parse_filter(
+        "(&(objectClass=user)(|(uid=alice)(cn=Al*ic*e)(mail=*@example.com)(uidNumber>=1000)(uidNumber<=9999)(sn~=Smith)(!(disabled=true))(memberOf:1.2.840.113556.1.4.1941:=cn=Admins,dc=example,dc=com)))",
+    )?
+    let entry: SearchEntry = SearchEntry {
+        dn: "uid=alice,ou=Users,dc=example,dc=com",
+        attrs: [
+            Attribute { name: "uid", values: [std.bytes.of_str("alice")] },
+            Attribute { name: "memberOf", values: [std.bytes.of_str("cn=netops,dc=example,dc=com")] },
+        ],
+    }
+
+    let ops: Vec<ProtocolOp> = [
+        .BindRequest(BindRequest { version: 3, dn: "cn=svc", auth: .Simple { password: "pw" } }),
+        .BindRequest(BindRequest { version: 3, dn: "", auth: .Sasl { mechanism: "EXTERNAL", credentials: .Some([1u8, 2u8]) } }),
+        .BindResponse(BindResponse { result: ok_res.clone(), server_sasl_creds: .Some([0xaau8, 0xbbu8]) }),
+        .UnbindRequest,
+        .SearchRequest(SearchRequest {
+            base_dn: "dc=example,dc=com",
+            scope: .WholeSubtree,
+            deref_aliases: .InSearching,
+            size_limit: 500,
+            time_limit: 30,
+            types_only: false,
+            filter: full_filter,
+            attributes: ["uid", "memberOf"],
+        }),
+        .SearchResultEntry(entry),
+        .SearchResultDone(ok_res.clone()),
+        .SearchResultReference { uris: ["ldap://ref1.example.com/", "ldaps://ref2.example.com/"] },
+        .ModifyRequest(ModifyRequest {
+            dn: "uid=alice,dc=example,dc=com",
+            changes: [
+                ModifyChange { op: .Delete, attr: "description", values: [std.bytes.of_str("old")] },
+                ModifyChange { op: .Add, attr: "description", values: [std.bytes.of_str("new")] },
+                ModifyChange { op: .Replace, attr: "title", values: [std.bytes.of_str("NetOps")] },
+            ],
+        }),
+        .ModifyResponse(ok_res.clone()),
+        .AddRequest(AddRequest {
+            dn: "uid=bob,dc=example,dc=com",
+            attrs: [Attribute { name: "objectClass", values: [std.bytes.of_str("person")] }],
+        }),
+        .AddResponse(ok_res.clone()),
+        .DelRequest { dn: "uid=bob,dc=example,dc=com" },
+        .DelResponse(ok_res.clone()),
+        .ModifyDnRequest(ModifyDnRequest {
+            dn: "uid=alice,ou=Old,dc=example,dc=com",
+            new_rdn: "uid=alice2",
+            delete_old_rdn: true,
+            new_superior: .Some("ou=New,dc=example,dc=com"),
+        }),
+        .ModifyDnResponse(ok_res.clone()),
+        .CompareRequest(CompareRequest { dn: "uid=alice,dc=example,dc=com", attr: "uid", value: std.bytes.of_str("alice") }),
+        .CompareResponse(OpResult { code: .CompareTrue }),
+        .AbandonRequest { message_id: 7 },
+        .ExtendedRequest(ExtendedRequest { oid: OID_START_TLS, value: .None }),
+        .ExtendedResponse(ExtendedResponse {
+            result: ok_res.clone(),
+            oid: .Some(OID_WHOAMI),
+            value: .Some(std.bytes.of_str("dn:uid=alice,dc=example,dc=com")),
+        }),
+        .IntermediateResponse(IntermediateResponse { oid: .Some("1.2.3.4"), value: .Some([0xdeu8, 0xadu8]) }),
+    ]
+
+    let i: u64 = 0
+    for op in move ops {
+        let ctrls: Vec<Control> = if i % 3u64 == 0u64 {
+            [
+                Control { oid: OID_MANAGE_DSA_IT, critical: true, value: .None },
+                Control { oid: OID_PASSWORD_POLICY, critical: false, value: .Some(std.bytes.of_str("v1")) },
+            ]
+        } else {
+            []
+        }
+        let msg: Message = Message { id: (i + 1u64).to_i32(), op: move op, controls: ctrls }
+        let wire: Vec<u8> = encode_message(msg)?
+        let got: Message = decode_message(wire.view_of())?
+        assert got == msg
+        i += 1u64
+    }
+}
+
+test "rfc 2696 paged results, rfc 3062 password modify, and root dse codecs" {
+    let prc: Control = encode_paged_results_control(
+        PagedResultsControl { size: 250, cookie: [0x01u8, 0x02u8, 0x03u8] },
+        true,
+    )?
+    assert prc.oid == OID_PAGED_RESULTS && prc.critical
+    let dec_opt: Option<PagedResultsControl> = decode_paged_results_control([prc])?
+    match dec_opt {
+        .Some(dec) => assert dec.size == 250 && std.bytes.eq(dec.cookie.view_of(), [0x01u8, 0x02u8, 0x03u8]),
+        .None => assert false,
+    }
+
+    let pm_val: Vec<u8> = encode_password_modify_value(PasswordModifyRequest {
+        user_identity: .Some("uid=alice,dc=example,dc=com"),
+        old_password: .Some("oldpw"),
+        new_password: .Some("newpw"),
+    })?
+    assert !pm_val.is_empty()
+
+    // Build synthetic RFC 3062 response value: SEQUENCE { [0] "gen-pw-123" }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    ber_write_context_str(0u8, "gen-pw-123", mut body)?
+    let seq: std.bytes.Bytes = std.bytes.Bytes.new()
+    ber_write_tlv(TAG_SEQUENCE, body.view_of(), mut seq)?
+    let pm_resp: PasswordModifyResponse = decode_password_modify_response(ExtendedResponse {
+        result: OpResult { code: .Success },
+        oid: .None,
+        value: .Some(seq.into_vec()),
+    })?
+    assert pm_resp.result.is_ok()
+    assert pm_resp.generated_password == .Some("gen-pw-123")
+
+    let dse_entry: SearchEntry = SearchEntry {
+        dn: "",
+        attrs: [
+            Attribute { name: "namingContexts", values: [std.bytes.of_str("dc=corp,dc=local")] },
+            Attribute { name: "defaultNamingContext", values: [std.bytes.of_str("dc=corp,dc=local")] },
+            Attribute {
+                name: "supportedCapabilities",
+                values: [std.bytes.of_str(OID_AD_CAP_ACTIVE_DIRECTORY), std.bytes.of_str(OID_AD_CAP_FAST_BIND)],
+            },
+            Attribute {
+                name: "supportedExtension",
+                values: [std.bytes.of_str(OID_START_TLS), std.bytes.of_str(OID_PASSWORD_MODIFY)],
+            },
+            Attribute { name: "supportedControl", values: [std.bytes.of_str(OID_PAGED_RESULTS)] },
+        ],
+    }
+    let dse: RootDse = parse_root_dse(dse_entry)
+    assert dse.is_active_directory()
+    assert dse.supports_fast_bind()
+    assert dse.supports_start_tls()
+    assert dse.supports_password_modify()
+    assert dse.supports_paged_results()
+    assert dse.default_naming_context == .Some("dc=corp,dc=local")
+}
+
+test "rfc 4515 filter parsing, formatting, hex escapes, extensible match, and injection escaping" {
+    let f1: Filter = parse_filter("(memberOf:1.2.840.113556.1.4.1941:=cn=NetOps,ou=Groups,dc=example,dc=com)")?
+    assert f1 is .ExtensibleMatch {
+        matching_rule: .Some("1.2.840.113556.1.4.1941"),
+        attr: .Some("memberOf"),
+        dn_attributes: false,
+        ..
+    }
+    assert format_filter(f1) == "(memberOf:1.2.840.113556.1.4.1941:=cn=NetOps,ou=Groups,dc=example,dc=com)"
+
+    // Extensible match with :dn and omitted attribute.
+    let f2: Filter = parse_filter("(:dn:2.5.13.5:=ops)")?
+    assert f2 is .ExtensibleMatch { matching_rule: .Some("2.5.13.5"), attr: .None, dn_attributes: true, .. }
+    assert format_filter(f2) == "(:dn:2.5.13.5:=ops)"
+
+    // Hex escapes in assertion value, including NUL and special chars.
+    let f3: Filter = parse_filter("(cn=a\\28b\\29\\2a\\5c\\00c)")?
+    match f3 {
+        .Equality { attr, value } => {
+            assert attr == "cn"
+            assert std.bytes.eq(value.view_of(), [0x61u8, 0x28u8, 0x62u8, 0x29u8, 0x2au8, 0x5cu8, 0x00u8, 0x63u8])
+        },
+        _ => assert false,
+    }
+
+    // Injection neutralization: hostile username cannot inject extra clauses.
+    let hostile: str = "admin)(|(uid=*"
+    let escaped: str = escape_filter_value(hostile)
+    assert escaped == "admin\\29\\28|\\28uid=\\2a"
+    let safe_filter: Filter = parse_filter("(uid=${escaped})")?
+    match safe_filter {
+        .Equality { attr, value } => {
+            assert attr == "uid"
+            assert std.bytes.eq(value.view_of(), std.bytes.of_str(hostile).view_of())
+        },
+        _ => assert false,
+    }
+
+    // Invalid filters fail cleanly.
+    assert (try parse_filter("")) is .Err(.BadFilter { .. })
+    assert (try parse_filter("uid=alice")) is .Err(.BadFilter { .. })
+    assert (try parse_filter("(uid=alice)extra")) is .Err(.BadFilter { .. })
+    assert (try parse_filter("(&)")) is .Err(.BadFilter { .. })
+    assert (try parse_filter("(cn=a**b)")) is .Err(.BadFilter { .. })
+    assert (try parse_filter("(cn=bad\\2)")) is .Err(.BadFilter { .. })
+}
+
+test "rfc 4514 dn parsing, multi-valued rdns, escapes, hex ber values, and helpers" {
+    let dn: Dn = parse_dn("cn=Doe\\, Jane+uid=jdoe,ou=NetOps,ou=Eng,dc=example,dc=com")?
+    assert dn.rdns.len() == 5u64
+    assert dn.leaf_value("CN") == .Some("Doe, Jane")
+    assert dn.leaf_value("uid") == .Some("jdoe")
+    let ous: Vec<str> = dn.ou_values()
+    assert ous.len() == 2u64 && ous[0] == "NetOps" && ous[1] == "Eng"
+    assert format_dn(dn) == "cn=Doe\\, Jane+uid=jdoe,ou=NetOps,ou=Eng,dc=example,dc=com"
+
+    // UTF-8 hex escapes (\c3\a9 = 'é') and leading/trailing escaped spaces + '#'.
+    let dn2: Dn = parse_dn("cn=\\#caf\\c3\\a9\\ ,dc=example,dc=com")?
+    assert dn2.leaf_value("cn") == .Some("#café ")
+    let formatted: str = format_dn(dn2)
+    let reparsed: Dn = parse_dn(formatted)?
+    assert reparsed == dn2
+
+    // RFC 4514 `#<hex>` BER UTF8String ("alice" = 0c 05 61 6c 69 63 65).
+    let dn_ber: Dn = parse_dn("uid=#0c05616c696365,dc=example,dc=com")?
+    assert dn_ber.leaf_value("uid") == .Some("alice")
+    assert format_dn(dn_ber) == "uid=#0c05616c696365,dc=example,dc=com"
+
+    // Case-insensitive equality and empty root DN.
+    let a: Dn = parse_dn("CN=Alice,DC=Example,DC=COM")?
+    let b: Dn = parse_dn("cn=alice,dc=example,dc=com")?
+    assert a.equals_ci(b)
+    assert parse_dn("")?.rdns.is_empty()
+    assert extract_group_cn("CN=RouterAdmins,OU=Groups,DC=corp,DC=local") == .Some("RouterAdmins")
+
+    // Malformed DNs fail cleanly.
+    assert (try parse_dn("cn=alice,")) is .Err(.BadDn { .. })
+    assert (try parse_dn("=missing")) is .Err(.BadDn { .. })
+    assert (try parse_dn("uid=#0c0")) is .Err(.BadDn { .. })
+}
+
+test "rfc 4516 ldap url and failover list parsing" {
+    let u1: Url = parse_url("ldaps://dc1.example.com/dc=example,dc=com?uid,memberOf?sub?(objectClass%3Duser)")?
+    assert u1.scheme is .Ldaps
+    assert u1.host == "dc1.example.com" && u1.port == 636u16
+    assert u1.dn == "dc=example,dc=com"
+    assert u1.attributes.len() == 2u64 && u1.attributes[0] == "uid" && u1.attributes[1] == "memberOf"
+    assert u1.scope is .WholeSubtree
+    assert u1.filter == "(objectClass=user)"
+
+    let u2: Url = parse_url("ldap://[::1]:1389")?
+    assert u2.scheme is .Ldap && u2.host == "::1" && u2.port == 1389u16
+
+    let u3: Url = parse_url("ldapi://%2Fvar%2Frun%2Fslapd%2Fldapi")?
+    assert u3.scheme is .Ldapi && u3.host == "/var/run/slapd/ldapi" && u3.port == 0u16
+
+    let list: Vec<Url> = parse_url_list("ldaps://dc1.corp.local ldap://dc2.corp.local:3890")?
+    assert list.len() == 2u64 && list[0].port == 636u16 && list[1].port == 3890u16
+
+    assert (try parse_url("http://example.com")) is .Err(.BadUrl { .. })
+    assert (try parse_url("ldap://host:99999")) is .Err(.BadUrl { .. })
+    assert (try parse_url_list("   ")) is .Err(.BadUrl { .. })
+}
+
+test "sans-io stream reassembles 1-byte trickle, coalesced frames, and enforces bounds" {
+    let m1: Message = Message {
+        id: 1,
+        op: .BindRequest(BindRequest { version: 3, dn: "cn=a", auth: .Simple { password: "p" } }),
+    }
+    let m2: Message = Message {
+        id: 2,
+        op: .SearchResultDone(OpResult { code: .Success, diagnostic: "done" }),
+    }
+    let w1: Vec<u8> = encode_message(m1)?
+    let w2: Vec<u8> = encode_message(m2)?
+
+    let s: Stream = Stream.new()
+    // Feed m1 one byte at a time.
+    for i in 0..w1.len() {
+        s.push(w1.view_of()[i..(i + 1u64)])?
+        if i + 1u64 < w1.len() {
+            assert s.next_message()? is .None
+        }
+    }
+    assert s.next_message()? == .Some(m1.clone())
+    assert s.buffered_len() == 0u64
+
+    // Feed coalesced m1 + m2 in one chunk.
+    let combined: std.bytes.Bytes = std.bytes.Bytes.new()
+    combined.push_bytes(w1.view_of())
+    combined.push_bytes(w2.view_of())
+    s.push(combined.view_of())?
+    assert s.next_message()? == .Some(m1.clone())
+    assert s.next_message()? == .Some(m2)
+    assert s.next_message()? is .None
+
+    // Oversized message is rejected immediately from the header alone.
+    let small: Stream = Stream.with_limits(16u64, 64u64)
+    small.push([0x30u8, 0x30u8])?
+    assert (try small.next_frame()) is .Err(.MessageTooLarge)
+
+    // Buffer cap enforced.
+    let tiny: Stream = Stream.with_limits(16u64, 16u64)
+    assert (try tiny.push(Vec.filled(17u64, 0u8).view_of())) is .Err(.BufferOverflow)
+}
+
+test "ad and posix helpers: unicodePwd, generalizedTime, filetime, subcodes, uac" {
+    // "Ab" -> UTF-16LE of "\"Ab\"" = 22 00 41 00 62 00 22 00
+    let upw: Vec<u8> = encode_ad_unicode_pwd("Ab")
+    assert std.bytes.eq(upw.view_of(), [0x22u8, 0x00u8, 0x41u8, 0x00u8, 0x62u8, 0x00u8, 0x22u8, 0x00u8])
+
+    let mod_req: ModifyRequest = build_ad_password_change("cn=alice,dc=corp,dc=local", "old", "new")
+    assert mod_req.changes.len() == 2u64
+    assert mod_req.changes[0].op is .Delete && mod_req.changes[0].attr == "unicodePwd"
+    assert mod_req.changes[1].op is .Add && mod_req.changes[1].attr == "unicodePwd"
+
+    // GeneralizedTime: 2024-02-29T12:30:45Z = 1709209845
+    assert parse_generalized_time("20240229123045Z")? == 1_709_209_845i64
+    assert parse_generalized_time("20240229123045.500Z")? == 1_709_209_845i64
+    // +0200 means UTC is 2 hours earlier (7200s).
+    assert parse_generalized_time("20240229143045+0200")? == 1_709_209_845i64
+    // Non-leap year Feb 29 rejected.
+    assert (try parse_generalized_time("20230229000000Z")) is .Err(.BadTime)
+
+    // Windows FILETIME: 2021-01-01T00:00:00Z = 1609459200 -> 132539328000000000
+    assert parse_ad_filetime("132539328000000000")? == .Some(1_609_459_200i64)
+    assert parse_ad_filetime("0")? is .None
+    assert parse_ad_filetime("9223372036854775807")? is .None
+
+    // AD bind diagnostic sub-codes.
+    assert parse_ad_bind_subcode("80090308: LdapErr: DSID-0C090442, comment: AcceptSecurityContext error, data 773, v4563") == .Some(.MustResetPassword)
+    assert parse_ad_bind_subcode("... data 52e, v3839") == .Some(.InvalidCredentials)
+    assert parse_ad_bind_subcode("... data 532, v3839") == .Some(.PasswordExpired)
+    assert parse_ad_bind_subcode("... data 533, v3839") == .Some(.AccountDisabled)
+    assert parse_ad_bind_subcode("... data 775, v3839") == .Some(.AccountLocked)
+    assert parse_ad_bind_subcode("plain OpenLDAP invalid credentials") is .None
+
+    assert ad_account_disabled(AD_UAC_NORMAL_ACCOUNT | AD_UAC_ACCOUNTDISABLE)
+    assert !ad_account_disabled(AD_UAC_NORMAL_ACCOUNT)
+    assert ad_account_locked(AD_UAC_LOCKOUT)
+    assert ad_password_never_expires(AD_UAC_DONT_EXPIRE_PASSWORD)
+    assert shadow_expire_to_unix(20_000i64) == 1_728_000_000i64
+}
+
+test "property: random ber integers round-trip" (_seed: u64, mut random: std.Tape) {
+    let raw: u64 = random.pick(4_294_967_295u64)
+    let v: i32 = (raw.to_i64() - 2_147_483_648i64).to_i32()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    ber_write_int(v, mut out)
+    let r: BerReader = BerReader.new(out.view_of())
+    assert r.read_int(out.view_of())? == v
+    r.expect_done()?
+}
+
+test "property: escape_filter_bytes prevents filter injection for arbitrary byte payloads" (_seed: u64, mut random: std.Tape) {
+    let n: u64 = random.pick(32u64)
+    let raw: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        raw.push(random.pick(255u64).to_u8())
+    }
+    let esc: str = escape_filter_bytes(raw.view_of())
+    let f: Filter = parse_filter("(uid=${esc})")?
+    match f {
+        .Equality { attr, value } => {
+            assert attr == "uid"
+            assert std.bytes.eq(value.view_of(), raw.view_of())
+        },
+        _ => assert false,
+    }
+}
+
+test "property: random chunk splits reassemble multi-message ldap streams" (_seed: u64, mut random: std.Tape) {
+    let m1: Message = Message { id: 10, op: .DelRequest { dn: "cn=one,dc=example,dc=com" } }
+    let m2: Message = Message { id: 11, op: .SearchResultDone(OpResult { code: .Success, diagnostic: "ok" }) }
+    let w1: Vec<u8> = encode_message(m1)?
+    let w2: Vec<u8> = encode_message(m2)?
+    let all: Vec<u8> = []
+    for i in 0..w1.len() { all.push(w1[i]) }
+    for i in 0..w2.len() { all.push(w2[i]) }
+
+    let s: Stream = Stream.new()
+    let got: Vec<Message> = []
+    let pos: u64 = 0
+    while pos < all.len() {
+        let step: u64 = 1u64 + random.pick(7u64)
+        let end: u64 = if pos + step > all.len() { all.len() } else { pos + step }
+        s.push(all.view_of()[pos..end])?
+        pos = end
+        while s.next_message()? is .Some(m) { got.push(m) }
+    }
+    assert got.len() == 2u64
+    assert got[0] == m1 && got[1] == m2
+}

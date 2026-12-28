@@ -1,4 +1,4 @@
-const VERSION = "v0.6.0";
+const VERSION = "v0.7.0";
 const REPO = "https://github.com/z23/blood-net/tree/main";
 
 const PACKAGES = [
@@ -89,6 +89,17 @@ const PACKAGES = [
     desc: "Clean-room TACACS+ library & persistent SINGLE_CONNECT TcpClient: ASCII/PAP/CHAP/MS-CHAPv1/MS-CHAPv2/Enable/ChangePass Authentication, Authorization + AV-pair merging, Accounting, sans-I/O TcpStream framer, server helpers, and secret zeroization.",
     apis: ["TcpClient", "TcpStream", "AvPair", "build_chap_data", "build_mschap2_data", "decode_client_message", "encode_server_reply", "Tacacs.Live", "Tacacs.Mock"],
     install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/tacacs --name net.tacacs --caps Net,Random`,
+  },
+  {
+    name: "net.ldap",
+    path: "pkg/ldap",
+    cat: "aaa-cli",
+    badge: "caps: Clock, Fs, Net, Random · pkg/tls",
+    badgeClass: "badge-caps",
+    rfcs: "RFC 4511 · 4512 · 4514 · 4515 · 4516 · 2696 · 3062 · 4532 · MS-ADTS",
+    desc: "Clean-room LDAPv3 protocol library & linear Client: strict definite-length ASN.1 BER, all 21 protocol ops, RFC 4515 filter & RFC 4514 DN parsers/escapers, RFC 4516 URL/failover parser, sans-I/O Stream framer, pipelined multiplexing, RFC 2696 paged search, RFC 3062 password modify, RFC 4532 Who Am I, Active Directory & POSIX helpers, LDAPS & StartTLS over pkg/tls, and mockable Ldap service.",
+    apis: ["Client", "Stream", "encode_message", "decode_message", "parse_filter", "escape_filter_value", "parse_dn", "parse_url_list", "encode_ad_unicode_pwd", "parse_ad_bind_subcode", "Ldap.Live", "Ldap.Mock"],
+    install: `blood pkg add github:z23/blood-net@${VERSION} --path pkg/ldap --name net.ldap --caps Clock,Fs,Net,Random`,
   },
   {
     name: "net.bgp",

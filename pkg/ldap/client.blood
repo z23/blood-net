@@ -1,0 +1,1119 @@
+/// Reusable multiplexed LDAPv3 TCP / StartTLS / LDAPS client, multi-URL failover, RFC 2696
+/// paged search, RFC 3062/AD password change, and mockable `Ldap` service (`namespace net.ldap`).
+///
+/// Note: LDAPS and StartTLS run over Blood's `pkg/tls` and `pkg/tls/io` (TLS 1.3 only, early
+/// pre-alpha and unaudited in Blood `0.x`).
+namespace net.ldap
+
+/// Transport security mode for an LDAP connection.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum TlsMode {
+    Plain,
+    StartTls,
+    Ldaps,
+}
+
+/// Certificate verification roots for LDAPS and StartTLS.
+@derive(std.Eq, std.Show)
+pub enum TlsTrust {
+    /// Uses the host OS certificate store (`tls.TrustStore.system()`).
+    System,
+    /// Replaces the root store with the given PEM certificate bundle.
+    CaPem { pem: str },
+}
+
+/// Connection and timeout configuration for [[Client]] and [[Ldap]].
+@derive(std.Eq, std.Show)
+pub struct ClientOptions {
+    pub server: std.sys.SocketAddr,
+    /// Hostname (for SNI and SAN verification) or IP literal; if empty, derived from `server`.
+    pub server_name: str = "",
+    pub tls_mode: TlsMode = .Plain,
+    pub tls_trust: TlsTrust = .System,
+    pub timeout_ms: u32 = 10_000,
+    pub max_message_len: u64 = MAX_MESSAGE_LEN,
+}
+
+/// High-level mockable LDAP service interface (matching `net.tacacs.Tacacs`, `net.radius.Radius`,
+/// and `net.dns.Dns`).
+pub shareable service Ldap {
+    /// Connects, performs a Simple Bind, and returns the server's [[OpResult]].
+    fn simple_bind(options: ClientOptions, dn: str, password: str) -> OpResult fails { Error }
+    /// Connects, optionally binds (`bind_dn` non-empty), runs `req`, and returns the [[SearchResponse]].
+    fn search(
+        options: ClientOptions,
+        bind_dn: str,
+        bind_password: str,
+        req: SearchRequest,
+    ) -> SearchResponse fails { Error }
+    /// Directory search-then-bind authentication: binds with `bind_dn` (if set), searches
+    /// `base_dn` with `filter`, verifies a unique matching entry, and authenticates the entry's DN
+    /// with `user_password`.
+    fn authenticate(
+        options: ClientOptions,
+        bind_dn: str,
+        bind_password: str,
+        base_dn: str,
+        filter: Filter,
+        attributes: Vec<str>,
+        user_password: str,
+    ) -> SearchEntry fails { Error }
+}
+
+priv enum Transport {
+    Plain { fd: std.os.Fd },
+    Tls { stream: tls.io.Stream },
+}
+
+/// Reusable linear LDAPv3 client supporting plain TCP, LDAPS (TLS 1.3), StartTLS upgrade,
+/// pipelined message IDs, RFC 2696 paged search, and clean Unbind teardown.
+pub linear struct Client {
+    priv transport: Vec<Transport>,
+    priv stream: Stream,
+    priv pending: Vec<Message>,
+    priv next_id: i32,
+    priv timeout_ms: u32,
+    priv server: std.sys.SocketAddr,
+    priv server_name: str,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: str = ""
+    let n: u64 = s.len()
+    let run_start: u64 = 0
+    for i in 0..n {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            if i > run_start { out.push(s[run_start..i]) }
+            out.push_byte((b + 32u8) & 0x7fu8)
+            run_start = i + 1u64
+        }
+    }
+    if run_start < n { out.push(s[run_start..n]) }
+    out
+}
+
+priv fn strip_trailing_dot(s: str) -> str {
+    if !s.is_empty() && s.byte(s.len() - 1u64) == '.' {
+        s[0..(s.len() - 1u64)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn build_server_name(server_name: str, addr: std.sys.SocketAddr) -> tls.ServerName {
+    let trimmed: view str = server_name.trim()
+    if !trimmed.is_empty() {
+        let owned: str = trimmed.to_owned()
+        match try std.sys.IpAddr.parse(owned) {
+            .Ok(.V4(ip)) => return tls.ServerName.Ip4 { addr: ip.addr },
+            .Ok(.V6(ip)) => return tls.ServerName.Ip6 { hi: ip.hi, lo: ip.lo },
+            .Err(_) => return tls.ServerName.Dns { name: strip_trailing_dot(ascii_lower(owned)) },
+        }
+    }
+    match addr {
+        .V4 { ip, .. } => tls.ServerName.Ip4 { addr: ip.addr },
+        .V6 { ip, .. } => tls.ServerName.Ip6 { hi: ip.hi, lo: ip.lo },
+    }
+}
+
+priv fn build_trust_store(trust: TlsTrust) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    match trust {
+        .System => tls.TrustStore.system() catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+        .CaPem { pem } => tls.TrustStore.from_pem(std.bytes.of_str(pem).view_of()) catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+}
+
+priv fn random_seed_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch { e => fail .RandomFailed(e) }
+    if raw.len() != 32u64 { fail .TlsError { detail: "short CSPRNG read" } }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = raw[i] }
+    seed
+}
+
+priv fn wait_fd_ns(
+    fd: std.os.BorrowedFd,
+    want_write: bool,
+    wait_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let interest: std.sys.Interest = if want_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let reg_res = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest)
+    if reg_res is .Err(e) {
+        let close_res = try std.sys.Poll.close(mut poller)
+        if close_res is .Err(ce) { fail .Io(ce) }
+        fail .Io(e)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+    std.sys.Poll.close(mut poller) catch { e => fail .Io(e) }
+    match wait_res {
+        .Ok(ready) => ready > 0u64,
+        .Err(e) => fail .Io(e),
+    }
+}
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
+    std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> u64 fails { Error } {
+    let now: u64 = std.perf.now_ns()
+    if now >= deadline_ns { fail .Timeout }
+    deadline_ns - now
+}
+
+priv fn drive_tls_handshake(
+    move fd: std.os.Fd,
+    server_name: str,
+    addr: std.sys.SocketAddr,
+    move roots: tls.TrustStore,
+    deadline_ns: u64,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let set_nb = try std.sys.Net.set_nonblocking(fd, true)
+    if set_nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let seed: [u8; 32] = match try random_seed_32() {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: build_server_name(server_name, addr),
+        roots,
+    }
+    loop (hs: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg, move fd, seed, now)) {
+        let step: tls.io.Drive = hs.advance() catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        }
+        match move step {
+            .Open { stream } => break move stream,
+            .Waiting { hs: waiting } => {
+                let rem: u64 = match try remaining_ns(deadline_ns) {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        waiting.close()
+                        fail e.clone()
+                    },
+                }
+                let ready_res = try wait_fd_ns(waiting.borrow_fd(), waiting.wants_write(), rem)
+                match ready_res {
+                    .Ok(true) => continue(waiting),
+                    .Ok(false) => {
+                        waiting.close()
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        waiting.close()
+                        fail e.clone()
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn connect_tcp_fd(addr: std.sys.SocketAddr, timeout_ms: u32) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let secs: i64 = timeout_ms.to_i64() / 1000i64
+    let nsec: i64 = (timeout_ms.to_i64() % 1000i64) * 1_000_000i64
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        e => fail .Io(e)
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    fd
+}
+
+/// Opens a plaintext TCP LDAPv3 connection (minimal host capabilities: `Net` only).
+pub fn Client.connect_plain(
+    server: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> Client needs { std.sys.Net } fails { Error } {
+    let fd: std.os.Fd = connect_tcp_fd(server, timeout_ms)?
+    Client {
+        transport: [.Plain { fd }],
+        stream: Stream.new(),
+        pending: [],
+        next_id: 1,
+        timeout_ms,
+        server,
+        server_name: "",
+    }
+}
+
+/// Opens an LDAPv3 connection (`Plain`, `Ldaps`, or `StartTls`) using an explicit [[tls.TrustStore]]
+/// (avoids needing `std.sys.TlsRoots` when callers supply a custom CA PEM bundle).
+pub fn Client.connect_with_roots(
+    options: ClientOptions,
+    move roots: tls.TrustStore,
+) -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(options.timeout_ms)
+    let fd: std.os.Fd = connect_tcp_fd(options.server, options.timeout_ms)?
+    let max_msg: u64 = options.max_message_len
+    let max_buf: u64 = if max_msg > MAX_BUFFER_LEN / 2u64 { max_msg } else { max_msg * 2u64 }
+    match options.tls_mode {
+        .Plain => Client {
+            transport: [.Plain { fd }],
+            stream: Stream.with_limits(max_msg, max_buf),
+            pending: [],
+            next_id: 1,
+            timeout_ms: options.timeout_ms,
+            server: options.server,
+            server_name: options.server_name.clone(),
+        },
+        .Ldaps => {
+            let tls_stream: tls.io.Stream = drive_tls_handshake(
+                move fd,
+                options.server_name,
+                options.server,
+                move roots,
+                deadline_ns,
+            )?
+            Client {
+                transport: [.Tls { stream: move tls_stream }],
+                stream: Stream.with_limits(max_msg, max_buf),
+                pending: [],
+                next_id: 1,
+                timeout_ms: options.timeout_ms,
+                server: options.server,
+                server_name: options.server_name.clone(),
+            }
+        },
+        .StartTls => {
+            let c: Client = Client {
+                transport: [.Plain { fd }],
+                stream: Stream.with_limits(max_msg, max_buf),
+                pending: [],
+                next_id: 1,
+                timeout_ms: options.timeout_ms,
+                server: options.server,
+                server_name: options.server_name.clone(),
+            }
+            let upgrade = try c.start_tls_with_roots(options.server_name, move roots)
+            if upgrade is .Err(e) {
+                c.close()
+                fail e
+            }
+            move c
+        },
+    }
+}
+
+/// Opens an LDAPv3 connection according to `options` (`Plain`, `StartTls`, or `Ldaps`).
+pub fn Client.connect(
+    options: ClientOptions,
+) -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let roots: tls.TrustStore = match options.tls_mode {
+        .Plain => tls.TrustStore.new(),
+        .StartTls | .Ldaps => build_trust_store(options.tls_trust)?,
+    }
+    Client.connect_with_roots(options, move roots)?
+}
+
+/// Tries each target in `targets` in order, returning the first successful [[Client]] connection
+/// (multi-server LDAP failover). Fails `NoTargets` when `targets` is empty, or the last error.
+pub fn Client.connect_any(
+    targets: [ClientOptions],
+) -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if targets.is_empty() { fail .NoTargets }
+    let last_err: Error = .NoTargets
+    for i in 0..targets.len() {
+        match try Client.connect(targets[i]) {
+            .Ok(c) => return move c,
+            .Err(e) => last_err = e,
+        }
+    }
+    fail last_err
+}
+
+/// Returns `true` when `c` is currently protected by TLS (via LDAPS or StartTLS).
+pub fn Client.is_tls(c: Client) -> bool {
+    if c.transport.is_empty() { return false }
+    c.transport[0] is .Tls { .. }
+}
+
+priv fn send_bytes_plain(
+    fd: std.os.Fd,
+    data: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let off: u64 = 0
+    while off < data.len() {
+        let rem: u64 = remaining_ns(deadline_ns)?
+        let res = try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")
+        match res {
+            .Ok(n) => {
+                if n == 0u64 { fail .ConnectionClosed }
+                off += n
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_fd_ns(fd.borrow(), true, rem)? { fail .Timeout }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+priv fn send_bytes_tls(
+    move s: tls.io.Stream,
+    data: [u8],
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll } {
+    let off: u64 = 0
+    let cur: tls.io.Stream = move s
+    while off < data.len() {
+        let rem: u64 = match try remaining_ns(deadline_ns) {
+            .Ok(v) => v,
+            .Err(e) => return (move cur, .Some(e.clone())),
+        }
+        let end: u64 = if data.len() - off > 16_384u64 { off + 16_384u64 } else { data.len() }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[off..end])
+        cur = move next
+        match flow {
+            .Moved { n } => off += n,
+            .Blocked => {
+                match try wait_fd_ns(cur.borrow_fd(), true, rem) {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Timeout)),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Ended => return (move cur, .Some(.ConnectionClosed)),
+            .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+    // Flush any queued ciphertext before returning.
+    while cur.wants_write() {
+        let rem: u64 = match try remaining_ns(deadline_ns) {
+            .Ok(v) => v,
+            .Err(e) => return (move cur, .Some(e.clone())),
+        }
+        match cur.flush() {
+            .Done => break,
+            .Pending => {
+                match try wait_fd_ns(cur.borrow_fd(), true, rem) {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Timeout)),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+    (move cur, .None)
+}
+
+priv fn send_raw(mut c: Client, data: [u8], deadline_ns: u64) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let tr: Transport = c.transport.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+    match move tr {
+        .Plain { fd } => {
+            let res = try send_bytes_plain(fd, data, deadline_ns)
+            c.transport.push(.Plain { fd })
+            if res is .Err(e) { fail e }
+        },
+        .Tls { stream } => {
+            let (next, err_opt): (tls.io.Stream, Option<Error>) = send_bytes_tls(move stream, data, deadline_ns)
+            c.transport.push(.Tls { stream: move next })
+            if err_opt is .Some(e) { fail e }
+        },
+    }
+}
+
+priv fn recv_some_plain(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    want: u64,
+    deadline_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        let rem: u64 = remaining_ns(deadline_ns)?
+        let res = try std.sys.Net.recv_upto(fd, mut buf, want)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 { fail .ConnectionClosed }
+                return n
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_fd_ns(fd.borrow(), false, rem)? { fail .Timeout }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+priv fn recv_some_tls(
+    move s: tls.io.Stream,
+    mut plain: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll } {
+    let cur: tls.io.Stream = move s
+    loop {
+        let rem: u64 = match try remaining_ns(deadline_ns) {
+            .Ok(v) => v,
+            .Err(e) => return (move cur, .Some(e.clone())),
+        }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        cur = move next
+        match flow {
+            .Moved { n } => if n > 0u64 { return (move cur, .None) },
+            .Blocked => {
+                match try wait_fd_ns(cur.borrow_fd(), cur.wants_write(), rem) {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Timeout)),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Ended => return (move cur, .Some(.ConnectionClosed)),
+            .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+}
+
+priv fn recv_next_wire_message(
+    mut c: Client,
+    deadline_ns: u64,
+) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.stream.next_message()? is .Some(m) { return m }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let avail: u64 = c.stream.remaining_capacity()
+        if avail == 0u64 { fail .BufferOverflow }
+        let want: u64 = if avail < 4096u64 { avail } else { 4096u64 }
+        tmp.clear()
+        let tr: Transport = c.transport.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+        match move tr {
+            .Plain { fd } => {
+                let r = try recv_some_plain(fd, mut tmp, want, deadline_ns)
+                c.transport.push(.Plain { fd })
+                if r is .Err(e) { fail e }
+            },
+            .Tls { stream } => {
+                let (next, err_opt): (tls.io.Stream, Option<Error>) = recv_some_tls(move stream, mut tmp, deadline_ns)
+                c.transport.push(.Tls { stream: move next })
+                if err_opt is .Some(e) { fail e }
+            },
+        }
+        c.stream.push(tmp.view_of())?
+        if c.stream.next_message()? is .Some(m) { return m }
+    }
+}
+
+priv fn take_pending_for(mut c: Client, id: i32) -> Option<Message> {
+    for i in 0..c.pending.len() {
+        if c.pending[i].id == id {
+            return .Some(c.pending.remove(i) catch { std.NotFound {} => return .None })
+        }
+    }
+    .None
+}
+
+priv fn recv_message_for(
+    mut c: Client,
+    id: i32,
+    deadline_ns: u64,
+) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if take_pending_for(mut c, id) is .Some(m) { return m }
+    loop {
+        let m: Message = recv_next_wire_message(mut c, deadline_ns)?
+        if m.id == id { return m }
+        if m.id == 0 {
+            if m.op is .ExtendedResponse(er) && er.oid == .Some(OID_NOTICE_OF_DISCONNECTION) {
+                fail .Status {
+                    code: er.result.code,
+                    matched_dn: er.result.matched_dn.clone(),
+                    diagnostic: er.result.diagnostic.clone(),
+                }
+            }
+        } else {
+            if c.pending.len() >= MAX_PENDING_MESSAGES { fail .BufferOverflow }
+            c.pending.push(m)
+        }
+    }
+}
+
+priv fn alloc_message_id(mut c: Client) -> i32 {
+    let id: i32 = c.next_id
+    c.next_id = if c.next_id >= 2_147_483_646 { 1 } else { c.next_id + 1 }
+    id
+}
+
+/// Sends an arbitrary LDAPv3 request over `c` and returns its allocated `messageID` (enables
+/// pipelined/multiplexed searches over a single connection).
+pub fn Client.send_request(
+    mut c: Client,
+    op: ProtocolOp,
+    controls: Vec<Control>,
+) -> i32 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let id: i32 = alloc_message_id(mut c)
+    let wire: Vec<u8> = encode_message(Message { id, op: op.clone(), controls: controls.clone() })?
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    send_raw(mut c, wire.view_of(), deadline_ns)?
+    id
+}
+
+/// Receives the next LDAPv3 message matching `id` (buffering out-of-order pipelined responses).
+pub fn Client.recv_response(
+    mut c: Client,
+    id: i32,
+) -> Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    recv_message_for(mut c, id, deadline_ns)?
+}
+
+/// Sends an RFC 4511 §4.11 `AbandonRequest` for in-flight `target_id`.
+pub fn Client.abandon(
+    mut c: Client,
+    target_id: i32,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let _id: i32 = c.send_request(.AbandonRequest { message_id: target_id }, [])?
+}
+
+/// Upgrades a plaintext [[Client]] in place via RFC 4511 §4.14 StartTLS (`1.3.6.1.4.1.1466.20037`)
+/// using an explicit [[tls.TrustStore]].
+pub fn Client.start_tls_with_roots(
+    mut c: Client,
+    server_name: str,
+    move roots: tls.TrustStore,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if c.is_tls() { fail .TlsAlreadyActive }
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    let resp: ExtendedResponse = c.extended(OID_START_TLS, .None)?
+    resp.result.require_ok()?
+    // No cleartext LDAP bytes may remain buffered before transitioning to TLS records.
+    if c.stream.buffered_len() != 0u64 {
+        fail .TlsError { detail: "unexpected trailing plaintext bytes before StartTLS handshake" }
+    }
+    let tr: Transport = c.transport.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+    match move tr {
+        .Plain { fd } => {
+            let tls_stream: tls.io.Stream = drive_tls_handshake(
+                move fd,
+                if server_name.is_empty() { c.server_name } else { server_name },
+                c.server,
+                move roots,
+                deadline_ns,
+            )?
+            c.transport.push(.Tls { stream: move tls_stream })
+        },
+        .Tls { stream } => {
+            c.transport.push(.Tls { stream: move stream })
+            fail .TlsAlreadyActive
+        },
+    }
+}
+
+/// Upgrades a plaintext [[Client]] in place via StartTLS using `trust`.
+pub fn Client.start_tls(
+    mut c: Client,
+    server_name: str,
+    trust: TlsTrust,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let roots: tls.TrustStore = build_trust_store(trust)?
+    c.start_tls_with_roots(server_name, move roots)?
+}
+
+/// Performs an RFC 4511 §4.2 Simple Bind (`dn` + `password`; empty both = anonymous bind).
+pub fn Client.simple_bind(
+    mut c: Client,
+    dn: str,
+    password: str,
+) -> OpResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let id: i32 = c.send_request(
+        .BindRequest(BindRequest { version: VERSION_V3, dn: dn.clone(), auth: .Simple { password: password.clone() } }),
+        [],
+    )?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .BindResponse(br) => br.result,
+        other => fail .UnexpectedOp { expected: "BindResponse", got: other.kind_name() },
+    }
+}
+
+/// Performs an RFC 4511 §4.2 SASL Bind (e.g. `EXTERNAL`, `PLAIN`).
+pub fn Client.sasl_bind(
+    mut c: Client,
+    dn: str,
+    mechanism: str,
+    credentials: Option<Vec<u8>>,
+) -> BindResponse needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let id: i32 = c.send_request(
+        .BindRequest(BindRequest {
+            version: VERSION_V3,
+            dn: dn.clone(),
+            auth: .Sasl { mechanism: mechanism.clone(), credentials: credentials.clone() },
+        }),
+        [],
+    )?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .BindResponse(br) => br,
+        other => fail .UnexpectedOp { expected: "BindResponse", got: other.kind_name() },
+    }
+}
+
+/// Executes an RFC 4511 §4.5 Search with optional request controls and collects all entries until
+/// `SearchResultDone`.
+pub fn Client.search_with_controls(
+    mut c: Client,
+    req: SearchRequest,
+    controls: Vec<Control>,
+) -> SearchResponse needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    let id: i32 = alloc_message_id(mut c)
+    let wire: Vec<u8> = encode_message(Message {
+        id,
+        op: .SearchRequest(req.clone()),
+        controls: controls.clone(),
+    })?
+    send_raw(mut c, wire.view_of(), deadline_ns)?
+
+    let entries: Vec<SearchEntry> = []
+    let referrals: Vec<Vec<str>> = []
+    loop {
+        let msg: Message = recv_message_for(mut c, id, deadline_ns)?
+        match msg.op {
+            .SearchResultEntry(entry) => entries.push(entry),
+            .SearchResultReference { uris } => referrals.push(uris),
+            .SearchResultDone(res) => return SearchResponse {
+                entries,
+                referrals,
+                result: res,
+                controls: msg.controls,
+            },
+            other => fail .UnexpectedOp { expected: "SearchResult*", got: other.kind_name() },
+        }
+    }
+}
+
+/// Executes an RFC 4511 §4.5 Search with no request controls.
+pub fn Client.search(
+    mut c: Client,
+    req: SearchRequest,
+) -> SearchResponse needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.search_with_controls(req, [])?
+}
+
+/// Executes an RFC 2696 Simple Paged Results search, automatically following server cookies until
+/// completion or until `max_entries` entries have been collected (`max_entries == 0` = unbounded).
+pub fn Client.search_paged(
+    mut c: Client,
+    req: SearchRequest,
+    page_size: i32,
+    max_entries: u64,
+) -> SearchResponse needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let effective_page: i32 = if page_size <= 0 { 500 } else { page_size }
+    let all_entries: Vec<SearchEntry> = []
+    let all_refs: Vec<Vec<str>> = []
+    let cookie: Vec<u8> = []
+    loop {
+        let ctrl: Control = encode_paged_results_control(
+            PagedResultsControl { size: effective_page, cookie: cookie.clone() },
+            false,
+        )?
+        let page: SearchResponse = c.search_with_controls(req, [ctrl])?
+        for i in 0..page.entries.len() {
+            if max_entries > 0u64 && all_entries.len() >= max_entries {
+                break
+            }
+            all_entries.push(page.entries[i].clone())
+        }
+        for i in 0..page.referrals.len() {
+            all_refs.push(page.referrals[i].clone())
+        }
+        if !page.result.is_ok() {
+            return SearchResponse {
+                entries: all_entries,
+                referrals: all_refs,
+                result: page.result,
+                controls: page.controls,
+            }
+        }
+        if max_entries > 0u64 && all_entries.len() >= max_entries {
+            return SearchResponse {
+                entries: all_entries,
+                referrals: all_refs,
+                result: page.result,
+                controls: page.controls,
+            }
+        }
+        match decode_paged_results_control(page.controls.view_of())? {
+            .Some(next_ctrl) => {
+                if next_ctrl.cookie.is_empty() {
+                    return SearchResponse {
+                        entries: all_entries,
+                        referrals: all_refs,
+                        result: page.result,
+                        controls: page.controls,
+                    }
+                }
+                cookie = next_ctrl.cookie
+            },
+            .None => return SearchResponse {
+                entries: all_entries,
+                referrals: all_refs,
+                result: page.result,
+                controls: page.controls,
+            },
+        }
+    }
+}
+
+/// Queries the server's Root DSE (`""`, `Base`, `(objectClass=*)`) and parses RFC 4512 / AD
+/// capabilities and extensions.
+pub fn Client.root_dse(mut c: Client) -> RootDse needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let req: SearchRequest = SearchRequest {
+        base_dn: "",
+        scope: .Base,
+        filter: Filter.present("objectClass"),
+        attributes: [
+            "namingContexts",
+            "defaultNamingContext",
+            "supportedCapabilities",
+            "supportedExtension",
+            "supportedControl",
+            "supportedSASLMechanisms",
+            "vendorName",
+            "vendorVersion",
+        ],
+    }
+    let resp: SearchResponse = c.search(req)?
+    resp.result.require_ok()?
+    if resp.entries.is_empty() {
+        return RootDse {}
+    }
+    parse_root_dse(resp.entries[0])
+}
+
+/// Executes an RFC 4511 §4.6 `ModifyRequest`.
+pub fn Client.modify(
+    mut c: Client,
+    req: ModifyRequest,
+) -> OpResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let id: i32 = c.send_request(.ModifyRequest(req.clone()), [])?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .ModifyResponse(r) => r,
+        other => fail .UnexpectedOp { expected: "ModifyResponse", got: other.kind_name() },
+    }
+}
+
+/// Executes an RFC 4511 §4.7 `AddRequest`.
+pub fn Client.add(
+    mut c: Client,
+    req: AddRequest,
+) -> OpResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let id: i32 = c.send_request(.AddRequest(req.clone()), [])?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .AddResponse(r) => r,
+        other => fail .UnexpectedOp { expected: "AddResponse", got: other.kind_name() },
+    }
+}
+
+/// Executes an RFC 4511 §4.8 `DelRequest`.
+pub fn Client.delete(
+    mut c: Client,
+    dn: str,
+) -> OpResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let id: i32 = c.send_request(.DelRequest { dn: dn.clone() }, [])?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .DelResponse(r) => r,
+        other => fail .UnexpectedOp { expected: "DelResponse", got: other.kind_name() },
+    }
+}
+
+/// Executes an RFC 4511 §4.9 `ModifyDNRequest`.
+pub fn Client.modify_dn(
+    mut c: Client,
+    req: ModifyDnRequest,
+) -> OpResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let id: i32 = c.send_request(.ModifyDnRequest(req.clone()), [])?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .ModifyDnResponse(r) => r,
+        other => fail .UnexpectedOp { expected: "ModifyDNResponse", got: other.kind_name() },
+    }
+}
+
+/// Executes an RFC 4511 §4.10 `CompareRequest`, returning `true` on `CompareTrue`, `false` on
+/// `CompareFalse`, or failing `Status` on other result codes.
+pub fn Client.compare(
+    mut c: Client,
+    dn: str,
+    attr: str,
+    value: [u8],
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let id: i32 = c.send_request(
+        .CompareRequest(CompareRequest {
+            dn: dn.clone(),
+            attr: attr.clone(),
+            value: std.slice.to_vec(value),
+        }),
+        [],
+    )?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .CompareResponse(r) => match r.code {
+            .CompareTrue => true,
+            .CompareFalse => false,
+            _ => fail .Status { code: r.code, matched_dn: r.matched_dn, diagnostic: r.diagnostic },
+        },
+        other => fail .UnexpectedOp { expected: "CompareResponse", got: other.kind_name() },
+    }
+}
+
+/// Executes an RFC 4511 §4.12 `ExtendedRequest`.
+pub fn Client.extended(
+    mut c: Client,
+    oid: str,
+    value: Option<Vec<u8>>,
+) -> ExtendedResponse needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let id: i32 = c.send_request(.ExtendedRequest(ExtendedRequest { oid: oid.clone(), value: value.clone() }), [])?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .ExtendedResponse(er) => er,
+        other => fail .UnexpectedOp { expected: "ExtendedResponse", got: other.kind_name() },
+    }
+}
+
+/// Executes RFC 3062 Password Modify (`1.3.6.1.4.1.4203.1.11.1`).
+pub fn Client.password_modify(
+    mut c: Client,
+    req: PasswordModifyRequest,
+) -> PasswordModifyResponse needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let val: Vec<u8> = encode_password_modify_value(req)?
+    let er: ExtendedResponse = c.extended(OID_PASSWORD_MODIFY, .Some(move val))?
+    decode_password_modify_response(er)?
+}
+
+/// Changes a user's Active Directory password via `unicodePwd` (`Delete` old + `Add` new).
+pub fn Client.change_ad_password(
+    mut c: Client,
+    user_dn: str,
+    old_password: str,
+    new_password: str,
+) -> OpResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let req: ModifyRequest = build_ad_password_change(user_dn, old_password, new_password)
+    c.modify(req)?
+}
+
+/// Executes RFC 4532 Who Am I? (`1.3.6.1.4.1.4203.1.11.3`), returning the server's authzId string.
+pub fn Client.whoami(mut c: Client) -> str needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let er: ExtendedResponse = c.extended(OID_WHOAMI, .None)?
+    er.result.require_ok()?
+    match er.value {
+        .Some(raw) => ber_decode_str(raw.view_of())?,
+        .None => "",
+    }
+}
+
+/// Sends an RFC 4511 §4.3 `UnbindRequest` (best-effort) and closes the underlying TCP/TLS transport.
+pub fn Client.unbind_and_close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let unbind_res = try c.send_request(.UnbindRequest, [])
+    match unbind_res {
+        .Ok(_) => c.close(),
+        .Err(_) => c.close(),
+    }
+}
+
+/// Closes the underlying TCP or TLS transport cleanly without sending `UnbindRequest`.
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { transport, .. } = move c
+    for tr in move transport {
+        match move tr {
+            .Plain { fd } => std.sys.Net.close_quiet(move fd),
+            .Tls { stream } => {
+                let _ = stream.shutdown_write().close()
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live and Mock layers for `service Ldap`
+// ---------------------------------------------------------------------------
+
+/// Live network implementation of [[Ldap]] over `std.sys.Net`, `std.sys.Poll`, and `pkg/tls`.
+pub layer Ldap.Live: Ldap needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn simple_bind(options: ClientOptions, dn: str, password: str) -> OpResult fails { Error } {
+        let c: Client = Client.connect(options)?
+        let res = try c.simple_bind(dn, password)
+        c.unbind_and_close()
+        match res {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn search(
+        options: ClientOptions,
+        bind_dn: str,
+        bind_password: str,
+        req: SearchRequest,
+    ) -> SearchResponse fails { Error } {
+        let c: Client = Client.connect(options)?
+        if !bind_dn.is_empty() {
+            let bind_res = try c.simple_bind(bind_dn, bind_password)
+            match bind_res {
+                .Ok(br) => {
+                    if !br.is_ok() {
+                        c.unbind_and_close()
+                        fail .Status { code: br.code, matched_dn: br.matched_dn, diagnostic: br.diagnostic }
+                    }
+                },
+                .Err(e) => {
+                    c.close()
+                    fail e
+                },
+            }
+        }
+        let sres = try c.search(req)
+        c.unbind_and_close()
+        match sres {
+            .Ok(sr) => sr,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn authenticate(
+        options: ClientOptions,
+        bind_dn: str,
+        bind_password: str,
+        base_dn: str,
+        filter: Filter,
+        attributes: Vec<str>,
+        user_password: str,
+    ) -> SearchEntry fails { Error } {
+        if user_password.is_empty() {
+            fail .Status {
+                code: .InvalidCredentials,
+                matched_dn: "",
+                diagnostic: "empty user password refused",
+            }
+        }
+        let c: Client = Client.connect(options)?
+        if !bind_dn.is_empty() {
+            let b = try c.simple_bind(bind_dn, bind_password)
+            match b {
+                .Ok(br) => if !br.is_ok() {
+                    c.unbind_and_close()
+                    fail .Status { code: br.code, matched_dn: br.matched_dn, diagnostic: br.diagnostic }
+                },
+                .Err(e) => {
+                    c.close()
+                    fail e
+                },
+            }
+        }
+        let sreq: SearchRequest = SearchRequest {
+            base_dn: base_dn.clone(),
+            scope: .WholeSubtree,
+            size_limit: 2,
+            filter: filter.clone(),
+            attributes: attributes.clone(),
+        }
+        let sres = try c.search(sreq)
+        let entry: SearchEntry = match sres {
+            .Ok(sr) => {
+                if !sr.result.is_ok() {
+                    c.unbind_and_close()
+                    fail .Status {
+                        code: sr.result.code,
+                        matched_dn: sr.result.matched_dn,
+                        diagnostic: sr.result.diagnostic,
+                    }
+                }
+                if sr.entries.len() != 1u64 {
+                    c.unbind_and_close()
+                    fail .Status {
+                        code: .InvalidCredentials,
+                        matched_dn: "",
+                        diagnostic: if sr.entries.is_empty() { "user not found" } else { "ambiguous user filter" },
+                    }
+                }
+                sr.entries[0].clone()
+            },
+            .Err(e) => {
+                c.close()
+                fail e
+            },
+        }
+        let ubind = try c.simple_bind(entry.dn, user_password)
+        c.unbind_and_close()
+        match ubind {
+            .Ok(br) => {
+                if !br.is_ok() {
+                    fail .Status { code: br.code, matched_dn: br.matched_dn, diagnostic: br.diagnostic }
+                }
+                entry
+            },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// Deterministic in-memory mock [[Ldap]] layer for unit testing AAA/directory consumers without sockets.
+pub layer Ldap.Mock: Ldap {
+    fn simple_bind(_options: ClientOptions, dn: str, password: str) -> OpResult fails { Error } {
+        if dn.is_empty() || password.is_empty() {
+            OpResult { code: .InvalidCredentials, diagnostic: "mock rejected empty credentials" }
+        } else {
+            OpResult { code: .Success }
+        }
+    }
+
+    fn search(
+        _options: ClientOptions,
+        _bind_dn: str,
+        _bind_password: str,
+        req: SearchRequest,
+    ) -> SearchResponse fails { Error } {
+        let entry: SearchEntry = SearchEntry {
+            dn: if req.base_dn.is_empty() { "uid=mock,dc=example,dc=com" } else { "uid=mock,${req.base_dn}" },
+            attrs: [
+                Attribute { name: "uid", values: [std.bytes.of_str("mock")] },
+                Attribute { name: "memberOf", values: [std.bytes.of_str("cn=netops,ou=groups,dc=example,dc=com")] },
+            ],
+        }
+        SearchResponse { entries: [entry], result: OpResult { code: .Success } }
+    }
+
+    fn authenticate(
+        _options: ClientOptions,
+        _bind_dn: str,
+        _bind_password: str,
+        base_dn: str,
+        _filter: Filter,
+        _attributes: Vec<str>,
+        user_password: str,
+    ) -> SearchEntry fails { Error } {
+        if user_password.is_empty() {
+            fail .Status { code: .InvalidCredentials, matched_dn: "", diagnostic: "empty password" }
+        }
+        SearchEntry {
+            dn: if base_dn.is_empty() { "uid=mock,dc=example,dc=com" } else { "uid=mock,${base_dn}" },
+            attrs: [
+                Attribute { name: "uid", values: [std.bytes.of_str("mock")] },
+                Attribute { name: "memberOf", values: [std.bytes.of_str("cn=netops,ou=groups,dc=example,dc=com")] },
+            ],
+        }
+    }
+}

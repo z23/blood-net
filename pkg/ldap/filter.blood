@@ -1,0 +1,416 @@
+/// RFC 4515 LDAP string search filter parser, serializer, and injection-safe escaper (`namespace net.ldap`).
+///
+/// Pure Blood, zero FFI, zero host capabilities. Supports compound `&`/`|`/`!`, equality,
+/// presence, substrings (initial/any/final), `>=`, `<=`, `~=`, extensible match
+/// (`[attr][:dn][:matchingRule]:=value`, including AD `1.2.840.113556.1.4.1941`), and `\XX` hex
+/// escapes.
+namespace net.ldap
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10u8 + (b - 'a'))
+    } else if b >= 'A' && b <= 'F' {
+        .Some(10u8 + (b - 'A'))
+    } else {
+        .None
+    }
+}
+
+priv fn hex_digit_lower(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+/// Escapes raw bytes for safe embedding as an RFC 4515 §3 filter assertion value.
+///
+/// Escapes NUL (`\00`), `*` (`\2a`), `(` (`\28`), `)` (`\29`), `\` (`\5c`), and any non-UTF-8
+/// or control byte (`< 0x20` or `>= 0x7f`).
+pub fn escape_filter_bytes(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 0u8 || b == '*' || b == '(' || b == ')' || b == '\\' || b < 0x20u8 || b >= 0x7fu8 {
+            out.push_byte('\\')
+            out.push_byte(hex_digit_lower((b >> 4u8) & 0x0fu8) & 0x7fu8)
+            out.push_byte(hex_digit_lower(b & 0x0fu8) & 0x7fu8)
+        } else {
+            out.push_byte(b & 0x7fu8)
+        }
+    }
+    out
+}
+
+/// Escapes a UTF-8 string for safe embedding in an RFC 4515 filter (preserving valid UTF-8
+/// characters above ASCII while escaping `\0`, `*`, `(`, `)`, and `\`).
+pub fn escape_filter_value(s: str) -> str {
+    let out: str = ""
+    let n: u64 = s.len()
+    let run_start: u64 = 0
+    for i in 0..n {
+        let b: u8 = s.byte(i)
+        if b == 0u8 || b == '*' || b == '(' || b == ')' || b == '\\' {
+            if i > run_start { out.push(s[run_start..i]) }
+            out.push_byte('\\')
+            out.push_byte(hex_digit_lower((b >> 4u8) & 0x0fu8) & 0x7fu8)
+            out.push_byte(hex_digit_lower(b & 0x0fu8) & 0x7fu8)
+            run_start = i + 1u64
+        }
+    }
+    if run_start < n { out.push(s[run_start..n]) }
+    out
+}
+
+priv fn unescape_assertion_value(s: str, start: u64, end: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == '(' || b == ')' {
+            fail .BadFilter { pos: i, reason: "unescaped parenthesis in assertion value" }
+        }
+        if b == '\\' {
+            if i + 2u64 >= end {
+                fail .BadFilter { pos: i, reason: "truncated hex escape in filter value" }
+            }
+            let .Some(hi) = hex_nibble(s.byte(i + 1u64)) else {
+                fail .BadFilter { pos: i + 1u64, reason: "invalid hex escape in filter value" }
+            }
+            let .Some(lo) = hex_nibble(s.byte(i + 2u64)) else {
+                fail .BadFilter { pos: i + 2u64, reason: "invalid hex escape in filter value" }
+            }
+            out.push((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn is_valid_attr_desc(s: view str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '.'
+            || b == ';'
+            || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_oid_or_name(s: view str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_extensible(s: str, lhs_start: u64, lhs_end: u64, val_start: u64, val_end: u64) -> Filter fails { Error } {
+    if lhs_start >= lhs_end {
+        fail .BadFilter { pos: lhs_start, reason: "empty extensible match left-hand side" }
+    }
+    // Split LHS on ':' into segments: [attr] [:dn] [:matchingRule]
+    let segs: Vec<str> = []
+    let cur: u64 = lhs_start
+    for i in lhs_start..lhs_end {
+        if s.byte(i) == ':' {
+            segs.push(s[cur..i].clone())
+            cur = i + 1u64
+        }
+    }
+    segs.push(s[cur..lhs_end].clone())
+
+    let idx: u64 = 0
+    let attr: Option<str> = if !segs[0].is_empty() {
+        if !is_valid_attr_desc(segs[0][0..segs[0].len()]) {
+            fail .BadFilter { pos: lhs_start, reason: "invalid attribute description in extensible match" }
+        }
+        idx = 1u64
+        .Some(segs[0].clone())
+    } else {
+        idx = 1u64
+        .None
+    }
+
+    let dn_attributes: bool = false
+    if idx < segs.len() && segs[idx].eq_ignore_ascii_case("dn") {
+        dn_attributes = true
+        idx += 1u64
+    }
+
+    let matching_rule: Option<str> = if idx < segs.len() {
+        if idx + 1u64 != segs.len() {
+            fail .BadFilter { pos: lhs_start, reason: "too many ':' segments in extensible match" }
+        }
+        let rule: str = segs[idx].clone()
+        if !is_valid_oid_or_name(rule[0..rule.len()]) {
+            fail .BadFilter { pos: lhs_start, reason: "invalid matching rule OID/name in extensible match" }
+        }
+        .Some(rule)
+    } else {
+        .None
+    }
+
+    if attr is .None && matching_rule is .None {
+        fail .BadFilter { pos: lhs_start, reason: "extensible match requires attribute or matching rule" }
+    }
+    let value: Vec<u8> = unescape_assertion_value(s, val_start, val_end)?
+    .ExtensibleMatch { matching_rule, attr, value, dn_attributes }
+}
+
+priv fn parse_substrings(s: str, attr: str, val_start: u64, val_end: u64) -> Filter fails { Error } {
+    // Split on unescaped '*'.
+    let parts: Vec<Vec<u8>> = []
+    let cur: u64 = val_start
+    let i: u64 = val_start
+    while i < val_end {
+        let b: u8 = s.byte(i)
+        if b == '*' {
+            parts.push(unescape_assertion_value(s, cur, i)?)
+            cur = i + 1u64
+        } else if b == '\\' {
+            if i + 2u64 >= val_end {
+                fail .BadFilter { pos: i, reason: "truncated hex escape in substring filter" }
+            }
+            i += 2u64
+        }
+        i += 1u64
+    }
+    parts.push(unescape_assertion_value(s, cur, val_end)?)
+
+    // Single '*' => Presence `(attr=*)`.
+    if parts.len() == 2u64 && parts[0].is_empty() && parts[1].is_empty() {
+        return .Present { attr: attr.clone() }
+    }
+
+    let initial: Option<Vec<u8>> = if !parts[0].is_empty() { .Some(parts[0].clone()) } else { .None }
+    let last_idx: u64 = parts.len() - 1u64
+    let final_part: Option<Vec<u8>> = if !parts[last_idx].is_empty() {
+        .Some(parts[last_idx].clone())
+    } else {
+        .None
+    }
+    let any: Vec<Vec<u8>> = []
+    for k in 1..last_idx {
+        if parts[k].is_empty() {
+            fail .BadFilter { pos: val_start, reason: "adjacent '*' wildcards in substring filter" }
+        }
+        any.push(parts[k].clone())
+    }
+    if initial is .None && any.is_empty() && final_part is .None {
+        fail .BadFilter { pos: val_start, reason: "empty substring filter" }
+    }
+    .Substrings { attr: attr.clone(), initial, any, final_part }
+}
+
+priv fn parse_simple_item(s: str, start: u64, end: u64) -> Filter fails { Error } {
+    // Find first '=' in [start..end).
+    let eq_pos: Option<u64> = .None
+    for i in start..end {
+        let b: u8 = s.byte(i)
+        if b == '(' || b == ')' {
+            fail .BadFilter { pos: i, reason: "unexpected parenthesis in filter item" }
+        }
+        if b == '=' {
+            eq_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(eq) = eq_pos else {
+        fail .BadFilter { pos: start, reason: "missing '=' in filter item" }
+    }
+    if eq == start {
+        fail .BadFilter { pos: start, reason: "missing attribute before '='" }
+    }
+    let prev: u8 = s.byte(eq - 1u64)
+    let val_start: u64 = eq + 1u64
+    if prev == ':' {
+        return parse_extensible(s, start, eq - 1u64, val_start, end)?
+    }
+    if prev == '>' || prev == '<' || prev == '~' {
+        let attr_view: view str = s[start..(eq - 1u64)]
+        if !is_valid_attr_desc(attr_view) {
+            fail .BadFilter { pos: start, reason: "invalid attribute description" }
+        }
+        let attr: str = attr_view.to_owned()
+        let value: Vec<u8> = unescape_assertion_value(s, val_start, end)?
+        if prev == '>' { return .GreaterOrEqual { attr, value } }
+        if prev == '<' { return .LessOrEqual { attr, value } }
+        return .ApproxMatch { attr, value }
+    }
+
+    let attr_view: view str = s[start..eq]
+    if !is_valid_attr_desc(attr_view) {
+        fail .BadFilter { pos: start, reason: "invalid attribute description" }
+    }
+    let attr: str = attr_view.to_owned()
+
+    // Scan value for unescaped '*' to distinguish Equality from Present/Substrings.
+    let has_star: bool = false
+    let i: u64 = val_start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == '*' {
+            has_star = true
+            break
+        } else if b == '\\' {
+            if i + 2u64 >= end {
+                fail .BadFilter { pos: i, reason: "truncated hex escape in filter value" }
+            }
+            i += 2u64
+        }
+        i += 1u64
+    }
+    if has_star {
+        return parse_substrings(s, attr, val_start, end)?
+    }
+    let value: Vec<u8> = unescape_assertion_value(s, val_start, end)?
+    .Equality { attr, value }
+}
+
+priv fn parse_filter_at(s: str, mut pos: u64, depth: u8) -> Filter fails { Error } {
+    if depth >= MAX_BER_DEPTH { fail .DepthExceeded }
+    if pos >= s.len() || s.byte(pos) != '(' {
+        fail .BadFilter { pos, reason: "expected '(' starting filter" }
+    }
+    pos += 1u64
+    if pos >= s.len() {
+        fail .BadFilter { pos, reason: "unterminated filter" }
+    }
+    let head: u8 = s.byte(pos)
+    if head == '&' || head == '|' {
+        pos += 1u64
+        let items: Vec<Filter> = []
+        while pos < s.len() && s.byte(pos) == '(' {
+            items.push(parse_filter_at(s, mut pos, depth + 1u8)?)
+        }
+        if items.is_empty() {
+            fail .BadFilter { pos, reason: "compound filter requires at least one child" }
+        }
+        if pos >= s.len() || s.byte(pos) != ')' {
+            fail .BadFilter { pos, reason: "expected ')' closing compound filter" }
+        }
+        pos += 1u64
+        if head == '&' { return .And { items } }
+        return .Or { items }
+    }
+    if head == '!' {
+        pos += 1u64
+        let inner: Filter = parse_filter_at(s, mut pos, depth + 1u8)?
+        if pos >= s.len() || s.byte(pos) != ')' {
+            fail .BadFilter { pos, reason: "expected ')' closing NOT filter" }
+        }
+        pos += 1u64
+        return Filter.not(move inner)
+    }
+
+    // Simple item runs until matching ')'.
+    let item_start: u64 = pos
+    while pos < s.len() && s.byte(pos) != ')' {
+        pos += 1u64
+    }
+    if pos >= s.len() {
+        fail .BadFilter { pos, reason: "unterminated filter item" }
+    }
+    let filter: Filter = parse_simple_item(s, item_start, pos)?
+    pos += 1u64
+    filter
+}
+
+/// Parses an RFC 4515 LDAP search filter string (e.g. `"(&(objectClass=user)(uid=alice))"`).
+pub fn parse_filter(s: str) -> Filter fails { Error } {
+    if s.is_empty() {
+        fail .BadFilter { pos: 0, reason: "empty filter" }
+    }
+    let pos: u64 = 0
+    let f: Filter = parse_filter_at(s, mut pos, 0u8)?
+    if pos != s.len() {
+        fail .BadFilter { pos, reason: "trailing characters after filter" }
+    }
+    f
+}
+
+priv fn format_filter_into(f: Filter, mut out: str) {
+    out.push_byte('(')
+    match f {
+        .And { items } => {
+            out.push_byte('&')
+            for i in 0..items.len() { format_filter_into(items[i], mut out) }
+        },
+        .Or { items } => {
+            out.push_byte('|')
+            for i in 0..items.len() { format_filter_into(items[i], mut out) }
+        },
+        .Not { items } => {
+            out.push_byte('!')
+            if !items.is_empty() { format_filter_into(items[0], mut out) }
+        },
+        .Equality { attr, value } => {
+            out.push(attr)
+            out.push_byte('=')
+            out.push(escape_filter_bytes(value.view_of()))
+        },
+        .GreaterOrEqual { attr, value } => {
+            out.push(attr)
+            out.push(">=")
+            out.push(escape_filter_bytes(value.view_of()))
+        },
+        .LessOrEqual { attr, value } => {
+            out.push(attr)
+            out.push("<=")
+            out.push(escape_filter_bytes(value.view_of()))
+        },
+        .ApproxMatch { attr, value } => {
+            out.push(attr)
+            out.push("~=")
+            out.push(escape_filter_bytes(value.view_of()))
+        },
+        .Present { attr } => {
+            out.push(attr)
+            out.push("=*")
+        },
+        .Substrings { attr, initial, any, final_part } => {
+            out.push(attr)
+            out.push_byte('=')
+            if initial is .Some(v) { out.push(escape_filter_bytes(v.view_of())) }
+            out.push_byte('*')
+            for i in 0..any.len() {
+                out.push(escape_filter_bytes(any[i].view_of()))
+                out.push_byte('*')
+            }
+            if final_part is .Some(v) { out.push(escape_filter_bytes(v.view_of())) }
+        },
+        .ExtensibleMatch { matching_rule, attr, value, dn_attributes } => {
+            if attr is .Some(a) { out.push(a) }
+            if dn_attributes { out.push(":dn") }
+            if matching_rule is .Some(rule) {
+                out.push_byte(':')
+                out.push(rule)
+            }
+            out.push(":=")
+            out.push(escape_filter_bytes(value.view_of()))
+        },
+    }
+    out.push_byte(')')
+}
+
+/// Formats a [[Filter]] AST back into canonical RFC 4515 string syntax.
+pub fn format_filter(f: Filter) -> str {
+    let out: str = ""
+    format_filter_into(f, mut out)
+    out
+}
