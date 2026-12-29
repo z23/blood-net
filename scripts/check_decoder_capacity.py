@@ -23,29 +23,126 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 PKG_DIR = ROOT / "pkg"
 
 FN_START_RE = re.compile(
-    r"^[ \t]*(?:pub\s+|priv\s+)?fn\s+(?:[A-Za-z_]\w*\.)?((?:decode|parse|read)_\w*)\s*\("
+    r"^[ \t]*(?:pub\s+|priv\s+)?fn\s+(?:[A-Za-z_]\w*\.)?((?:decode|parse|read)_\w*)\s*\(",
+    re.MULTILINE,
 )
 WITH_CAP_RE = re.compile(r"\bVec\.with_capacity\s*\(([^)]+)\)")
 SIMPLE_VAR_RE = re.compile(r"^([a-zA-Z_]\w*)(?:\.to_u64\(\))?$")
 INT_LIT_RE = re.compile(r"^\d+(?:u64|usize)?$")
 
 
-def strip_comment(line: str) -> str:
+def sanitize_code(text: str) -> str:
+    """Replace comments and string/char literal interiors with spaces, preserving offsets & newlines."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
     in_str = False
+    in_char = False
+    in_line_comment = False
     escaped = False
-    for idx, ch in enumerate(line):
+    while i < n:
+        ch = text[i]
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                out.append("\n")
+            else:
+                out.append(" ")
+            i += 1
+            continue
         if escaped:
             escaped = False
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
             continue
-        if ch == "\\" and in_str:
+        if (in_str or in_char) and ch == "\\":
             escaped = True
+            out.append(" ")
+            i += 1
             continue
-        if ch == '"':
+        if not in_char and ch == '"':
             in_str = not in_str
+            out.append(" ")
+            i += 1
             continue
-        if not in_str and ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
-            return line[:idx]
-    return line
+        if not in_str and ch == "'":
+            in_char = not in_char
+            out.append(" ")
+            i += 1
+            continue
+        if not in_str and not in_char and ch == "/" and i + 1 < n and text[i + 1] == "/":
+            in_line_comment = True
+            out.append(" ")
+            i += 1
+            continue
+        if in_str or in_char:
+            out.append("\n" if ch == "\n" else " ")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def find_fn_body_span(code: str, fn_open_paren: int) -> tuple[int, int] | None:
+    """Find `(body_open_brace, body_close_brace)` for a function, skipping `needs {...}` / `fails {...}`."""
+    n = len(code)
+    # 1. Advance past the parameter list `(...)`.
+    pdepth = 0
+    i = fn_open_paren
+    while i < n:
+        ch = code[i]
+        if ch == "(":
+            pdepth += 1
+        elif ch == ")":
+            pdepth -= 1
+            if pdepth == 0:
+                i += 1
+                break
+        i += 1
+    else:
+        return None
+
+    # 2. Scan signature tail until the body `{`, skipping `needs { ... }` and `fails { ... }` clauses.
+    while i < n:
+        ch = code[i]
+        if ch == ";" or ch == "}":
+            # Declaration without a body (e.g. inside a `service` definition).
+            return None
+        if code.startswith("needs", i) or code.startswith("fails", i):
+            kw_len = 5
+            before_ok = i == 0 or not (code[i - 1].isalnum() or code[i - 1] == "_")
+            after_ok = i + kw_len >= n or not (code[i + kw_len].isalnum() or code[i + kw_len] == "_")
+            if before_ok and after_ok:
+                j = i + kw_len
+                while j < n and code[j].isspace():
+                    j += 1
+                if j < n and code[j] == "{":
+                    bdepth = 0
+                    while j < n:
+                        if code[j] == "{":
+                            bdepth += 1
+                        elif code[j] == "}":
+                            bdepth -= 1
+                            if bdepth == 0:
+                                j += 1
+                                break
+                        j += 1
+                    i = j
+                    continue
+        if ch == "{":
+            body_start = i
+            bdepth = 0
+            while i < n:
+                if code[i] == "{":
+                    bdepth += 1
+                elif code[i] == "}":
+                    bdepth -= 1
+                    if bdepth == 0:
+                        return (body_start, i)
+                i += 1
+            return None
+        i += 1
+    return None
 
 
 def expr_is_inherently_bounded(expr: str) -> bool:
@@ -79,61 +176,43 @@ def var_checked_before(var: str, body_before: str) -> bool:
 
 
 def check_file(path: pathlib.Path) -> list[str]:
-    lines = path.read_text(encoding="utf-8").splitlines()
+    raw_text = path.read_text(encoding="utf-8")
+    raw_lines = raw_text.splitlines()
+    code = sanitize_code(raw_text)
     rel = path.relative_to(ROOT)
     errors: list[str] = []
 
-    i = 0
-    while i < len(lines):
-        code = strip_comment(lines[i])
-        m_fn = FN_START_RE.match(code)
-        if not m_fn:
-            i += 1
-            continue
-
+    for m_fn in FN_START_RE.finditer(code):
         fn_name = m_fn.group(1)
-        fn_start = i
-        # Walk until function body closes.
-        brace_depth = 0
-        saw_open = False
-        j = i
-        fn_lines: list[tuple[int, str, str]] = []
-        while j < len(lines):
-            c = strip_comment(lines[j])
-            fn_lines.append((j + 1, lines[j], c))
-            for ch in c:
-                if ch == "{":
-                    brace_depth += 1
-                    saw_open = True
-                elif ch == "}":
-                    brace_depth -= 1
-            j += 1
-            if saw_open and brace_depth == 0:
-                break
+        span = find_fn_body_span(code, m_fn.end() - 1)
+        if span is None:
+            continue
+        body_start, body_end = span
+        fn_sig_and_body = code[m_fn.start() : body_end]
+        sig_prefix_len = body_start - m_fn.start()
+        body_code = code[body_start:body_end]
 
-        seen_code: list[str] = []
-        for lineno, raw_line, c in fn_lines:
-            for m_cap in WITH_CAP_RE.finditer(c):
-                arg = m_cap.group(1).strip()
-                if expr_is_inherently_bounded(arg):
-                    continue
-                m_var = SIMPLE_VAR_RE.match(arg)
-                if not m_var:
-                    continue
-                var = m_var.group(1)
-                prior = "\n".join(seen_code)
-                if not var_checked_before(var, prior):
-                    errors.append(
-                        f"{rel}:{lineno}: decoder `{fn_name}` calls `Vec.with_capacity({arg})` "
-                        f"without first bounding `{var}` against remaining wire bytes (OOM amplification DoS).\n"
-                        f"  line: {raw_line.strip()}\n"
-                        f"  fix:  reject truncated counts before pre-allocating, e.g. "
-                        f"`if {var} > (buf.len() - offset) / MIN_ELEM_BYTES {{ fail .Truncated }}`, "
-                        f"or clamp via `capped_cap({var}, rem, MIN_ELEM_BYTES)`."
-                    )
-            seen_code.append(c)
-
-        i = max(j, fn_start + 1)
+        for m_cap in WITH_CAP_RE.finditer(body_code):
+            arg = m_cap.group(1).strip()
+            if expr_is_inherently_bounded(arg):
+                continue
+            m_var = SIMPLE_VAR_RE.match(arg)
+            if not m_var:
+                continue
+            var = m_var.group(1)
+            abs_pos = body_start + m_cap.start()
+            lineno = raw_text.count("\n", 0, abs_pos) + 1
+            prior = fn_sig_and_body[: sig_prefix_len + m_cap.start()]
+            if not var_checked_before(var, prior):
+                raw_line = raw_lines[lineno - 1]
+                errors.append(
+                    f"{rel}:{lineno}: decoder `{fn_name}` calls `Vec.with_capacity({arg})` "
+                    f"without first bounding `{var}` against remaining wire bytes (OOM amplification DoS).\n"
+                    f"  line: {raw_line.strip()}\n"
+                    f"  fix:  reject truncated counts before pre-allocating, e.g. "
+                    f"`if {var} > (buf.len() - offset) / MIN_ELEM_BYTES {{ fail .Truncated }}`, "
+                    f"or clamp via `capped_cap({var}, rem, MIN_ELEM_BYTES)`."
+                )
 
     return errors
 
