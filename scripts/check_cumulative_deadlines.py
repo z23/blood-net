@@ -21,35 +21,113 @@ PKG_DIR = ROOT / "pkg"
 
 # Calls inside a loop whose timeout argument must be derived from a remaining deadline,
 # never an unadjusted `timeout_ns` / `timeout_ms` / `s.timeout_ns` / `options.timeout_ms`.
-FIXED_TIMEOUT_CALL_RE = re.compile(
-    r"\b(read_stdout_within|read_within|read_fd_within|read_framed_msg|"
-    r"wait_readable_ns|wait_readable|wait_on_poller|Poll\.wait)\s*\(([^)]*)\)"
+FIXED_TIMEOUT_CALL_OPEN_RE = re.compile(
+    r"\b(read_stdout_within|read_within|read_fd_within|read_framed_msg|pty_read_within|"
+    r"wait_readable_ns|wait_readable|wait_fd_ns|wait_on_poller|Poll\.wait)\s*\("
 )
 
-# Matches an unadjusted fixed timeout argument like `timeout_ns`, `s.timeout_ns`, `.Some(timeout_ns)`.
+# Matches an unadjusted fixed timeout argument like `timeout_ns`, `s.timeout_ns`,
+# `.Some(timeout_ns)`, or `timeout_ns.to_i64()`.
 UNADJUSTED_TIMEOUT_ARG_RE = re.compile(
-    r"^(?:\.Some\s*\(\s*)?(?:[a-zA-Z_]\w*\.)*timeout(?:_ns|_ms)?(?:\s*\))?$"
+    r"^(?:\.Some\s*\(\s*)?(?:[a-zA-Z_]\w*\.)*timeout(?:_ns|_ms)?(?:\.to_(?:u|i)(?:32|64)\(\s*\))?(?:\s*\))?$"
 )
 
-LOOP_OPEN_RE = re.compile(r"\b(?:loop|while)\b")
+LOOP_KW_RE = re.compile(r"\b(?:loop|while)\b")
 
 
-def strip_comment(line: str) -> str:
+def sanitize_code(text: str) -> str:
+    """Replace comments and string/char literal interiors with spaces, preserving offsets & newlines."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
     in_str = False
+    in_char = False
+    in_line_comment = False
     escaped = False
-    for idx, ch in enumerate(line):
+    while i < n:
+        ch = text[i]
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                out.append("\n")
+            else:
+                out.append(" ")
+            i += 1
+            continue
         if escaped:
             escaped = False
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
             continue
-        if ch == "\\" and in_str:
+        if (in_str or in_char) and ch == "\\":
             escaped = True
+            out.append(" ")
+            i += 1
             continue
-        if ch == '"':
+        if not in_char and ch == '"':
             in_str = not in_str
+            out.append(" ")
+            i += 1
             continue
-        if not in_str and ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
-            return line[:idx]
-    return line
+        if not in_str and ch == "'":
+            in_char = not in_char
+            out.append(" ")
+            i += 1
+            continue
+        if not in_str and not in_char and ch == "/" and i + 1 < n and text[i + 1] == "/":
+            in_line_comment = True
+            out.append(" ")
+            i += 1
+            continue
+        if in_str or in_char:
+            out.append("\n" if ch == "\n" else " ")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def find_loop_spans(code: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    loop_starts = {m.start() for m in LOOP_KW_RE.finditer(code)}
+    brace_depth = 0
+    paren_depth = 0
+    pending_loop = False
+    loop_stack: list[tuple[int, int]] = []
+
+    for idx, ch in enumerate(code):
+        if idx in loop_starts:
+            pending_loop = True
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+        elif ch == "{":
+            brace_depth += 1
+            if pending_loop and paren_depth == 0:
+                loop_stack.append((brace_depth, idx))
+                pending_loop = False
+        elif ch == "}":
+            if loop_stack and loop_stack[-1][0] == brace_depth:
+                _, start_idx = loop_stack.pop()
+                spans.append((start_idx, idx))
+            brace_depth = max(0, brace_depth - 1)
+        elif ch == ";" and pending_loop and paren_depth == 0:
+            pending_loop = False
+    return spans
+
+
+def extract_balanced_args(code: str, open_paren_idx: int) -> str | None:
+    depth = 0
+    for idx in range(open_paren_idx, len(code)):
+        ch = code[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return code[open_paren_idx + 1 : idx]
+    return None
 
 
 def split_args(arg_str: str) -> list[str]:
@@ -72,44 +150,32 @@ def split_args(arg_str: str) -> list[str]:
 
 
 def check_file(path: pathlib.Path) -> list[str]:
-    lines = path.read_text(encoding="utf-8").splitlines()
+    raw_text = path.read_text(encoding="utf-8")
+    raw_lines = raw_text.splitlines()
+    code = sanitize_code(raw_text)
+    loop_spans = find_loop_spans(code)
     rel = path.relative_to(ROOT)
     errors: list[str] = []
 
-    brace_depth = 0
-    loop_depths: list[int] = []
-    pending_loop = False
-
-    for lineno, raw_line in enumerate(lines, 1):
-        code = strip_comment(raw_line)
-        if LOOP_OPEN_RE.search(code):
-            pending_loop = True
-
-        # Check calls on this line if we are inside a loop (or on the loop header line).
-        if loop_depths:
-            for m in FIXED_TIMEOUT_CALL_RE.finditer(code):
-                callee = m.group(1)
-                args = split_args(m.group(2))
-                for arg in args:
-                    if UNADJUSTED_TIMEOUT_ARG_RE.match(arg):
-                        errors.append(
-                            f"{rel}:{lineno}: `{callee}` inside a loop passes unadjusted fixed "
-                            f"timeout `{arg}` (resets timer on every chunk/iteration — slowloris hang).\n"
-                            f"  line: {raw_line.strip()}\n"
-                            f"  fix:  compute `let deadline_ns: u64 = std.perf.now_ns() + timeout_ns` "
-                            f"before the loop and pass `deadline_ns - now` (failing `.Timeout` when `now >= deadline_ns`)."
-                        )
-
-        for ch in code:
-            if ch == "{":
-                brace_depth += 1
-                if pending_loop:
-                    loop_depths.append(brace_depth)
-                    pending_loop = False
-            elif ch == "}":
-                if loop_depths and loop_depths[-1] == brace_depth:
-                    loop_depths.pop()
-                brace_depth = max(0, brace_depth - 1)
+    for m in FIXED_TIMEOUT_CALL_OPEN_RE.finditer(code):
+        pos = m.start()
+        if not any(start < pos < end for start, end in loop_spans):
+            continue
+        arg_str = extract_balanced_args(code, m.end() - 1)
+        if arg_str is None:
+            continue
+        callee = m.group(1)
+        lineno = raw_text.count("\n", 0, pos) + 1
+        raw_line = raw_lines[lineno - 1]
+        for arg in split_args(arg_str):
+            if UNADJUSTED_TIMEOUT_ARG_RE.match(arg):
+                errors.append(
+                    f"{rel}:{lineno}: `{callee}` inside a loop passes unadjusted fixed "
+                    f"timeout `{arg}` (resets timer on every chunk/iteration — slowloris hang).\n"
+                    f"  line: {raw_line.strip()}\n"
+                    f"  fix:  compute `let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ns)` "
+                    f"before the loop and pass `deadline_ns - now` (failing `.Timeout` when `now >= deadline_ns`)."
+                )
 
     return errors
 
