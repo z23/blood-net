@@ -19,10 +19,10 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 PKG_DIR = ROOT / "pkg"
 
 # Detects a function body taking `mut <b: std.bytes.Bytes>` that manually shifts bytes down and truncates,
-# or any manual shift-front loop over `slice_mut` + `dst[i] = dst[... + i]` + `.truncate(`.
+# or any manual shift-front loop over `slice_mut` + `dst[i] = dst[... + i]` / `dst[i + ...]` + `.truncate(`.
 MANUAL_SHIFT_RE = re.compile(
     r"(\w+)\.slice_mut\s*\([^)]*\)[\s\S]{0,240}?"
-    r"\[([a-zA-Z_]\w*)\]\s*=\s*\w+\[[^\]]*\+\s*\2\][\s\S]{0,160}?"
+    r"\[([a-zA-Z_]\w*)\]\s*=\s*\w+\[(?:[^\]]*\+\s*\2|\2\s*\+[^\]]*)\][\s\S]{0,160}?"
     r"\1\.truncate\s*\(",
     re.MULTILINE,
 )
