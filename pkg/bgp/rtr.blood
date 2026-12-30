@@ -1,10 +1,12 @@
-/// RFC 6810 (v0) / RFC 8210 (v1) RPKI-to-Router (RTR) wire codec, incremental TCP stream framer,
-/// and RFC 6811 §2 Route Origin Validation (`VrpTable`) engine (`namespace net.bgp`).
+/// RFC 6810 (v0) / RFC 8210 (v1) / draft-ietf-sidrops-8210bis (v2 + ASPA) RPKI-to-Router (RTR)
+/// wire codec, incremental TCP stream framer, O(prefix_len) radix-trie RFC 6811 ROV (`VrpTable`
+/// backed by `net.prefix.MapV4`/`MapV6`), and ASPA path verification (`AspaTable`) (`namespace net.bgp`).
 /// Pure `needs {}`, zero FFI.
 namespace net.bgp
 
 pub const RTR_VERSION_0: u8 = 0
 pub const RTR_VERSION_1: u8 = 1
+pub const RTR_VERSION_2: u8 = 2
 
 priv const RTR_TYPE_SERIAL_NOTIFY: u8 = 0
 priv const RTR_TYPE_SERIAL_QUERY: u8 = 1
@@ -16,10 +18,11 @@ priv const RTR_TYPE_END_OF_DATA: u8 = 7
 priv const RTR_TYPE_CACHE_RESET: u8 = 8
 priv const RTR_TYPE_ROUTER_KEY: u8 = 9
 priv const RTR_TYPE_ERROR_REPORT: u8 = 10
+priv const RTR_TYPE_ASPA: u8 = 11
 
 priv const RTR_MAX_PDU_LEN: u64 = 65_535
 
-/// Decoded RPKI-to-Router PDU (RFC 6810 v0 and RFC 8210 v1).
+/// Decoded RPKI-to-Router PDU (RFC 6810 v0, RFC 8210 v1, and RTR v2 ASPA).
 @derive(std.Eq, std.Show)
 pub enum RtrPdu {
     SerialNotify { version: u8, session_id: u16, serial: u32 },
@@ -46,13 +49,13 @@ pub enum RtrPdu {
         version: u8,
         session_id: u16,
         serial: u32,
-        /// Present in v1 (RFC 8210 §5.8); ignored when encoding v0.
+        /// Present in v1/v2 (RFC 8210 §5.8); ignored when encoding v0.
         refresh_interval: u32,
         retry_interval: u32,
         expire_interval: u32,
     },
     CacheReset { version: u8 },
-    /// RFC 8210 §5.10 BGPsec Router Key PDU (v1 only).
+    /// RFC 8210 §5.10 BGPsec Router Key PDU (v1/v2).
     RouterKey {
         version: u8,
         announce: bool,
@@ -66,15 +69,35 @@ pub enum RtrPdu {
         erroneous_pdu: Vec<u8>,
         error_text: str,
     },
+    /// RTR v2 ASPA PDU (Type 11): Autonomous System Provider Authorization.
+    Aspa {
+        version: u8,
+        announce: bool,
+        customer_asn: u32,
+        provider_asns: Vec<u32>,
+    },
 }
 
 priv fn validate_rtr_version(ver: u8) fails { Error } {
-    if ver != RTR_VERSION_0 && ver != RTR_VERSION_1 {
+    if ver != RTR_VERSION_0 && ver != RTR_VERSION_1 && ver != RTR_VERSION_2 {
         fail .BadRtrVersion { got: ver }
     }
 }
 
-/// Encodes an [[RtrPdu]] into wire bytes per RFC 6810 / RFC 8210.
+/// Validates RTR v2 ASPA provider ASN list per draft-ietf-sidrops-8210bis §5.12:
+/// strictly increasing order, no customer_asn self-reference, and AS0 exclusivity.
+priv fn validate_aspa_providers(customer_asn: u32, providers: Vec<u32>) fails { Error } {
+    if providers.len() > 1 && providers[0] == 0u32 {
+        fail .BadLength
+    }
+    for i in 0..providers.len() {
+        let p: u32 = providers[i]
+        if p == customer_asn { fail .BadLength }
+        if i > 0 && p <= providers[i - 1] { fail .BadLength }
+    }
+}
+
+/// Encodes an [[RtrPdu]] into wire bytes per RFC 6810 / RFC 8210 / RTR v2.
 pub fn encode_rtr(pdu: RtrPdu) -> Vec<u8> fails { Error } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
     match pdu {
@@ -118,10 +141,10 @@ pub fn encode_rtr(pdu: RtrPdu) -> Vec<u8> fails { Error } {
         },
         .EndOfData { version, session_id, serial, refresh_interval, retry_interval, expire_interval } => {
             validate_rtr_version(version)?
-            let total: u32 = if version == RTR_VERSION_1 { 24u32 } else { 12u32 }
+            let total: u32 = if version >= RTR_VERSION_1 { 24u32 } else { 12u32 }
             out.push_byte(version); out.push_byte(RTR_TYPE_END_OF_DATA)
             out.push_u16_be(session_id); out.push_u32_be(total); out.push_u32_be(serial)
-            if version == RTR_VERSION_1 {
+            if version >= RTR_VERSION_1 {
                 out.push_u32_be(refresh_interval)
                 out.push_u32_be(retry_interval)
                 out.push_u32_be(expire_interval)
@@ -133,7 +156,7 @@ pub fn encode_rtr(pdu: RtrPdu) -> Vec<u8> fails { Error } {
             out.push_u16_be(0u16); out.push_u32_be(8u32)
         },
         .RouterKey { version, announce, ski, asn, spki } => {
-            if version != RTR_VERSION_1 { fail .BadRtrVersion { got: version } }
+            if version < RTR_VERSION_1 || version > RTR_VERSION_2 { fail .BadRtrVersion { got: version } }
             let total: u64 = 32 + spki.len()
             if total > RTR_MAX_PDU_LEN { fail .MessageTooLarge }
             out.push_byte(version); out.push_byte(RTR_TYPE_ROUTER_KEY)
@@ -153,6 +176,23 @@ pub fn encode_rtr(pdu: RtrPdu) -> Vec<u8> fails { Error } {
             out.push_bytes(erroneous_pdu.view_of())
             out.push_u32_be(error_text.len().to_u32())
             out.push_bytes(error_text)
+        },
+        .Aspa { version, announce, customer_asn, provider_asns } => {
+            if version != RTR_VERSION_2 { fail .BadRtrVersion { got: version } }
+            if !announce && !provider_asns.is_empty() { fail .BadLength }
+            if announce && provider_asns.is_empty() { fail .BadLength }
+            if announce { validate_aspa_providers(customer_asn, provider_asns)? }
+            let total: u64 = 12 + provider_asns.len() * 4
+            if total > RTR_MAX_PDU_LEN { fail .MessageTooLarge }
+            out.push_byte(version)
+            out.push_byte(RTR_TYPE_ASPA)
+            out.push_byte(if announce { 1u8 } else { 0u8 })
+            out.push_byte(0u8)
+            out.push_u32_be(total.to_u32())
+            out.push_u32_be(customer_asn)
+            for i in 0..provider_asns.len() {
+                out.push_u32_be(provider_asns[i])
+            }
         },
     }
     std.bytes.Bytes.into_vec(move out)
@@ -248,7 +288,7 @@ pub fn decode_rtr(bytes: [u8]) -> (RtrPdu, u64) fails { Error } {
             .CacheReset { version }
         },
         RTR_TYPE_ROUTER_KEY => {
-            if version != RTR_VERSION_1 { fail .BadRtrVersion { got: version } }
+            if version < RTR_VERSION_1 { fail .BadRtrVersion { got: version } }
             if total < 32 { fail .BadLength }
             let flags: u8 = bytes[2]
             if flags > 1u8 { fail .BadLength }
@@ -273,6 +313,24 @@ pub fn decode_rtr(bytes: [u8]) -> (RtrPdu, u64) fails { Error } {
                 erroneous_pdu: copy_slice(bytes[12..12 + pdu_len]),
                 error_text: text,
             }
+        },
+        RTR_TYPE_ASPA => {
+            if version != RTR_VERSION_2 { fail .BadRtrVersion { got: version } }
+            if total < 12 || ((total - 12) % 4) != 0 { fail .BadLength }
+            let flags: u8 = bytes[2]
+            if flags > 1u8 { fail .BadLength }
+            let announce: bool = flags == 1u8
+            let count: u64 = (total - 12) / 4
+            if !announce && count != 0 { fail .BadLength }
+            if announce && count == 0 { fail .BadLength }
+            let customer_asn: u32 = std.bytes.load_u32_be(bytes, 8)
+            if count > (bytes.len() - 12) / 4 { fail .Truncated }
+            let providers: Vec<u32> = Vec.with_capacity(count)
+            for i in 0..count {
+                providers.push(std.bytes.load_u32_be(bytes, 12 + i * 4))
+            }
+            if announce { validate_aspa_providers(customer_asn, providers)? }
+            .Aspa { version, announce, customer_asn, provider_asns: providers }
         },
         other => fail .BadRtrPduType { got: other },
     }
@@ -327,30 +385,129 @@ pub struct VrpEntry {
     pub asn: u32,
 }
 
-/// In-memory VRP table updated by RPKI-RTR PDUs for RFC 6811 origin validation.
+@derive(std.Eq, std.Hash, Copy)
+priv struct VrpConstraint {
+    max_len: u8,
+    asn: u32,
+}
+
+/// Radix-trie VRP table backed by `net.prefix.MapV4` / `net.prefix.MapV6` for O(prefix_len)
+/// RFC 6811 Route Origin Validation across full global RPKI tables.
 pub struct VrpTable {
-    pub entries: Vec<VrpEntry>,
+    priv v4: net.prefix.MapV4<Vec<VrpConstraint>>,
+    priv v6: net.prefix.MapV6<Vec<VrpConstraint>>,
+    priv total_entries: u64,
 }
 
 pub fn VrpTable.new() -> VrpTable {
-    VrpTable { entries: [] }
+    VrpTable { v4: net.prefix.MapV4.new(), v6: net.prefix.MapV6.new(), total_entries: 0 }
+}
+
+/// Returns the total number of distinct VRP entries currently stored.
+pub fn VrpTable.len(t: VrpTable) -> u64 {
+    t.total_entries
+}
+
+/// Materializes all VRP entries currently stored in `t`.
+pub fn VrpTable.entries(t: VrpTable) -> Vec<VrpEntry> {
+    let out: Vec<VrpEntry> = Vec.with_capacity(t.total_entries)
+    let e4 = t.v4.entries()
+    for i in 0..e4.len() {
+        let p: Prefix = .V4 { addr: e4[i].0.network(), len: e4[i].0.len() }
+        for j in 0..e4[i].1.len() {
+            out.push(VrpEntry { prefix: p, max_len: e4[i].1[j].max_len, asn: e4[i].1[j].asn })
+        }
+    }
+    let e6 = t.v6.entries()
+    for i in 0..e6.len() {
+        let p: Prefix = .V6 { addr: e6[i].0.network(), len: e6[i].0.len() }
+        for j in 0..e6[i].1.len() {
+            out.push(VrpEntry { prefix: p, max_len: e6[i].1[j].max_len, asn: e6[i].1[j].asn })
+        }
+    }
+    out
 }
 
 pub fn VrpTable.insert(mut t: VrpTable, entry: VrpEntry) {
-    let norm: VrpEntry = VrpEntry { prefix: entry.prefix.normalize(), max_len: entry.max_len, asn: entry.asn }
-    for i in 0..t.entries.len() {
-        if t.entries[i] == norm { return }
+    match entry.prefix {
+        .V4 { len, .. } => {
+            if len > 32u8 || entry.max_len < len || entry.max_len > 32u8 { return }
+        },
+        .V6 { len, .. } => {
+            if len > 128u8 || entry.max_len < len || entry.max_len > 128u8 { return }
+        },
     }
-    t.entries.push(norm)
+    let norm: Prefix = entry.prefix.normalize()
+    let c: VrpConstraint = VrpConstraint { max_len: entry.max_len, asn: entry.asn }
+    match norm {
+        .V4 { addr, len } => {
+            let .Ok(pfx) = (try net.prefix.Ipv4Prefix.new(addr, len)) else { return }
+            let list: Vec<VrpConstraint> = match t.v4.get_exact(pfx) { .Some(v) => v, .None => [] }
+            for i in 0..list.len() {
+                if list[i] == c { return }
+            }
+            list.push(c)
+            let _ = t.v4.insert(pfx, move list)
+            t.total_entries += 1
+        },
+        .V6 { addr, len } => {
+            let .Ok(pfx) = (try net.prefix.Ipv6Prefix.new(addr, len)) else { return }
+            let list: Vec<VrpConstraint> = match t.v6.get_exact(pfx) { .Some(v) => v, .None => [] }
+            for i in 0..list.len() {
+                if list[i] == c { return }
+            }
+            list.push(c)
+            let _ = t.v6.insert(pfx, move list)
+            t.total_entries += 1
+        },
+    }
 }
 
 pub fn VrpTable.remove(mut t: VrpTable, entry: VrpEntry) {
-    let norm: VrpEntry = VrpEntry { prefix: entry.prefix.normalize(), max_len: entry.max_len, asn: entry.asn }
-    let kept: Vec<VrpEntry> = Vec.with_capacity(t.entries.len())
-    for i in 0..t.entries.len() {
-        if t.entries[i] != norm { kept.push(t.entries[i]) }
+    match entry.prefix {
+        .V4 { len, .. } => {
+            if len > 32u8 || entry.max_len < len || entry.max_len > 32u8 { return }
+        },
+        .V6 { len, .. } => {
+            if len > 128u8 || entry.max_len < len || entry.max_len > 128u8 { return }
+        },
     }
-    t.entries = kept
+    let norm: Prefix = entry.prefix.normalize()
+    let c: VrpConstraint = VrpConstraint { max_len: entry.max_len, asn: entry.asn }
+    match norm {
+        .V4 { addr, len } => {
+            let .Ok(pfx) = (try net.prefix.Ipv4Prefix.new(addr, len)) else { return }
+            let .Some(list) = t.v4.get_exact(pfx) else { return }
+            let kept: Vec<VrpConstraint> = Vec.with_capacity(list.len())
+            let removed: bool = false
+            for i in 0..list.len() {
+                if list[i] == c { removed = true } else { kept.push(list[i]) }
+            }
+            if !removed { return }
+            if kept.is_empty() {
+                let _ = t.v4.remove(pfx)
+            } else {
+                let _ = t.v4.insert(pfx, move kept)
+            }
+            if t.total_entries > 0 { t.total_entries -= 1 }
+        },
+        .V6 { addr, len } => {
+            let .Ok(pfx) = (try net.prefix.Ipv6Prefix.new(addr, len)) else { return }
+            let .Some(list) = t.v6.get_exact(pfx) else { return }
+            let kept: Vec<VrpConstraint> = Vec.with_capacity(list.len())
+            let removed: bool = false
+            for i in 0..list.len() {
+                if list[i] == c { removed = true } else { kept.push(list[i]) }
+            }
+            if !removed { return }
+            if kept.is_empty() {
+                let _ = t.v6.remove(pfx)
+            } else {
+                let _ = t.v6.insert(pfx, move kept)
+            }
+            if t.total_entries > 0 { t.total_entries -= 1 }
+        },
+    }
 }
 
 /// Applies an `Ipv4Prefix`, `Ipv6Prefix`, or `CacheReset` RTR PDU to `t`.
@@ -364,23 +521,181 @@ pub fn VrpTable.apply_pdu(mut t: VrpTable, pdu: RtrPdu) {
             let e: VrpEntry = VrpEntry { prefix: .V6 { addr, len: prefix_len }, max_len, asn }
             if announce { t.insert(e) } else { t.remove(e) }
         },
-        .CacheReset { .. } => { t.entries = [] },
+        .CacheReset { .. } => {
+            t.v4.clear()
+            t.v6.clear()
+            t.total_entries = 0
+        },
         _ => (),
     }
 }
 
-/// Evaluates RFC 6811 §2 Route Origin Validation for `(prefix, origin_asn)`.
+/// Evaluates RFC 6811 §2 Route Origin Validation in O(prefix_len) time using the radix trie.
 pub fn VrpTable.validate_origin(t: VrpTable, prefix: Prefix, origin_asn: u32) -> RovState {
     let covered: bool = false
-    let pfx_len: u8 = prefix.prefix_len()
-    for i in 0..t.entries.len() {
-        let v: VrpEntry = t.entries[i]
-        if v.prefix.covers(prefix) {
-            covered = true
-            if v.asn != 0 && v.asn == origin_asn && pfx_len <= v.max_len {
-                return .Valid
+    match prefix {
+        .V4 { addr, len } => {
+            let .Ok(pfx) = (try net.prefix.Ipv4Prefix.new(addr, len)) else { return .NotFound }
+            let matches = t.v4.all_matches_prefix(pfx)
+            for i in 0..matches.len() {
+                let cs: Vec<VrpConstraint> = matches[i].1
+                if !cs.is_empty() { covered = true }
+                for j in 0..cs.len() {
+                    if cs[j].asn != 0u32 && cs[j].asn == origin_asn && len <= cs[j].max_len {
+                        return .Valid
+                    }
+                }
             }
-        }
+        },
+        .V6 { addr, len } => {
+            let .Ok(pfx) = (try net.prefix.Ipv6Prefix.new(addr, len)) else { return .NotFound }
+            let matches = t.v6.all_matches_prefix(pfx)
+            for i in 0..matches.len() {
+                let cs: Vec<VrpConstraint> = matches[i].1
+                if !cs.is_empty() { covered = true }
+                for j in 0..cs.len() {
+                    if cs[j].asn != 0u32 && cs[j].asn == origin_asn && len <= cs[j].max_len {
+                        return .Valid
+                    }
+                }
+            }
+        },
     }
     if covered { .Invalid } else { .NotFound }
+}
+
+/// ASPA BGP AS_PATH verification outcome (`draft-ietf-sidrops-aspa-verification`).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum AspaState {
+    Valid,
+    Invalid,
+    Unknown,
+}
+
+/// In-memory ASPA table mapping `customer_asn -> provider_asns`, updated by RTR v2 ASPA PDUs.
+pub struct AspaTable {
+    priv providers: Map<u32, Vec<u32>>,
+}
+
+pub fn AspaTable.new() -> AspaTable {
+    AspaTable { providers: Map.new() }
+}
+
+pub fn AspaTable.len(t: AspaTable) -> u64 {
+    t.providers.len()
+}
+
+pub fn AspaTable.insert(mut t: AspaTable, customer_asn: u32, provider_asns: Vec<u32>) {
+    t.providers.insert(customer_asn, provider_asns.clone())
+}
+
+pub fn AspaTable.remove(mut t: AspaTable, customer_asn: u32) {
+    let _ = t.providers.remove(customer_asn)
+}
+
+pub fn AspaTable.apply_pdu(mut t: AspaTable, pdu: RtrPdu) {
+    match pdu {
+        .Aspa { announce, customer_asn, provider_asns, .. } => {
+            if announce { t.insert(customer_asn, provider_asns) } else { t.remove(customer_asn) }
+        },
+        .CacheReset { .. } => { t.providers = Map.new() },
+        _ => (),
+    }
+}
+
+/// Evaluates the single-hop Customer-to-Provider (hop) check: `Provider+` (1), `NotProvider+` (-1), `NoAttestation` (0).
+priv fn hop_check(t: AspaTable, customer: u32, provider: u32) -> i32 {
+    let .Some(list) = t.providers.lookup(customer) else { return 0 }
+    for i in 0..list.len() {
+        if list[i] == provider { return 1 }
+    }
+    -1
+}
+
+/// Flattens `AS_SEQUENCE` segments (collapsing consecutive prepends) into origin-first order `[AS(1)..AS(N)]`.
+/// Returns `.None` if `AS_SET` or `AS_CONFED_*` appears (invalid per ASPA draft §6).
+priv fn collapse_as_path_origin_first(segs: Vec<AsSegment>) -> Option<Vec<u32>> {
+    let flat: Vec<u32> = []
+    for i in 0..segs.len() {
+        match segs[i].kind {
+            .AsSequence => {
+                for j in 0..segs[i].asns.len() { flat.push(segs[i].asns[j]) }
+            },
+            _ => return .None,
+        }
+    }
+    if flat.is_empty() { return .Some([]) }
+    // Reverse to origin-first order and deduplicate consecutive prepends.
+    let out: Vec<u32> = Vec.with_capacity(flat.len())
+    let idx: u64 = flat.len()
+    while idx > 0 {
+        idx -= 1
+        let a: u32 = flat[idx]
+        if out.is_empty() || out[out.len() - 1] != a {
+            out.push(a)
+        }
+    }
+    .Some(move out)
+}
+
+/// Verifies an `AS_PATH` received from a customer or lateral peer (upstream / up-ramp only)
+/// per `draft-ietf-sidrops-aspa-verification` §6.1.
+pub fn AspaTable.verify_upstream(t: AspaTable, as_path: Vec<AsSegment>) -> AspaState {
+    let .Some(hops) = collapse_as_path_origin_first(as_path) else { return .Invalid }
+    if hops.is_empty() { return .Invalid }
+    if hops.len() <= 1 { return .Valid }
+    let has_unknown: bool = false
+    for i in 0..(hops.len() - 1) {
+        let r: i32 = hop_check(t, hops[i], hops[i + 1])
+        if r < 0 { return .Invalid }
+        if r == 0 { has_unknown = true }
+    }
+    if has_unknown { .Unknown } else { .Valid }
+}
+
+/// Verifies an `AS_PATH` received from a transit provider (up-ramp + optional apex + down-ramp)
+/// per `draft-ietf-sidrops-aspa-verification` §6.2.
+pub fn AspaTable.verify_downstream(t: AspaTable, as_path: Vec<AsSegment>) -> AspaState {
+    let .Some(hops) = collapse_as_path_origin_first(as_path) else { return .Invalid }
+    let n: u64 = hops.len()
+    if n == 0 { return .Invalid }
+    if n <= 2 { return .Valid }
+
+    // 1. Find minimum and maximum up-ramp endpoints from origin (index 0).
+    let max_up: u64 = n
+    let min_up: u64 = n
+    for i in 0..(n - 1) {
+        let r: i32 = hop_check(t, hops[i], hops[i + 1])
+        if r < 0 {
+            if max_up == n { max_up = i + 1 }
+            if min_up == n { min_up = i + 1 }
+            break
+        }
+        if r == 0 && min_up == n {
+            min_up = i + 1
+        }
+    }
+
+    // 2. Find minimum and maximum down-ramp lengths from neighbor (index n-1 down toward origin).
+    let max_down: u64 = n
+    let min_down: u64 = n
+    let step: u64 = 0
+    while step < n - 1 {
+        let hi: u64 = n - 1 - step
+        let lo: u64 = hi - 1
+        let r: i32 = hop_check(t, hops[hi], hops[lo])
+        if r < 0 {
+            if max_down == n { max_down = step + 1 }
+            if min_down == n { min_down = step + 1 }
+            break
+        }
+        if r == 0 && min_down == n {
+            min_down = step + 1
+        }
+        step += 1
+    }
+
+    if max_up + max_down < n { return .Invalid }
+    if min_up + min_down < n { return .Unknown }
+    .Valid
 }

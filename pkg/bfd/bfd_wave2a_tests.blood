@@ -1,0 +1,1341 @@
+/// Wave 2A comprehensive unit, RFC conformance, and live UDP loopback tests for `net.bfd`:
+/// - RFC 5880 §6.8.7 TX jitter (75%..100%, and 75%..90% when detect_mult == 1) + `tick_jittered`
+/// - RFC 5880 §6.8.3 deferred `start_poll` timing commit until Final
+/// - Immediate TX reschedule on Up transition and `remote_min_rx_us` drop
+/// - Zero-discriminator guards (`Session.try_new`, `SbfdInitiator.try_new`, `SessionTable.insert`, `build_probe`/`receive`)
+/// - RFC 5880 §6.8.7 `required_min_rx_us == 0` semantics (local & remote)
+/// - `AuthReplayState` `3 * remote_detect_mult` window, TX/RX separation, and `KeyChain` rotation
+/// - `SbfdInitiator` `admin_down`/`admin_up`, `tick_jittered`, and `detect > 0` guard
+/// - RFC 5880 §5 Echo mode FSM (`receive_echo`, `echo_detect_time_us`, `EchoFunctionFailed`) & live `UdpEndpoint.recv_echo`
+/// - RFC 5880 §6.6 Demand mode TX suppression & `poll_demand` health check + timeout
+/// - RFC 8562 Multipoint BFD (`MultipointHead` / `MultipointTail`) & point-to-point `M=1` rejection
+/// - RFC 7130 Micro-BFD on LAG (`LagBundle` with `min_links`, member up/down, bundle transitions)
+/// - RFC 5881 §4 `UdpEndpoint.bind_rfc5881` (`49152..=65535`), `borrow_fd`, and live `Runner` loopback
+///   (unauthenticated, multi-session, authenticated, and zero-downtime key-chain rotation).
+namespace net.bfd
+
+priv fn bring_pair_up(mut a: Session, mut b: Session, base_us: u64) {
+    let ev_a0: Vec<SessionEvent> = a.tick(base_us)
+    let .Send(pa0) = ev_a0[0] else { assert false; return }
+    let _ = b.receive(pa0, base_us + 1_000)
+    let ev_b0: Vec<SessionEvent> = b.tick(base_us + 1_000)
+    let .Send(pb0) = ev_b0[0] else { assert false; return }
+    let _ = a.receive(pb0, base_us + 2_000)
+    let pa1: ControlPacket = a.build_packet(.None)
+    let _ = b.receive(pa1, base_us + 3_000)
+    let pb1: ControlPacket = b.build_packet(.None)
+    let _ = a.receive(pb1, base_us + 4_000)
+    assert a.state == .Up && b.state == .Up
+    assert a.remote_state == .Up && b.remote_state == .Up
+}
+
+test "rfc 5880 §6.8.7 tx jitter enforces 75..100% and 75..90% for detect_mult==1" {
+    let s3: Session = Session.try_new(SessionConfig {
+        local_disc: 10, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })?
+    let peer: Session = Session.try_new(SessionConfig {
+        local_disc: 20, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })?
+    bring_pair_up(mut s3, mut peer, 0)
+    assert s3.tx_interval_us() == 100_000
+
+    assert s3.jittered_tx_interval_us(0u32) == 75_000
+    assert s3.jittered_tx_interval_us(0xffff_ffffu32) == 100_000
+    let mid3: u64 = s3.jittered_tx_interval_us(0x8000_0000u32)
+    assert mid3 >= 87_000 && mid3 <= 88_000
+
+    // Sample across many values: all MUST lie inside [75_000, 100_000].
+    for i in 0..64u64 {
+        let r: u32 = (std.rand.splitmix_mix(i + 1) >> 32u64).to_u32()
+        let j: u64 = s3.jittered_tx_interval_us(r)
+        assert j >= 75_000 && j <= 100_000
+    }
+
+    // detect_mult == 1 MUST cap at 90% per RFC 5880 §6.8.7!
+    let s1: Session = Session.try_new(SessionConfig {
+        local_disc: 11, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 1,
+    })?
+    let peer1: Session = Session.try_new(SessionConfig {
+        local_disc: 21, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 1,
+    })?
+    bring_pair_up(mut s1, mut peer1, 0)
+    assert s1.jittered_tx_interval_us(0u32) == 75_000
+    assert s1.jittered_tx_interval_us(0xffff_ffffu32) == 90_000
+    for i in 0..64u64 {
+        let r: u32 = (std.rand.splitmix_mix(i + 100) >> 32u64).to_u32()
+        let j: u64 = s1.jittered_tx_interval_us(r)
+        assert j >= 75_000 && j <= 90_000
+    }
+
+    // tick_jittered schedules next_tx_us using jittered interval.
+    s1.next_tx_us = 10_000
+    let evs: Vec<SessionEvent> = s1.tick_jittered(10_000, 0xffff_ffffu32)
+    assert evs.len() == 1 && evs[0] is .Send(_)
+    assert s1.next_tx_us == 100_000 // 10_000 + 90_000 (90% cap!)
+
+    // Remote required_min_rx_us == 0 produces 0 jittered interval too.
+    s1.remote_min_rx_us = 0
+    assert s1.jittered_tx_interval_us(0x1234_5678u32) == 0
+}
+
+test "rfc 5880 §6.8.3 start_poll defers tighter rx and slower tx until Final arrives" {
+    let a: Session = Session.try_new(SessionConfig {
+        local_disc: 100, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })?
+    let b: Session = Session.try_new(SessionConfig {
+        local_disc: 200, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+    })?
+    bring_pair_up(mut a, mut b, 10_000)
+
+    // Before poll: A tx_interval = max(100k, 50k) = 100k, detect_time = 3 * max(100k, 50k) = 300k.
+    assert a.tx_interval_us() == 100_000
+    assert a.detect_time_us() == 300_000
+
+    // A requests SLOWER TX (250k) and TIGHTER RX (50k) while Up.
+    let poll_evs: Vec<SessionEvent> = a.start_poll(250_000, 50_000)
+    assert a.poll_active && poll_evs.len() == 1
+    let .Send(poll_pkt) = poll_evs[0] else { assert false; return }
+    // Poll packet MUST advertise the newly requested values immediately!
+    assert poll_pkt.poll && poll_pkt.desired_min_tx_us == 250_000 && poll_pkt.required_min_rx_us == 50_000
+
+    // BEFORE Final arrives, neither slower TX nor tighter RX takes effect!
+    assert a.tx_interval_us() == 100_000
+    assert a.detect_time_us() == 300_000
+
+    // 200ms silence (> new 150ms detect, < old 300ms detect) MUST NOT expire A before Final!
+    let _ = a.tick(214_000)
+    assert a.state == .Up
+
+    // B receives Poll and replies Final; A commits both 250k TX and 50k RX upon Final!
+    let b_evs: Vec<SessionEvent> = b.receive(poll_pkt, 215_000)
+    assert b_evs.len() == 1
+    let .Send(final_pkt) = b_evs[0] else { assert false; return }
+    assert final_pkt.final_bit
+    let _ = a.receive(final_pkt, 220_000)
+    assert !a.poll_active
+    assert a.tx_interval_us() == 250_000
+    assert a.detect_time_us() == 150_000
+
+    // Conversely, speeding up TX (250k -> 50k) and relaxing RX (50k -> 200k) commits immediately.
+    let _ = a.start_poll(50_000, 200_000)
+    assert a.poll_active
+    assert a.tx_interval_us() == 50_000
+    assert a.detect_time_us() == 600_000
+}
+
+test "immediate tx reschedule on Up transition and remote_min_rx_us drop" {
+    let a: Session = Session.try_new(SessionConfig {
+        local_disc: 100, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+    })?
+    // Slow-start tick at t=0 sets next_tx_us = 1_000_000 (1s).
+    let ev0: Vec<SessionEvent> = a.tick(0)
+    assert ev0.len() == 1 && a.next_tx_us == 1_000_000
+
+    // Peer sends Init at t=20_000 with fast required_min_rx_us = 50_000.
+    let peer_init: ControlPacket = ControlPacket {
+        state: .Init, my_discriminator: 200, your_discriminator: 100,
+        desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+    }
+    let _ = a.receive(peer_init, 20_000)
+    assert a.state == .Up
+    // next_tx_us MUST NOT stay stuck at 1_000_000!
+    assert a.next_tx_us == 20_000
+    let ev_up_tx: Vec<SessionEvent> = a.tick(20_000)
+    assert ev_up_tx.len() == 1 && ev_up_tx[0] is .Send(ControlPacket { state: .Up, desired_min_tx_us: 50_000, .. })
+    assert a.next_tx_us == 70_000
+
+    // Now peer slows remote_min_rx_us to 800_000, A ticks at 70_000 -> next_tx_us = 870_000.
+    let peer_slow: ControlPacket = ControlPacket {
+        state: .Up, my_discriminator: 200, your_discriminator: 100,
+        desired_min_tx_us: 50_000, required_min_rx_us: 800_000, detect_mult: 3,
+    }
+    let _ = a.receive(peer_slow, 60_000)
+    let _ = a.tick(70_000)
+    assert a.next_tx_us == 870_000
+
+    // At t=100_000, peer drops required_min_rx_us back to 50_000 -> next_tx_us clamps to 150_000!
+    let peer_fast: ControlPacket = ControlPacket {
+        state: .Up, my_discriminator: 200, your_discriminator: 100,
+        desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+    }
+    let _ = a.receive(peer_fast, 100_000)
+    assert a.next_tx_us == 150_000
+}
+
+test "zero discriminator guards and required_min_rx_us == 0 semantics" {
+    assert (try Session.try_new(SessionConfig { local_disc: 0 })) is .Err(.ZeroDiscriminator)
+    assert (try Session.try_new(SessionConfig { local_disc: 1, detect_mult: 0 })) is .Err(.ZeroDetectMult)
+    assert (try SbfdInitiator.try_new(0, 9001, 50_000, 3)) is .Err(.ZeroDiscriminator)
+    assert (try SbfdInitiator.try_new(1001, 0, 50_000, 3)) is .Err(.ZeroDiscriminator)
+    assert (try SbfdInitiator.try_new(1001, 9001, 50_000, 0)) is .Err(.ZeroDetectMult)
+
+    let bad_sess: Session = Session.new(SessionConfig { local_disc: 0 })
+    assert (try bad_sess.try_build_packet(.None)) is .Err(.ZeroDiscriminator)
+    assert bad_sess.tick(0).is_empty()
+    let table: SessionTable = SessionTable.with_seed([7u8; 16])
+    assert (try table.insert(bad_sess)) is .Err(.ZeroDiscriminator)
+
+    let bad_sbfd: SbfdInitiator = SbfdInitiator.new(0, 9001, 50_000, 3)
+    assert (try bad_sbfd.try_build_probe()) is .Err(.ZeroDiscriminator)
+    assert bad_sbfd.tick(0).is_empty()
+    assert bad_sbfd.receive(ControlPacket { state: .Up, my_discriminator: 9001, your_discriminator: 0 }, 100).is_empty()
+
+    // RFC 5880 §6.8.7: negotiating local required_min_rx_us == 0 disables remote periodic Control TX
+    // AND disables local Control detection timer (no false expiry!).
+    let no_rx: Session = Session.try_new(SessionConfig {
+        local_disc: 50, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })?
+    let peer: Session = Session.try_new(SessionConfig {
+        local_disc: 60, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })?
+    bring_pair_up(mut no_rx, mut peer, 0)
+
+    // Poll required_min_rx_us -> 0: deferred until Final arrives!
+    let ev_p: Vec<SessionEvent> = no_rx.start_poll(100_000, 0)
+    assert no_rx.detect_time_us() == 300_000 // not yet committed before Final
+    let .Send(poll_zero) = ev_p[0] else { assert false; return }
+    assert poll_zero.required_min_rx_us == 0
+    let ev_f: Vec<SessionEvent> = peer.receive(poll_zero, 10_000)
+    assert peer.tx_interval_us() == 0
+    let .Send(fin_pkt) = ev_f[0] else { assert false; return }
+    let _ = no_rx.receive(fin_pkt, 15_000)
+
+    assert no_rx.detect_time_us() == 0
+    // Peer obeys no_rx's required_min_rx_us == 0 and stops sending periodic Control packets
+    // (past its 100ms TX interval while still Up before its own 300ms RX timeout)!
+    assert peer.tx_interval_us() == 0
+    assert peer.tick(200_000).is_empty() && peer.state == .Up
+    // After 10 seconds of silence, no_rx MUST stay Up (not falsely expire when detect_time_us == 0)!
+    let _ = no_rx.tick(10_000_000)
+    assert no_rx.state == .Up
+}
+
+test "auth replay uses remote_detect_mult, separates tx/rx seq, and keychain rotates without downtime" {
+    let k1: AuthKey = AuthKey {
+        auth_type: .MeticulousKeyedSha1, key_id: 1, secret: std.bytes.of_str("bfd-rotation-key-1!"),
+    }
+    let k2: AuthKey = AuthKey {
+        auth_type: .MeticulousKeyedSha1, key_id: 2, secret: std.bytes.of_str("bfd-rotation-key-2!"),
+    }
+    let chain: KeyChain = KeyChain.new()
+    chain.add_key(k1)
+    chain.add_key(k2)
+    assert chain.len() == 2 && chain.find_key(1u8) is .Some(_) && chain.find_key(2u8) is .Some(_)
+    assert chain.find_key(99u8) is .None
+
+    // Local detect_mult = 2, remote sends detect_mult = 5 -> replay window MUST be 3 * 5 = 15 (not 3 * 2 = 6)!
+    let sess: Session = Session.try_new(SessionConfig {
+        local_disc: 300, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 2,
+    })?
+    sess.enable_auth(700u32, true)
+
+    let p_init: ControlPacket = ControlPacket {
+        state: .Init, my_discriminator: 400, your_discriminator: 300,
+        desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 5,
+    }
+    let w1: Vec<u8> = sign_control(p_init, k1, 1000u32)?
+    let _ = sess.receive_authenticated_keychain(w1.view_of(), chain, 10_000)?
+    assert sess.state == .Up && sess.remote_detect_mult == 5
+
+    // Verify TX sequence signing advances xmit_auth_seq independently without touching rcv_auth_seq!
+    let tx_wire1: Vec<u8> = sess.sign_packet(sess.build_packet(.None), k1, false)?
+    let tx_dec1: ControlPacket = verify_control_keychain(tx_wire1.view_of(), chain)?
+    assert tx_dec1.auth is .Some(.MeticulousKeyedSha1 { key_id: 1u8, seq: 701u32, .. })
+    assert sess.auth_replay is .Some(AuthReplayState { rcv_auth_seq: 1000u32, xmit_auth_seq: 701u32, .. })
+
+    // Remote rotates to key_id=2 and jumps seq by +12 (> 3*2=6, <= 3*5=15): MUST succeed!
+    let p_up: ControlPacket = ControlPacket {
+        state: .Up, my_discriminator: 400, your_discriminator: 300,
+        desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 5,
+    }
+    let w2: Vec<u8> = sign_control(p_up, k2, 1012u32)?
+    let _ = sess.receive_authenticated_keychain(w2.view_of(), chain, 20_000)?
+    assert sess.state == .Up
+    assert sess.auth_replay is .Some(AuthReplayState { rcv_auth_seq: 1012u32, xmit_auth_seq: 701u32, .. })
+
+    // Jump by +16 (> 3*5=15) MUST fail ReplayDetected!
+    let w3_far: Vec<u8> = sign_control(p_up, k2, 1028u32)?
+    assert (try sess.receive_authenticated_keychain(w3_far.view_of(), chain, 30_000)) is .Err(.ReplayDetected)
+
+    // Removing old key_id=1 rejects packets signed with k1 while k2 continues working.
+    assert chain.remove_key(1u8) && chain.len() == 1
+    let w_old: Vec<u8> = sign_control(p_up, k1, 1013u32)?
+    assert (try sess.receive_authenticated_keychain(w_old.view_of(), chain, 40_000)) is .Err(.BadAuth)
+    let w_new: Vec<u8> = sign_control(p_up, k2, 1013u32)?
+    let _ = sess.receive_authenticated_keychain(w_new.view_of(), chain, 40_000)?
+    assert sess.state == .Up
+    chain.wipe()
+    assert chain.len() == 0
+}
+
+test "sbfd initiator admin_down, admin_up, tick_jittered, and detect_time == 0 guard" {
+    let init: SbfdInitiator = SbfdInitiator.try_new(1001, 9001, 100_000, 1u8)?
+    // detect_mult == 1 caps jittered interval at 90%.
+    assert init.jittered_tx_interval_us(0u32) == 75_000
+    assert init.jittered_tx_interval_us(0xffff_ffffu32) == 90_000
+
+    let ev0: Vec<SessionEvent> = init.tick_jittered(0, 0xffff_ffffu32)
+    assert ev0.len() == 1 && init.next_tx_us == 90_000
+
+    let up_pkt: ControlPacket = ControlPacket {
+        state: .Up, final_bit: true, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 20_000,
+    }
+    let _ = init.receive(up_pkt, 5_000)
+    assert init.state == .Up
+
+    // admin_down -> AdminDown, suppresses tick & receive.
+    let ev_ad: Vec<SessionEvent> = init.admin_down()
+    assert init.state == .AdminDown && init.local_diag == .AdminDown && ev_ad.len() == 2
+    assert init.tick(200_000).is_empty()
+    assert init.receive(up_pkt, 200_000).is_empty() && init.state == .AdminDown
+
+    // admin_up -> Down, emits probe, can recover to Up.
+    let ev_au: Vec<SessionEvent> = init.admin_up()
+    assert init.state == .Down && init.local_diag == .None && ev_au.len() == 2
+    let _ = init.receive(up_pkt, 210_000)
+    assert init.state == .Up
+
+    // Zero interval (detect_time_us == 0) MUST NOT falsely expire!
+    let zero_init: SbfdInitiator = SbfdInitiator.try_new(2001, 9001, 0, 3u8)?
+    let zero_up: ControlPacket = ControlPacket {
+        state: .Up, my_discriminator: 9001, your_discriminator: 2001, required_min_rx_us: 0,
+    }
+    let _ = zero_init.receive(zero_up, 1_000)
+    assert zero_init.state == .Up && zero_init.detect_time_us() == 0
+    let _ = zero_init.tick(5_000_000)
+    assert zero_init.state == .Up
+}
+
+test "rfc 5880 §5 echo mode liveness, EchoFunctionFailed timeout, and live UdpEndpoint.recv_echo" {
+    let a: Session = Session.try_new(SessionConfig {
+        local_disc: 111, desired_min_tx_us: 500_000, required_min_rx_us: 500_000,
+        required_min_echo_rx_us: 50_000, detect_mult: 3,
+    })?
+    let b: Session = Session.try_new(SessionConfig {
+        local_disc: 222, desired_min_tx_us: 500_000, required_min_rx_us: 500_000,
+        required_min_echo_rx_us: 50_000, detect_mult: 3,
+    })?
+
+    // Cannot enable Echo before Up.
+    assert !a.enable_echo(50_000, 0)
+    bring_pair_up(mut a, mut b, 10_000)
+    assert a.remote_min_echo_rx_us == 50_000
+
+    assert a.enable_echo(40_000, 20_000)
+    assert a.echo_active
+    // Negotiated echo interval = max(40k, 50k) = 50k, detect = 3 * 50k = 150k.
+    assert a.echo_interval_us() == 50_000
+    assert a.echo_detect_time_us() == 150_000
+
+    let .Some(e1) = a.build_echo(30_000) else { assert false; return }
+    assert e1.discriminator == 111 && e1.seq == 1
+    // Wrong discriminator is rejected.
+    assert !a.receive_echo(EchoPacket { discriminator: 999, seq: 1 }, 35_000)
+    // Looped-back Echo packet refreshes timer.
+    assert a.receive_echo(e1, 100_000)
+    assert a.last_echo_seq == 1
+
+    // Control packet keeps Control alive at t=240_000, while Echo has been silent for 140k (< 150k): still Up.
+    let _ = a.tick(240_000)
+    assert a.state == .Up
+
+    // At t=250_000, Echo has been silent for 150_000us (>= 150k) -> Down with Diag.EchoFunctionFailed!
+    let ev_fail: Vec<SessionEvent> = a.tick(250_000)
+    assert a.state == .Down && a.local_diag == .EchoFunctionFailed && !a.echo_active
+    assert ev_fail[0] == SessionEvent.StateChanged(Transition {
+        from: .Up, to: .Down, diag: .EchoFunctionFailed,
+    })
+
+    // Live UDP loopback via UdpEndpoint.send_echo / recv_echo.
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let rx_ep: UdpEndpoint = UdpEndpoint.bind(std.sys.SocketAddr.localhost(0))?
+        defer UdpEndpoint.close(move rx_ep)
+        let tx_ep: UdpEndpoint = UdpEndpoint.bind(std.sys.SocketAddr.localhost(0))?
+        defer UdpEndpoint.close(move tx_ep)
+        let port: u16 = rx_ep.local_port()?
+
+        let echo_pkt: EchoPacket = EchoPacket {
+            discriminator: 111, seq: 42, timestamp_us: 123_456, payload: [1, 2, 3, 4],
+        }
+        tx_ep.send_echo(std.sys.SocketAddr.localhost(port), echo_pkt)?
+        let .Some((_, got)) = rx_ep.recv_echo(1000)? else { assert false; return }
+        assert got == echo_pkt
+        // Empty socket times out cleanly with .None.
+        assert rx_ep.recv_echo(15)? is .None
+    }
+}
+
+test "rfc 5880 §6.6 demand mode suppresses periodic tx and supports poll_demand health checks" {
+    let a: Session = Session.try_new(SessionConfig {
+        local_disc: 100, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })?
+    let b: Session = Session.try_new(SessionConfig {
+        local_disc: 200, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })?
+    bring_pair_up(mut a, mut b, 0)
+
+    // A enables Demand mode -> emits Poll with D=1 -> B learns remote_demand=true and replies Final.
+    let ev_d: Vec<SessionEvent> = a.set_demand(true)
+    assert ev_d.len() == 1
+    let .Send(p_d) = ev_d[0] else { assert false; return }
+    assert p_d.demand && p_d.poll
+    let ev_b: Vec<SessionEvent> = b.receive(p_d, 10_000)
+    assert b.remote_demand && ev_b.len() == 1
+    let .Send(p_fin) = ev_b[0] else { assert false; return }
+    assert p_fin.final_bit
+    let _ = a.receive(p_fin, 15_000)
+    assert !a.poll_active
+
+    // B suppresses periodic Control TX while Up && remote_demand && !poll_active (even past tx_interval 100ms)!
+    assert b.tick(150_000).is_empty()
+    assert b.tick(250_000).is_empty()
+
+    // B also enables Demand mode so both sides stop periodic TX symmetrically.
+    let ev_bd: Vec<SessionEvent> = b.set_demand(true)
+    let .Send(p_bd) = ev_bd[0] else { assert false; return }
+    assert p_bd.demand && p_bd.poll
+    let ev_af: Vec<SessionEvent> = a.receive(p_bd, 260_000)
+    assert a.remote_demand
+    let .Send(p_afin) = ev_af[0] else { assert false; return }
+    let _ = b.receive(p_afin, 265_000)
+    assert !b.poll_active
+
+    // Neither side emits periodic Control TX nor times out over 5 seconds of silence!
+    assert b.tick(5_000_000).is_empty()
+    assert a.tick(5_000_000).is_empty()
+    assert a.state == .Up && b.state == .Up
+
+    // A triggers an on-demand Poll/Final health check; B responds Final -> A stays Up.
+    let ev_pd: Vec<SessionEvent> = a.poll_demand()
+    assert a.poll_active && ev_pd.len() == 1
+    let .Send(p_check) = ev_pd[0] else { assert false; return }
+    assert p_check.poll && p_check.demand
+    let ev_b_fin: Vec<SessionEvent> = b.receive(p_check, 5_005_000)
+    let .Send(p_check_fin) = ev_b_fin[0] else { assert false; return }
+    assert p_check_fin.final_bit
+    let _ = a.receive(p_check_fin, 5_010_000)
+    assert !a.poll_active && a.state == .Up
+
+    // B triggers poll_demand while remote_demand=true -> B DOES send Poll (exception to suppression).
+    let ev_b_poll: Vec<SessionEvent> = b.poll_demand()
+    assert b.poll_active && ev_b_poll.len() == 1 && ev_b_poll[0] is .Send(ControlPacket { poll: true, .. })
+    // And periodic Poll retries fire on B's tick until Final arrives.
+    b.next_tx_us = 5_100_000
+    assert b.tick(5_100_000).len() == 1
+
+    // If A triggers poll_demand and peer is dead (no Final), A detects failure after detect_time (300ms)!
+    let _ = a.poll_demand()
+    // First tick arms demand_poll_started_us = 6_000_000 (does NOT falsely expire using old last_rx_us!).
+    let _ = a.tick(6_000_000)
+    assert a.state == .Up
+    let _ = a.tick(6_200_000)
+    assert a.state == .Up
+    let _ = a.tick(6_300_000)
+    assert a.state == .Down && a.local_diag == .ControlDetectionTimeExpired
+}
+
+test "rfc 8562 multipoint head and tail track liveness while point-to-point rejects M=1" {
+    assert (try MultipointHead.try_new(0, 100_000, 3)) is .Err(.ZeroDiscriminator)
+    assert (try MultipointHead.try_new(500, 100_000, 0)) is .Err(.ZeroDetectMult)
+
+    let head: MultipointHead = MultipointHead.try_new(500, 100_000, 3)?
+    let tail: MultipointTail = MultipointTail.new(0) // learns head_disc
+    let p2p: Session = Session.try_new(SessionConfig { local_disc: 77 })?
+
+    let ev0: Vec<SessionEvent> = head.tick(0)
+    assert ev0.len() == 1
+    let .Send(mp_pkt) = ev0[0] else { assert false; return }
+    assert mp_pkt.multipoint && mp_pkt.demand && !mp_pkt.poll && !mp_pkt.final_bit
+    assert mp_pkt.your_discriminator == 0 && mp_pkt.my_discriminator == 500 && mp_pkt.state == .Up
+
+    // Wire round-trip preserves M=1!
+    let wire: Vec<u8> = encode_control(mp_pkt)?
+    assert decode_control(wire.view_of())? == mp_pkt
+
+    // Point-to-point Session MUST reject M=1 packets!
+    assert p2p.receive(mp_pkt, 1_000).is_empty() && p2p.state == .Down
+
+    // Tail rejects non-multipoint M=0 packets!
+    let p2p_pkt: ControlPacket = ControlPacket {
+        state: .Up, multipoint: false, demand: true, my_discriminator: 500, your_discriminator: 0,
+    }
+    assert tail.receive(p2p_pkt, 1_000).is_empty() && tail.state == .Down
+
+    // Tail accepts valid M=1 packet -> Down -> Up and learns head_disc = 500!
+    let tev1: Vec<SessionEvent> = tail.receive(mp_pkt, 10_000)
+    assert tail.state == .Up && tail.head_disc == 500 && tail.detect_time_us() == 300_000
+    assert tev1 == [.StateChanged(Transition { from: .Down, to: .Up, diag: .None })]
+
+    // Packet from a different head discriminator is ignored once bound.
+    let other_head: ControlPacket = ControlPacket {
+        state: .Down, multipoint: true, demand: true, my_discriminator: 999, your_discriminator: 0,
+    }
+    assert tail.receive(other_head, 20_000).is_empty() && tail.state == .Up
+
+    // Silence >= 300ms expires tail to Down with ControlDetectionTimeExpired.
+    let tev_exp: Vec<SessionEvent> = tail.tick(310_000)
+    assert tail.state == .Down && tail.local_diag == .ControlDetectionTimeExpired
+    assert tev_exp.len() == 1
+
+    // Recover and test head AdminDown signaling tail immediately Down.
+    let _ = tail.receive(mp_pkt, 400_000)
+    assert tail.state == .Up
+    let ad_evs: Vec<SessionEvent> = head.admin_down()
+    let .Send(ad_pkt) = ad_evs[1] else { assert false; return }
+    assert ad_pkt.state == .AdminDown && ad_pkt.multipoint
+    let _ = tail.receive(ad_pkt, 410_000)
+    assert tail.state == .Down && tail.local_diag == .NeighborSignaledSessionDown
+}
+
+test "rfc 7130 micro-bfd on LAG enforces min_links and reports member and bundle transitions" {
+    let lag: LagBundle = LagBundle.new(2u64)
+    assert !lag.is_up() && lag.state == .Down
+
+    assert (try lag.add_member(1, SessionConfig { local_disc: 0 })) is .Err(.ZeroDiscriminator)
+    lag.add_member(1, SessionConfig { local_disc: 101, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3 })?
+    lag.add_member(2, SessionConfig { local_disc: 102, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3 })?
+    lag.add_member(3, SessionConfig { local_disc: 103, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3 })?
+    // Duplicate member_id or local_disc rejected.
+    assert (try lag.add_member(1, SessionConfig { local_disc: 104 })) is .Err(.InvalidPacket)
+    assert (try lag.add_member(4, SessionConfig { local_disc: 101 })) is .Err(.InvalidPacket)
+
+    // Bring member 1 Up: 1/2 links -> bundle still Down!
+    let ev1: Vec<LagEvent> = lag.receive(1, ControlPacket {
+        state: .Init, my_discriminator: 201, your_discriminator: 101,
+        desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+    }, 10_000)?
+    assert lag.up_count() == 1 && !lag.is_up() && lag.member_state(1) == .Some(.Up)
+    assert ev1.contains(.MemberUp { member_id: 1 })
+
+    // Bring member 2 Up: 2/2 links -> bundle transitions Down -> Up!
+    let ev2: Vec<LagEvent> = lag.receive(2, ControlPacket {
+        state: .Init, my_discriminator: 202, your_discriminator: 102,
+        desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+    }, 10_000)?
+    assert lag.up_count() == 2 && lag.is_up() && lag.state == .Up
+    assert ev2.contains(.MemberUp { member_id: 2 })
+    assert ev2.contains(.BundleStateChanged { from: .Down, to: .Up, up_links: 2 })
+    assert lag.up_members() == [1, 2] && lag.down_members() == [3]
+
+    // Bring member 3 Up too (3/2 links).
+    let _ = lag.receive(3, ControlPacket {
+        state: .Init, my_discriminator: 203, your_discriminator: 103,
+        desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+    }, 10_000)?
+    assert lag.up_count() == 3 && lag.is_up()
+
+    // Admin-down member 1 -> still 2/2 links -> bundle stays Up!
+    let ev_ad: Vec<LagEvent> = lag.admin_down_member(1)?
+    assert ev_ad.contains(.MemberDown { member_id: 1, diag: .AdminDown })
+    assert lag.up_count() == 2 && lag.is_up()
+
+    // Keep member 2 alive at t=100_000, let member 3 time out at t=200_000 (190ms >= 150ms)!
+    let _ = lag.receive(2, ControlPacket {
+        state: .Up, my_discriminator: 202, your_discriminator: 102,
+        desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+    }, 100_000)?
+    let ev_t: Vec<LagEvent> = lag.tick(200_000)
+    assert lag.up_count() == 1 && !lag.is_up() && lag.state == .Down
+    assert ev_t.contains(.MemberDown { member_id: 3, diag: .ControlDetectionTimeExpired })
+    assert ev_t.contains(.BundleStateChanged { from: .Up, to: .Down, up_links: 1 })
+}
+
+test "rfc 5881 bind_rfc5881 source port range and borrow_fd" {
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let lo: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+        let ep1: UdpEndpoint = UdpEndpoint.bind_rfc5881(lo)?
+        defer UdpEndpoint.close(move ep1)
+        let ep2: UdpEndpoint = UdpEndpoint.bind_rfc5881(lo)?
+        defer UdpEndpoint.close(move ep2)
+
+        let p1: u16 = ep1.local_port()?
+        let p2: u16 = ep2.local_port()?
+        assert p1 >= RFC5881_SRC_PORT_MIN && p1 <= RFC5881_SRC_PORT_MAX
+        assert p2 >= RFC5881_SRC_PORT_MIN && p2 <= RFC5881_SRC_PORT_MAX
+        assert p1 != p2
+
+        // borrow_fd returns a valid borrowed OS descriptor without FFI in net.bfd.
+        let bfd: std.os.BorrowedFd = ep1.borrow_fd()
+        assert bfd.raw_fd() >= 0i32
+    }
+}
+
+test "live udp loopback Runner reaches Up across multiple sessions and authenticated key rotation" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let lo: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+        let r_a: Runner = Runner.bind_rfc5881(lo)?
+        defer Runner.close(move r_a)
+        let r_b: Runner = Runner.bind_rfc5881(lo)?
+        defer Runner.close(move r_b)
+
+        let port_a: u16 = r_a.local_port()?
+        let port_b: u16 = r_b.local_port()?
+        assert port_a >= RFC5881_SRC_PORT_MIN && port_b >= RFC5881_SRC_PORT_MIN
+
+        let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port_a)
+        let addr_b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port_b)
+
+        // Session pair 1: unauthenticated fast BFD (50ms).
+        r_a.add_session(SessionConfig {
+            local_disc: 1001, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+        }, addr_b)?
+        r_b.add_session(SessionConfig {
+            local_disc: 2001, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+        }, addr_a)?
+
+        // Session pair 2: authenticated MeticulousKeyedSha1 BFD with KeyChain ready for rotation!
+        let k1: AuthKey = AuthKey {
+            auth_type: .MeticulousKeyedSha1, key_id: 1, secret: std.bytes.of_str("runner-live-key-01!"),
+        }
+        let k2: AuthKey = AuthKey {
+            auth_type: .MeticulousKeyedSha1, key_id: 2, secret: std.bytes.of_str("runner-live-key-02!"),
+        }
+        let kc_both: KeyChain = KeyChain.new()
+        kc_both.add_key(k1)
+        kc_both.add_key(k2)
+
+        // Give session pair 2 its own pair of runners so your_discriminator=0 maps unambiguously.
+        let r_auth_a: Runner = Runner.bind(std.sys.SocketAddr.localhost(0))?
+        defer Runner.close(move r_auth_a)
+        let r_auth_b: Runner = Runner.bind(std.sys.SocketAddr.localhost(0))?
+        defer Runner.close(move r_auth_b)
+        let auth_addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(r_auth_a.local_port()?)
+        let auth_addr_b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(r_auth_b.local_port()?)
+
+        r_auth_a.add_keychain_session(SessionConfig {
+            local_disc: 3001, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+        }, auth_addr_b, k1, kc_both, 100u32)?
+        r_auth_b.add_keychain_session(SessionConfig {
+            local_disc: 4001, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+        }, auth_addr_a, k1, kc_both, 500u32)?
+
+        // Drive both unauthenticated and authenticated pairs until all 4 sessions reach Up!
+        let deadline_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), 2_000_000_000u64)
+        let all_up: bool = false
+        loop {
+            let _ = r_a.step(5)?
+            let _ = r_b.step(5)?
+            let _ = r_auth_a.step(5)?
+            let _ = r_auth_b.step(5)?
+
+            let up1: bool = r_a.session(1001) is .Some(Session { state: .Up, .. })
+                && r_b.session(2001) is .Some(Session { state: .Up, .. })
+            let up2: bool = r_auth_a.session(3001) is .Some(Session { state: .Up, .. })
+                && r_auth_b.session(4001) is .Some(Session { state: .Up, .. })
+            if up1 && up2 {
+                all_up = true
+                break
+            }
+            if std.sys.Clock.now() >= deadline_ns { break }
+        }
+        assert all_up
+
+        // Verify AdminDown propagates over live UDP while r_a and r_b are freshly Up!
+        let _ = r_a.admin_down(1001)?
+        assert r_b.drive_until(2001, .Down, 1000)?
+        assert r_b.session(2001) is .Some(Session { state: .Down, local_diag: .NeighborSignaledSessionDown, .. })
+
+        // Perform live zero-downtime key rotation on authenticated pair (k1 -> k2) and exchange packets!
+        let kc_k2: KeyChain = KeyChain.new()
+        kc_k2.add_key(k2)
+        r_auth_a.rotate_keys(3001, k2, kc_both)?
+        for _ in 0..8 {
+            let _ = r_auth_a.step(15)?
+            let _ = r_auth_b.step(15)?
+        }
+        r_auth_b.rotate_keys(4001, k2, kc_k2)?
+        r_auth_a.rotate_keys(3001, k2, kc_k2)?
+        for _ in 0..8 {
+            let _ = r_auth_a.step(15)?
+            let _ = r_auth_b.step(15)?
+        }
+        assert r_auth_a.session(3001) is .Some(Session { state: .Up, .. })
+        assert r_auth_b.session(4001) is .Some(Session { state: .Up, .. })
+    }
+}
+
+test "single hub Runner multiplexes unauthenticated and authenticated peers simultaneously on one poller" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let hub: Runner = Runner.bind(std.sys.SocketAddr.localhost(0))?
+        defer Runner.close(move hub)
+        let spoke1: Runner = Runner.bind(std.sys.SocketAddr.localhost(0))?
+        defer Runner.close(move spoke1)
+        let spoke2: Runner = Runner.bind(std.sys.SocketAddr.localhost(0))?
+        defer Runner.close(move spoke2)
+
+        let hub_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(hub.local_port()?)
+        let s1_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(spoke1.local_port()?)
+        let s2_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(spoke2.local_port()?)
+
+        let md5_key: AuthKey = AuthKey {
+            auth_type: .KeyedMd5, key_id: 7, secret: std.bytes.of_str("hub-spoke-md5"),
+        }
+
+        // Hub serves spoke1 (unauthenticated) and spoke2 (KeyedMd5) on ONE UDP socket + ONE Poller!
+        hub.add_session(SessionConfig {
+            local_disc: 5001, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+        }, s1_addr)?
+        hub.add_authenticated_session(SessionConfig {
+            local_disc: 5002, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+        }, s2_addr, md5_key, 10u32)?
+
+        spoke1.add_session(SessionConfig {
+            local_disc: 6001, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+        }, hub_addr)?
+        spoke2.add_authenticated_session(SessionConfig {
+            local_disc: 6002, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+        }, hub_addr, md5_key, 20u32)?
+
+        let deadline_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), 2_000_000_000u64)
+        let converged: bool = false
+        loop {
+            let _ = hub.step(5)?
+            let _ = spoke1.step(5)?
+            let _ = spoke2.step(5)?
+            let ok1: bool = hub.session(5001) is .Some(Session { state: .Up, .. })
+                && spoke1.session(6001) is .Some(Session { state: .Up, .. })
+            let ok2: bool = hub.session(5002) is .Some(Session { state: .Up, .. })
+                && spoke2.session(6002) is .Some(Session { state: .Up, .. })
+            if ok1 && ok2 {
+                converged = true
+                break
+            }
+            if std.sys.Clock.now() >= deadline_ns { break }
+        }
+        assert converged
+
+        // Verify non-meticulous KeyedMd5 TX sequence strictly incremented across Down -> Init -> Up!
+        let .Some(hub_s) = hub.session(5002) else { assert false; return }
+        let .Some(hub_ar) = hub_s.auth_replay else { assert false; return }
+        assert hub_ar.auth_seq_known && hub_ar.xmit_auth_seq > 10u32
+
+        let .Some(spoke_s) = spoke2.session(6002) else { assert false; return }
+        let .Some(spoke_ar) = spoke_s.auth_replay else { assert false; return }
+        assert spoke_ar.auth_seq_known && spoke_ar.xmit_auth_seq > 20u32
+    }
+}
+
+test "multipoint tail authenticated keychain and lag jittered tick and remove_member" {
+    let k1: AuthKey = AuthKey {
+        auth_type: .MeticulousKeyedMd5, key_id: 1, secret: std.bytes.of_str("mp-key-1"),
+    }
+    let k2: AuthKey = AuthKey {
+        auth_type: .MeticulousKeyedMd5, key_id: 2, secret: std.bytes.of_str("mp-key-2"),
+    }
+    let chain: KeyChain = KeyChain.new()
+    chain.add_key(k1)
+    chain.add_key(k2)
+
+    let head: MultipointHead = MultipointHead.try_new(777, 100_000, 3)?
+    let tail: MultipointTail = MultipointTail.new(777)
+    let p1: ControlPacket = head.build_packet()
+    let w1: Vec<u8> = sign_control(p1, k1, 50u32)?
+    let _ = tail.receive_authenticated_keychain(w1.view_of(), chain, 1_000)?
+    assert tail.state == .Up
+
+    let w2: Vec<u8> = sign_control(p1, k2, 51u32)?
+    let _ = tail.receive_authenticated_keychain(w2.view_of(), chain, 20_000)?
+    assert tail.state == .Up
+    // Replaying seq 51 fails in meticulous mode!
+    assert (try tail.receive_authenticated_keychain(w2.view_of(), chain, 21_000)) is .Err(.ReplayDetected)
+
+    // LAG tick_jittered + remove_member transitions bundle Up -> Down when dropping below min_links.
+    let lag: LagBundle = LagBundle.new(2u64)
+    lag.add_member(10, SessionConfig { local_disc: 801, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3 })?
+    lag.add_member(20, SessionConfig { local_disc: 802, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3 })?
+    let _ = lag.receive(10, ControlPacket { state: .Init, my_discriminator: 901, your_discriminator: 801, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3 }, 0)?
+    let _ = lag.receive(20, ControlPacket { state: .Init, my_discriminator: 902, your_discriminator: 802, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3 }, 0)?
+    assert lag.is_up()
+    let jt: Vec<LagEvent> = lag.tick_jittered(0, 0x1234_5678u32)
+    assert jt.len() == 2
+    let rem_evs: Vec<LagEvent> = lag.remove_member(10)
+    assert !lag.is_up() && lag.up_count() == 1
+    assert rem_evs.contains(.MemberDown { member_id: 10, diag: .AdminDown })
+    assert rem_evs.contains(.BundleStateChanged { from: .Up, to: .Down, up_links: 1 })
+}
+
+test "runner rejects invalid auth key lengths upfront and isolates transient send_to failures without state rollback" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let hub: Runner = Runner.bind(std.sys.SocketAddr.localhost(0))?
+        defer Runner.close(move hub)
+        let peer: Runner = Runner.bind(std.sys.SocketAddr.localhost(0))?
+        defer Runner.close(move peer)
+
+        let hub_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(hub.local_port()?)
+        let peer_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(peer.local_port()?)
+
+        // Upfront AuthKey secret length validation (1..=16 Simple/MD5, 1..=20 SHA-1).
+        let empty_md5: AuthKey = AuthKey { auth_type: .KeyedMd5, key_id: 1, secret: [] }
+        let long_md5: AuthKey = AuthKey { auth_type: .KeyedMd5, key_id: 2, secret: Vec.filled(17u64, 0x41u8) }
+        let long_simple: AuthKey = AuthKey { auth_type: .SimplePassword, key_id: 3, secret: Vec.filled(17u64, 0x42u8) }
+        let long_sha1: AuthKey = AuthKey { auth_type: .KeyedSha1, key_id: 4, secret: Vec.filled(21u64, 0x43u8) }
+        let good_md5: AuthKey = AuthKey { auth_type: .KeyedMd5, key_id: 5, secret: std.bytes.of_str("valid-md5-key") }
+
+        assert (try hub.add_authenticated_session(SessionConfig { local_disc: 7000 }, peer_addr, empty_md5, 1u32)) is .Err(.BadAuth)
+        assert (try hub.add_authenticated_session(SessionConfig { local_disc: 7000 }, peer_addr, long_md5, 1u32)) is .Err(.BadAuth)
+        assert (try hub.add_authenticated_session(SessionConfig { local_disc: 7000 }, peer_addr, long_simple, 1u32)) is .Err(.BadAuth)
+        assert (try hub.add_authenticated_session(SessionConfig { local_disc: 7000 }, peer_addr, long_sha1, 1u32)) is .Err(.BadAuth)
+        assert hub.session(7000) is .None
+
+        let bad_chain: KeyChain = KeyChain.new()
+        bad_chain.add_key(good_md5)
+        bad_chain.add_key(long_sha1)
+        assert (try hub.add_keychain_session(SessionConfig { local_disc: 7000 }, peer_addr, good_md5, bad_chain, 1u32)) is .Err(.BadAuth)
+        assert hub.session(7000) is .None
+
+        // Session 7001 targets an IPv6 address from an IPv4 socket so send_to deterministically fails!
+        let bad_dst: std.sys.SocketAddr = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 9u16)
+        hub.add_authenticated_session(SessionConfig {
+            local_disc: 7001, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+        }, bad_dst, good_md5, 50u32)?
+        // rotate_keys rejects bad keys without clobbering session 7001.
+        assert (try hub.rotate_keys(7001, long_md5, KeyChain.new())) is .Err(.BadAuth)
+        assert (try hub.rotate_keys(7001, good_md5, bad_chain)) is .Err(.BadAuth)
+
+        // Session 7002 on the SAME hub targets live IPv4 loopback peer.
+        hub.add_session(SessionConfig {
+            local_disc: 7002, desired_min_tx_us: 40_000, required_min_rx_us: 40_000, detect_mult: 3,
+        }, peer_addr)?
+        peer.add_session(SessionConfig {
+            local_disc: 8002, desired_min_tx_us: 40_000, required_min_rx_us: 40_000, detect_mult: 3,
+        }, hub_addr)?
+
+        let deadline_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), 2_000_000_000u64)
+        let ok_up: bool = false
+        loop {
+            // hub.step MUST NOT abort on session 7001's send_to error, and MUST still bring 7002 Up!
+            let _ = hub.step(5)?
+            let _ = peer.step(5)?
+            if hub.session(7002) is .Some(Session { state: .Up, .. })
+                && peer.session(8002) is .Some(Session { state: .Up, .. })
+            {
+                ok_up = true
+                break
+            }
+            if std.sys.Clock.now() >= deadline_ns { break }
+        }
+        assert ok_up
+        // Session 7001 persisted its updated next_tx_us despite failing send_to!
+        let .Some(s7001) = hub.session(7001) else { assert false; return }
+        assert s7001.next_tx_us > 0u64
+
+        // admin_down on failing destination persists State.AdminDown and bumped xmit_auth_seq BEFORE send_to fails!
+        assert (try hub.admin_down(7001)) is .Err(.Io { .. })
+        let .Some(s7001_ad) = hub.session(7001) else { assert false; return }
+        assert s7001_ad.state == .AdminDown && s7001_ad.local_diag == .AdminDown
+        let .Some(ar7001) = s7001_ad.auth_replay else { assert false; return }
+        assert ar7001.xmit_auth_seq == 51u32
+
+        // remove_session wipes and removes 7001 cleanly while leaving 7002 intact.
+        assert hub.remove_session(7001) is .Some(Session { state: .AdminDown, .. })
+        assert hub.session(7001) is .None && hub.session(7002) is .Some(Session { state: .Up, .. })
+    }
+}
+
+test "non-meticulous keyed md5/sha1 increments xmit_auth_seq on first packet after deferred state transition" {
+    let key: AuthKey = AuthKey {
+        auth_type: .KeyedSha1, key_id: 3, secret: std.bytes.of_str("non-met-sha1-key"),
+    }
+    let s: Session = Session.try_new(SessionConfig {
+        local_disc: 101, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })?
+    s.enable_auth(100u32, false)
+
+    // Steady Down packet: seq stays 100.
+    let w0: Vec<u8> = s.sign_packet(s.build_packet(.None), key, false)?
+    let d0: ControlPacket = verify_control(w0.view_of(), key)?
+    assert d0.auth is .Some(.KeyedSha1 { seq: 100u32, .. })
+
+    // Receive Down -> transitions Down -> Init (no .Send in receive return list!).
+    let ev1: Vec<SessionEvent> = s.receive(ControlPacket {
+        state: .Down, my_discriminator: 202, your_discriminator: 101,
+    }, 10_000)
+    assert s.state == .Init && ev1.len() == 1 && ev1[0] is .StateChanged(_)
+
+    // Subsequent tick signs Init with force_increment=false -> sticky flag bumps seq 100 -> 101!
+    let ev_tx1: Vec<SessionEvent> = s.tick(10_000)
+    let .Send(p1) = ev_tx1[0] else { assert false; return }
+    let w1: Vec<u8> = s.sign_packet(p1, key, false)?
+    let d1: ControlPacket = verify_control(w1.view_of(), key)?
+    assert d1.auth is .Some(.KeyedSha1 { seq: 101u32, .. })
+
+    // Steady Init packet (no new transition): seq stays 101.
+    let w1b: Vec<u8> = s.sign_packet(s.build_packet(.None), key, false)?
+    let d1b: ControlPacket = verify_control(w1b.view_of(), key)?
+    assert d1b.auth is .Some(.KeyedSha1 { seq: 101u32, .. })
+
+    // Receive Up -> transitions Init -> Up -> next packet bumps seq 101 -> 102!
+    let _ = s.receive(ControlPacket {
+        state: .Up, my_discriminator: 202, your_discriminator: 101,
+    }, 20_000)
+    assert s.state == .Up
+    let w2: Vec<u8> = s.sign_packet(s.build_packet(.None), key, false)?
+    let d2: ControlPacket = verify_control(w2.view_of(), key)?
+    assert d2.auth is .Some(.KeyedSha1 { seq: 102u32, .. })
+    assert !s.take_pending_tx_seq_bump()
+}
+
+test "sbfd initiator guards auth_replay on target/AdminDown checks, rejects A=1 on unauth, and clamps detect_mult==1" {
+    let key: AuthKey = AuthKey {
+        auth_type: .MeticulousKeyedSha1, key_id: 1, secret: std.bytes.of_str("sbfd-auth-secret"),
+    }
+    let chain: KeyChain = KeyChain.new()
+    chain.add_key(key)
+    let init: SbfdInitiator = SbfdInitiator.try_new(1001, 9001, 50_000, 1u8)?
+
+    // Spoofed valid-MAC packets (Demand=1, Multipoint=1, Sta=Down, Sta=Init, wrong disc) MUST NOT commit auth_replay!
+    let bad_demand: Vec<u8> = sign_control(ControlPacket {
+        state: .Up, demand: true, my_discriminator: 9001, your_discriminator: 1001,
+    }, key, 500u32)?
+    assert init.receive_authenticated(bad_demand.view_of(), key, 10_000)?.is_empty()
+    assert init.auth_replay is .None
+
+    let bad_disc: Vec<u8> = sign_control(ControlPacket {
+        state: .Up, my_discriminator: 9999, your_discriminator: 1001,
+    }, key, 501u32)?
+    assert init.receive_authenticated_keychain(bad_disc.view_of(), chain, 11_000)?.is_empty()
+    assert init.auth_replay is .None
+
+    let bad_init_sta: Vec<u8> = sign_control(ControlPacket {
+        state: .Init, my_discriminator: 9001, your_discriminator: 1001,
+    }, key, 502u32)?
+    assert init.receive_authenticated(bad_init_sta.view_of(), key, 12_000)?.is_empty()
+    assert init.auth_replay is .None
+
+    // When AdminDown, valid authenticated packet MUST NOT commit auth_replay!
+    let _ = init.admin_down()
+    let valid_up_wire: Vec<u8> = sign_control(ControlPacket {
+        state: .Up, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 20_000,
+    }, key, 600u32)?
+    assert init.receive_authenticated(valid_up_wire.view_of(), key, 15_000)?.is_empty()
+    assert init.auth_replay is .None
+    assert init.receive_authenticated_keychain(valid_up_wire.view_of(), chain, 16_000)?.is_empty()
+    assert init.auth_replay is .None
+
+    // Bring back up -> now seq 600 is accepted and commits auth_replay!
+    let _ = init.admin_up()
+    let _ = init.receive_authenticated(valid_up_wire.view_of(), key, 20_000)?
+    assert init.state == .Up
+    assert init.auth_replay is .Some(AuthReplayState { auth_seq_known: true, rcv_auth_seq: 600u32, .. })
+
+    // detect_mult == 1 clamps next_tx_us to 90% of 50_000 = 45_000 after AdminDown 1s backoff!
+    let ad_wire: Vec<u8> = sign_control(ControlPacket {
+        state: .AdminDown, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 20_000,
+    }, key, 601u32)?
+    let _ = init.receive_authenticated(ad_wire.view_of(), key, 30_000)?
+    assert init.next_tx_us == 1_030_000
+    let up_wire2: Vec<u8> = sign_control(ControlPacket {
+        state: .Up, my_discriminator: 9001, your_discriminator: 1001, required_min_rx_us: 20_000,
+    }, key, 602u32)?
+    let _ = init.receive_authenticated(up_wire2.view_of(), key, 40_000)?
+    assert init.state == .Up && init.next_tx_us == 85_000 // 40_000 + 45_000 (90% clamp!)
+
+    // Unauthenticated SbfdInitiator.receive discards A=1 and invalid header fields.
+    let unauth: SbfdInitiator = SbfdInitiator.try_new(1002, 9002, 50_000, 3u8)?
+    assert unauth.receive(ControlPacket {
+        state: .Up, my_discriminator: 9002, your_discriminator: 1002,
+        auth: .Some(.SimplePassword { key_id: 1, password: [1, 2, 3] }),
+    }, 1_000).is_empty() && unauth.state == .Down
+    assert unauth.receive(ControlPacket {
+        version: 2u8, state: .Up, my_discriminator: 9002, your_discriminator: 1002,
+    }, 1_000).is_empty() && unauth.state == .Down
+    assert unauth.receive(ControlPacket {
+        state: .Up, detect_mult: 0u8, my_discriminator: 9002, your_discriminator: 1002,
+    }, 1_000).is_empty() && unauth.state == .Down
+    assert unauth.receive(ControlPacket {
+        state: .Up, poll: true, final_bit: true, my_discriminator: 9002, your_discriminator: 1002,
+    }, 1_000).is_empty() && unauth.state == .Down
+
+    // SbfdReflector.handle rejects bad version and poll+final.
+    let refl: SbfdReflector = SbfdReflector { local_disc: 9002, min_rx_us: 20_000 }
+    assert refl.handle(ControlPacket {
+        version: 0u8, demand: true, my_discriminator: 1002, your_discriminator: 9002,
+    }) is .None
+    assert refl.handle(ControlPacket {
+        poll: true, final_bit: true, demand: true, my_discriminator: 1002, your_discriminator: 9002,
+    }) is .None
+}
+
+test "rfc 5880 §6.6/§6.8.1/§6.8.4 demand mode gating, demand_detect_time_us, and clean set_demand(false)" {
+    // 1. Demand mode MUST NOT activate until BOTH local and remote states are Up (§6.8.1).
+    let d_init: Session = Session.try_new(SessionConfig {
+        local_disc: 10, desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3, demand: true,
+    })?
+    let _ = d_init.receive(ControlPacket {
+        state: .Init, demand: true, my_discriminator: 20, your_discriminator: 10,
+        desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 3,
+    }, 10_000)
+    assert d_init.state == .Up && d_init.remote_state == .Init
+    // TX MUST NOT be suppressed while remote_state == .Init!
+    let ev_tx: Vec<SessionEvent> = d_init.tick(10_000)
+    assert ev_tx.len() == 1 && ev_tx[0] is .Send(ControlPacket { demand: false, .. })
+    // Async detection MUST still expire if remote never reaches Up!
+    let _ = d_init.tick(200_000)
+    assert d_init.state == .Down && d_init.local_diag == .ControlDetectionTimeExpired
+
+    // 2. Demand Poll Detection Time uses local detect_mult * tx_interval_us() (§6.8.4).
+    let a: Session = Session.try_new(SessionConfig {
+        local_disc: 100, desired_min_tx_us: 50_000, required_min_rx_us: 200_000, detect_mult: 2, demand: true,
+    })?
+    let b: Session = Session.try_new(SessionConfig {
+        local_disc: 200, desired_min_tx_us: 200_000, required_min_rx_us: 50_000, detect_mult: 5, demand: true,
+    })?
+    bring_pair_up(mut a, mut b, 0)
+    assert a.detect_time_us() == 1_000_000 // Async: 5 * 200_000
+    assert a.demand_detect_time_us() == 100_000 // Demand: 2 * 50_000
+
+    let _ = a.poll_demand_at(5_000_000)
+    let _ = a.tick(5_099_999)
+    assert a.state == .Up
+    let _ = a.tick(5_100_000)
+    assert a.state == .Down && a.local_diag == .ControlDetectionTimeExpired
+
+    // 3. set_demand(false) while Up after long Demand silence MUST NOT drop on stale last_rx_us!
+    let x: Session = Session.try_new(SessionConfig {
+        local_disc: 300, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3, demand: true,
+    })?
+    let y: Session = Session.try_new(SessionConfig {
+        local_disc: 400, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3, demand: true,
+    })?
+    bring_pair_up(mut x, mut y, 0)
+    // Stay silent in Demand mode for 5 seconds.
+    assert x.tick(5_000_000).is_empty() && x.state == .Up
+
+    // Disable Demand mode on x -> emits Poll (D=0), next tick does NOT drop x on stale last_rx_us!
+    let ev_off: Vec<SessionEvent> = x.set_demand(false)
+    assert ev_off.len() == 1
+    let .Send(p_off) = ev_off[0] else { assert false; return }
+    assert p_off.poll && !p_off.demand
+    let _ = x.tick(5_005_000)
+    assert x.state == .Up
+
+    // Peer replies Final at 5_010_000 -> Async detection re-arms cleanly from 5_010_000 (detect = 300ms)!
+    let ev_y: Vec<SessionEvent> = y.receive(p_off, 5_008_000)
+    assert !y.remote_demand
+    let .Send(p_fin) = ev_y[0] else { assert false; return }
+    let _ = x.receive(p_fin, 5_010_000)
+    assert x.state == .Up && !x.poll_active
+    let _ = x.tick(5_250_000)
+    assert x.state == .Up
+    // Subsequent silence >= 300ms from 5_010_000 expires cleanly!
+    let _ = x.tick(5_310_000)
+    assert x.state == .Down && x.local_diag == .ControlDetectionTimeExpired
+
+    // If peer is dead when set_demand(false) is called, Demand-exit Poll still expires after demand_detect_time_us!
+    let x2: Session = Session.try_new(SessionConfig {
+        local_disc: 301, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3, demand: true,
+    })?
+    let y2: Session = Session.try_new(SessionConfig {
+        local_disc: 401, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3, demand: true,
+    })?
+    bring_pair_up(mut x2, mut y2, 0)
+    let _ = x2.set_demand(false)
+    let _ = x2.tick(5_000_000)
+    assert x2.state == .Up
+    let _ = x2.tick(5_300_000)
+    assert x2.state == .Down && x2.local_diag == .ControlDetectionTimeExpired
+}
+
+test "expire_session and admin_up reset remote fields and next_tx_us, and set_state clears poll_active" {
+    let a: Session = Session.try_new(SessionConfig {
+        local_disc: 100, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })?
+    let b: Session = Session.try_new(SessionConfig {
+        local_disc: 200, desired_min_tx_us: 50_000, required_min_rx_us: 50_000,
+        required_min_echo_rx_us: 40_000, detect_mult: 5,
+    })?
+    bring_pair_up(mut a, mut b, 0)
+
+    // Receiving peer Down while poll_active == true MUST clear poll_active!
+    let _ = a.start_poll(50_000, 50_000)
+    assert a.poll_active
+    let _ = a.receive(ControlPacket {
+        state: .Down, my_discriminator: 200, your_discriminator: 100,
+        desired_min_tx_us: 50_000, required_min_rx_us: 50_000, detect_mult: 5,
+    }, 20_000)
+    assert a.state == .Down && !a.poll_active
+
+    // Bring fresh pair Up, set remote_min_rx_us = 0 and huge next_tx_us, then expire via Control timeout.
+    let a2: Session = Session.try_new(SessionConfig {
+        local_disc: 101, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })?
+    let b2: Session = Session.try_new(SessionConfig {
+        local_disc: 201, desired_min_tx_us: 50_000, required_min_rx_us: 50_000,
+        required_min_echo_rx_us: 40_000, detect_mult: 5,
+    })?
+    bring_pair_up(mut a2, mut b2, 100_000)
+    let _ = a2.receive(ControlPacket {
+        state: .Up, my_discriminator: 201, your_discriminator: 101,
+        desired_min_tx_us: 50_000, required_min_rx_us: 0, required_min_echo_rx_us: 40_000, detect_mult: 5,
+    }, 110_000)
+    assert a2.remote_min_rx_us == 0 && a2.tx_interval_us() == 0
+    a2.next_tx_us = 99_000_000
+    let exp_evs: Vec<SessionEvent> = a2.tick(700_000) // > 5 * 100_000 = 500_000
+    assert a2.state == .Down && a2.local_diag == .ControlDetectionTimeExpired
+    assert a2.remote_min_rx_us == 1_000_000 && a2.remote_min_tx_us == 1_000_000
+    assert a2.remote_min_echo_rx_us == 0 && a2.remote_state == .Down && a2.remote_detect_mult == 3
+    assert a2.tx_interval_us() == 1_000_000
+    // Clamped next_tx_us allowed immediate Down packet transmission during expiry tick!
+    assert exp_evs.len() == 2 && exp_evs[1] is .Send(ControlPacket { state: .Down, .. })
+
+    // admin_down -> admin_up also resets all remote fields!
+    let a3: Session = Session.try_new(SessionConfig {
+        local_disc: 102, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3,
+    })?
+    let b3: Session = Session.try_new(SessionConfig {
+        local_disc: 202, desired_min_tx_us: 50_000, required_min_rx_us: 50_000,
+        required_min_echo_rx_us: 40_000, detect_mult: 7,
+    })?
+    bring_pair_up(mut a3, mut b3, 1_000_000)
+    let _ = a3.receive(ControlPacket {
+        state: .Up, my_discriminator: 202, your_discriminator: 102,
+        desired_min_tx_us: 50_000, required_min_rx_us: 0, required_min_echo_rx_us: 40_000, detect_mult: 7,
+    }, 1_010_000)
+    let _ = a3.admin_down()
+    let _ = a3.admin_up()
+    assert a3.state == .Down && a3.remote_state == .Down
+    assert a3.remote_min_rx_us == 1_000_000 && a3.remote_min_tx_us == 1_000_000
+    assert a3.remote_min_echo_rx_us == 0 && a3.remote_detect_mult == 3
+}
+
+test "rfc 8562 multipoint rejects Init/AdminDown-auth/A=1-unauth and resets head next_tx_us on up()" {
+    let head: MultipointHead = MultipointHead.try_new(700, 100_000, 3)?
+    let _ = head.down(.PathDown)
+    let _ = head.tick(0)
+    assert head.next_tx_us == 1_000_000 // slow interval while Down
+    let _ = head.up()
+    assert head.next_tx_us == 0u64 // reset so fast Up ticks resume immediately!
+    let ev_fast: Vec<SessionEvent> = head.tick(20_000)
+    assert ev_fast.len() == 1 && head.next_tx_us == 120_000
+
+    let tail: MultipointTail = MultipointTail.new(700)
+    // Reject Sta=Init, bad version, detect_mult==0, and A=1 on unauthenticated receive.
+    assert tail.receive(ControlPacket {
+        state: .Init, multipoint: true, demand: true, my_discriminator: 700, your_discriminator: 0,
+    }, 1_000).is_empty() && tail.last_rx_us is .None
+    assert tail.receive(ControlPacket {
+        version: 2u8, state: .Up, multipoint: true, demand: true, my_discriminator: 700, your_discriminator: 0,
+    }, 1_000).is_empty() && tail.state == .Down
+    assert tail.receive(ControlPacket {
+        state: .Up, detect_mult: 0u8, multipoint: true, demand: true, my_discriminator: 700, your_discriminator: 0,
+    }, 1_000).is_empty() && tail.state == .Down
+    assert tail.receive(ControlPacket {
+        state: .Up, multipoint: true, demand: true, my_discriminator: 700, your_discriminator: 0,
+        auth: .Some(.SimplePassword { key_id: 1, password: [9, 9] }),
+    }, 1_000).is_empty() && tail.state == .Down
+
+    // Authenticated receive MUST NOT commit auth_replay when AdminDown or Sta=Init!
+    let key: AuthKey = AuthKey { auth_type: .MeticulousKeyedMd5, key_id: 1, secret: std.bytes.of_str("mp-ad-key") }
+    let chain: KeyChain = KeyChain.new()
+    chain.add_key(key)
+    let w_init: Vec<u8> = sign_control(ControlPacket {
+        state: .Init, multipoint: true, demand: true, my_discriminator: 700, your_discriminator: 0,
+    }, key, 10u32)?
+    assert tail.receive_authenticated(w_init.view_of(), key, 2_000)?.is_empty() && tail.auth_replay is .None
+
+    tail.state = .AdminDown
+    let w_up: Vec<u8> = sign_control(head.build_packet(), key, 11u32)?
+    assert tail.receive_authenticated(w_up.view_of(), key, 3_000)?.is_empty() && tail.auth_replay is .None
+    assert tail.receive_authenticated_keychain(w_up.view_of(), chain, 4_000)?.is_empty() && tail.auth_replay is .None
+}
+
+test "replay window uses verified packet detect_mult and unauthenticated sessions reject A=1" {
+    let key: AuthKey = AuthKey {
+        auth_type: .MeticulousKeyedSha1, key_id: 4, secret: std.bytes.of_str("bfd-dmult-replay!"),
+    }
+    let s: Session = Session.try_new(SessionConfig {
+        local_disc: 500, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 2,
+    })?
+
+    // First packet sets remote_detect_mult = 2 (cached window would be 3*2 = 6).
+    let w1: Vec<u8> = sign_control(ControlPacket {
+        state: .Init, my_discriminator: 600, your_discriminator: 500, detect_mult: 2u8,
+    }, key, 100u32)?
+    let _ = s.receive_authenticated(w1.view_of(), key, 10_000)?
+    assert s.remote_detect_mult == 2u8
+
+    // Second packet advertises detect_mult = 5 with seq = 112 (+12 > 3*2=6, <= 3*5=15): MUST succeed!
+    let w2: Vec<u8> = sign_control(ControlPacket {
+        state: .Up, my_discriminator: 600, your_discriminator: 500, detect_mult: 5u8,
+    }, key, 112u32)?
+    let _ = s.receive_authenticated(w2.view_of(), key, 20_000)?
+    assert s.remote_detect_mult == 5u8
+
+    // Third packet advertises detect_mult = 2 with seq = 122 (+10 > 3*2=6, even though cached is 5): MUST fail!
+    let w3: Vec<u8> = sign_control(ControlPacket {
+        state: .Up, my_discriminator: 600, your_discriminator: 500, detect_mult: 2u8,
+    }, key, 122u32)?
+    assert (try s.receive_authenticated(w3.view_of(), key, 30_000)) is .Err(.ReplayDetected)
+
+    // Unauthenticated Session.receive rejects A=1, bad version, detect_mult==0, poll&&final_bit.
+    let u: Session = Session.try_new(SessionConfig { local_disc: 501 })?
+    assert u.receive(ControlPacket {
+        state: .Init, my_discriminator: 601, your_discriminator: 501,
+        auth: .Some(.SimplePassword { key_id: 1, password: [1, 2] }),
+    }, 1_000).is_empty() && u.state == .Down
+    assert u.receive(ControlPacket {
+        version: 2u8, state: .Init, my_discriminator: 601, your_discriminator: 501,
+    }, 1_000).is_empty() && u.state == .Down
+    assert u.receive(ControlPacket {
+        state: .Init, detect_mult: 0u8, my_discriminator: 601, your_discriminator: 501,
+    }, 1_000).is_empty() && u.state == .Down
+    assert u.receive(ControlPacket {
+        state: .Init, poll: true, final_bit: true, my_discriminator: 601, your_discriminator: 501,
+    }, 1_000).is_empty() && u.state == .Down
+
+    // Live unauthenticated Runner session discards A=1 packets per RFC 5880 §6.8.6!
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r: Runner = Runner.bind(std.sys.SocketAddr.localhost(0))?
+        defer Runner.close(move r)
+        let sender: UdpEndpoint = UdpEndpoint.bind(std.sys.SocketAddr.localhost(0))?
+        defer UdpEndpoint.close(move sender)
+        let r_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(r.local_port()?)
+        let s_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sender.local_port()?)
+
+        r.add_session(SessionConfig { local_disc: 9101 }, s_addr)?
+        let signed: Vec<u8> = sign_control(ControlPacket {
+            state: .Down, my_discriminator: 9202, your_discriminator: 9101,
+        }, key, 1u32)?
+        sender.send_raw(r_addr, signed.view_of())?
+        let _ = r.step(20)?
+        assert r.session(9101) is .Some(Session { state: .Down, remote_disc: 0u32, .. })
+    }
+}
+
+test "echo_interval_us never falls back to local floor and receive_echo validates modulo-2^32 sequence window" {
+    let a: Session = Session.try_new(SessionConfig {
+        local_disc: 111, desired_min_tx_us: 500_000, required_min_rx_us: 500_000,
+        required_min_echo_rx_us: 50_000, detect_mult: 3,
+    })?
+    let b: Session = Session.try_new(SessionConfig {
+        local_disc: 222, desired_min_tx_us: 500_000, required_min_rx_us: 500_000,
+        required_min_echo_rx_us: 50_000, detect_mult: 3,
+    })?
+    bring_pair_up(mut a, mut b, 0)
+    assert a.enable_echo(40_000, 10_000)
+
+    // Before build_echo() (echo_tx_seq == 0), receive_echo MUST reject!
+    assert !a.receive_echo(EchoPacket { discriminator: 111, seq: 0u32 }, 15_000)
+    assert !a.receive_echo(EchoPacket { discriminator: 111, seq: 1u32 }, 15_000)
+
+    // Remote sets remote_min_echo_rx_us = 0 -> echo_interval_us MUST return 0 (never fallback to local 50_000)!
+    a.remote_min_echo_rx_us = 0u32
+    assert a.echo_interval_us() == 0u64 && a.echo_detect_time_us() == 0u64
+    a.remote_min_echo_rx_us = 50_000u32
+
+    // Send 2 echoes (seq 1 and 2); reject forged seq 3; accept seq 2; reject late seq 1 & replay seq 2!
+    let .Some(e1) = a.build_echo(20_000) else { assert false; return }
+    let .Some(e2) = a.build_echo(25_000) else { assert false; return }
+    assert e1.seq == 1u32 && e2.seq == 2u32
+    assert !a.receive_echo(EchoPacket { discriminator: 111, seq: 3u32 }, 26_000)
+    assert a.receive_echo(e2, 30_000) && a.last_echo_seq == 2u32
+    assert !a.receive_echo(e1, 31_000)
+    assert !a.receive_echo(e2, 32_000)
+
+    // Modulo-2^32 wraparound: 0xffff_fffe -> 0xffff_ffff -> 1 (skipping sentinel 0).
+    a.last_echo_seq = 0xffff_fffeu32
+    a.echo_tx_seq = 0xffff_fffeu32
+    let .Some(ew1) = a.build_echo(40_000) else { assert false; return }
+    let .Some(ew2) = a.build_echo(41_000) else { assert false; return }
+    assert ew1.seq == 0xffff_ffffu32 && ew2.seq == 1u32
+    assert !a.receive_echo(EchoPacket { discriminator: 111, seq: 0xffff_fffeu32 }, 42_000)
+    assert !a.receive_echo(EchoPacket { discriminator: 111, seq: 2u32 }, 42_000)
+    assert a.receive_echo(ew1, 43_000) && a.last_echo_seq == 0xffff_ffffu32
+    assert a.receive_echo(ew2, 44_000) && a.last_echo_seq == 1u32
+}
+
+test "runner step fires detection expiry on post-poll timeout, detect_mult==1 90% clamp, jitter overflow safety, and lag RFC 7130 §3" {
+    // 1. apply_tx_jitter handles u64::MAX without overflow!
+    let max_u64_val: u64 = 0xffff_ffff_ffff_ffffu64
+    let j3_lo: u64 = apply_tx_jitter(max_u64_val, 3u8, 0u32)
+    let j1_hi: u64 = apply_tx_jitter(max_u64_val, 1u8, 0xffff_ffffu32)
+    assert j3_lo > 0u64 && j1_hi >= j3_lo && j1_hi < max_u64_val
+
+    // 2. Session.receive with detect_mult == 1 clamps next_tx_us to 90% when interval shrinks!
+    let s1: Session = Session.try_new(SessionConfig {
+        local_disc: 10, desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 1u8,
+    })?
+    let p1: Session = Session.try_new(SessionConfig {
+        local_disc: 20, desired_min_tx_us: 100_000, required_min_rx_us: 800_000, detect_mult: 3u8,
+    })?
+    bring_pair_up(mut s1, mut p1, 0)
+    let _ = s1.tick(10_000)
+    assert s1.next_tx_us == 810_000
+    let _ = s1.receive(ControlPacket {
+        state: .Up, my_discriminator: 20, your_discriminator: 10,
+        desired_min_tx_us: 100_000, required_min_rx_us: 100_000, detect_mult: 3u8,
+    }, 20_000)
+    assert s1.next_tx_us == 110_000 // 20_000 + 90% of 100_000 = 110_000!
+
+    // 3. RFC 7130 §3: LagBundle.add_member rejects Echo and Demand mode configs.
+    let lag: LagBundle = LagBundle.new(1u64)
+    assert (try lag.add_member(1, SessionConfig { local_disc: 1, required_min_echo_rx_us: 50_000 })) is .Err(.InvalidPacket)
+    assert (try lag.add_member(2, SessionConfig { local_disc: 2, demand: true })) is .Err(.InvalidPacket)
+    assert lag.members.is_empty()
+
+    // 4. KeyChain.add_key replacement and remove_key order preservation.
+    let kc: KeyChain = KeyChain.new()
+    let ka: AuthKey = AuthKey { auth_type: .KeyedMd5, key_id: 1, secret: std.bytes.of_str("old-secret-1") }
+    let ka_new: AuthKey = AuthKey { auth_type: .KeyedMd5, key_id: 1, secret: std.bytes.of_str("new-secret-1") }
+    let kb: AuthKey = AuthKey { auth_type: .KeyedMd5, key_id: 2, secret: std.bytes.of_str("secret-2") }
+    kc.add_key(ka)
+    kc.add_key(kb)
+    kc.add_key(ka_new)
+    assert kc.len() == 2 && kc.find_key(1u8) == .Some(ka_new)
+    assert kc.remove_key(1u8) && kc.len() == 1 && kc.active_key() == .Some(kb)
+    kc.wipe()
+    assert kc.len() == 0
+
+    // 5. Runner.step fires detection expiry immediately after Poll.wait timeout in ONE step()!
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let ra: Runner = Runner.bind(std.sys.SocketAddr.localhost(0))?
+        defer Runner.close(move ra)
+        let rb: Runner = Runner.bind(std.sys.SocketAddr.localhost(0))?
+        defer Runner.close(move rb)
+        let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(ra.local_port()?)
+        let addr_b: std.sys.SocketAddr = std.sys.SocketAddr.localhost(rb.local_port()?)
+
+        ra.set_jitter(false)
+        rb.set_jitter(false)
+        // ra TX is 300ms while ra detection of rb is 2 * 30ms = 60ms, so ONE single ra.step(200)
+        // MUST wake at the 60ms detection timeout with zero packets received and fire expiry!
+        ra.add_session(SessionConfig {
+            local_disc: 901, desired_min_tx_us: 300_000, required_min_rx_us: 30_000, detect_mult: 2,
+        }, addr_b)?
+        rb.add_session(SessionConfig {
+            local_disc: 902, desired_min_tx_us: 30_000, required_min_rx_us: 300_000, detect_mult: 2,
+        }, addr_a)?
+
+        let dl: u64 = std.u64.saturating_add(std.sys.Clock.now(), 2_000_000_000u64)
+        let both_up: bool = false
+        loop {
+            let _ = ra.step(5)?
+            let _ = rb.step(5)?
+            if ra.session(901) is .Some(Session { state: .Up, remote_min_tx_us: 30_000u32, .. })
+                && rb.session(902) is .Some(Session { state: .Up, remote_min_tx_us: 300_000u32, .. })
+            {
+                both_up = true
+                break
+            }
+            if std.sys.Clock.now() >= dl { break }
+        }
+        assert both_up
+        // Drain any already-queued packet from rb before testing silent post-poll timeout.
+        let _ = ra.step(0)?
+        assert ra.session(901) is .Some(Session { state: .Up, .. })
+
+        // Stop driving rb; ONE SINGLE call to ra.step(200) MUST wake on Poll.wait timeout and expire!
+        let evs: Vec<(u32, SessionEvent)> = ra.step(200)?
+        let expired: bool = false
+        for i in 0..evs.len() {
+            let (d, ev) = evs[i]
+            if d == 901u32 && ev == SessionEvent.StateChanged(Transition {
+                from: .Up, to: .Down, diag: .ControlDetectionTimeExpired,
+            }) {
+                expired = true
+            }
+        }
+        assert expired
+        assert ra.session(901) is .Some(Session { state: .Down, local_diag: .ControlDetectionTimeExpired, .. })
+    }
+}

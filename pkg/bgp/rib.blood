@@ -1,0 +1,474 @@
+/// Pure-Blood Adj-RIB-In, Loc-RIB (with RFC 4271 §9.1.2 best-path election and `net.prefix`
+/// radix-trie LPM), Adj-RIB-Out, and composable route policy engine (`namespace net.bgp`).
+/// Zero FFI, `caps: []`.
+namespace net.bgp
+
+/// One route entry stored in Adj-RIB-In / Loc-RIB / Adj-RIB-Out.
+@derive(std.Eq, std.Show)
+pub struct RibRoute {
+    pub prefix: Prefix,
+    pub path_id: u32 = 0,
+    pub peer_ip: std.sys.IpAddr,
+    pub peer_bgp_id: std.sys.Ipv4Addr,
+    pub is_ebgp: bool = true,
+    pub igp_cost: u32 = 0,
+    pub next_hop: Option<std.sys.IpAddr> = .None,
+    pub origin: Origin = .Igp,
+    pub as_path: Vec<AsSegment> = [],
+    pub local_pref: u32 = 100,
+    pub med: u32 = 0,
+    pub communities: Vec<Community> = [],
+    pub large_communities: Vec<LargeCommunity> = [],
+    pub ext_communities: Vec<ExtCommunity> = [],
+    pub originator_id: Option<std.sys.Ipv4Addr> = .None,
+    pub cluster_list: Vec<std.sys.Ipv4Addr> = [],
+    pub rov_state: RovState = .NotFound,
+    pub stale: bool = false,
+}
+
+/// Converts a [[RibRoute]] into a [[RouteCandidate]] for RFC 4271 best-path comparison.
+pub fn RibRoute.as_candidate(r: RibRoute) -> RouteCandidate {
+    RouteCandidate {
+        local_pref: r.local_pref,
+        as_path: r.as_path.clone(),
+        origin: r.origin,
+        med: r.med,
+        is_ebgp: r.is_ebgp,
+        igp_cost: r.igp_cost,
+        originator_id: r.originator_id,
+        cluster_list_len: r.cluster_list.len(),
+        peer_bgp_id: r.peer_bgp_id,
+        peer_ip: r.peer_ip,
+    }
+}
+
+/// Returns the origin ASN (last ASN in the trailing non-confederation `AS_SEQUENCE` segment),
+/// or `.None` if the AS_PATH is empty or ends in an `AS_SET` (RFC 6811 §2).
+pub fn RibRoute.origin_asn(r: RibRoute) -> Option<u32> {
+    let i: u64 = r.as_path.len()
+    while i > 0 {
+        i -= 1
+        match r.as_path[i].kind {
+            .AsSequence => {
+                if !r.as_path[i].asns.is_empty() {
+                    return .Some(r.as_path[i].asns[r.as_path[i].asns.len() - 1])
+                }
+            },
+            .AsSet => return .None,
+            .AsConfedSequence | .AsConfedSet => (),
+        }
+    }
+    .None
+}
+
+/// Policy match predicate for [[PolicyRule]].
+@derive(std.Eq, std.Show, Copy)
+pub enum PolicyMatch {
+    Any,
+    /// Matches routes covered by `prefix` with prefix length in `min_len..=max_len`.
+    PrefixIn { prefix: Prefix, min_len: u8, max_len: u8 },
+    HasCommunity(Community),
+    HasLargeCommunity(LargeCommunity),
+    OriginAsn(u32),
+    AsPathContains(u32),
+    RovStateIs(RovState),
+}
+
+/// Policy mutation action applied when a [[PolicyRule]] permits a route.
+@derive(std.Eq, std.Show, Copy)
+pub enum PolicyAction {
+    SetLocalPref(u32),
+    SetMed(u32),
+    PrependAsn { asn: u32, count: u8 },
+    AddCommunity(Community),
+    RemoveCommunity(Community),
+    AddLargeCommunity(LargeCommunity),
+    SetNextHop(std.sys.IpAddr),
+}
+
+/// Ordered policy rule evaluated top-down against a [[RibRoute]].
+@derive(std.Eq, std.Show)
+pub struct PolicyRule {
+    pub matches: Vec<PolicyMatch> = [],
+    pub permit: bool = true,
+    pub actions: Vec<PolicyAction> = [],
+}
+
+/// Route-map / import-export policy evaluated sequentially until the first matching rule.
+@derive(std.Eq, std.Show)
+pub struct RoutePolicy {
+    pub rules: Vec<PolicyRule> = [],
+    pub default_permit: bool = true,
+}
+
+priv fn match_predicate(m: PolicyMatch, r: RibRoute) -> bool {
+    match m {
+        .Any => true,
+        .PrefixIn { prefix, min_len, max_len } => {
+            let plen: u8 = r.prefix.prefix_len()
+            prefix.covers(r.prefix) && plen >= min_len && plen <= max_len
+        },
+        .HasCommunity(c) => r.communities.contains(c),
+        .HasLargeCommunity(lc) => r.large_communities.contains(lc),
+        .OriginAsn(asn) => r.origin_asn() == .Some(asn),
+        .AsPathContains(asn) => {
+            for i in 0..r.as_path.len() {
+                if r.as_path[i].asns.contains(asn) { return true }
+            }
+            false
+        },
+        .RovStateIs(st) => r.rov_state == st,
+    }
+}
+
+priv fn apply_policy_action(a: PolicyAction, mut r: RibRoute) {
+    match a {
+        .SetLocalPref(lp) => { r.local_pref = lp },
+        .SetMed(m) => { r.med = m },
+        .PrependAsn { asn, count } => {
+            if count == 0u8 { return }
+            let prep: Vec<u32> = Vec.with_capacity(count.to_u64())
+            for _ in 0..count.to_u64() { prep.push(asn) }
+            if !r.as_path.is_empty() && r.as_path[0].kind is .AsSequence && r.as_path[0].asns.len() + prep.len() <= 255 {
+                for j in 0..r.as_path[0].asns.len() { prep.push(r.as_path[0].asns[j]) }
+                r.as_path[0].asns = prep
+            } else {
+                let segs: Vec<AsSegment> = Vec.with_capacity(r.as_path.len() + 1)
+                segs.push(AsSegment { kind: .AsSequence, asns: prep })
+                for j in 0..r.as_path.len() { segs.push(r.as_path[j].clone()) }
+                r.as_path = segs
+            }
+        },
+        .AddCommunity(c) => {
+            if !r.communities.contains(c) { r.communities.push(c) }
+        },
+        .RemoveCommunity(c) => {
+            let kept: Vec<Community> = Vec.with_capacity(r.communities.len())
+            for i in 0..r.communities.len() {
+                if r.communities[i] != c { kept.push(r.communities[i]) }
+            }
+            r.communities = kept
+        },
+        .AddLargeCommunity(lc) => {
+            if !r.large_communities.contains(lc) { r.large_communities.push(lc) }
+        },
+        .SetNextHop(ip) => { r.next_hop = .Some(ip) },
+    }
+}
+
+/// Evaluates `policy` against `route`. Returns `.Some(transformed_route)` if permitted or `.None` if denied.
+pub fn RoutePolicy.evaluate(policy: RoutePolicy, route: RibRoute) -> Option<RibRoute> {
+    for i in 0..policy.rules.len() {
+        let rule: PolicyRule = policy.rules[i]
+        let all_ok: bool = for j in 0..rule.matches.len() {
+            if !match_predicate(rule.matches[j], route) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_ok {
+            if !rule.permit { return .None }
+            let out: RibRoute = route.clone()
+            for k in 0..rule.actions.len() {
+                apply_policy_action(rule.actions[k], mut out)
+            }
+            return .Some(move out)
+        }
+    }
+    if policy.default_permit { .Some(route.clone()) } else { .None }
+}
+
+/// Pure-Blood Adj-RIB-In + Loc-RIB table supporting ADD-PATH, RFC 4271 best-path election,
+/// radix-trie LPM lookups, Graceful Restart stale marking, and Adj-RIB-Out export generation.
+pub struct Rib {
+    pub always_compare_med: bool = false,
+    priv adj_in: Map<Prefix, Vec<RibRoute>>,
+    priv loc_v4: net.prefix.MapV4<RibRoute>,
+    priv loc_v6: net.prefix.MapV6<RibRoute>,
+}
+
+pub fn Rib.new(always_compare_med: bool) -> Rib {
+    Rib {
+        always_compare_med,
+        adj_in: Map.new(),
+        loc_v4: net.prefix.MapV4.new(),
+        loc_v6: net.prefix.MapV6.new(),
+    }
+}
+
+priv fn elect_best_route(routes: Vec<RibRoute>, always_compare_med: bool) -> RibRoute {
+    // 0. Non-stale routes are strictly preferred over Graceful Restart stale routes.
+    let has_non_stale: bool = for i in 0..routes.len() {
+        if !routes[i].stale { break true }
+    } else {
+        false
+    }
+    let s0: Vec<RibRoute> = Vec.with_capacity(routes.len())
+    for i in 0..routes.len() {
+        if !has_non_stale || !routes[i].stale {
+            s0.push(routes[i].clone())
+        }
+    }
+
+    // 1. Highest LOCAL_PREF (RFC 4271 §9.1.2.1).
+    let max_lp: u32 = s0[0].local_pref
+    for i in 1..s0.len() {
+        if s0[i].local_pref > max_lp { max_lp = s0[i].local_pref }
+    }
+    let s1: Vec<RibRoute> = Vec.with_capacity(s0.len())
+    for i in 0..s0.len() {
+        if s0[i].local_pref == max_lp { s1.push(s0[i].clone()) }
+    }
+
+    // 2. Shortest AS_PATH (RFC 4271 §9.1.2.2(a) + RFC 5065).
+    let min_as: u64 = as_path_len(s1[0].as_path)
+    for i in 1..s1.len() {
+        let l: u64 = as_path_len(s1[i].as_path)
+        if l < min_as { min_as = l }
+    }
+    let s2: Vec<RibRoute> = Vec.with_capacity(s1.len())
+    for i in 0..s1.len() {
+        if as_path_len(s1[i].as_path) == min_as { s2.push(s1[i].clone()) }
+    }
+
+    // 3. Lowest ORIGIN (RFC 4271 §9.1.2.2(b)).
+    let min_orig: u8 = origin_rank(s2[0].origin)
+    for i in 1..s2.len() {
+        let o: u8 = origin_rank(s2[i].origin)
+        if o < min_orig { min_orig = o }
+    }
+    let s3: Vec<RibRoute> = Vec.with_capacity(s2.len())
+    for i in 0..s2.len() {
+        if origin_rank(s2[i].origin) == min_orig { s3.push(s2[i].clone()) }
+    }
+
+    // 4. Lowest MED (RFC 4271 §9.1.2.2(c)): set-based elimination so election is permutation-invariant.
+    let s4: Vec<RibRoute> = Vec.with_capacity(s3.len())
+    if always_compare_med {
+        let min_med: u32 = s3[0].med
+        for i in 1..s3.len() {
+            if s3[i].med < min_med { min_med = s3[i].med }
+        }
+        for i in 0..s3.len() {
+            if s3[i].med == min_med { s4.push(s3[i].clone()) }
+        }
+    } else {
+        let nbrs: Vec<NeighborForMed> = Vec.with_capacity(s3.len())
+        for i in 0..s3.len() {
+            nbrs.push(neighbor_for_med(s3[i].as_path))
+        }
+        for i in 0..s3.len() {
+            let dominated: bool = if nbrs[i] is .PeerAsn(_) | .LocalOrigin {
+                for j in 0..s3.len() {
+                    if j != i && nbrs[j] == nbrs[i] && s3[j].med < s3[i].med {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if !dominated { s4.push(s3[i].clone()) }
+        }
+    }
+
+    // 5-9. Total-order tie-breakers (eBGP > iBGP, IGP cost, ORIGINATOR_ID/BGP ID, CLUSTER_LIST, peer IP, path_id).
+    let winner: RibRoute = s4[0].clone()
+    for i in 1..s4.len() {
+        let cmp: i32 = compare_best_path(s4[i].as_candidate(), winner.as_candidate(), false)
+        if cmp < 0 || (cmp == 0 && s4[i].path_id < winner.path_id) {
+            winner = s4[i].clone()
+        }
+    }
+    winner
+}
+
+priv fn recompute_best(mut rib: Rib, norm: Prefix) {
+    let best: Option<RibRoute> = match rib.adj_in.lookup(norm) {
+        .None => .None,
+        .Some(routes) => {
+            if routes.is_empty() {
+                .None
+            } else {
+                .Some(elect_best_route(routes, rib.always_compare_med))
+            }
+        },
+    }
+    match norm {
+        .V4 { addr, len } => {
+            let .Ok(pfx) = (try net.prefix.Ipv4Prefix.new(addr, len)) else { return }
+            match move best {
+                .Some(w) => { let _ = rib.loc_v4.insert(pfx, move w) },
+                .None => { let _ = rib.loc_v4.remove(pfx) },
+            }
+        },
+        .V6 { addr, len } => {
+            let .Ok(pfx) = (try net.prefix.Ipv6Prefix.new(addr, len)) else { return }
+            match move best {
+                .Some(w) => { let _ = rib.loc_v6.insert(pfx, move w) },
+                .None => { let _ = rib.loc_v6.remove(pfx) },
+            }
+        },
+    }
+}
+
+/// Inserts or replaces an Adj-RIB-In route keyed by `(prefix, peer_ip, path_id)` and updates Loc-RIB.
+pub fn Rib.insert(mut rib: Rib, route: RibRoute) {
+    let norm: Prefix = route.prefix.normalize()
+    let stored: RibRoute = RibRoute { prefix: norm, ..route.clone() }
+    let list: Vec<RibRoute> = match rib.adj_in.lookup(norm) { .Some(v) => v, .None => [] }
+    let replaced: bool = for i in 0..list.len() {
+        if list[i].peer_ip == stored.peer_ip && list[i].path_id == stored.path_id {
+            list[i] = stored.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced { list.push(move stored) }
+    rib.adj_in.insert(norm, move list)
+    recompute_best(mut rib, norm)
+}
+
+/// Withdraws one route `(prefix, peer_ip, path_id)` from Adj-RIB-In and re-elects Loc-RIB.
+pub fn Rib.withdraw(mut rib: Rib, prefix: Prefix, peer_ip: std.sys.IpAddr, path_id: u32) {
+    let norm: Prefix = prefix.normalize()
+    let .Some(list) = rib.adj_in.lookup(norm) else { return }
+    let kept: Vec<RibRoute> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        if !(list[i].peer_ip == peer_ip && list[i].path_id == path_id) {
+            kept.push(list[i].clone())
+        }
+    }
+    if kept.is_empty() {
+        let _ = rib.adj_in.remove(norm)
+    } else {
+        rib.adj_in.insert(norm, move kept)
+    }
+    recompute_best(mut rib, norm)
+}
+
+priv fn prefix_matches_afi(p: Prefix, afi: Afi) -> bool {
+    match (p, afi) {
+        (.V4 { .. }, .Ipv4) => true,
+        (.V6 { .. }, .Ipv6) => true,
+        _ => false,
+    }
+}
+
+/// Marks all routes in `afi` learned from `peer_ip` as stale (RFC 4724 per-family GR helper).
+pub fn Rib.mark_peer_stale_afi(mut rib: Rib, peer_ip: std.sys.IpAddr, afi: Afi) {
+    let keys: Vec<Prefix> = rib.adj_in.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let p: Prefix = keys[i]
+        if !prefix_matches_afi(p, afi) { continue }
+        if rib.adj_in.lookup(p) is .Some(list) {
+            let changed: bool = false
+            for j in 0..list.len() {
+                if list[j].peer_ip == peer_ip && !list[j].stale {
+                    list[j].stale = true
+                    changed = true
+                }
+            }
+            if changed {
+                rib.adj_in.insert(p, move list)
+                recompute_best(mut rib, p)
+            }
+        }
+    }
+}
+
+/// Marks all routes learned from `peer_ip` as stale (RFC 4724 Graceful Restart helper).
+pub fn Rib.mark_peer_stale(mut rib: Rib, peer_ip: std.sys.IpAddr) {
+    rib.mark_peer_stale_afi(peer_ip, .Ipv4)
+    rib.mark_peer_stale_afi(peer_ip, .Ipv6)
+}
+
+/// Flushes all stale routes in `afi` learned from `peer_ip` (e.g. upon per-AFI EoR or GR timer expiry).
+pub fn Rib.flush_peer_stale_afi(mut rib: Rib, peer_ip: std.sys.IpAddr, afi: Afi) {
+    let keys: Vec<Prefix> = rib.adj_in.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let p: Prefix = keys[i]
+        if !prefix_matches_afi(p, afi) { continue }
+        if rib.adj_in.lookup(p) is .Some(list) {
+            let kept: Vec<RibRoute> = Vec.with_capacity(list.len())
+            let removed: bool = false
+            for j in 0..list.len() {
+                if list[j].peer_ip == peer_ip && list[j].stale {
+                    removed = true
+                } else {
+                    kept.push(list[j].clone())
+                }
+            }
+            if removed {
+                if kept.is_empty() {
+                    let _ = rib.adj_in.remove(p)
+                } else {
+                    rib.adj_in.insert(p, move kept)
+                }
+                recompute_best(mut rib, p)
+            }
+        }
+    }
+}
+
+/// Flushes all stale routes learned from `peer_ip` (e.g. upon receiving EoR or GR timer expiry).
+pub fn Rib.flush_peer_stale(mut rib: Rib, peer_ip: std.sys.IpAddr) {
+    rib.flush_peer_stale_afi(peer_ip, .Ipv4)
+    rib.flush_peer_stale_afi(peer_ip, .Ipv6)
+}
+
+/// Returns the elected Loc-RIB best route for exact `prefix`, if present.
+pub fn Rib.best_route(rib: Rib, prefix: Prefix) -> Option<RibRoute> {
+    let norm: Prefix = prefix.normalize()
+    match norm {
+        .V4 { addr, len } => {
+            let .Ok(pfx) = (try net.prefix.Ipv4Prefix.new(addr, len)) else { return .None }
+            rib.loc_v4.get_exact(pfx)
+        },
+        .V6 { addr, len } => {
+            let .Ok(pfx) = (try net.prefix.Ipv6Prefix.new(addr, len)) else { return .None }
+            rib.loc_v6.get_exact(pfx)
+        },
+    }
+}
+
+/// Performs O(prefix_len) Longest-Prefix-Match lookup in Loc-RIB for IP address `ip`.
+pub fn Rib.lookup_lpm(rib: Rib, ip: std.sys.IpAddr) -> Option<RibRoute> {
+    match ip {
+        .V4(v4) => match rib.loc_v4.longest_match(v4) { .Some((_, r)) => .Some(move r), .None => .None },
+        .V6(v6) => match rib.loc_v6.longest_match(v6) { .Some((_, r)) => .Some(move r), .None => .None },
+    }
+}
+
+/// Number of active prefixes in Loc-RIB (IPv4 + IPv6).
+pub fn Rib.loc_rib_len(rib: Rib) -> u64 {
+    rib.loc_v4.len() + rib.loc_v6.len()
+}
+
+/// Computes the filtered Adj-RIB-Out route list for exporting Loc-RIB through `export_policy`
+/// (automatically honoring `NO_EXPORT` / `NO_EXPORT_SUBCONFED` / `NO_ADVERTISE` well-known communities).
+pub fn Rib.build_adj_rib_out(
+    rib: Rib,
+    export_policy: RoutePolicy,
+    to_ebgp: bool,
+) -> Vec<RibRoute> {
+    let out: Vec<RibRoute> = []
+    let v4_entries = rib.loc_v4.entries()
+    for i in 0..v4_entries.len() {
+        let r: RibRoute = v4_entries[i].1
+        if r.communities.contains(COMM_NO_ADVERTISE) { continue }
+        if to_ebgp && (r.communities.contains(COMM_NO_EXPORT) || r.communities.contains(COMM_NO_EXPORT_SUBCONFED)) { continue }
+        if export_policy.evaluate(r) is .Some(exported) { out.push(move exported) }
+    }
+    let v6_entries = rib.loc_v6.entries()
+    for i in 0..v6_entries.len() {
+        let r: RibRoute = v6_entries[i].1
+        if r.communities.contains(COMM_NO_ADVERTISE) { continue }
+        if to_ebgp && (r.communities.contains(COMM_NO_EXPORT) || r.communities.contains(COMM_NO_EXPORT_SUBCONFED)) { continue }
+        if export_policy.evaluate(r) is .Some(exported) { out.push(move exported) }
+    }
+    out
+}

@@ -1,0 +1,343 @@
+/// RFC 8562 Multipoint BFD pure sans-I/O engines (`MultipointHead` and `MultipointTail`)
+/// (`namespace net.bfd`). Pure `needs {}`, zero FFI.
+namespace net.bfd
+
+priv const MP_SLOW_INTERVAL_US: u64 = 1_000_000
+
+/// RFC 8562 §5.4 Multipoint BFD Head engine transmitting unidirectional `M=1, D=1, YD=0` packets.
+@derive(std.Eq, std.Show, Copy)
+pub struct MultipointHead {
+    pub state: State,
+    pub local_diag: Diag,
+    pub local_disc: u32,
+    pub desired_min_tx_us: u32,
+    pub detect_mult: u8,
+    pub control_plane_independent: bool,
+    pub next_tx_us: u64,
+}
+
+/// Creates a new RFC 8562 [[MultipointHead]] starting immediately in `State.Up` per RFC 8562 §5.13.1.
+/// Prefer [[MultipointHead.try_new]] when validating untrusted discriminators and multipliers.
+pub fn MultipointHead.new(
+    local_disc: u32,
+    desired_min_tx_us: u32,
+    detect_mult: u8,
+) -> MultipointHead {
+    let mult: u8 = if detect_mult == 0u8 { 3u8 } else { detect_mult }
+    MultipointHead {
+        state: .Up,
+        local_diag: .None,
+        local_disc,
+        desired_min_tx_us,
+        detect_mult: mult,
+        control_plane_independent: false,
+        next_tx_us: 0,
+    }
+}
+
+/// Validates `local_disc != 0` and `detect_mult != 0` and creates a new [[MultipointHead]].
+pub fn MultipointHead.try_new(
+    local_disc: u32,
+    desired_min_tx_us: u32,
+    detect_mult: u8,
+) -> MultipointHead fails { Error } {
+    if local_disc == 0u32 { fail .ZeroDiscriminator }
+    if detect_mult == 0u8 { fail .ZeroDetectMult }
+    MultipointHead.new(local_disc, desired_min_tx_us, detect_mult)
+}
+
+/// Current head transmit interval in microseconds.
+pub fn MultipointHead.tx_interval_us(h: MultipointHead) -> u64 {
+    let base: u64 = h.desired_min_tx_us.to_u64()
+    if h.state == .Up {
+        base
+    } else if base < MP_SLOW_INTERVAL_US {
+        MP_SLOW_INTERVAL_US
+    } else {
+        base
+    }
+}
+
+/// Head transmit interval with RFC 5880 §6.8.7 uniform jitter applied.
+pub fn MultipointHead.jittered_tx_interval_us(h: MultipointHead, rand_u32: u32) -> u64 {
+    apply_tx_jitter(h.tx_interval_us(), h.detect_mult, rand_u32)
+}
+
+/// Builds an RFC 8562 §5.4 MultipointHead BFD Control packet (`M=1`, `D=1`, `P=0`, `F=0`,
+/// `your_discriminator=0`, `required_min_rx_us=0`).
+pub fn MultipointHead.build_packet(h: MultipointHead) -> ControlPacket {
+    let tx_us: u32 = if h.state == .Up {
+        h.desired_min_tx_us
+    } else if h.desired_min_tx_us < 1_000_000u32 {
+        1_000_000u32
+    } else {
+        h.desired_min_tx_us
+    }
+    ControlPacket {
+        version: VERSION_1,
+        diag: h.local_diag,
+        state: h.state,
+        poll: false,
+        final_bit: false,
+        control_plane_independent: h.control_plane_independent,
+        demand: true,
+        multipoint: true,
+        detect_mult: h.detect_mult,
+        my_discriminator: h.local_disc,
+        your_discriminator: 0u32,
+        desired_min_tx_us: tx_us,
+        required_min_rx_us: 0u32,
+        required_min_echo_rx_us: 0u32,
+        auth: .None,
+    }
+}
+
+/// Validated variant of [[MultipointHead.build_packet]].
+pub fn MultipointHead.try_build_packet(h: MultipointHead) -> ControlPacket fails { Error } {
+    if h.local_disc == 0u32 { fail .ZeroDiscriminator }
+    if h.detect_mult == 0u8 { fail .ZeroDetectMult }
+    h.build_packet()
+}
+
+priv fn mp_head_set_state(
+    mut h: MultipointHead,
+    next: State,
+    diag: Diag,
+) -> Vec<SessionEvent> {
+    let events: Vec<SessionEvent> = []
+    if h.state != next {
+        let prev: State = h.state
+        h.state = next
+        h.local_diag = diag
+        if next == .Up {
+            h.next_tx_us = 0
+        }
+        events.push(.StateChanged(Transition { from: prev, to: next, diag }))
+    } else {
+        h.local_diag = diag
+    }
+    if h.local_disc != 0u32 {
+        events.push(.Send(h.build_packet()))
+    }
+    events
+}
+
+/// Brings the multipoint head into `State.Up` and emits an immediate announcement.
+pub fn MultipointHead.up(mut h: MultipointHead) -> Vec<SessionEvent> {
+    h.next_tx_us = 0
+    mp_head_set_state(mut h, .Up, .None)
+}
+
+/// Signals `State.Down` with diagnostic `diag` to all tails.
+pub fn MultipointHead.down(mut h: MultipointHead, diag: Diag) -> Vec<SessionEvent> {
+    mp_head_set_state(mut h, .Down, diag)
+}
+
+/// Administratively brings the multipoint head down (`State.AdminDown`).
+pub fn MultipointHead.admin_down(mut h: MultipointHead) -> Vec<SessionEvent> {
+    mp_head_set_state(mut h, .AdminDown, .AdminDown)
+}
+
+/// Re-enables an administratively down multipoint head directly into `State.Up`.
+pub fn MultipointHead.admin_up(mut h: MultipointHead) -> Vec<SessionEvent> {
+    if h.state != .AdminDown { return [] }
+    h.next_tx_us = 0
+    mp_head_set_state(mut h, .Up, .None)
+}
+
+priv fn mp_head_tick_inner(
+    mut h: MultipointHead,
+    now_us: u64,
+    rand_opt: Option<u32>,
+) -> Vec<SessionEvent> {
+    let events: Vec<SessionEvent> = []
+    if h.local_disc == 0u32 { return events }
+    let base: u64 = h.tx_interval_us()
+    if base > 0u64 && now_us >= h.next_tx_us {
+        let step: u64 = match rand_opt {
+            .Some(r) => apply_tx_jitter(base, h.detect_mult, r),
+            .None => base,
+        }
+        h.next_tx_us = std.u64.saturating_add(now_us, step)
+        events.push(.Send(h.build_packet()))
+    }
+    events
+}
+
+/// Advances multipoint head timers deterministically at `now_us`.
+pub fn MultipointHead.tick(mut h: MultipointHead, now_us: u64) -> Vec<SessionEvent> {
+    mp_head_tick_inner(mut h, now_us, .None)
+}
+
+/// Advances multipoint head timers at `now_us` with RFC 5880 §6.8.7 uniform transmit jitter.
+pub fn MultipointHead.tick_jittered(mut h: MultipointHead, now_us: u64, rand_u32: u32) -> Vec<SessionEvent> {
+    mp_head_tick_inner(mut h, now_us, .Some(rand_u32))
+}
+
+/// RFC 8562 §5.5 passive Multipoint BFD Tail liveness tracker (`Down` / `Up`).
+/// Never emits BFD Control packets.
+@derive(std.Eq, std.Show)
+pub struct MultipointTail {
+    pub state: State,
+    pub local_diag: Diag,
+    pub head_disc: u32,
+    pub head_min_tx_us: u32,
+    pub head_detect_mult: u8,
+    pub last_rx_us: Option<u64>,
+    pub auth_replay: Option<AuthReplayState> = .None,
+}
+
+/// Creates a new RFC 8562 [[MultipointTail]] starting in `State.Down`.
+/// Pass `head_disc = 0` to learn the head's discriminator from the first valid `M=1` packet,
+/// or a non-zero `head_disc` to strictly filter to a single head.
+pub fn MultipointTail.new(head_disc: u32) -> MultipointTail {
+    MultipointTail {
+        state: .Down,
+        local_diag: .None,
+        head_disc,
+        head_min_tx_us: 0,
+        head_detect_mult: 0,
+        last_rx_us: .None,
+        auth_replay: .None,
+    }
+}
+
+/// Current tail detection timeout in microseconds (`head_detect_mult * head_min_tx_us`) per RFC 8562 §5.13.3.
+pub fn MultipointTail.detect_time_us(t: MultipointTail) -> u64 {
+    t.head_detect_mult.to_u64() * t.head_min_tx_us.to_u64()
+}
+
+priv fn packet_targets_mp_tail(t: MultipointTail, pkt: ControlPacket) -> bool {
+    if pkt.version != VERSION_1 || pkt.state == .Init || pkt.detect_mult == 0u8 {
+        return false
+    }
+    if !pkt.multipoint || !pkt.demand || pkt.poll || pkt.final_bit {
+        return false
+    }
+    if pkt.my_discriminator == 0u32 || pkt.your_discriminator != 0u32 {
+        return false
+    }
+    if t.head_disc != 0u32 && pkt.my_discriminator != t.head_disc {
+        return false
+    }
+    true
+}
+
+priv fn mp_tail_receive_inner(mut t: MultipointTail, pkt: ControlPacket, now_us: u64) -> Vec<SessionEvent> {
+    let events: Vec<SessionEvent> = []
+    if t.state == .AdminDown || !packet_targets_mp_tail(t, pkt) {
+        return events
+    }
+
+    if t.head_disc == 0u32 {
+        t.head_disc = pkt.my_discriminator
+    }
+    t.head_min_tx_us = pkt.desired_min_tx_us
+    t.head_detect_mult = pkt.detect_mult
+    t.last_rx_us = .Some(now_us)
+
+    if pkt.state == .Up {
+        if t.state == .Down {
+            t.state = .Up
+            t.local_diag = .None
+            events.push(.StateChanged(Transition { from: .Down, to: .Up, diag: .None }))
+        }
+    } else if pkt.state is .Down | .AdminDown {
+        if t.state == .Up {
+            t.state = .Down
+            t.local_diag = .NeighborSignaledSessionDown
+            events.push(.StateChanged(Transition { from: .Up, to: .Down, diag: .NeighborSignaledSessionDown }))
+        }
+    }
+    events
+}
+
+/// Processes an incoming unauthenticated RFC 8562 `M=1` packet from the multipoint head at `now_us`.
+/// Rejects non-multipoint (`M=0`), non-demand (`D=0`), Poll/Final, `Sta=Init`, authenticated (`A=1`),
+/// or non-zero `your_discriminator` packets.
+pub fn MultipointTail.receive(mut t: MultipointTail, pkt: ControlPacket, now_us: u64) -> Vec<SessionEvent> {
+    if pkt.auth is .Some(_) {
+        return []
+    }
+    mp_tail_receive_inner(mut t, pkt, now_us)
+}
+
+/// Verifies an authenticated RFC 8562 `M=1` packet using `t.auth_replay` and delivers it to `t`.
+pub fn MultipointTail.receive_authenticated(
+    mut t: MultipointTail,
+    wire: [u8],
+    key: AuthKey,
+    now_us: u64,
+) -> Vec<SessionEvent> fails { Error } {
+    let meticulous: bool = auth_type_is_meticulous(key.auth_type)
+    let replay: AuthReplayState = match t.auth_replay {
+        .Some(r) => r,
+        .None => AuthReplayState.new(0u32, meticulous),
+    }
+    let mult: u8 = if t.head_detect_mult == 0u8 { 3u8 } else { t.head_detect_mult }
+    let pkt: ControlPacket = verify_control_with_replay(
+        wire,
+        key,
+        mut replay,
+        mult,
+        now_us,
+        t.detect_time_us(),
+    )?
+    if t.state == .AdminDown || !packet_targets_mp_tail(t, pkt) {
+        return []
+    }
+    t.auth_replay = .Some(replay)
+    mp_tail_receive_inner(mut t, pkt, now_us)
+}
+
+/// Verifies an authenticated RFC 8562 `M=1` packet against `chain` and delivers it to `t`.
+pub fn MultipointTail.receive_authenticated_keychain(
+    mut t: MultipointTail,
+    wire: [u8],
+    chain: KeyChain,
+    now_us: u64,
+) -> Vec<SessionEvent> fails { Error } {
+    let replay: AuthReplayState = match t.auth_replay {
+        .Some(r) => r,
+        .None => AuthReplayState.new(0u32, true),
+    }
+    let mult: u8 = if t.head_detect_mult == 0u8 { 3u8 } else { t.head_detect_mult }
+    let pkt: ControlPacket = verify_control_keychain_with_replay(
+        wire,
+        chain,
+        mut replay,
+        mult,
+        now_us,
+        t.detect_time_us(),
+    )?
+    if t.state == .AdminDown || !packet_targets_mp_tail(t, pkt) {
+        return []
+    }
+    t.auth_replay = .Some(replay)
+    mp_tail_receive_inner(mut t, pkt, now_us)
+}
+
+/// Advances tail timers at `now_us`, expiring `Up -> Down` (`ControlDetectionTimeExpired`)
+/// if no head packet has arrived within `detect_time_us()`.
+pub fn MultipointTail.tick(mut t: MultipointTail, now_us: u64) -> Vec<SessionEvent> {
+    let events: Vec<SessionEvent> = []
+    if t.auth_replay is .Some(r) {
+        let replay: AuthReplayState = r
+        let _ = replay.check_silence_reset(now_us, t.detect_time_us())
+        t.auth_replay = .Some(replay)
+    }
+    if t.state == .Up && t.last_rx_us is .Some(last) {
+        let detect: u64 = t.detect_time_us()
+        if detect > 0u64 && now_us >= last && (now_us - last) >= detect {
+            t.state = .Down
+            t.local_diag = .ControlDetectionTimeExpired
+            t.last_rx_us = .None
+            events.push(.StateChanged(Transition {
+                from: .Up,
+                to: .Down,
+                diag: .ControlDetectionTimeExpired,
+            }))
+        }
+    }
+    events
+}

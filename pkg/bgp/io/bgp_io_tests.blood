@@ -1,0 +1,454 @@
+/// Live TCP loopback integration tests for `net.bgp.io` (`BgpPeer`, `BmpCollector`, `RtrClient`).
+namespace net.bgp.io
+
+priv fn run_server_peer(
+    listener: std.os.Fd,
+    cfg_b: net.bgp.SessionConfig,
+    f4: net.bgp.AddressFamily,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let peer_fd: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail Error.Io(e) }
+    let peer_b: BgpPeer = BgpPeer.from_fd(move peer_fd, cfg_b)?
+    let step_res: Result<bool, Error> = try {
+        let neg_b: net.bgp.NegotiatedSession = peer_b.establish(3_000)?
+        assert neg_b.peer_asn == 65001 && neg_b.hold_time == 60
+
+        let upd: net.bgp.Message = .Update {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65002] }]),
+                .NextHop(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])),
+            ],
+            nlri: [net.bgp.Prefix.v4(203, 0, 113, 0, 24)],
+        }
+        peer_b.send_update(upd)?
+        peer_b.send_eor(f4)?
+
+        let acts: Vec<net.bgp.FsmAction> = peer_b.poll_actions(3_000)?
+        let saw_rr: bool = false
+        for i in 0..acts.len() {
+            if acts[i] is .ReceivedRouteRefresh { afi: .Ipv4, safi: .Unicast, .. } { saw_rr = true }
+        }
+        .Ok(saw_rr)
+    } catch { e => .Err(e) }
+    BgpPeer.shutdown(move peer_b, net.bgp.NOTIF_CEASE, net.bgp.CEASE_ADMIN_SHUTDOWN)
+    step_res?
+}
+
+priv fn run_bmp_exporter(bmp_port: u16) -> bool needs { std.sys.Net } fails { Error } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(bmp_port), .None) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    let init_w: Vec<u8> = net.bgp.encode_bmp(.Initiation([
+        net.bgp.BmpTlv { kind: 2u16, value: std.bytes.of_str("pe-syd01") },
+    ])) catch { e => fail .Protocol(e) }
+    std.sys.Net.send(fd, init_w.view_of()) catch { e => fail .Io(e) }
+    true
+}
+
+priv fn run_rtr_cache_server(rtr_listener: std.os.Fd) -> bool needs { std.sys.Net } fails { Error } {
+    let fd: std.os.Fd = std.sys.Net.accept(rtr_listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 64) catch { e => fail .Io(e) }
+    let (q, _) = net.bgp.decode_rtr(rx.view_of()) catch { e => fail .Protocol(e) }
+    assert q is .ResetQuery { version: 2 }
+
+    let pdus: Vec<net.bgp.RtrPdu> = [
+        .CacheResponse { version: net.bgp.RTR_VERSION_2, session_id: 77 },
+        .Ipv4Prefix {
+            version: net.bgp.RTR_VERSION_2, announce: true, prefix_len: 24, max_len: 24,
+            addr: std.sys.Ipv4Addr.from_octets([198, 51, 100, 0]), asn: 65001,
+        },
+        .Aspa {
+            version: net.bgp.RTR_VERSION_2, announce: true,
+            customer_asn: 65001, provider_asns: [2914, 3356],
+        },
+        .EndOfData {
+            version: net.bgp.RTR_VERSION_2, session_id: 77, serial: 501,
+            refresh_interval: 3600, retry_interval: 600, expire_interval: 7200,
+        },
+    ]
+    for i in 0..pdus.len() {
+        let w: Vec<u8> = net.bgp.encode_rtr(pdus[i]) catch { e => fail .Protocol(e) }
+        std.sys.Net.send(fd, w.view_of()) catch { e => fail .Io(e) }
+    }
+    true
+}
+
+test "live tcp loopback drives two BgpPeer speakers to Established, exchanges UPDATE, EoR, and RouteRefresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let f4: net.bgp.AddressFamily = net.bgp.AddressFamily { afi: .Ipv4, safi: .Unicast }
+        let cfg_a: net.bgp.SessionConfig = net.bgp.SessionConfig {
+            local_asn: 65001,
+            peer_asn: 65002,
+            local_bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]),
+            hold_time: 90,
+            families: [f4],
+        }
+        let cfg_b: net.bgp.SessionConfig = net.bgp.SessionConfig {
+            local_asn: 65002,
+            peer_asn: 65001,
+            local_bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]),
+            hold_time: 60,
+            families: [f4],
+        }
+
+        let ok: bool = scope {
+            let srv = fork { run_server_peer(listener, cfg_b, f4)? }
+            let run_res: Result<bool, Error> = try {
+                let peer_a: BgpPeer = BgpPeer.connect(std.sys.SocketAddr.localhost(port), cfg_a, 3_000)?
+                let inner: Result<bool, Error> = try {
+                    let neg_a: net.bgp.NegotiatedSession = peer_a.establish(3_000)?
+                    assert neg_a.peer_asn == 65002 && neg_a.hold_time == 60
+
+                    let saw_upd: bool = false
+                    let saw_eor: bool = false
+                    let loops: u64 = 0
+                    while (!saw_upd || !saw_eor) && loops < 10 {
+                        let acts: Vec<net.bgp.FsmAction> = peer_a.poll_actions(3_000)?
+                        for i in 0..acts.len() {
+                            match acts[i] {
+                                .ReceivedUpdate(_) => { saw_upd = true },
+                                .ReceivedEndOfRib(fam) => { if fam == f4 { saw_eor = true } },
+                                _ => (),
+                            }
+                        }
+                        loops += 1
+                    }
+                    assert saw_upd && saw_eor
+                    peer_a.send_route_refresh(.Ipv4, .Unicast, net.bgp.RR_SUBTYPE_NORMAL)?
+                    let notif_acts: Vec<net.bgp.FsmAction> = peer_a.poll_actions(3_000)?
+                    let saw_cease: bool = false
+                    for i in 0..notif_acts.len() {
+                        if notif_acts[i] is .ReceivedNotification { code: 6, subcode: 2, .. } { saw_cease = true }
+                    }
+                    .Ok(saw_cease)
+                } catch { e => .Err(e) }
+                BgpPeer.close(move peer_a)
+                inner
+            } catch { e => .Err(e) }
+            let srv_ok: bool = srv.join()?
+            let cli_ok: bool = run_res?
+            srv_ok && cli_ok
+        }
+        assert ok
+    }
+}
+
+test "live tcp loopback drives BmpCollector and RtrClient v2 sync" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. BMP v3 collector loopback
+        let collector: BmpCollector = BmpCollector.bind(std.sys.SocketAddr.localhost(0))?
+        defer BmpCollector.close(move collector)
+        let bmp_port: u16 = collector.local_port()?
+        let bmp_ok: bool = scope {
+            let exporter = fork { run_bmp_exporter(bmp_port)? }
+            let acc_res: Result<bool, Error> = try {
+                match collector.accept(3_000)? {
+                    .None => .Ok(false),
+                    .Some(sess) => {
+                        let msg_res = try sess.next_message(3_000)
+                        BmpSession.close(move sess)
+                        match msg_res {
+                            .Ok(.Some(.Initiation(tlvs))) => .Ok(tlvs.len() == 1),
+                            .Ok(_) => .Ok(false),
+                            .Err(e) => .Err(e),
+                        }
+                    },
+                }
+            } catch { e => .Err(e) }
+            let exp_ok: bool = exporter.join()?
+            exp_ok && acc_res?
+        }
+        assert bmp_ok
+
+        // 2. RPKI-RTR v2 cache client loopback (VRPs + ASPA)
+        let rtr_listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move rtr_listener)
+        let rtr_port: u16 = std.sys.Net.local_port(rtr_listener)?
+
+        let rtr_ok: bool = scope {
+            let cache_srv = fork { run_rtr_cache_server(rtr_listener)? }
+            let vrps: net.bgp.VrpTable = net.bgp.VrpTable.new()
+            let aspas: net.bgp.AspaTable = net.bgp.AspaTable.new()
+            let sync_res: Result<(u16, u32), Error> = try {
+                let cli: RtrClient = RtrClient.connect(std.sys.SocketAddr.localhost(rtr_port), net.bgp.RTR_VERSION_2, 3_000)?
+                let inner = try cli.sync_reset(mut vrps, mut aspas, 3_000)
+                RtrClient.close(move cli)
+                inner
+            } catch { e => .Err(e) }
+            let srv_ok: bool = cache_srv.join()?
+            let (sid, serial) = sync_res?
+            assert sid == 77u16 && serial == 501u32
+            assert vrps.validate_origin(net.bgp.Prefix.v4(198, 51, 100, 0, 24), 65001) == net.bgp.RovState.Valid
+            assert aspas.verify_upstream([net.bgp.AsSegment { kind: .AsSequence, asns: [2914, 65001] }]) == net.bgp.AspaState.Valid
+            srv_ok
+        }
+        assert rtr_ok
+    }
+}
+
+priv fn run_addpath_gr_server(
+    listener: std.os.Fd,
+    cfg_b: net.bgp.SessionConfig,
+    f4: net.bgp.AddressFamily,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let peer_fd: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail Error.Io(e) }
+    let peer_b: BgpPeer = BgpPeer.from_fd(move peer_fd, cfg_b)?
+    let step_res: Result<bool, Error> = try {
+        let neg_b: net.bgp.NegotiatedSession = peer_b.establish(3_000)?
+        assert neg_b.add_path_tx == [f4] && !neg_b.extended_message
+
+        // 1. Outbound > 4096 UPDATE must be rejected when extended_message == false (RFC 8654 §4).
+        let many_pfx: Vec<net.bgp.Prefix> = []
+        for i in 0..1100u64 {
+            many_pfx.push(net.bgp.Prefix.v4(10u8, ((i >> 8u64) & 0xffu64).to_u8(), (i & 0xffu64).to_u8(), 0u8, 24u8))
+        }
+        let oversized: net.bgp.Message = .Update {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65002] }]),
+                .NextHop(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])),
+            ],
+            nlri: many_pfx,
+        }
+        let over_res = try peer_b.send_update(oversized)
+        assert over_res is .Err(.Protocol(.MessageTooLarge))
+
+        // 2. Send live ADD-PATH IPv4 UPDATE with 2 path IDs + EoR.
+        let ap_upd: net.bgp.AddPathUpdate = net.bgp.AddPathUpdate {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65002] }]),
+                .NextHop(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])),
+            ],
+            nlri: [
+                net.bgp.AddPathPrefix { path_id: 101, prefix: net.bgp.Prefix.v4(203, 0, 113, 0, 24) },
+                net.bgp.AddPathPrefix { path_id: 102, prefix: net.bgp.Prefix.v4(203, 0, 113, 0, 24) },
+            ],
+        }
+        peer_b.send_add_path_update(ap_upd)?
+        peer_b.send_eor(f4)?
+
+        // 3. Send malformed ADD-PATH UPDATE (3-byte COMMUNITIES) -> client treats-as-withdraw without session reset.
+        let bad_ap: net.bgp.AddPathUpdate = net.bgp.AddPathUpdate {
+            withdrawn: [],
+            attrs: [
+                .Origin(.Igp),
+                .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65002] }]),
+                .NextHop(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])),
+                .Unknown { flags: 0xc0u8, code: 8u8, data: [1u8, 2u8, 3u8] },
+            ],
+            nlri: [
+                net.bgp.AddPathPrefix { path_id: 101, prefix: net.bgp.Prefix.v4(203, 0, 113, 0, 24) },
+            ],
+        }
+        peer_b.send_add_path_update(bad_ap)?
+
+        // Wait for client's RouteRefresh proving session stayed Established after RFC 7606 treat-as-withdraw!
+        let acts: Vec<net.bgp.FsmAction> = peer_b.poll_actions(3_000)?
+        let saw_rr: bool = false
+        for i in 0..acts.len() {
+            if acts[i] is .ReceivedRouteRefresh { afi: .Ipv4, safi: .Unicast, .. } { saw_rr = true }
+        }
+        .Ok(saw_rr)
+    } catch { e => .Err(e) }
+    // Close abruptly (TCP EOF without NOTIFICATION) to trigger Graceful Restart PreserveStaleRoutes on peer_a!
+    BgpPeer.close(move peer_b)
+    step_res?
+}
+
+test "live BgpPeer handles ADD-PATH IPv4 UPDATE, RFC 7606 treat-as-withdraw, RFC 8654 4096 cap, and GR EOF PreserveStaleRoutes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let f4: net.bgp.AddressFamily = net.bgp.AddressFamily { afi: .Ipv4, safi: .Unicast }
+        let cfg_a: net.bgp.SessionConfig = net.bgp.SessionConfig {
+            local_asn: 65001,
+            peer_asn: 65002,
+            local_bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]),
+            hold_time: 60,
+            families: [f4],
+            add_path: [net.bgp.AddPathFamily { afi: .Ipv4, safi: .Unicast, mode: .Receive }],
+        }
+        let cfg_b: net.bgp.SessionConfig = net.bgp.SessionConfig {
+            local_asn: 65002,
+            peer_asn: 65001,
+            local_bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]),
+            hold_time: 60,
+            families: [f4],
+            add_path: [net.bgp.AddPathFamily { afi: .Ipv4, safi: .Unicast, mode: .Send }],
+            graceful_restart_time: 60,
+            graceful_restart_families: [net.bgp.GracefulRestartFamily { afi: .Ipv4, safi: .Unicast, forwarding_preserved: true }],
+        }
+
+        let ok: bool = scope {
+            let srv = fork { run_addpath_gr_server(listener, cfg_b, f4)? }
+            let cli_res: Result<bool, Error> = try {
+                let peer_a: BgpPeer = BgpPeer.connect(std.sys.SocketAddr.localhost(port), cfg_a, 3_000)?
+                let inner: Result<bool, Error> = try {
+                    let neg_a: net.bgp.NegotiatedSession = peer_a.establish(3_000)?
+                    assert neg_a.add_path_rx == [f4]
+
+                    let saw_ap_upd: bool = false
+                    let saw_eor: bool = false
+                    let saw_taw_ap: bool = false
+                    let loops: u64 = 0
+                    while (!saw_ap_upd || !saw_eor || !saw_taw_ap) && loops < 10 {
+                        let acts: Vec<net.bgp.FsmAction> = peer_a.poll_actions(3_000)?
+                        for i in 0..acts.len() {
+                            match acts[i] {
+                                .ReceivedAddPathUpdate(u) => {
+                                    if u.nlri.len() == 2 && u.nlri[0].path_id == 101 && u.nlri[1].path_id == 102 {
+                                        saw_ap_upd = true
+                                    }
+                                    if u.nlri.is_empty() && u.withdrawn.len() == 1 && u.withdrawn[0].path_id == 101 {
+                                        saw_taw_ap = true
+                                    }
+                                },
+                                .ReceivedEndOfRib(fam) => { if fam == f4 { saw_eor = true } },
+                                _ => (),
+                            }
+                        }
+                        loops += 1
+                    }
+                    assert saw_ap_upd && saw_eor && saw_taw_ap
+                    assert peer_a.state() == net.bgp.SessionState.Established
+
+                    // Prove session stayed alive, then wait for peer_b's abrupt TCP close (GR EOF).
+                    peer_a.send_route_refresh(.Ipv4, .Unicast, net.bgp.RR_SUBTYPE_NORMAL)?
+                    let eof_acts: Vec<net.bgp.FsmAction> = peer_a.poll_actions(3_000)?
+                    let saw_preserve: bool = false
+                    for i in 0..eof_acts.len() {
+                        if eof_acts[i] is .PreserveStaleRoutes { families, stale_timeout_ms: 60_000 } && families == [f4] {
+                            saw_preserve = true
+                        }
+                    }
+                    // Subsequent poll_actions on already-Idle closed socket must fail .ConnectionClosed.
+                    let second_eof = try peer_a.poll_actions(500)
+                    .Ok(saw_preserve && (second_eof is .Err(.ConnectionClosed)))
+                } catch { e => .Err(e) }
+                BgpPeer.close(move peer_a)
+                inner
+            } catch { e => .Err(e) }
+            let srv_ok: bool = srv.join()?
+            let cli_ok: bool = cli_res?
+            srv_ok && cli_ok
+        }
+        assert ok
+    }
+}
+
+test "RtrClient.sync_reset atomically replaces stale VRPs and ASPAs per RFC 8210 §6.3" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rtr_listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move rtr_listener)
+        let rtr_port: u16 = std.sys.Net.local_port(rtr_listener)?
+
+        let ok: bool = scope {
+            let cache_srv = fork { run_rtr_cache_server(rtr_listener)? }
+            let vrps: net.bgp.VrpTable = net.bgp.VrpTable.new()
+            let aspas: net.bgp.AspaTable = net.bgp.AspaTable.new()
+            // Pre-populate stale entries that are NOT present in the cache's reset snapshot.
+            vrps.insert(net.bgp.VrpEntry {
+                prefix: net.bgp.Prefix.v4(192, 0, 2, 0, 24),
+                max_len: 24,
+                asn: 64496,
+            })
+            aspas.insert(64496, [64497])
+            assert vrps.len() == 1 && aspas.len() == 1
+
+            let sync_res: Result<(u16, u32), Error> = try {
+                let cli: RtrClient = RtrClient.connect(std.sys.SocketAddr.localhost(rtr_port), net.bgp.RTR_VERSION_2, 3_000)?
+                let inner = try cli.sync_reset(mut vrps, mut aspas, 3_000)
+                RtrClient.close(move cli)
+                inner
+            } catch { e => .Err(e) }
+            let srv_ok: bool = cache_srv.join()?
+            let _ = sync_res?
+            // Stale VRP and ASPA MUST be gone; only new cache records exist.
+            assert vrps.len() == 1 && aspas.len() == 1
+            assert vrps.validate_origin(net.bgp.Prefix.v4(192, 0, 2, 0, 24), 64496) == net.bgp.RovState.NotFound
+            assert vrps.validate_origin(net.bgp.Prefix.v4(198, 51, 100, 0, 24), 65001) == net.bgp.RovState.Valid
+            assert aspas.verify_upstream([net.bgp.AsSegment { kind: .AsSequence, asns: [64497, 64496] }]) == net.bgp.AspaState.Unknown
+            srv_ok
+        }
+        assert ok
+    }
+}
+
+priv fn run_notif_plus_garbage_server(
+    listener: std.os.Fd,
+    cfg_b: net.bgp.SessionConfig,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let peer_fd: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail Error.Io(e) }
+    let peer_b: BgpPeer = BgpPeer.from_fd(move peer_fd, cfg_b)?
+    let step_res: Result<bool, Error> = try {
+        let _ = peer_b.establish(3_000)?
+        // Pipeline a NOTIFICATION immediately followed by invalid garbage bytes in one TCP write.
+        let notif: Vec<u8> = net.bgp.encode_message(
+            .Notification { code: net.bgp.NOTIF_CEASE, subcode: net.bgp.CEASE_ADMIN_RESET, data: [] },
+            true,
+        ) catch { e => fail .Protocol(e) }
+        let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(notif.len() + 32)
+        combined.push_bytes(notif.view_of())
+        combined.push_bytes([0u8; 32])
+        send_all_fd(peer_b.fd, mut peer_b.poller, combined.view_of(), 3_000u32)?
+        .Ok(true)
+    } catch { e => .Err(e) }
+    BgpPeer.close(move peer_b)
+    step_res?
+}
+
+test "BgpPeer.poll_actions stops draining immediately after CloseConnection / Idle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let f4: net.bgp.AddressFamily = net.bgp.AddressFamily { afi: .Ipv4, safi: .Unicast }
+        let cfg_a: net.bgp.SessionConfig = net.bgp.SessionConfig {
+            local_asn: 65001, peer_asn: 65002,
+            local_bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]),
+            hold_time: 60, families: [f4],
+        }
+        let cfg_b: net.bgp.SessionConfig = net.bgp.SessionConfig {
+            local_asn: 65002, peer_asn: 65001,
+            local_bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]),
+            hold_time: 60, families: [f4],
+        }
+
+        let ok: bool = scope {
+            let srv = fork { run_notif_plus_garbage_server(listener, cfg_b)? }
+            let cli_res: Result<bool, Error> = try {
+                let peer_a: BgpPeer = BgpPeer.connect(std.sys.SocketAddr.localhost(port), cfg_a, 3_000)?
+                let inner: Result<bool, Error> = try {
+                    let _ = peer_a.establish(3_000)?
+                    // Must return ReceivedNotification + CloseConnection cleanly without failing on trailing garbage!
+                    let acts: Vec<net.bgp.FsmAction> = peer_a.poll_actions(3_000)?
+                    let saw_notif: bool = false
+                    let saw_close: bool = false
+                    for i in 0..acts.len() {
+                        if acts[i] is .ReceivedNotification { code: 6, subcode: 4, .. } { saw_notif = true }
+                        if acts[i] is .CloseConnection { saw_close = true }
+                    }
+                    .Ok(saw_notif && saw_close && peer_a.state() == net.bgp.SessionState.Idle)
+                } catch { e => .Err(e) }
+                BgpPeer.close(move peer_a)
+                inner
+            } catch { e => .Err(e) }
+            let srv_ok: bool = srv.join()?
+            let cli_ok: bool = cli_res?
+            srv_ok && cli_ok
+        }
+        assert ok
+    }
+}

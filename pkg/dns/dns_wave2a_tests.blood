@@ -1,0 +1,2067 @@
+/// Comprehensive Wave 2A tests for `net.dns`:
+/// - RFC 1035 label escaping & binary labels, trailing-byte rejection, Nsec3Param, name compression
+/// - RFC 8945 signed BADTIME (18), TSIG-wired UDP/TCP clients, §5.3.1 multi-message TSIG chaining
+/// - DNSSEC DS (SHA-1/256/384), RFC 5155 NSEC3 vectors, RRSIG (RSA-256/512, P-256, P-384, Ed25519)
+/// - Live loopback DoT (`tls.Unaudited`), offline DoH (`http.Client.Stub`), RFC 9250 DoQ framing
+/// - RFC 2136 Dynamic UPDATE, RFC 1996 NOTIFY, RFC 1035 master zone file parser
+/// - Reusable `UdpServer` / `TcpServer` / `Handler` (plain & TSIG)
+/// - `StubResolver` (`/etc/hosts`, `ndots`/`search`, `ResponseCache` TTL & SOA negative, failover, CNAME loop guard)
+namespace net.dns
+
+// ---------------------------------------------------------------------------
+// 1. Wire & Codec Bug Fixes + RFC 1035 Name Compression
+// ---------------------------------------------------------------------------
+
+test "rfc 1035 label escaping, binary labels, trailing-byte rejection, and Nsec3Param codec" {
+    // 1. Escaped dot, backslash, space, and raw binary octets round-trip losslessly.
+    let names: Vec<str> = [
+        "a\\.b.example",
+        "x\\\\y.example",
+        "My\\032Printer._ipp._tcp.local",
+        "\\000\\128\\255.bin.example",
+    ]
+    for i in 0..names.len() {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_name(names[i], mut buf)?
+        let (dec, next) = decode_name(buf.view_of(), 0)?
+        assert dec == names[i]
+        assert next == buf.len()
+    }
+
+    // 2. Malformed names & escapes rejected cleanly without panicking.
+    assert (try { let b = std.bytes.Bytes.new(); encode_name("trailing\\", mut b)? }) is .Err(.BadName { .. })
+    assert (try { let b = std.bytes.Bytes.new(); encode_name("\\999.a", mut b)? }) is .Err(.BadName { .. })
+    assert (try { let b = std.bytes.Bytes.new(); encode_name("\\12x.a", mut b)? }) is .Err(.BadName { .. })
+    assert (try { let b = std.bytes.Bytes.new(); encode_name("a..b", mut b)? }) is .Err(.BadName { .. })
+    assert (try { let b = std.bytes.Bytes.new(); encode_name("..", mut b)? }) is .Err(.BadName { .. })
+    assert (try { let b = std.bytes.Bytes.new(); encode_name("a..", mut b)? }) is .Err(.BadName { .. })
+
+    // 3. Trailing garbage bytes rejected by decode_message.
+    let q: Message = build_query(0x1111, "strict.example", .A, QueryFlags { edns_udp_size: 0 })
+    let wire: Vec<u8> = encode_message(q)?
+    let padded: Vec<u8> = wire.clone()
+    padded.push(0xdeu8)
+    padded.push(0xadu8)
+    assert (try decode_message(padded.view_of())) is .Err(.TrailingBytes { extra: 2u64 })
+
+    // 4. Typed Nsec3Param (Type 51) round-trips instead of falling through to .Raw.
+    let n3p_msg: Message = Message {
+        header: Header { id: 0x2222, is_response: true, authoritative: true },
+        questions: [Question { name: "example.org", qtype: .Nsec3Param }],
+        answers: [
+            Record {
+                name: "example.org",
+                rtype: .Nsec3Param,
+                ttl: 3600,
+                rdata: .Nsec3Param { hash_alg: 1u8, flags: 0u8, iterations: 12u16, salt: [0xaa, 0xbb] },
+            },
+        ],
+    }
+    let n3p_wire: Vec<u8> = encode_message(n3p_msg)?
+    let n3p_dec: Message = decode_message(n3p_wire.view_of())?
+    assert n3p_dec.answers.len() == 1
+    assert n3p_dec.answers[0].rdata == Rdata.Nsec3Param { hash_alg: 1u8, flags: 0u8, iterations: 12u16, salt: [0xaa, 0xbb] }
+}
+
+test "encode_message_compressed shrinks repeated suffixes and never compresses non-compressible RR types" {
+    let msg: Message = Message {
+        header: Header { id: 0x3344, is_response: true, authoritative: true },
+        questions: [Question { name: "www.isp.example", qtype: .A }],
+        answers: [
+            Record { name: "www.isp.example", rtype: .Cname, ttl: 300, rdata: .Cname("edge1.pop.isp.example") },
+            Record { name: "edge1.pop.isp.example", rtype: .A, ttl: 300, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 10])) },
+            Record { name: "isp.example", rtype: .Mx, ttl: 600, rdata: .Mx { preference: 10, exchange: "mail.isp.example" } },
+            Record { name: "isp.example", rtype: .Ns, ttl: 3600, rdata: .Ns("ns1.isp.example") },
+            Record { name: "isp.example", rtype: .Ns, ttl: 3600, rdata: .Ns("ns2.isp.example") },
+            Record {
+                name: "isp.example",
+                rtype: .Soa,
+                ttl: 3600,
+                rdata: .Soa {
+                    mname: "ns1.isp.example",
+                    rname: "noc.isp.example",
+                    serial: 1, refresh: 3600, retry: 600, expire: 86400, minimum: 300,
+                },
+            },
+            // Non-compressible RDATA types (RFC 3597 / RFC 4034 / RFC 9460):
+            Record {
+                name: "www.isp.example",
+                rtype: .Rrsig,
+                ttl: 300,
+                rdata: .Rrsig {
+                    type_covered: .A, algorithm: 15, labels: 3, original_ttl: 300,
+                    sig_expiration: 2_000_000_000, sig_inception: 1_700_000_000,
+                    key_tag: 1234, signer_name: "isp.example", signature: [0x11, 0x22, 0x33, 0x44],
+                },
+            },
+            Record {
+                name: "isp.example",
+                rtype: .Nsec,
+                ttl: 300,
+                rdata: .Nsec { next_domain: "www.isp.example", types: [.A, .Rrsig, .Nsec] },
+            },
+            Record {
+                name: "isp.example",
+                rtype: .Https,
+                ttl: 300,
+                rdata: .Svcb { priority: 1, target: "edge1.pop.isp.example", params: [] },
+            },
+        ],
+    }
+
+    let raw_uncomp: Vec<u8> = encode_message(msg)?
+    let raw_comp: Vec<u8> = encode_message_compressed(msg)?
+    assert raw_comp.len() < raw_uncomp.len()
+
+    let dec: Message = decode_message(raw_comp.view_of())?
+    assert dec == msg
+
+    // Verify directly on wire that RRSIG signer_name, NSEC next_domain, and HTTPS target were NOT compressed!
+    let rrsig_signer_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_name("isp.example", mut rrsig_signer_wire)?
+    let nsec_next_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_name("www.isp.example", mut nsec_next_wire)?
+    let svcb_target_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_name("edge1.pop.isp.example", mut svcb_target_wire)?
+
+    // Walk compressed packet to the RRSIG, NSEC, HTTPS RDATA slices and confirm full uncompressed wire names!
+    let off: u64 = HEADER_LEN
+    let (_, q_end) = decode_name(raw_comp.view_of(), off)?
+    off = q_end + 4
+    let rrsig_checked: bool = false
+    let nsec_checked: bool = false
+    let https_checked: bool = false
+    for _ in 0..msg.answers.len() {
+        let (_, at) = decode_name(raw_comp.view_of(), off)?
+        let rtype: RecordType = RecordType.from_u16(std.bytes.load_u16_be(raw_comp.view_of(), at))
+        let rdlen: u64 = std.bytes.load_u16_be(raw_comp.view_of(), at + 8).to_u64()
+        let rstart: u64 = at + 10
+        let rdata_bytes: [u8] = raw_comp.view_of()[rstart..rstart + rdlen]
+        match rtype {
+            .Rrsig => {
+                // signer_name begins at offset 18 inside RRSIG RDATA and MUST match full wire bytes.
+                let sn_len: u64 = rrsig_signer_wire.len()
+                assert std.bytes.eq(rdata_bytes[18..18 + sn_len], rrsig_signer_wire.view_of())
+                rrsig_checked = true
+            },
+            .Nsec => {
+                let nn_len: u64 = nsec_next_wire.len()
+                assert std.bytes.eq(rdata_bytes[0..nn_len], nsec_next_wire.view_of())
+                nsec_checked = true
+            },
+            .Https => {
+                // target begins at offset 2 (after 2-byte priority) and MUST match full wire bytes.
+                let tg_len: u64 = svcb_target_wire.len()
+                assert std.bytes.eq(rdata_bytes[2..2 + tg_len], svcb_target_wire.view_of())
+                https_checked = true
+            },
+            _ => (),
+        }
+        off = rstart + rdlen
+    }
+    assert rrsig_checked && nsec_checked && https_checked
+}
+
+test "Dns.Mock matches case-insensitively and trailing-dot-insensitively, and resolv/hosts preserve zones" {
+    let rules: Vec<MockRule> = [
+        MockRule {
+            name: .Some("api.example.com"),
+            qtype: .Some(.A),
+            response: Message {
+                header: Header { id: 1, is_response: true },
+                answers: [Record { name: "api.example.com", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 42])) }],
+            },
+        },
+    ]
+    let opts: QueryOptions = QueryOptions { server: std.sys.SocketAddr.localhost(PORT_DEFAULT) }
+    provide { Dns.Mock(rules) } {
+        let m1: Message = Dns.query(opts, "API.EXAMPLE.COM.", .A)?
+        assert m1.answers.len() == 1
+        assert m1.answers[0].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 42]))
+    }
+
+    // ResolvConf preserves IPv6 zone IDs alongside backward-compatible nameservers Vec.
+    let rc: ResolvConf = parse_resolv_conf("nameserver 1.1.1.1\nnameserver fe80::1%eth0\n")
+    let entries: Vec<ResolvNameserver> = rc.nameserver_entries()
+    assert entries.len() == 2
+    assert entries[0].zone == .None
+    assert entries[1].zone == .Some("eth0")
+
+    // /etc/hosts parser supports IPv4, IPv6, comments, aliases, and reverse PTR lookup.
+    let hosts: HostsTable = parse_hosts(
+        "# static hosts\n127.0.0.1 localhost router.local # comment\n::1 localhost ip6-localhost\n198.51.100.9 core1.corp.example core1\n",
+    )
+    assert hosts.lookup_v4("LOCALHOST.") == [std.sys.Ipv4Addr.LOCALHOST]
+    assert hosts.lookup_v4("core1") == [std.sys.Ipv4Addr.from_octets([198, 51, 100, 9])]
+    assert hosts.lookup_v6("ip6-localhost") == [std.sys.Ipv6Addr.LOCALHOST]
+    assert hosts.lookup_ptr(.V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 9]))) == .Some("core1.corp.example")
+}
+
+// ---------------------------------------------------------------------------
+// 2. TSIG BADTIME, TSIG-wired UdpClient/TcpClient, and §5.3.1 Multi-Message Chaining
+// ---------------------------------------------------------------------------
+
+test "rfc 8945 signed BADTIME response surfaces server_time and rejects unsigned/tampered BADTIME" {
+    let key: TsigKey = TsigKey {
+        name: "sync.example",
+        algorithm: .HmacSha256,
+        secret: std.bytes.of_str("badtime-test-secret-key-bytes"),
+    }
+    let req: Message = build_query(0x9999, "example.net", .A, QueryFlags {})
+    let client_time: u64 = 1_700_000_000u64
+    let server_time: u64 = 1_700_005_555u64
+    let (_, req_mac) = sign_tsig_message(req, key, client_time, 300u16, .None)?
+
+    let err_msg: Message = Message {
+        header: Header { id: 0x9999, is_response: true, rcode: .NotAuth },
+        questions: [Question { name: "example.net", qtype: .A }],
+    }
+    let (badtime_wire, _) = sign_tsig_badtime_response(
+        err_msg,
+        key,
+        client_time,
+        300u16,
+        server_time,
+        req_mac,
+    )?
+
+    // Even when client's local clock has drifted far past fudge, MAC-verified BADTIME surfaces TsigBadTime!
+    let res = try verify_tsig_message(badtime_wire.view_of(), key, client_time + 9999u64, .Some(req_mac.clone()))
+    assert res is .Err(.TsigBadTime { server_time: .Some(1_700_005_555u64) })
+
+    // Unsigned BADTIME (spoofed) MUST be rejected as BadTsig!
+    let spoofed: Vec<u8> = build_unsigned_tsig_error(
+        err_msg,
+        key.name,
+        key.algorithm.wire_name(),
+        client_time,
+        300u16,
+        TSIG_ERROR_BADTIME,
+    )?
+    assert (try verify_tsig_message(spoofed.view_of(), key, client_time, .Some(req_mac))) is .Err(.BadTsig)
+}
+
+test "rfc 8945 §5.3.1 TsigChainSigner and TsigChainVerifier enforce chaining, 100-unsigned limit, and final TSIG" {
+    let key: TsigKey = TsigKey {
+        name: "axfr.example",
+        algorithm: .HmacSha256,
+        secret: std.bytes.of_str("chain-secret-material-32-bytes!!"),
+    }
+    let req: Message = build_query(0x5566, "zone.example", .Axfr, QueryFlags { edns_udp_size: 0 })
+    let t0: u64 = 1_770_000_000u64
+    let (_, req_mac) = sign_tsig_message(req, key, t0, 300u16, .None)?
+
+    let signer: TsigChainSigner = TsigChainSigner.new(key, req_mac)
+    let verifier: TsigChainVerifier = TsigChainVerifier.new(key, req_mac)
+
+    // Msg 1 (signed), Msg 2 (unsigned intermediate), Msg 3 (unsigned intermediate), Msg 4 (signed final).
+    let m1: Message = Message { header: Header { id: 0x5566, is_response: true, authoritative: true }, answers: [make_soa_rec("zone.example", 10u32)] }
+    let m2: Message = Message { header: Header { id: 0x5566, is_response: true, authoritative: true }, answers: [Record { name: "a.zone.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])) }] }
+    let m3: Message = Message { header: Header { id: 0x5566, is_response: true, authoritative: true }, answers: [Record { name: "b.zone.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])) }] }
+    let m4: Message = Message { header: Header { id: 0x5566, is_response: true, authoritative: true }, answers: [make_soa_rec("zone.example", 10u32)] }
+
+    let w1: Vec<u8> = signer.sign_next(m1, t0, 300u16, true)?
+    let w2: Vec<u8> = signer.sign_next(m2, t0, 300u16, false)?
+    let w3: Vec<u8> = signer.sign_next(m3, t0, 300u16, false)?
+    let w4: Vec<u8> = signer.sign_next(m4, t0 + 1u64, 300u16, true)?
+
+    let _ = verifier.verify_next(w1.view_of(), t0)?
+    let _ = verifier.verify_next(w2.view_of(), t0)?
+    let _ = verifier.verify_next(w3.view_of(), t0)?
+    // Finishing BEFORE the final signed message MUST fail BadTsig!
+    assert (try verifier.finish()) is .Err(.BadTsig)
+    let _ = verifier.verify_next(w4.view_of(), t0 + 1u64)?
+    verifier.finish()?
+
+    // Tampering with an unsigned intermediate message causes the closing TSIG verification to fail!
+    let v_tamper: TsigChainVerifier = TsigChainVerifier.new(key, req_mac)
+    let _ = v_tamper.verify_next(w1.view_of(), t0)?
+    let w2_bad: Vec<u8> = w2.clone()
+    w2_bad[w2_bad.len() - 1] = w2_bad[w2_bad.len() - 1] ^ 0x01u8
+    let _ = v_tamper.verify_next(w2_bad.view_of(), t0)?
+    let _ = v_tamper.verify_next(w3.view_of(), t0)?
+    assert (try v_tamper.verify_next(w4.view_of(), t0 + 1u64)) is .Err(.BadTsig)
+
+    // Exceeding TSIG_MAX_UNSIGNED_INTERMEDIATE (99) unsigned messages fails BadTsig!
+    let v_limit: TsigChainVerifier = TsigChainVerifier.new(key, req_mac)
+    let _ = v_limit.verify_next(w1.view_of(), t0)?
+    for _ in 0..TSIG_MAX_UNSIGNED_INTERMEDIATE {
+        let _ = v_limit.verify_next(w2.view_of(), t0)?
+    }
+    assert (try v_limit.verify_next(w2.view_of(), t0)) is .Err(.BadTsig)
+}
+
+// ---------------------------------------------------------------------------
+// 3. DNSSEC Cryptographic Verification (DS, NSEC3, Ed25519, ECDSA P-256/P-384, RSA-256/512)
+// ---------------------------------------------------------------------------
+
+test "dnssec DS digests (SHA-1, SHA-256, SHA-384) and RFC 5155 Appendix A NSEC3 vectors" {
+    let key_rdata: Rdata = .Dnskey {
+        flags: 257u16,
+        protocol: 3u8,
+        algorithm: DNSSEC_ALG_ED25519,
+        public_key: copy_vec_slice(std.crypto.ed25519_public([0x42u8; 32])),
+    }
+    let tag: u16 = match key_rdata {
+        .Dnskey { flags, protocol, algorithm, public_key } =>
+            dnskey_key_tag(flags, protocol, algorithm, public_key.view_of()),
+        _ => 0u16,
+    }
+    let d1: Vec<u8> = compute_ds_digest("EXAMPLE.ORG.", key_rdata, DS_DIGEST_SHA1)?
+    let d2: Vec<u8> = compute_ds_digest("example.org", key_rdata, DS_DIGEST_SHA256)?
+    let d4: Vec<u8> = compute_ds_digest("example.org.", key_rdata, DS_DIGEST_SHA384)?
+    assert d1.len() == 20 && d2.len() == 32 && d4.len() == 48
+
+    assert verify_ds("example.org", key_rdata, .Ds { key_tag: tag, algorithm: DNSSEC_ALG_ED25519, digest_type: DS_DIGEST_SHA1, digest: d1 })
+    assert verify_ds("EXAMPLE.ORG", key_rdata, .Ds { key_tag: tag, algorithm: DNSSEC_ALG_ED25519, digest_type: DS_DIGEST_SHA256, digest: d2.clone() })
+    assert verify_ds("example.org.", key_rdata, .Ds { key_tag: tag, algorithm: DNSSEC_ALG_ED25519, digest_type: DS_DIGEST_SHA384, digest: d4 })
+
+    // Tampered digest or wrong owner must fail verify_ds.
+    let bad_d2: Vec<u8> = d2.clone()
+    bad_d2[0] = bad_d2[0] ^ 0x80u8
+    assert !verify_ds("example.org", key_rdata, .Ds { key_tag: tag, algorithm: DNSSEC_ALG_ED25519, digest_type: DS_DIGEST_SHA256, digest: bad_d2 })
+    assert !verify_ds("other.org", key_rdata, .Ds { key_tag: tag, algorithm: DNSSEC_ALG_ED25519, digest_type: DS_DIGEST_SHA256, digest: d2 })
+
+    // RFC 5155 Appendix A official NSEC3 test vectors (salt = 0xaabbccdd, iterations = 12, alg = 1).
+    let salt: [u8; 4] = [0xaau8, 0xbbu8, 0xccu8, 0xddu8]
+    assert nsec3_base32hex(nsec3_hash("example", 1u8, 12u16, salt)?.view_of()) == "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM"
+    assert nsec3_base32hex(nsec3_hash("a.example", 1u8, 12u16, salt)?.view_of()) == "35MTHGPGCU1QG68FAB165KLNSNK3DPVL"
+    assert nsec3_base32hex(nsec3_hash("ai.example", 1u8, 12u16, salt)?.view_of()) == "GJEQE526PLBF1G8MKLP59ENFD789NJGI"
+    assert nsec3_base32hex(nsec3_hash("ns1.example", 1u8, 12u16, salt)?.view_of()) == "2T7B4G4VSA5SMI47K61MV5BV1A22BOJR"
+    assert nsec3_base32hex(nsec3_hash("*.w.example", 1u8, 12u16, salt)?.view_of()) == "R53BQ7CC2UVMUBFU5OCMM6PERS9TK9EN"
+    assert nsec3_owner_name(nsec3_hash("example", 1u8, 12u16, salt)?.view_of(), "example") == "0P9MHAVEQVM6T7VBL5LOP2U3T2RP3TOM.example"
+}
+
+test "dnssec verify_rrsig verifies Ed25519 (Alg 15) with canonical sorting, wildcards, and RFC 1982 windows" {
+    let seed: [u8; 32] = [0x33u8; 32]
+    let pub_arr: [u8; 32] = std.crypto.ed25519_public(seed)
+    let pub_vec: Vec<u8> = copy_vec_slice(pub_arr)
+    let key_tag: u16 = dnskey_key_tag(DNSKEY_FLAG_ZONE, 3u8, DNSSEC_ALG_ED25519, pub_vec.view_of())
+    let dnskey: Record = Record {
+        name: "example.net",
+        rtype: .Dnskey,
+        ttl: 3600,
+        rdata: .Dnskey { flags: DNSKEY_FLAG_ZONE, protocol: 3u8, algorithm: DNSSEC_ALG_ED25519, public_key: pub_vec },
+    }
+
+    // Two out-of-order, mixed-case A records with a different current TTL (original_ttl = 300).
+    let rrset: Vec<Record> = [
+        Record { name: "WWW.EXAMPLE.NET", rtype: .A, ttl: 120, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 20])) },
+        Record { name: "www.example.net", rtype: .A, ttl: 120, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 10])) },
+    ]
+    let stub_sig: Record = Record {
+        name: "www.example.net",
+        rtype: .Rrsig,
+        ttl: 120,
+        rdata: .Rrsig {
+            type_covered: .A,
+            algorithm: DNSSEC_ALG_ED25519,
+            labels: 3u8,
+            original_ttl: 300u32,
+            sig_expiration: 1_800_000_000u32,
+            sig_inception: 1_700_000_000u32,
+            key_tag,
+            signer_name: "EXAMPLE.NET",
+            signature: [],
+        },
+    }
+    let signed_data: Vec<u8> = build_rrsig_signed_data(rrset.view_of(), stub_sig)?
+    let sig_bytes: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, signed_data.view_of())
+    let rrsig: Record = Record {
+        name: "www.example.net",
+        rtype: .Rrsig,
+        ttl: 120,
+        rdata: .Rrsig {
+            type_covered: .A,
+            algorithm: DNSSEC_ALG_ED25519,
+            labels: 3u8,
+            original_ttl: 300u32,
+            sig_expiration: 1_800_000_000u32,
+            sig_inception: 1_700_000_000u32,
+            key_tag,
+            signer_name: "example.net",
+            signature: copy_vec_slice(sig_bytes),
+        },
+    }
+
+    assert verify_rrsig(rrset.view_of(), rrsig, dnskey, 1_750_000_000u32)
+    // Out-of-window timestamps rejected.
+    assert !verify_rrsig(rrset.view_of(), rrsig, dnskey, 1_699_999_999u32)
+    assert !verify_rrsig(rrset.view_of(), rrsig, dnskey, 1_800_000_001u32)
+    // Tampered RRset rejected.
+    let bad_rrset: Vec<Record> = [
+        Record { name: "www.example.net", rtype: .A, ttl: 120, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 99])) },
+    ]
+    assert !verify_rrsig(bad_rrset.view_of(), rrsig, dnskey, 1_750_000_000u32)
+
+    // Wildcard RRset expansion (`sub.wild.example.net` covered by `*.wild.example.net`, labels = 3).
+    let wild_rrset: Vec<Record> = [
+        Record { name: "sub.wild.example.net", rtype: .Txt, ttl: 60, rdata: .Txt([std.bytes.of_str("wild")]) },
+    ]
+    let wild_stub: Record = Record {
+        name: "sub.wild.example.net",
+        rtype: .Rrsig,
+        ttl: 60,
+        rdata: .Rrsig {
+            type_covered: .Txt,
+            algorithm: DNSSEC_ALG_ED25519,
+            labels: 3u8,
+            original_ttl: 60u32,
+            sig_expiration: 1_800_000_000u32,
+            sig_inception: 1_700_000_000u32,
+            key_tag,
+            signer_name: "example.net",
+            signature: [],
+        },
+    }
+    let wild_sd: Vec<u8> = build_rrsig_signed_data(wild_rrset.view_of(), wild_stub)?
+    let wild_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, wild_sd.view_of())
+    let wild_rrsig: Record = Record {
+        name: "sub.wild.example.net",
+        rtype: .Rrsig,
+        ttl: 60,
+        rdata: .Rrsig {
+            type_covered: .Txt,
+            algorithm: DNSSEC_ALG_ED25519,
+            labels: 3u8,
+            original_ttl: 60u32,
+            sig_expiration: 1_800_000_000u32,
+            sig_inception: 1_700_000_000u32,
+            key_tag,
+            signer_name: "example.net",
+            signature: copy_vec_slice(wild_sig),
+        },
+    }
+    assert verify_rrsig(wild_rrset.view_of(), wild_rrsig, dnskey, 1_750_000_000u32)
+
+    // RFC 1982 wrap-around serial arithmetic check (`0xffff_ff00 <= 0x0000_0010 <= 0x0000_0100`).
+    assert rfc1982_le(0xffff_ff00u32, 0x0000_0010u32)
+    assert rfc1982_le(0x0000_0010u32, 0x0000_0100u32)
+    assert !rfc1982_le(0x0000_0100u32, 0xffff_ff00u32)
+}
+
+test "dnssec verify_rrsig verifies ECDSA P-256 (Alg 13) and ECDSA P-384 (Alg 14)" {
+    // Alg 13: ECDSAP256SHA256
+    let d256: [u8; 32] = [0x17u8; 32]
+    let pt256: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65)
+    tls.p256_public(d256, mut pt256)
+    assert pt256.len() == 65 && pt256.view_of()[0] == 0x04u8
+    let pk256: Vec<u8> = copy_vec_slice(pt256.view_of()[1..65])
+    let tag256: u16 = dnskey_key_tag(DNSKEY_FLAG_ZONE, 3u8, DNSSEC_ALG_ECDSAP256SHA256, pk256.view_of())
+    let key256: Record = Record {
+        name: "ecdsa.example",
+        rtype: .Dnskey,
+        ttl: 3600,
+        rdata: .Dnskey { flags: DNSKEY_FLAG_ZONE, protocol: 3u8, algorithm: DNSSEC_ALG_ECDSAP256SHA256, public_key: pk256 },
+    }
+    let rrset: Vec<Record> = [
+        Record { name: "ecdsa.example", rtype: .A, ttl: 300, rdata: .A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 13])) },
+    ]
+    let stub256: Record = Record {
+        name: "ecdsa.example",
+        rtype: .Rrsig,
+        ttl: 300,
+        rdata: .Rrsig {
+            type_covered: .A, algorithm: DNSSEC_ALG_ECDSAP256SHA256, labels: 2u8, original_ttl: 300u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag: tag256, signer_name: "ecdsa.example", signature: [],
+        },
+    }
+    let sd256: Vec<u8> = build_rrsig_signed_data(rrset.view_of(), stub256)?
+    let der256: Vec<u8> = tls.ecdsa_p256_sign(d256, std.crypto.sha256(sd256.view_of()))
+    let raw256: Vec<u8> = ecdsa_der_to_raw(der256.view_of(), 32u64)?
+    let sig256: Record = Record {
+        name: "ecdsa.example",
+        rtype: .Rrsig,
+        ttl: 300,
+        rdata: .Rrsig {
+            type_covered: .A, algorithm: DNSSEC_ALG_ECDSAP256SHA256, labels: 2u8, original_ttl: 300u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag: tag256, signer_name: "ecdsa.example", signature: raw256.clone(),
+        },
+    }
+    assert verify_rrsig(rrset.view_of(), sig256, key256, 1_750_000_000u32)
+    let bad256: Vec<u8> = raw256.clone()
+    bad256[63] = bad256[63] ^ 0x01u8
+    let bad_sig256: Record = Record {
+        name: "ecdsa.example",
+        rtype: .Rrsig,
+        ttl: 300,
+        rdata: .Rrsig {
+            type_covered: .A, algorithm: DNSSEC_ALG_ECDSAP256SHA256, labels: 2u8, original_ttl: 300u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag: tag256, signer_name: "ecdsa.example", signature: bad256,
+        },
+    }
+    assert !verify_rrsig(rrset.view_of(), bad_sig256, key256, 1_750_000_000u32)
+
+    // Alg 14: ECDSAP384SHA384
+    let d384: [u8; 48] = [0x29u8; 48]
+    let pt384: std.bytes.Bytes = std.bytes.Bytes.with_capacity(97)
+    tls.p384_public(d384, mut pt384)
+    assert pt384.len() == 97 && pt384.view_of()[0] == 0x04u8
+    let pk384: Vec<u8> = copy_vec_slice(pt384.view_of()[1..97])
+    let tag384: u16 = dnskey_key_tag(DNSKEY_FLAG_ZONE, 3u8, DNSSEC_ALG_ECDSAP384SHA384, pk384.view_of())
+    let key384: Record = Record {
+        name: "ecdsa.example",
+        rtype: .Dnskey,
+        ttl: 3600,
+        rdata: .Dnskey { flags: DNSKEY_FLAG_ZONE, protocol: 3u8, algorithm: DNSSEC_ALG_ECDSAP384SHA384, public_key: pk384 },
+    }
+    let stub384: Record = Record {
+        name: "ecdsa.example",
+        rtype: .Rrsig,
+        ttl: 300,
+        rdata: .Rrsig {
+            type_covered: .A, algorithm: DNSSEC_ALG_ECDSAP384SHA384, labels: 2u8, original_ttl: 300u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag: tag384, signer_name: "ecdsa.example", signature: [],
+        },
+    }
+    let sd384: Vec<u8> = build_rrsig_signed_data(rrset.view_of(), stub384)?
+    let der384: Vec<u8> = tls.ecdsa_p384_sign(d384, std.crypto.sha384(sd384.view_of()))
+    let raw384: Vec<u8> = ecdsa_der_to_raw(der384.view_of(), 48u64)?
+    let sig384: Record = Record {
+        name: "ecdsa.example",
+        rtype: .Rrsig,
+        ttl: 300,
+        rdata: .Rrsig {
+            type_covered: .A, algorithm: DNSSEC_ALG_ECDSAP384SHA384, labels: 2u8, original_ttl: 300u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag: tag384, signer_name: "ecdsa.example", signature: raw384,
+        },
+    }
+    assert verify_rrsig(rrset.view_of(), sig384, key384, 1_750_000_000u32)
+}
+
+priv const TEST_RSA_N_HEX: str = "8e70d3d1a703da740a0d9581da21c33644e08cbe8c42f171d03e775c9d1a5a593f111cb4acc50e51be068b665d2bb3d06432fe1da915448db48147be83f43efa464d9c417ec214dc4d42befd2198d4c18d19d4aeb597932321e62ff9a3769d2f08626d958cf56145fb8e1059f38dbdc145d40aff476eebd2dc1871479e8163fc9ac26cd40413decc338a575a7ad215779a1a2ddcc9925c73875491202e2ea53c90acb39519c6af8a9edcf32e2041471b0dfd9bff6f79833638c1f32be45bb84edd1426ce96e78ad6d24a1b9f16b708435950123495f622ab19aedea0a89ed8ff8fcf492b46238b464c41e1437f275c6be7d663819fb0ec5f9a23af7d3a078897"
+priv const TEST_RSA_E_HEX: str = "010001"
+priv const TEST_RSA_SIG_ALG8_HEX: str = "791eff53c288b65a3b5fd1d18204b7bccf711bad7236f194c81f8c4001fc1f9a49e6a9451263e098ccf36ea376dd8b0d29306d455d7aa98f728e1ef5d5af2f1bf971a645dd2eacddb9d76d20f7db3f4cb9c4c4fae2d065b7c6345c10cf263c60b20ab0b5600fe1a4b288ff623f325d99dc5acdf24394c1977e84d927396bbdce3ce83bf81f6eb3ff90471cd8740e3ec528ad0b1d7e9478c4c57e0755a8a30fda051e197eff8b350e9e90457f405adf37a9d15535860753d92b6bf417f5d76fd7226c85346c358c68bd4896d3753c55c71e1d5a2744b7f059606a0e58c38c650448d9c02eb518ed6764b42bf93baae245338c6e75a772bd45395a711958c76669"
+priv const TEST_RSA_SIG_ALG10_HEX: str = "25155c55d2a04f059f551afd46da75137c0b636ea2549fc03a7d04a5d94db3fe8c2350b05953d8c31c364fd12ff06fe5be801a444915e21643a61264a58245ed8987e58f8f67977fb9e6a93e2ff42ed1d773c4411fcce97640c168bb8094fe896f9dda6c56a4712be770d560e033bc4088ba72f5c30071309a8559c2cf04427d0a76bf0cc7ab49bfd5600e745dba8b0646e377a760157b6f868b5f827e87c6971a78a42abc6db868a277cdb942764dc4280c9476dfc1e71fdc3284b0a896ce7a7240cd9f4759b912ee54ef28ff6d784090e539be86cc871dce332773c4f0a000b374dc9ce2b013a24d43146d47722bf64570d81bf21eb951862e5b909212e62a"
+
+test "dnssec verify_rrsig verifies RSASHA256 (Alg 8) and RSASHA512 (Alg 10) with RFC 3110 DNSKEY encoding" {
+    let n: Vec<u8> = std.enc.hex_decode_vec(TEST_RSA_N_HEX)?
+    let e: Vec<u8> = std.enc.hex_decode_vec(TEST_RSA_E_HEX)?
+
+    // RFC 3110 §2 DNSKEY public key: 1-byte exp len + e + n.
+    let pk_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1 + e.len() + n.len())
+    pk_buf.push_byte(e.len().to_u8())
+    pk_buf.push_bytes(e.view_of())
+    pk_buf.push_bytes(n.view_of())
+    let pk: Vec<u8> = std.bytes.Bytes.into_vec(move pk_buf)
+
+    // Alg 8: RSASHA256
+    let tag8: u16 = dnskey_key_tag(DNSKEY_FLAG_ZONE, 3u8, DNSSEC_ALG_RSASHA256, pk.view_of())
+    let key8: Record = Record {
+        name: "rsa.example",
+        rtype: .Dnskey,
+        ttl: 3600,
+        rdata: .Dnskey { flags: DNSKEY_FLAG_ZONE, protocol: 3u8, algorithm: DNSSEC_ALG_RSASHA256, public_key: pk.clone() },
+    }
+    let rrset8: Vec<Record> = [
+        Record { name: "rsa.example", rtype: .A, ttl: 300, rdata: .A(std.sys.Ipv4Addr.from_octets([192, 0, 2, 8])) },
+    ]
+    let sig8_vec: Vec<u8> = std.enc.hex_decode_vec(TEST_RSA_SIG_ALG8_HEX)?
+    let rrsig8: Record = Record {
+        name: "rsa.example",
+        rtype: .Rrsig,
+        ttl: 300,
+        rdata: .Rrsig {
+            type_covered: .A, algorithm: DNSSEC_ALG_RSASHA256, labels: 2u8, original_ttl: 300u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag: tag8, signer_name: "rsa.example", signature: sig8_vec.clone(),
+        },
+    }
+    assert verify_rrsig(rrset8.view_of(), rrsig8, key8, 1_750_000_000u32)
+    let bad_sig8_vec: Vec<u8> = sig8_vec.clone()
+    bad_sig8_vec[0] = bad_sig8_vec[0] ^ 0x01u8
+    let bad_rrsig8: Record = Record {
+        name: "rsa.example",
+        rtype: .Rrsig,
+        ttl: 300,
+        rdata: .Rrsig {
+            type_covered: .A, algorithm: DNSSEC_ALG_RSASHA256, labels: 2u8, original_ttl: 300u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag: tag8, signer_name: "rsa.example", signature: bad_sig8_vec,
+        },
+    }
+    assert !verify_rrsig(rrset8.view_of(), bad_rrsig8, key8, 1_750_000_000u32)
+
+    // Alg 10: RSASHA512
+    let tag10: u16 = dnskey_key_tag(DNSKEY_FLAG_ZONE, 3u8, DNSSEC_ALG_RSASHA512, pk.view_of())
+    let key10: Record = Record {
+        name: "rsa.example",
+        rtype: .Dnskey,
+        ttl: 3600,
+        rdata: .Dnskey { flags: DNSKEY_FLAG_ZONE, protocol: 3u8, algorithm: DNSSEC_ALG_RSASHA512, public_key: pk },
+    }
+    let rrset10: Vec<Record> = [
+        Record { name: "rsa.example", rtype: .A, ttl: 300, rdata: .A(std.sys.Ipv4Addr.from_octets([192, 0, 2, 10])) },
+    ]
+    let sig10_vec: Vec<u8> = std.enc.hex_decode_vec(TEST_RSA_SIG_ALG10_HEX)?
+    let rrsig10: Record = Record {
+        name: "rsa.example",
+        rtype: .Rrsig,
+        ttl: 300,
+        rdata: .Rrsig {
+            type_covered: .A, algorithm: DNSSEC_ALG_RSASHA512, labels: 2u8, original_ttl: 300u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag: tag10, signer_name: "rsa.example", signature: sig10_vec,
+        },
+    }
+    assert verify_rrsig(rrset10.view_of(), rrsig10, key10, 1_750_000_000u32)
+}
+
+// ---------------------------------------------------------------------------
+// 4. DoT (Loopback TLS 1.3 via tls.Unaudited), DoH (http.Client.Stub), DoQ Framing
+// ---------------------------------------------------------------------------
+
+priv fn make_dot_test_certs() -> (Vec<u8>, Vec<u8>, tls.TrustStore) needs { std.sys.Clock } fails { Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now.ns + 86_400_000_000_000i64 },
+    }
+    let ca_key: [u8; 32] = [0x11u8; 32]
+    let leaf_key: [u8; 32] = [0x22u8; 32]
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood-net dns dot test ca",
+        key: ca_key,
+        serial: [0x01u8; 16],
+        validity,
+    }) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        "127.0.0.1",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0x02u8; 16],
+    ) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der.view_of()) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    (move leaf_der, move ca_der, move roots)
+}
+
+priv fn serve_dot_loopback(
+    listener: std.os.Fd,
+    leaf_der: [u8],
+    ca_der: [u8],
+    queries_expected: u64,
+) -> u8 needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let skey: tls.ServerKey = tls.ServerKey.p256([0x22u8; 32]) catch {
+        e => fail .TlsError { detail: std.text.show(e) }
+    }
+    let id: tls.ServerIdentity = tls.ServerIdentity {
+        chain: [copy_vec_slice(leaf_der), copy_vec_slice(ca_der)],
+        key: move skey,
+        names: [],
+    }
+    let scfg: tls.ServerConfig = tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+        alpn: ["dot"],
+    }
+    let tls_srv: tls.Server = tls.Tls.open_server(move scfg) catch {
+        _ => fail .TlsError { detail: "open_server failed" },
+    }
+    defer tls.Tls.close_server(move tls_srv)
+
+    let conn: std.os.Fd = std.sys.Net.accept_nonblocking(listener) catch { e => fail .Io(e) }
+    let dl: u64 = std.u64.saturating_add(std.perf.now_ns(), 5_000_000_000u64)
+    let poller: std.sys.Poller = match try open_poller_for_fd(
+        conn.borrow(),
+        std.sys.Interest.of(.Readable).with(.Writable),
+    ) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.server_manual(tls_srv, move conn, [0x5au8; 32]) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    let stream: tls.io.Stream = loop (hs: tls.io.Handshake = move init_hs) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => break move stream,
+            .Ok(.Waiting { hs: w }) => {
+                let interest: std.sys.Interest = if w.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                match try dot_wait_poller(mut poller, w.borrow_fd(), interest, dl) {
+                    .Ok(true) => continue(w),
+                    _ => {
+                        close_poller_quiet(mut poller)
+                        w.close()
+                        fail .Timeout
+                    },
+                }
+            },
+            .Err(e) => {
+                close_poller_quiet(mut poller)
+                fail .TlsError { detail: std.text.show(e) }
+            },
+        }
+    }
+
+    let cur: tls.io.Stream = move stream
+    let framer: TcpStream = TcpStream.new()
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let served: u64 = 0u64
+    let loop_err: Option<Error> = .None
+    while served < queries_expected && loop_err.is_none() {
+        tmp.clear()
+        let (n1, rerr) = dot_recv_some_tls(move cur, mut poller, mut tmp, dl)
+        cur = move n1
+        if rerr is .Some(e) {
+            loop_err = .Some(e)
+            break
+        }
+        if (try framer.push(tmp.view_of())) is .Err(e) {
+            loop_err = .Some(e)
+            break
+        }
+        loop {
+            let next_res = try framer.next_message()
+            let req: Message = match next_res {
+                .Ok(.Some(m)) => m,
+                .Ok(.None) => break,
+                .Err(e) => {
+                    loop_err = .Some(e)
+                    break
+                },
+            }
+            let qname: str = if req.questions.len() > 0 { req.questions[0].name.clone() } else { "." }
+            let resp: Message = Message {
+                header: reply_header(req, .NoError, true),
+                questions: req.questions,
+                answers: [
+                    Record {
+                        name: qname,
+                        rtype: .A,
+                        ttl: 300,
+                        rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, (80 + served).to_u8()])),
+                    },
+                ],
+            }
+            let enc_res = try {
+                let w: Vec<u8> = encode_message(resp)?
+                frame_tcp_message(w.view_of())?
+            }
+            let framed: Vec<u8> = match enc_res {
+                .Ok(f) => f,
+                .Err(e) => {
+                    loop_err = .Some(e)
+                    break
+                },
+            }
+            let (n2, werr) = dot_send_tls(move cur, mut poller, framed.view_of(), dl)
+            cur = move n2
+            if werr is .Some(e) {
+                loop_err = .Some(e)
+                break
+            }
+            served += 1
+        }
+    }
+    close_poller_quiet(mut poller)
+    let _ = cur.shutdown_write().close()
+    if loop_err is .Some(e) { fail e }
+    0u8
+}
+
+test "live DoT (RFC 7858) loopback over TLS 1.3 with ALPN dot via tls.Unaudited" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (leaf_der, ca_der, roots) = make_dot_test_certs()?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork { serve_dot_loopback(listener, leaf_der.view_of(), ca_der.view_of(), 2u64)? }
+            let cli_res = try {
+                let c: DotClient = DotClient.connect_with_roots(
+                    DotOptions {
+                        server: std.sys.SocketAddr.localhost(port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 5000u32,
+                    },
+                    move roots,
+                )?
+                defer DotClient.close(move c)
+                assert c.alpn() == .Some("dot")
+
+                let r1: Message = c.query("one.dot.example", .A)?
+                assert r1.answers[0].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 80]))
+                let r2: Message = c.query("two.dot.example", .A)?
+                assert r2.answers[0].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 81]))
+            }
+            let _ = srv.join()?
+            cli_res?
+        }
+    }
+}
+
+test "offline DoH (RFC 8484) POST and GET over http.Client.Stub and RFC 9250 DoQ framing" {
+    let ans_msg: Message = Message {
+        header: Header { id: 0u16, is_response: true, recursion_available: true },
+        questions: [Question { name: "doh.example", qtype: .A }],
+        answers: [Record { name: "doh.example", rtype: .A, ttl: 120, rdata: .A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 53])) }],
+    }
+    let ans_wire: Vec<u8> = encode_message(ans_msg)?
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.set("content-type", "application/dns-message")?
+
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/dns-query" },
+                reply: .Ok { status: 200u16, headers: hdrs.clone(), body: ans_wire.clone() },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/dns-query" },
+                reply: .Ok { status: 200u16, headers: hdrs.clone(), body: ans_wire.clone() },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/fail" },
+                reply: .Ok { status: 502u16, headers: http.ClientHeaders.new(), body: [] },
+            },
+        ],
+    }
+
+    provide { http.Client.Stub(move stub_cfg) } {
+        let post_cli: DohClient = DohClient.new("https://dns.example/dns-query")
+        let r_post: Message = post_cli.query("doh.example", .A)?
+        assert r_post.answers.len() == 1
+        assert r_post.answers[0].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 53]))
+
+        let get_cli: DohClient = DohClient { endpoint: "https://dns.example/dns-query", method: .Get }
+        let r_get: Message = get_cli.query("doh.example", .A)?
+        assert r_get.answers.len() == 1
+
+        let recorded: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert recorded.len() == 2
+        assert recorded[0].headers.get("content-type") == .Some("application/dns-message")
+        assert recorded[0].headers.get("accept") == .Some("application/dns-message")
+        assert recorded[1].url.contains("?dns=")
+
+        // Non-200 HTTP status fails HttpError.
+        let bad_cli: DohClient = DohClient.new("https://dns.example/fail")
+        assert (try bad_cli.query("doh.example", .A)) is .Err(.HttpError { status: 502u16, .. })
+    }
+
+    // RFC 9250 DoQ framing enforces Message ID == 0 and exact 2-byte length prefix.
+    let doq_q: Message = build_query(0u16, "doq.example", .Aaaa, QueryFlags {})
+    let framed: Vec<u8> = encode_doq_message(doq_q)?
+    let dec_doq: Message = decode_doq_message(framed.view_of())?
+    assert dec_doq == doq_q
+
+    // Non-zero Message ID rejected on encode and decode.
+    let bad_id_q: Message = build_query(0x1234u16, "doq.example", .A, QueryFlags {})
+    assert (try encode_doq_message(bad_id_q)) is .Err(.UnexpectedId { expected: 0u16, got: 0x1234u16 })
+    let bad_frame: Vec<u8> = frame_tcp_message(encode_message(bad_id_q)?.view_of())?
+    assert (try decode_doq_message(bad_frame.view_of())) is .Err(.UnexpectedId { expected: 0u16, got: 0x1234u16 })
+}
+
+// ---------------------------------------------------------------------------
+// 5. Dynamic UPDATE (RFC 2136), NOTIFY (RFC 1996), Master Zone File Parser, and Server
+// ---------------------------------------------------------------------------
+
+test "rfc 2136 UpdateBuilder and rfc 1996 build_notify round-trip cleanly on wire" {
+    let ub: UpdateBuilder = UpdateBuilder.zone("dyn.example")
+    ub.prereq_yxdomain("host1.dyn.example")
+    ub.prereq_nxdomain("free.dyn.example")
+    ub.prereq_yxrrset("host1.dyn.example", .A)
+    ub.prereq_nxrrset("host1.dyn.example", .Aaaa)
+    ub.add_rr(Record {
+        name: "free.dyn.example",
+        rtype: .A,
+        ttl: 60,
+        rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 99])),
+    })
+    ub.delete_rrset("old.dyn.example", .Txt)
+    ub.delete_all_rrsets("retired.dyn.example")
+    ub.delete_rr("host1.dyn.example", .A, .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])))
+
+    let upd: Message = ub.build(0xabcd)
+    assert upd.header.opcode == OPCODE_UPDATE
+    assert upd.questions.len() == 1 && upd.questions[0].qtype is .Soa
+    assert upd.answers.len() == 4 && upd.authorities.len() == 4
+
+    let wire: Vec<u8> = encode_message(upd)?
+    let dec: Message = decode_message(wire.view_of())?
+    assert dec == upd
+
+    let soa: Record = make_soa_rec("dyn.example", 42u32)
+    let notify: Message = build_notify(0x1357, "dyn.example", .Some(soa))
+    assert notify.header.opcode == OPCODE_NOTIFY && notify.header.authoritative
+    let nwire: Vec<u8> = encode_message(notify)?
+    let ndec: Message = decode_message(nwire.view_of())?
+    assert ndec == notify
+}
+
+test "rfc 1035 master zone file parser handles directives, multiline parens, suffixes, inheritance, and RR types" {
+    let zone_text: str = "; Zone file for isp.example\n$$ORIGIN isp.example.\n$$TTL 1h30m\n@ IN SOA ns1.isp.example. noc.isp.example. (\n    2026123001 ; serial\n    1h         ; refresh\n    15m        ; retry\n    1w         ; expire\n    5m )       ; minimum\n    IN NS ns1\n    30m IN NS ns2.isp.example.\n    IN MX 10 mail\n    IN TXT \"v=spf1 include:_spf.isp.example\" \" -all\"\n    IN CAA 0 issue \"letsencrypt.org\"\n    IN DS 12345 15 2 DEAD BEEF\n    IN DNSKEY 257 3 15 (\n        AQIDBAUGBwg= )\nns1 A 198.51.100.1\n    AAAA 2001:db8::1\nwww 60 IN CNAME ns1\n_bgp._tcp IN SRV 1 5 179 rr1\n1.100.51.198.in-addr.arpa. 1d IN PTR ns1.isp.example.\n"
+
+    let recs: Vec<Record> = parse_zone_file(zone_text, "ignored.example")?
+    assert recs.len() == 13
+    // SOA
+    assert recs[0].name == "isp.example" && recs[0].ttl == 5400u32
+    assert recs[0].rdata == Rdata.Soa {
+        mname: "ns1.isp.example",
+        rname: "noc.isp.example",
+        serial: 2026123001u32,
+        refresh: 3600u32,
+        retry: 900u32,
+        expire: 604800u32,
+        minimum: 300u32,
+    }
+    // Inherited owner + relative name resolved against $ORIGIN
+    assert recs[1].name == "isp.example" && recs[1].rdata == Rdata.Ns("ns1.isp.example")
+    assert recs[2].name == "isp.example" && recs[2].ttl == 1800u32 && recs[2].rdata == Rdata.Ns("ns2.isp.example")
+    assert recs[3].rdata == Rdata.Mx { preference: 10u16, exchange: "mail.isp.example" }
+    assert recs[4].rdata == Rdata.Txt([std.bytes.of_str("v=spf1 include:_spf.isp.example"), std.bytes.of_str(" -all")])
+    assert recs[5].rdata == Rdata.Caa { flags: 0u8, tag: "issue", value: std.bytes.of_str("letsencrypt.org") }
+    assert recs[6].rdata == Rdata.Ds { key_tag: 12345u16, algorithm: 15u8, digest_type: 2u8, digest: [0xde, 0xad, 0xbe, 0xef] }
+    assert recs[7].rdata == Rdata.Dnskey { flags: 257u16, protocol: 3u8, algorithm: 15u8, public_key: [1, 2, 3, 4, 5, 6, 7, 8] }
+    assert recs[8].name == "ns1.isp.example" && recs[8].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]))
+    assert recs[9].name == "ns1.isp.example" && recs[9].rdata == Rdata.Aaaa(std.sys.Ipv6Addr.parse("2001:db8::1")?)
+    assert recs[10].name == "www.isp.example" && recs[10].ttl == 60u32 && recs[10].rdata == Rdata.Cname("ns1.isp.example")
+    assert recs[11].name == "_bgp._tcp.isp.example" && recs[11].rdata == Rdata.Srv { priority: 1u16, weight: 5u16, port: 179u16, target: "rr1.isp.example" }
+    assert recs[12].name == "1.100.51.198.in-addr.arpa" && recs[12].ttl == 86400u32 && recs[12].rdata == Rdata.Ptr("ns1.isp.example")
+
+    // Unclosed paren fails ZoneParseError.
+    assert (try parse_zone_file("@ IN SOA ns1 noc ( 1 2 3", "example.org")) is .Err(.ZoneParseError { .. })
+}
+
+@derive(Copy)
+priv struct StaticZoneHandler {
+    pub hits: u64 = 0,
+    pub refuse_qd0: bool = false,
+}
+
+impl Handler for StaticZoneHandler {
+    fn handle(mut h: StaticZoneHandler, req: Message, _peer: Option<std.sys.SocketAddr>) -> Message {
+        h.hits += 1
+        if h.refuse_qd0 {
+            return Message { header: reply_header(req, .Refused, false) }
+        }
+        let qname: str = if req.questions.len() > 0 { req.questions[0].name.clone() } else { "." }
+        Message {
+            header: reply_header(req, .NoError, true),
+            questions: req.questions.clone(),
+            answers: [
+                Record {
+                    name: qname,
+                    rtype: .A,
+                    ttl: 300,
+                    rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 200])),
+                },
+            ],
+        }
+    }
+}
+
+test "live UdpServer, TcpServer, TSIG-authenticated queries, and QDCOUNT=0 REFUSED response" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let key: TsigKey = TsigKey {
+            name: "srv-key.example",
+            algorithm: .HmacSha256,
+            secret: std.bytes.of_str("live-server-tsig-secret-material"),
+        }
+        let bad_key: TsigKey = TsigKey {
+            name: "srv-key.example",
+            algorithm: .HmacSha256,
+            secret: std.bytes.of_str("wrong-secret-material-0000000000"),
+        }
+
+        // 1. Live UdpServer plain + TSIG + QDCOUNT=0 REFUSED.
+        let usrv: UdpServer = UdpServer.bind(std.sys.SocketAddr.localhost(0))?
+        defer UdpServer.close(move usrv)
+        let uport: u16 = usrv.local_port()?
+
+        scope {
+            let t_cli = fork {
+                let uclient: UdpClient = UdpClient.open(QueryOptions {
+                    server: std.sys.SocketAddr.localhost(uport),
+                    timeout_ms: 2000,
+                    attempts: 1,
+                })?
+                defer UdpClient.close(move uclient)
+
+                let r1: Message = uclient.query("srv.example", .A)?
+                assert r1.answers[0].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 200]))
+
+                // TSIG-authenticated UDP query succeeds.
+                let r2: Message = uclient.query_tsig("tsig.example", .A, key, 300u16)?
+                assert r2.answers[0].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 200]))
+
+                // Wrong secret receives server BADSIG (16).
+                assert (try uclient.query_tsig("tsig.example", .A, bad_key, 300u16)) is .Err(.TsigError { code: 16u16 })
+
+                // QDCOUNT == 0 REFUSED response is accepted cleanly (RFC 5452 exception).
+                let r4: Message = uclient.query("refused.example", .A)?
+                assert r4.header.rcode is .Refused && r4.questions.len() == 0
+                0u8
+            }
+            let srv_res = try {
+                let srv_keys: Vec<TsigKey> = [clone_tsig_key(key)]
+                let h: StaticZoneHandler = StaticZoneHandler {}
+                assert serve_udp_once(mut usrv, mut h, 2000u32)?
+                assert usrv.serve_once_tsig(mut h, srv_keys.view_of(), 2000u32)?
+                assert usrv.serve_once_tsig(mut h, srv_keys.view_of(), 2000u32)?
+                let h_ref: StaticZoneHandler = StaticZoneHandler { refuse_qd0: true }
+                assert usrv.serve_once(mut h_ref, 2000u32)?
+                h.hits
+            }
+            let _ = t_cli.join()?
+            assert srv_res? == 2u64
+        }
+
+        // 2. Live TcpServer serving 2 TSIG queries on one persistent TcpClient connection.
+        let tsrv: TcpServer = TcpServer.bind(std.sys.SocketAddr.localhost(0))?
+        defer TcpServer.close(move tsrv)
+        let tport: u16 = tsrv.local_port()?
+        scope {
+            let t_cli = fork {
+                let tc: TcpClient = TcpClient.open(QueryOptions {
+                    server: std.sys.SocketAddr.localhost(tport),
+                    timeout_ms: 2000,
+                })?
+                defer TcpClient.close(move tc)
+                let rt1: Message = tc.query_tsig("tcp1.example", .A, key, 300u16)?
+                let rt2: Message = tc.query_tsig("tcp2.example", .A, key, 300u16)?
+                assert rt1.answers.len() == 1 && rt2.answers.len() == 1
+                0u8
+            }
+            let srv_res = try {
+                let srv_keys2: Vec<TsigKey> = [clone_tsig_key(key)]
+                let h: StaticZoneHandler = StaticZoneHandler {}
+                tsrv.serve_one_conn_tsig(mut h, srv_keys2.view_of(), 2000u32, 2u64)?
+            }
+            let _ = t_cli.join()?
+            assert srv_res? == 2u64
+        }
+    }
+}
+
+priv fn serve_tcp_axfr_tsig_chained(
+    listener: std.os.Fd,
+    key: TsigKey,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept_nonblocking(listener) catch { e => fail .Io(e) }
+    let dl: u64 = std.u64.saturating_add(std.perf.now_ns(), 3_000_000_000u64)
+    let poller: std.sys.Poller = match try open_poller_for_fd(conn.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let res: Result<u8, Error> = try {
+        let req_raw: Vec<u8> = read_tcp_raw_deadline(conn, mut poller, dl)?
+        let now_s: u64 = wall_unix_secs()
+        let (req, req_mac) = verify_tsig_message(req_raw.view_of(), key, now_s, .None)?
+        let signer: TsigChainSigner = TsigChainSigner.new(key, req_mac)
+        let soa: Record = make_soa_rec("tsigzone.example", 77u32)
+
+        // Chunk 1 (signed), Chunk 2 (unsigned intermediate), Chunk 3 (signed closing SOA).
+        let c1: Vec<u8> = signer.sign_next(
+            Message {
+                header: reply_header(req, .NoError, true),
+                questions: req.questions,
+                answers: [clone_record(soa)],
+            },
+            now_s, 300u16, true,
+        )?
+        let c2: Vec<u8> = signer.sign_next(
+            Message {
+                header: Header { id: req.header.id, is_response: true, authoritative: true },
+                answers: [Record { name: "mid.tsigzone.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 77])) }],
+            },
+            now_s, 300u16, false,
+        )?
+        let c3: Vec<u8> = signer.sign_next(
+            Message {
+                header: Header { id: req.header.id, is_response: true, authoritative: true },
+                answers: [soa],
+            },
+            now_s, 300u16, true,
+        )?
+        send_all_tcp_deadline(conn, mut poller, frame_tcp_message(c1.view_of())?.view_of(), dl)?
+        send_all_tcp_deadline(conn, mut poller, frame_tcp_message(c2.view_of())?.view_of(), dl)?
+        send_all_tcp_deadline(conn, mut poller, frame_tcp_message(c3.view_of())?.view_of(), dl)?
+        0u8
+    }
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move conn)
+    res?
+}
+
+test "live TcpClient.axfr_tsig verifies 3-message RFC 8945 §5.3.1 TSIG chain with unsigned intermediate" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let key: TsigKey = TsigKey {
+            name: "axfr-live.example",
+            algorithm: .HmacSha256,
+            secret: std.bytes.of_str("live-axfr-tsig-chaining-secret!!"),
+        }
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let tc: TcpClient = TcpClient.open(QueryOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            timeout_ms: 3000,
+        })?
+        defer TcpClient.close(move tc)
+
+        let recs: Vec<Record> = scope {
+            let srv = fork { serve_tcp_axfr_tsig_chained(listener, key)? }
+            let r = try tc.axfr_tsig("tsigzone.example", key, 300u16)
+            let _ = srv.join()?
+            r?
+        }
+        assert recs.len() == 3
+        assert recs[0].rtype is .Soa && recs[2].rtype is .Soa
+        assert recs[1].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 77]))
+    }
+}
+
+priv fn serve_tcp_ixfr_tsig_chained(
+    listener: std.os.Fd,
+    key: TsigKey,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept_nonblocking(listener) catch { e => fail .Io(e) }
+    let dl: u64 = std.u64.saturating_add(std.perf.now_ns(), 3_000_000_000u64)
+    let poller: std.sys.Poller = match try open_poller_for_fd(conn.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let res: Result<u8, Error> = try {
+        let req_raw: Vec<u8> = read_tcp_raw_deadline(conn, mut poller, dl)?
+        let now_s: u64 = wall_unix_secs()
+        let (req, req_mac) = verify_tsig_message(req_raw.view_of(), key, now_s, .None)?
+        let signer: TsigChainSigner = TsigChainSigner.new(key, req_mac)
+        let c1: Vec<u8> = signer.sign_next(
+            Message {
+                header: reply_header(req, .NoError, true),
+                questions: req.questions,
+                answers: [
+                    make_soa_rec("tsigzone.example", 5u32),
+                    make_soa_rec("tsigzone.example", 4u32),
+                    Record { name: "old.tsigzone.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])) },
+                ],
+            },
+            now_s, 300u16, true,
+        )?
+        let c2: Vec<u8> = signer.sign_next(
+            Message {
+                header: Header { id: req.header.id, is_response: true, authoritative: true },
+                answers: [
+                    make_soa_rec("tsigzone.example", 5u32),
+                    Record { name: "new.tsigzone.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])) },
+                    make_soa_rec("tsigzone.example", 5u32),
+                ],
+            },
+            now_s, 300u16, true,
+        )?
+        send_all_tcp_deadline(conn, mut poller, frame_tcp_message(c1.view_of())?.view_of(), dl)?
+        send_all_tcp_deadline(conn, mut poller, frame_tcp_message(c2.view_of())?.view_of(), dl)?
+        0u8
+    }
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move conn)
+    res?
+}
+
+test "live TcpClient.ixfr_tsig verifies chained multi-message RFC 1995 incremental diff" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let key: TsigKey = TsigKey {
+            name: "ixfr-live.example",
+            algorithm: .HmacSha256,
+            secret: std.bytes.of_str("live-ixfr-tsig-chaining-secret!!"),
+        }
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let tc: TcpClient = TcpClient.open(QueryOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            timeout_ms: 3000,
+        })?
+        defer TcpClient.close(move tc)
+
+        let recs: Vec<Record> = scope {
+            let srv = fork { serve_tcp_ixfr_tsig_chained(listener, key)? }
+            let r = try tc.ixfr_tsig("tsigzone.example", 4u32, key, 300u16)
+            let _ = srv.join()?
+            r?
+        }
+        assert recs.len() == 6
+        assert recs[4].name == "new.tsigzone.example"
+        assert recs[5].rdata is .Soa { serial: 5u32, .. }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Full StubResolver (`/etc/hosts`, `search`/`ndots`, TTL & SOA cache, failover, CNAME loops)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct CountingMockState {
+    pub calls: u64 = 0,
+    pub primary_addr: std.sys.SocketAddr,
+    pub primary_fail: bool = false,
+}
+
+priv layer CountingDnsMock(
+    state: std.sync.Shared<std.sync.Mutex<CountingMockState>>,
+    rules: Vec<MockRule>,
+): Dns {
+    fn query(options: QueryOptions, name: str, qtype: RecordType) -> Message fails { Error } {
+        let should_fail: bool = std.sync.Shared.with_mutex<CountingMockState, bool>(state, |mut st: CountingMockState| -> bool {
+            st.calls += 1
+            st.primary_fail && options.server == st.primary_addr
+        })
+        if should_fail {
+            fail .Timeout
+        }
+        for r in rules {
+            if r.name is .Some(n) && !eq_domain_name(n, name) { continue }
+            if r.qtype is .Some(t) && t != qtype { continue }
+            return clone_message(r.response)
+        }
+        Message {
+            header: Header { id: 0, is_response: true, rcode: .NxDomain },
+            authorities: [
+                Record {
+                    name: "example",
+                    rtype: .Soa,
+                    ttl: 30,
+                    rdata: .Soa {
+                        mname: "ns1.example", rname: "ops.example",
+                        serial: 1, refresh: 3600, retry: 600, expire: 86400, minimum: 10,
+                    },
+                },
+            ],
+        }
+    }
+}
+
+test "StubResolver supports /etc/hosts, ndots/search, TTL & negative SOA cache, failover, and CNAME chasing + loop guard" {
+    let primary: std.sys.SocketAddr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 53]), 53)
+
+    let conf: ResolvConf = parse_resolv_conf(
+        "nameserver 198.51.100.53\nnameserver 198.51.100.54\nsearch corp.example isp.example\noptions ndots:2 timeout:2 attempts:1\n",
+    )
+    let hosts: HostsTable = parse_hosts("127.0.0.10 localbox.corp.example localbox\n")
+
+    // Verify expand_search_names ordering for ndots=2.
+    assert expand_search_names("db", conf) == ["db.corp.example", "db.isp.example", "db"]
+    assert expand_search_names("a.b.c", conf) == ["a.b.c", "a.b.c.corp.example", "a.b.c.isp.example"]
+    assert expand_search_names("exact.fqdn.", conf) == ["exact.fqdn"]
+
+    let rules: Vec<MockRule> = [
+        // Search-expanded host
+        MockRule {
+            name: .Some("db.isp.example"),
+            qtype: .Some(.A),
+            response: Message {
+                header: Header { id: 1, is_response: true },
+                answers: [Record { name: "db.isp.example", rtype: .A, ttl: 20, rdata: .A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 10])) }],
+            },
+        },
+        // Cross-query CNAME chain: alias1 -> alias2 -> target
+        MockRule {
+            name: .Some("alias1.example"),
+            qtype: .Some(.A),
+            response: Message {
+                header: Header { id: 2, is_response: true },
+                answers: [Record { name: "alias1.example", rtype: .Cname, ttl: 60, rdata: .Cname("alias2.example") }],
+            },
+        },
+        MockRule {
+            name: .Some("alias2.example"),
+            qtype: .Some(.A),
+            response: Message {
+                header: Header { id: 3, is_response: true },
+                answers: [Record { name: "alias2.example", rtype: .Cname, ttl: 60, rdata: .Cname("target.example") }],
+            },
+        },
+        MockRule {
+            name: .Some("target.example"),
+            qtype: .Some(.A),
+            response: Message {
+                header: Header { id: 4, is_response: true },
+                answers: [Record { name: "target.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 55])) }],
+            },
+        },
+        // CNAME cycle: loopa -> loopb -> loopa
+        MockRule {
+            name: .Some("loopa.example"),
+            qtype: .Some(.A),
+            response: Message {
+                header: Header { id: 5, is_response: true },
+                answers: [Record { name: "loopa.example", rtype: .Cname, ttl: 60, rdata: .Cname("loopb.example") }],
+            },
+        },
+        MockRule {
+            name: .Some("loopb.example"),
+            qtype: .Some(.A),
+            response: Message {
+                header: Header { id: 6, is_response: true },
+                answers: [Record { name: "loopb.example", rtype: .Cname, ttl: 60, rdata: .Cname("loopa.example") }],
+            },
+        },
+    ]
+
+    let st: std.sync.Shared<std.sync.Mutex<CountingMockState>> = std.sync.Shared.new_mutex(
+        CountingMockState { primary_addr: primary, primary_fail: true },
+    )
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Clock.Test, CountingDnsMock(st, rules) } {
+        let resolver: StubResolver = StubResolver.new(conf)
+        resolver.set_hosts(hosts)
+
+        // 1. /etc/hosts hits with ZERO upstream DNS calls!
+        let local_ips: Vec<std.sys.Ipv4Addr> = resolver.lookup_v4("localbox")?
+        assert local_ips == [std.sys.Ipv4Addr.from_octets([127, 0, 0, 10])]
+        let calls_after_hosts: u64 = std.sync.Shared.with_mutex<CountingMockState, u64>(st, |mut s: CountingMockState| -> u64 { s.calls })
+        assert calls_after_hosts == 0u64
+
+        // 2. Search expansion ("db" -> "db.corp.example" NXDOMAIN [cached negative 10s], then "db.isp.example" A [cached 20s]),
+        //    AND automatic failover from failing primary (198.51.100.53) to secondary (198.51.100.54)!
+        let db_ips: Vec<std.sys.Ipv4Addr> = resolver.lookup_v4("db")?
+        assert db_ips == [std.sys.Ipv4Addr.from_octets([203, 0, 113, 10])]
+        let calls_after_first: u64 = std.sync.Shared.with_mutex<CountingMockState, u64>(st, |mut s: CountingMockState| -> u64 { s.calls })
+        assert calls_after_first > 0u64
+
+        // 3. Advance clock 5s (< 10s negative SOA min TTL and < 20s positive TTL):
+        //    second lookup MUST hit ResponseCache with ZERO additional upstream calls and decremented TTL!
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000i64 })
+        let cached_resp: Message = resolver.resolve("db", .A)?
+        assert cached_resp.answers[0].ttl == 15u32
+        let calls_after_cache: u64 = std.sync.Shared.with_mutex<CountingMockState, u64>(st, |mut s: CountingMockState| -> u64 { s.calls })
+        assert calls_after_cache == calls_after_first
+
+        // 4. Advance clock another 25s (past 20s TTL): cache expires and queries upstream again!
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 25_000_000_000i64 })
+        let fresh_resp: Message = resolver.resolve("db", .A)?
+        assert fresh_resp.answers[0].ttl == 20u32
+        let calls_after_expiry: u64 = std.sync.Shared.with_mutex<CountingMockState, u64>(st, |mut s: CountingMockState| -> u64 { s.calls })
+        assert calls_after_expiry > calls_after_cache
+
+        // 5. Multi-hop cross-query CNAME chase: alias1 -> alias2 -> target -> 203.0.113.55.
+        let alias_ips: Vec<std.sys.Ipv4Addr> = resolver.lookup_v4("alias1.example.")?
+        assert alias_ips == [std.sys.Ipv4Addr.from_octets([203, 0, 113, 55])]
+
+        // 6. CNAME loop detected and rejected with Error.CnameLoop.
+        assert (try resolver.resolve("loopa.example.", .A)) is .Err(.CnameLoop)
+
+        // 7. Excessive CNAME depth (> max_cname_depth) rejected with Error.CnameLoop.
+        resolver.max_cname_depth = 1u8
+        assert (try resolver.resolve("alias1.example.", .A)) is .Err(.CnameLoop)
+    }
+
+    // 7. ResponseCache enforces max_entries eviction bound.
+    let cache: ResponseCache = ResponseCache.new(2u64)
+    let mk: Message = Message {
+        header: Header { id: 1, is_response: true },
+        answers: [Record { name: "x.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.LOCALHOST) }],
+    }
+    cache.put("a.example", .A, mk, 0u64)
+    cache.put("b.example", .A, mk, 1_000_000_000u64)
+    cache.put("c.example", .A, mk, 2_000_000_000u64)
+    assert cache.len() == 2u64
+    assert cache.get("a.example", .A, 2_000_000_000u64).is_none()
+    assert cache.get("c.example", .A, 2_000_000_000u64).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Adversarial Review Security & RFC Compliance Regression Tests
+// ---------------------------------------------------------------------------
+
+test "dnssec wildcard owner forgery, literal wildcard, owner/zone bounds, rtype checks, verify_ds zone flag, and NSEC3 iteration cap" {
+    let seed: [u8; 32] = [0x55u8; 32]
+    let pub_vec: Vec<u8> = copy_vec_slice(std.crypto.ed25519_public(seed))
+    let key_tag: u16 = dnskey_key_tag(DNSKEY_FLAG_ZONE, 3u8, DNSSEC_ALG_ED25519, pub_vec.view_of())
+    let dnskey: Record = Record {
+        name: "example.net",
+        rtype: .Dnskey,
+        ttl: 3600,
+        rdata: .Dnskey { flags: DNSKEY_FLAG_ZONE, protocol: 3u8, algorithm: DNSSEC_ALG_ED25519, public_key: pub_vec.clone() },
+    }
+
+    // (a) Literal wildcard `*.foo.example.net` verifies with labels = 3 (includes `*` in signed wire).
+    let lit_wild_rrset: Vec<Record> = [
+        Record { name: "*.foo.example.net", rtype: .Txt, ttl: 60, rdata: .Txt([std.bytes.of_str("litwild")]) },
+    ]
+    let lit_wild_stub: Record = Record {
+        name: "*.foo.example.net",
+        rtype: .Rrsig,
+        ttl: 60,
+        rdata: .Rrsig {
+            type_covered: .Txt, algorithm: DNSSEC_ALG_ED25519, labels: 3u8, original_ttl: 60u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag, signer_name: "example.net", signature: [],
+        },
+    }
+    let lit_sd: Vec<u8> = build_rrsig_signed_data(lit_wild_rrset.view_of(), lit_wild_stub)?
+    let lit_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, lit_sd.view_of())
+    let lit_rrsig: Record = Record {
+        name: "*.foo.example.net",
+        rtype: .Rrsig,
+        ttl: 60,
+        rdata: .Rrsig {
+            type_covered: .Txt, algorithm: DNSSEC_ALG_ED25519, labels: 3u8, original_ttl: 60u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag, signer_name: "example.net", signature: copy_vec_slice(lit_sig),
+        },
+    }
+    assert verify_rrsig(lit_wild_rrset.view_of(), lit_rrsig, dnskey, 1_750_000_000u32)
+
+    // (b) Valid sig for `foo.example.net` MUST FAIL against `*.foo.example.net` (no wildcard collision!).
+    let non_wild_rrset: Vec<Record> = [
+        Record { name: "foo.example.net", rtype: .Txt, ttl: 60, rdata: .Txt([std.bytes.of_str("litwild")]) },
+    ]
+    let non_wild_stub: Record = Record {
+        name: "foo.example.net",
+        rtype: .Rrsig,
+        ttl: 60,
+        rdata: .Rrsig {
+            type_covered: .Txt, algorithm: DNSSEC_ALG_ED25519, labels: 3u8, original_ttl: 60u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag, signer_name: "example.net", signature: [],
+        },
+    }
+    let non_wild_sd: Vec<u8> = build_rrsig_signed_data(non_wild_rrset.view_of(), non_wild_stub)?
+    let non_wild_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, non_wild_sd.view_of())
+    let forged_wild_rrsig: Record = Record {
+        name: "*.foo.example.net",
+        rtype: .Rrsig,
+        ttl: 60,
+        rdata: .Rrsig {
+            type_covered: .Txt, algorithm: DNSSEC_ALG_ED25519, labels: 3u8, original_ttl: 60u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag, signer_name: "example.net", signature: copy_vec_slice(non_wild_sig),
+        },
+    }
+    assert !verify_rrsig(lit_wild_rrset.view_of(), forged_wild_rrsig, dnskey, 1_750_000_000u32)
+
+    // (c) Mismatched rrsig.name vs rrset[0].name MUST fail build_rrsig_signed_data and verify_rrsig.
+    let mismatch_rrsig: Record = Record {
+        name: "other.example.net",
+        rtype: .Rrsig,
+        ttl: 60,
+        rdata: .Rrsig {
+            type_covered: .Txt, algorithm: DNSSEC_ALG_ED25519, labels: 3u8, original_ttl: 60u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag, signer_name: "example.net", signature: copy_vec_slice(non_wild_sig),
+        },
+    }
+    assert (try build_rrsig_signed_data(non_wild_rrset.view_of(), mismatch_rrsig)) is .Err(.BadRdata)
+    assert !verify_rrsig(non_wild_rrset.view_of(), mismatch_rrsig, dnskey, 1_750_000_000u32)
+
+    // (d) Child signer forging wildcard above its apex (`labels < signer_labels.len()`) MUST fail.
+    let child_dnskey: Record = Record {
+        name: "sub.example.net",
+        rtype: .Dnskey,
+        ttl: 3600,
+        rdata: .Dnskey { flags: DNSKEY_FLAG_ZONE, protocol: 3u8, algorithm: DNSSEC_ALG_ED25519, public_key: pub_vec.clone() },
+    }
+    let child_rrset: Vec<Record> = [
+        Record { name: "a.sub.example.net", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])) },
+    ]
+    let above_apex_rrsig: Record = Record {
+        name: "a.sub.example.net",
+        rtype: .Rrsig,
+        ttl: 60,
+        rdata: .Rrsig {
+            type_covered: .A, algorithm: DNSSEC_ALG_ED25519, labels: 2u8, original_ttl: 60u32,
+            sig_expiration: 1_900_000_000u32, sig_inception: 1_700_000_000u32,
+            key_tag, signer_name: "sub.example.net", signature: copy_vec_slice(lit_sig),
+        },
+    }
+    assert (try build_rrsig_signed_data(child_rrset.view_of(), above_apex_rrsig)) is .Err(.BadRdata)
+    assert !verify_rrsig(child_rrset.view_of(), above_apex_rrsig, child_dnskey, 1_750_000_000u32)
+
+    // (e) Mismatched Record.rtype (not .Rrsig / not .Dnskey) MUST fail verify_rrsig.
+    let bad_rtype_sig: Record = Record {
+        name: "*.foo.example.net",
+        rtype: .Txt,
+        ttl: 60,
+        rdata: clone_rdata(lit_rrsig.rdata),
+    }
+    let bad_rtype_key: Record = Record {
+        name: "example.net",
+        rtype: .Txt,
+        ttl: 3600,
+        rdata: clone_rdata(dnskey.rdata),
+    }
+    assert !verify_rrsig(lit_wild_rrset.view_of(), bad_rtype_sig, dnskey, 1_750_000_000u32)
+    assert !verify_rrsig(lit_wild_rrset.view_of(), lit_rrsig, bad_rtype_key, 1_750_000_000u32)
+
+    // (f) verify_ds MUST enforce DNSKEY_FLAG_ZONE (0x0100) per RFC 4034 §5.2.
+    let non_zone_key: Rdata = .Dnskey { flags: DNSKEY_FLAG_SEP, protocol: 3u8, algorithm: DNSSEC_ALG_ED25519, public_key: pub_vec }
+    let nz_tag: u16 = match non_zone_key {
+        .Dnskey { flags, protocol, algorithm, public_key } =>
+            dnskey_key_tag(flags, protocol, algorithm, public_key.view_of()),
+        _ => 0u16,
+    }
+    let nz_digest: Vec<u8> = compute_ds_digest("example.net", non_zone_key, DS_DIGEST_SHA256)?
+    assert !verify_ds(
+        "example.net",
+        non_zone_key,
+        .Ds { key_tag: nz_tag, algorithm: DNSSEC_ALG_ED25519, digest_type: DS_DIGEST_SHA256, digest: nz_digest },
+    )
+
+    // (g) NSEC3 iterations bounded to MAX_NSEC3_ITERATIONS (150); 151 fails .BadRdata.
+    assert MAX_NSEC3_ITERATIONS == 150u16
+    assert (nsec3_hash("example", NSEC3_HASH_SHA1, 150u16, b"")?).len() == 20u64
+    assert (try nsec3_hash("example", NSEC3_HASH_SHA1, 151u16, b"")) is .Err(.BadRdata)
+}
+
+test "tsig timers-only error/other_data rejection, misplaced/duplicate TSIG rejection, key redaction, ct_eq, and wipe" {
+    let key: TsigKey = TsigKey {
+        name: "sec.example",
+        algorithm: .HmacSha256,
+        secret: std.bytes.of_str("super-secret-tsig-value-do-not-leak"),
+    }
+    let key_same: TsigKey = clone_tsig_key(key)
+    let key_diff: TsigKey = TsigKey {
+        name: "sec.example",
+        algorithm: .HmacSha256,
+        secret: std.bytes.of_str("other-secret-tsig-value-do-not-leak"),
+    }
+
+    // 1. TsigKey Show redacts secret; Eq uses constant-time comparison.
+    let shown: str = std.text.show(key)
+    assert shown.contains("<redacted>")
+    assert !shown.contains("super-secret-tsig-value")
+    assert key == key_same
+    assert key != key_diff
+
+    // 2. TSIG_MAX_UNSIGNED_INTERMEDIATE == 99 (RFC 8945 §5.3.1).
+    assert TSIG_MAX_UNSIGNED_INTERMEDIATE == 99u64
+
+    // 3. Timers-only chunk 2+ MUST reject injected error or non-empty other_data even with valid MAC!
+    let req: Message = build_query(0x6162, "chain.example", .Axfr, QueryFlags { edns_udp_size: 0 })
+    let t0: u64 = 1_770_000_000u64
+    let (_, req_mac) = sign_tsig_message(req, key, t0, 300u16, .None)?
+    let signer: TsigChainSigner = TsigChainSigner.new(key, req_mac)
+    let m1: Message = Message { header: Header { id: 0x6162, is_response: true, authoritative: true }, answers: [make_soa_rec("chain.example", 1u32)] }
+    let m2: Message = Message { header: Header { id: 0x6162, is_response: true, authoritative: true }, answers: [make_soa_rec("chain.example", 1u32)] }
+    let w1: Vec<u8> = signer.sign_next(m1, t0, 300u16, true)?
+    let w2: Vec<u8> = signer.sign_next(m2, t0, 300u16, true)?
+
+    // Mutate error/other_data in w2 while keeping the exact valid timers-only MAC.
+    let d2: Message = decode_message(w2.view_of())?
+    let orig_tsig: Record = clone_record(d2.additionals[d2.additionals.len() - 1])
+    let .Tsig { algorithm, time_signed, fudge, mac, original_id, .. } = orig_tsig.rdata else {
+        assert false
+        return
+    }
+    let inj_err_msg: Message = Message {
+        header: d2.header,
+        questions: d2.questions.clone(),
+        answers: d2.answers.clone(),
+        authorities: d2.authorities.clone(),
+        additionals: [Record {
+            name: orig_tsig.name.clone(), rtype: .Tsig, rclass: CLASS_ANY, ttl: 0,
+            rdata: .Tsig {
+                algorithm: algorithm.clone(), time_signed, fudge, mac: mac.clone(),
+                original_id, error: TSIG_ERROR_BADTIME, other_data: [0, 0, 0x65, 0, 0, 1],
+            },
+        }],
+    }
+    let inj_err_wire: Vec<u8> = encode_message(inj_err_msg)?
+    let v_inj: TsigChainVerifier = TsigChainVerifier.new(key, req_mac)
+    let _ = v_inj.verify_next(w1.view_of(), t0)?
+    assert (try v_inj.verify_next(inj_err_wire.view_of(), t0)) is .Err(.BadTsig)
+
+    let inj_other_msg: Message = Message {
+        header: d2.header,
+        questions: d2.questions.clone(),
+        answers: d2.answers.clone(),
+        authorities: d2.authorities.clone(),
+        additionals: [Record {
+            name: orig_tsig.name.clone(), rtype: .Tsig, rclass: CLASS_ANY, ttl: 0,
+            rdata: .Tsig {
+                algorithm: algorithm.clone(), time_signed, fudge, mac: mac.clone(),
+                original_id, error: 0u16, other_data: [0xaa],
+            },
+        }],
+    }
+    let inj_other_wire: Vec<u8> = encode_message(inj_other_msg)?
+    assert (try v_inj.verify_next(inj_other_wire.view_of(), t0)) is .Err(.BadTsig)
+    v_inj.wipe()
+    assert (try v_inj.verify_next(w2.view_of(), t0)) is .Err(.BadTsig)
+
+    // 4. Finish wipes verifier key; Signer.wipe wipes signer key.
+    let v_ok: TsigChainVerifier = TsigChainVerifier.new(key, req_mac)
+    let _ = v_ok.verify_next(w1.view_of(), t0)?
+    let _ = v_ok.verify_next(w2.view_of(), t0)?
+    v_ok.finish()?
+    assert (try v_ok.verify_next(w2.view_of(), t0)) is .Err(.BadTsig)
+    signer.wipe()
+    assert (try signer.sign_next(m2, t0, 300u16, true)) is .Err(.BadTsig)
+
+    // 5. Misplaced [TSIG, OPT], duplicate [TSIG, TSIG], and TSIG in Answers/Authorities rejected!
+    let opt_rr: Record = Record {
+        name: ".", rtype: .Opt, rclass: 1232, ttl: 0,
+        rdata: .Opt { udp_payload_size: 1232, ext_rcode: 0, version: 0, dnssec_ok: false, data: [] },
+    }
+    let tsig_then_opt_wire: Vec<u8> = encode_message(Message {
+        header: Header { id: 0x6162, is_response: false },
+        questions: [Question { name: "x.example", qtype: .A }],
+        additionals: [clone_record(orig_tsig), clone_record(opt_rr)],
+    })?
+    let dup_tsig_wire: Vec<u8> = encode_message(Message {
+        header: Header { id: 0x6162, is_response: false },
+        questions: [Question { name: "x.example", qtype: .A }],
+        additionals: [clone_record(orig_tsig), clone_record(orig_tsig)],
+    })?
+    let ans_tsig_wire: Vec<u8> = encode_message(Message {
+        header: Header { id: 0x6162, is_response: true },
+        answers: [clone_record(orig_tsig)],
+    })?
+    let srv_keys: Vec<TsigKey> = [clone_tsig_key(key)]
+    assert (try verify_tsig_message(tsig_then_opt_wire.view_of(), key, t0, .None)) is .Err(.BadTsig)
+    assert (try verify_tsig_message(dup_tsig_wire.view_of(), key, t0, .None)) is .Err(.BadTsig)
+    assert (try verify_tsig_message(ans_tsig_wire.view_of(), key, t0, .None)) is .Err(.BadTsig)
+    assert (try verify_server_tsig_request(tsig_then_opt_wire.view_of(), srv_keys.view_of(), t0)) is .Err(.BadTsig)
+    assert (try verify_server_tsig_request(dup_tsig_wire.view_of(), srv_keys.view_of(), t0)) is .Err(.BadTsig)
+    assert (try verify_server_tsig_request(ans_tsig_wire.view_of(), srv_keys.view_of(), t0)) is .Err(.BadTsig)
+    let v_mis: TsigChainVerifier = TsigChainVerifier.new(key, req_mac)
+    let _ = v_mis.verify_next(w1.view_of(), t0)?
+    assert (try v_mis.verify_next(tsig_then_opt_wire.view_of(), t0)) is .Err(.BadTsig)
+    assert (try v_mis.verify_next(ans_tsig_wire.view_of(), t0)) is .Err(.BadTsig)
+}
+
+priv fn serve_udp_tsig_edge_cases(
+    udp_fd: std.os.Fd,
+    key: TsigKey,
+) -> u8 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+
+    // 1. UPDATE request -> reply with QDCOUNT == 0, NoError, TSIG-signed!
+    let info1: std.sys.DatagramInfo = std.sys.Net.recv_from(udp_fd, mut rx, 2048) catch { e => fail .Io(e) }
+    let now_s: u64 = wall_unix_secs()
+    let (req1, mac1) = verify_tsig_message(rx.view_of(), key, now_s, .None)?
+    let (upd_reply, _) = sign_tsig_message(
+        Message { header: reply_header(req1, .NoError, true) },
+        key,
+        now_s,
+        300u16,
+        .Some(mac1),
+    )?
+    let _ = std.sys.Net.send_to(udp_fd, info1.addr, upd_reply.view_of()) catch { e => fail .Io(e) }
+
+    // 2. Normal TSIG query -> send spoofed bad-MAC datagram FIRST, then authentic TSIG-signed reply!
+    rx.clear()
+    let info2: std.sys.DatagramInfo = std.sys.Net.recv_from(udp_fd, mut rx, 2048) catch { e => fail .Io(e) }
+    let (req2, mac2) = verify_tsig_message(rx.view_of(), key, now_s, .None)?
+    let fake_key: TsigKey = TsigKey {
+        name: key.name.clone(),
+        algorithm: key.algorithm,
+        secret: std.bytes.of_str("attacker-wrong-secret-0000000000"),
+    }
+    let (spoof_wire, _) = sign_tsig_message(
+        Message {
+            header: reply_header(req2, .NoError, true),
+            questions: req2.questions.clone(),
+            answers: [Record { name: "spoof.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([6, 6, 6, 6])) }],
+        },
+        fake_key,
+        now_s,
+        300u16,
+        .Some(mac2.clone()),
+    )?
+    let (real_wire, _) = sign_tsig_message(
+        Message {
+            header: reply_header(req2, .NoError, true),
+            questions: req2.questions.clone(),
+            answers: [Record { name: "spoof.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 88])) }],
+        },
+        key,
+        now_s,
+        300u16,
+        .Some(mac2),
+    )?
+    let _ = std.sys.Net.send_to(udp_fd, info2.addr, spoof_wire.view_of()) catch { e => fail .Io(e) }
+    let _ = std.sys.Net.send_to(udp_fd, info2.addr, real_wire.view_of()) catch { e => fail .Io(e) }
+
+    // 3. Query -> reply with QDCOUNT == 0, RCODE = NOTAUTH, signed BADTIME!
+    rx.clear()
+    let info3: std.sys.DatagramInfo = std.sys.Net.recv_from(udp_fd, mut rx, 2048) catch { e => fail .Io(e) }
+    let (req3, mac3) = verify_tsig_message(rx.view_of(), key, now_s, .None)?
+    let .Tsig { time_signed: cli_t, fudge: cli_f, .. } = req3.additionals[req3.additionals.len() - 1].rdata else {
+        fail .BadTsig
+    }
+    let (bt_wire, _) = sign_tsig_badtime_response(
+        Message { header: reply_header(req3, .NotAuth, false) },
+        key,
+        cli_t,
+        cli_f,
+        now_s + 7777u64,
+        mac3,
+    )?
+    let _ = std.sys.Net.send_to(udp_fd, info3.addr, bt_wire.view_of()) catch { e => fail .Io(e) }
+
+    // 4. Query -> reply with QDCOUNT == 0, RCODE = NOTAUTH, unsigned BADKEY!
+    rx.clear()
+    let info4: std.sys.DatagramInfo = std.sys.Net.recv_from(udp_fd, mut rx, 2048) catch { e => fail .Io(e) }
+    let req4: Message = decode_message(rx.view_of())?
+    let bk_wire: Vec<u8> = build_unsigned_tsig_error(
+        Message { header: reply_header(req4, .NotAuth, false) },
+        key.name,
+        key.algorithm.wire_name(),
+        now_s,
+        300u16,
+        TSIG_ERROR_BADKEY,
+    )?
+    let _ = std.sys.Net.send_to(udp_fd, info4.addr, bk_wire.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "UDP TSIG handles QDCOUNT=0 UPDATE, ignores spoofed invalid-TSIG datagrams, and surfaces QDCOUNT=0 BADTIME/NOTAUTH" {
+    // Unit checks on response_matches_query opcode & QDCOUNT=0 rules.
+    let q: Option<Question> = .Some(Question { name: "dyn.example", qtype: .Soa })
+    assert response_matches_query(
+        Message { header: Header { id: 1, is_response: true, opcode: OPCODE_UPDATE, rcode: .NoError } },
+        1u16,
+        OPCODE_UPDATE,
+        q,
+    )
+    assert !response_matches_query(
+        Message { header: Header { id: 1, is_response: true, opcode: OPCODE_QUERY, rcode: .NoError } },
+        1u16,
+        OPCODE_UPDATE,
+        q,
+    )
+    assert response_matches_query(
+        Message { header: Header { id: 1, is_response: true, opcode: OPCODE_QUERY, rcode: .NotAuth } },
+        1u16,
+        OPCODE_QUERY,
+        q,
+    )
+    assert !response_matches_query(
+        Message { header: Header { id: 1, is_response: true, opcode: OPCODE_QUERY, rcode: .NoError } },
+        1u16,
+        OPCODE_QUERY,
+        q,
+    )
+
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let key: TsigKey = TsigKey {
+            name: "udp-edge.example",
+            algorithm: .HmacSha256,
+            secret: std.bytes.of_str("udp-tsig-edge-cases-secret-key!!"),
+        }
+        let udp_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move udp_fd)
+        let port: u16 = std.sys.Net.local_port(udp_fd)?
+
+        let cli: UdpClient = UdpClient.open(QueryOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            timeout_ms: 2000,
+            attempts: 1,
+        })?
+        defer UdpClient.close(move cli)
+
+        scope {
+            let srv = fork { serve_udp_tsig_edge_cases(udp_fd, key)? }
+            let cli_res = try {
+                // 1. Signed UPDATE with QDCOUNT == 0 NoError response succeeds.
+                let ub: UpdateBuilder = UpdateBuilder.zone("dyn.example")
+                ub.add_rr(Record {
+                    name: "h.dyn.example", rtype: .A, ttl: 60,
+                    rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])),
+                })
+                let r_upd: Message = cli.exchange_tsig(ub.build(0x3333u16), key, 300u16)?
+                assert r_upd.header.opcode == OPCODE_UPDATE && r_upd.header.rcode is .NoError
+                assert r_upd.questions.is_empty()
+
+                // 2. Spoofed bad-MAC datagram is ignored; authentic signed reply succeeds!
+                let r_auth: Message = cli.query_tsig("spoof.example", .A, key, 300u16)?
+                assert r_auth.answers[0].rdata == Rdata.A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 88]))
+
+                // 3. Signed BADTIME with QDCOUNT == 0 surfaces TsigBadTime immediately.
+                let bt_res = try cli.query_tsig("bt.example", .A, key, 300u16)
+                assert bt_res is .Err(.TsigBadTime { server_time: .Some(_) })
+
+                // 4. Unsigned BADKEY with QDCOUNT == 0 surfaces TsigError { code: 17 } immediately.
+                let bk_res = try cli.query_tsig("bk.example", .A, key, 300u16)
+                assert bk_res is .Err(.TsigError { code: 17u16 })
+            }
+            let _ = srv.join()?
+            cli_res?
+        }
+    }
+}
+
+priv layer AdvancingDnsMock(rules: Vec<MockRule>, advance_ns: i64): Dns needs { std.sys.Clock.TestControl } {
+    fn query(_options: QueryOptions, name: str, qtype: RecordType) -> Message fails { Error } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: advance_ns })
+        for r in rules {
+            if r.name is .Some(n) && !eq_domain_name(n, name) { continue }
+            if r.qtype is .Some(t) && t != qtype { continue }
+            return clone_message(r.response)
+        }
+        Message { header: Header { id: 0, is_response: true, rcode: .NxDomain } }
+    }
+}
+
+test "StubResolver /etc/hosts precedence, CNAME RRSIG retention, post-query timestamps, underflow guard, and edns0" {
+    // 1. /etc/hosts containing ONLY `localbox` (not `localbox.corp.example`) MUST resolve directly
+    //    without querying upstream even when `search corp.example` is configured!
+    let conf_no_edns: ResolvConf = parse_resolv_conf(
+        "nameserver 198.51.100.53\nsearch corp.example\noptions ndots:2\n",
+    )
+    let conf_edns: ResolvConf = parse_resolv_conf(
+        "nameserver 198.51.100.53\noptions edns0\n",
+    )
+    assert StubResolver.new(conf_no_edns).edns_udp_size == 0u16
+    assert StubResolver.new(conf_edns).edns_udp_size == DEFAULT_EDNS_UDP_SIZE
+
+    let hosts_only_short: HostsTable = parse_hosts("127.0.0.42 localbox\n")
+    let hijack_rules: Vec<MockRule> = [
+        MockRule {
+            name: .Some("localbox.corp.example"),
+            qtype: .Some(.A),
+            response: Message {
+                header: Header { id: 1, is_response: true },
+                answers: [Record { name: "localbox.corp.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([203, 0, 113, 99])) }],
+            },
+        },
+        // Single-response CNAME with RRSIG(CNAME) and RRSIG(A)
+        MockRule {
+            name: .Some("signed.example"),
+            qtype: .Some(.A),
+            response: Message {
+                header: Header { id: 2, is_response: true, authentic_data: true },
+                answers: [
+                    Record { name: "signed.example", rtype: .Cname, ttl: 60, rdata: .Cname("dest.example") },
+                    Record {
+                        name: "signed.example", rtype: .Rrsig, ttl: 60,
+                        rdata: .Rrsig {
+                            type_covered: .Cname, algorithm: 15, labels: 2, original_ttl: 60,
+                            sig_expiration: 2_000_000_000, sig_inception: 1_700_000_000,
+                            key_tag: 1, signer_name: "example", signature: [1, 2, 3],
+                        },
+                    },
+                    Record { name: "dest.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.from_octets([198, 51, 100, 7])) },
+                    Record {
+                        name: "dest.example", rtype: .Rrsig, ttl: 60,
+                        rdata: .Rrsig {
+                            type_covered: .A, algorithm: 15, labels: 2, original_ttl: 60,
+                            sig_expiration: 2_000_000_000, sig_inception: 1_700_000_000,
+                            key_tag: 1, signer_name: "example", signature: [4, 5, 6],
+                        },
+                    },
+                ],
+            },
+        },
+    ]
+    let st: std.sync.Shared<std.sync.Mutex<CountingMockState>> = std.sync.Shared.new_mutex(
+        CountingMockState {
+            primary_addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 53]), 53),
+            primary_fail: false,
+        },
+    )
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.Clock.Test, CountingDnsMock(st, hijack_rules) } {
+        let r: StubResolver = StubResolver.new(conf_no_edns)
+        r.set_hosts(hosts_only_short)
+        let ips: Vec<std.sys.Ipv4Addr> = r.lookup_v4("localbox")?
+        assert ips == [std.sys.Ipv4Addr.from_octets([127, 0, 0, 42])]
+        let calls: u64 = std.sync.Shared.with_mutex<CountingMockState, u64>(st, |mut s: CountingMockState| -> u64 { s.calls })
+        assert calls == 0u64
+
+        // CNAME response preserves RRSIG(CNAME) and RRSIG(A)!
+        let signed_resp: Message = r.resolve("signed.example.", .A)?
+        assert signed_resp.answers.len() == 4
+        let saw_cname_sig: bool = false
+        let saw_a_sig: bool = false
+        for i in 0..signed_resp.answers.len() {
+            if signed_resp.answers[i].rdata is .Rrsig { type_covered: .Cname, .. } { saw_cname_sig = true }
+            if signed_resp.answers[i].rdata is .Rrsig { type_covered: .A, .. } { saw_a_sig = true }
+        }
+        assert saw_cname_sig && saw_a_sig
+    }
+
+    // 2. Post-query Clock.now(): slow 5s query caches relative to completion time, not start time!
+    let slow_rules: Vec<MockRule> = [
+        MockRule {
+            name: .Some("slow.example"),
+            qtype: .Some(.A),
+            response: Message {
+                header: Header { id: 9, is_response: true },
+                answers: [Record { name: "slow.example", rtype: .A, ttl: 10, rdata: .A(std.sys.Ipv4Addr.LOCALHOST) }],
+            },
+        },
+    ]
+    provide { std.sys.Clock.Test, AdvancingDnsMock(slow_rules, 5_000_000_000i64) } {
+        let r2: StubResolver = StubResolver.new(conf_edns)
+        let _ = r2.resolve("slow.example.", .A)?
+        // Immediately after completion (at t=5s), cached TTL MUST still be 10s (not 5s)!
+        let cached: Message = r2.resolve("slow.example.", .A)?
+        assert cached.answers[0].ttl == 10u32
+    }
+
+    // 3. ResponseCache.get guards against now_ns < inserted_ns underflow.
+    let c: ResponseCache = ResponseCache.new(4u64)
+    let m: Message = Message {
+        header: Header { id: 1, is_response: true },
+        answers: [Record { name: "t.example", rtype: .A, ttl: 30, rdata: .A(std.sys.Ipv4Addr.LOCALHOST) }],
+    }
+    c.put("t.example", .A, m, 10_000_000_000u64)
+    let .Some(got) = c.get("t.example", .A, 5_000_000_000u64) else {
+        assert false
+        return
+    }
+    assert got.answers[0].ttl == 30u32
+}
+
+test "RFC 1035 escapes in eq_domain_name and zone TXT/CAA, DoH Content-Type strictness, codec strictness, and AXFR SOA validation" {
+    // 1. eq_domain_name RFC 1035 §5.1 escapes.
+    assert eq_domain_name("a\\046b.example", "a\\.b.example")
+    assert eq_domain_name("\\065.example", "a.example")
+    assert eq_domain_name("\\097.EXAMPLE.", "A.example")
+    assert !eq_domain_name("a\\046b.example", "a.b.example")
+
+    // 2. Unquoted TXT & CAA escapes in zone file parser.
+    let ztxt: str = "@ 60 IN TXT hello\\;world hello\\032world\n@ 60 IN CAA 0 issue ca.example\\;account=1\n"
+    let zrecs: Vec<Record> = parse_zone_file(ztxt, "esc.example")?
+    assert zrecs.len() == 2
+    assert zrecs[0].rdata == Rdata.Txt([std.bytes.of_str("hello;world"), std.bytes.of_str("hello world")])
+    assert zrecs[1].rdata == Rdata.Caa { flags: 0u8, tag: "issue", value: std.bytes.of_str("ca.example;account=1") }
+
+    // 3. DoH Content-Type strictness: OWS before `;` allowed; missing or wrong Content-Type rejected!
+    let ans_wire: Vec<u8> = encode_message(Message {
+        header: Header { id: 0u16, is_response: true },
+        questions: [Question { name: "ct.example", qtype: .A }],
+        answers: [Record { name: "ct.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.LOCALHOST) }],
+    })?
+    let ows_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    ows_hdrs.set("content-type", "Application/DNS-Message \t ; charset=binary")?
+    let wrong_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    wrong_hdrs.set("content-type", "text/plain")?
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post), matcher: .Exact { path: "/ows" },
+                reply: .Ok { status: 200u16, headers: ows_hdrs, body: ans_wire.clone() },
+            },
+            http.StubRoute {
+                method: .Some(.Post), matcher: .Exact { path: "/missing" },
+                reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: ans_wire.clone() },
+            },
+            http.StubRoute {
+                method: .Some(.Post), matcher: .Exact { path: "/wrong" },
+                reply: .Ok { status: 200u16, headers: wrong_hdrs, body: ans_wire },
+            },
+        ],
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let r_ows: Message = DohClient.new("https://dns.example/ows").query("ct.example", .A)?
+        assert r_ows.answers.len() == 1
+        assert (try DohClient.new("https://dns.example/missing").query("ct.example", .A)) is .Err(.HttpError { .. })
+        assert (try DohClient.new("https://dns.example/wrong").query("ct.example", .A)) is .Err(.HttpError { .. })
+    }
+
+    // 4. Codec strictness: empty CAA tag rejected; compressed SVCB target and TSIG algorithm rejected.
+    let caa_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    caa_bad.push_u16_be(1u16); caa_bad.push_u16_be(0x8000u16)
+    caa_bad.push_u16_be(0u16); caa_bad.push_u16_be(1u16); caa_bad.push_u16_be(0u16); caa_bad.push_u16_be(0u16)
+    caa_bad.push_byte(0u8) // owner "."
+    caa_bad.push_u16_be(RecordType.Caa.to_u16()); caa_bad.push_u16_be(CLASS_IN); caa_bad.push_u32_be(60u32)
+    caa_bad.push_u16_be(2u16); caa_bad.push_byte(0u8); caa_bad.push_byte(0u8) // flags=0, tlen=0
+    assert (try decode_message(caa_bad.view_of())) is .Err(.BadRdata)
+
+    // SVCB with compressed target pointer (0xc0 0x0c pointing to QNAME at offset 12).
+    let svcb_comp: std.bytes.Bytes = std.bytes.Bytes.new()
+    svcb_comp.push_u16_be(1u16); svcb_comp.push_u16_be(0x8000u16)
+    svcb_comp.push_u16_be(1u16); svcb_comp.push_u16_be(1u16); svcb_comp.push_u16_be(0u16); svcb_comp.push_u16_be(0u16)
+    encode_name("a.example", mut svcb_comp)?
+    svcb_comp.push_u16_be(RecordType.Svcb.to_u16()); svcb_comp.push_u16_be(CLASS_IN)
+    svcb_comp.push_byte(0xc0u8); svcb_comp.push_byte(12u8) // owner ptr
+    svcb_comp.push_u16_be(RecordType.Svcb.to_u16()); svcb_comp.push_u16_be(CLASS_IN); svcb_comp.push_u32_be(60u32)
+    svcb_comp.push_u16_be(4u16) // rdlen = 2B prio + 2B ptr
+    svcb_comp.push_u16_be(1u16); svcb_comp.push_byte(0xc0u8); svcb_comp.push_byte(12u8)
+    assert (try decode_message(svcb_comp.view_of())) is .Err(.BadCompression)
+
+    // TSIG with compressed algorithm name pointer (0xc0 0x0c).
+    let tsig_comp: std.bytes.Bytes = std.bytes.Bytes.new()
+    tsig_comp.push_u16_be(1u16); tsig_comp.push_u16_be(0x8000u16)
+    tsig_comp.push_u16_be(1u16); tsig_comp.push_u16_be(0u16); tsig_comp.push_u16_be(0u16); tsig_comp.push_u16_be(1u16)
+    encode_name("hmac-sha256", mut tsig_comp)?
+    tsig_comp.push_u16_be(RecordType.A.to_u16()); tsig_comp.push_u16_be(CLASS_IN)
+    encode_name("k.example", mut tsig_comp)?
+    tsig_comp.push_u16_be(RecordType.Tsig.to_u16()); tsig_comp.push_u16_be(CLASS_ANY); tsig_comp.push_u32_be(0u32)
+    tsig_comp.push_u16_be(18u16) // 2B ptr + 6B time + 2B fudge + 2B mac_len(0) + 2B orig_id + 2B err + 2B other_len(0)
+    tsig_comp.push_byte(0xc0u8); tsig_comp.push_byte(12u8)
+    for _ in 0..16u64 { tsig_comp.push_byte(0u8) }
+    assert (try decode_message(tsig_comp.view_of())) is .Err(.BadCompression)
+
+    // 5. AXFR rejects non-SOA first record and wrong-zone opening SOA.
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let tcp_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tcp_l)
+        let port: u16 = std.sys.Net.local_port(tcp_l)?
+
+        // 5a. Non-SOA first record rejected.
+        let bad_first: Vec<Record> = [
+            Record { name: "a.zone.example", rtype: .A, ttl: 60, rdata: .A(std.sys.Ipv4Addr.LOCALHOST) },
+            make_soa_rec("zone.example", 1u32),
+            make_soa_rec("zone.example", 1u32),
+        ]
+        let c1: TcpClient = TcpClient.open(QueryOptions { server: std.sys.SocketAddr.localhost(port), timeout_ms: 2000 })?
+        defer TcpClient.close(move c1)
+        let r1 = scope {
+            let srv = fork { serve_tcp_ixfr_answers(tcp_l, bad_first)? }
+            let res = try c1.axfr("zone.example")
+            let _ = srv.join()?
+            res
+        }
+        assert r1 is .Err(.ZoneTransferFailed)
+
+        // 5b. Wrong-zone opening SOA rejected.
+        let wrong_zone: Vec<Record> = [
+            make_soa_rec("other.example", 1u32),
+            make_soa_rec("other.example", 1u32),
+        ]
+        let c2: TcpClient = TcpClient.open(QueryOptions { server: std.sys.SocketAddr.localhost(port), timeout_ms: 2000 })?
+        defer TcpClient.close(move c2)
+        let r2 = scope {
+            let srv = fork { serve_tcp_ixfr_answers(tcp_l, wrong_zone)? }
+            let res = try c2.axfr("zone.example")
+            let _ = srv.join()?
+            res
+        }
+        assert r2 is .Err(.ZoneTransferFailed)
+    }
+}

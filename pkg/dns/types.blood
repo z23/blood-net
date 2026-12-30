@@ -310,6 +310,12 @@ pub enum Rdata {
         next_hashed: Vec<u8>,
         types: Vec<RecordType>,
     },
+    Nsec3Param {
+        hash_alg: u8,
+        flags: u8,
+        iterations: u16,
+        salt: Vec<u8>,
+    },
     Tlsa { usage: u8, selector: u8, matching_type: u8, cert_data: Vec<u8> },
     /// Shared wire representation for both `SVCB` (type 64) and `HTTPS` (type 65) per RFC 9460.
     Svcb { priority: u16, target: str, params: Vec<SvcbParam> },
@@ -352,13 +358,16 @@ pub struct Message {
 @derive(std.Eq, std.Show)
 pub enum Error {
     Truncated,
+    TrailingBytes { extra: u64 },
     BadName { why: str },
     BadCompression,
     BadRdata,
     BadEdnsOption,
     BadTsig,
-    /// RFC 8945 §5.3.2 unsigned TSIG error response (`16 = BADSIG`, `17 = BADKEY`).
+    /// RFC 8945 §5.3.2 TSIG error response (`16 = BADSIG`, `17 = BADKEY`, `22 = BADTRUNC`).
     TsigError { code: u16 },
+    /// RFC 8945 §5.2.3 signed `BADTIME` (18) response, carrying optional 48-bit server Unix time.
+    TsigBadTime { server_time: Option<u64> },
     BadQuestionMatch,
     ZoneTransferFailed,
     BufferOverflow,
@@ -366,6 +375,11 @@ pub enum Error {
     UnexpectedId { expected: u16, got: u16 },
     ConnectionClosed,
     Timeout,
+    TlsError { detail: str },
+    HttpError { status: u16, detail: str },
+    ZoneParseError { line: u64, why: str },
+    NoNameservers,
+    CnameLoop,
     Io(std.sys.IoError),
     RandomFailed(std.os.Errno),
 }
@@ -374,12 +388,37 @@ priv fn ascii_lower_byte(b: u8) -> u8 {
     if b >= 0x41u8 && b <= 0x5au8 { b + 32u8 } else { b }
 }
 
-/// RFC 4343 case-insensitive, trailing-dot-insensitive DNS domain name comparison.
-pub fn eq_domain_name(a: str, b: str) -> bool {
+priv fn has_unescaped_trailing_dot(b: [u8]) -> bool {
+    if b.len() <= 1 || b[b.len() - 1] != 0x2eu8 { return false }
+    let bs: u64 = 0
+    let idx: u64 = b.len() - 1
+    while idx > 0 && b[idx - 1] == 0x5cu8 {
+        bs += 1
+        idx -= 1
+    }
+    (bs & 1u64) == 0u64
+}
+
+priv fn labels_equal_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+priv fn has_backslash(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] == 0x5cu8 { return true }
+    }
+    false
+}
+
+priv fn eq_domain_name_raw(a: str, b: str) -> bool {
     let ba: [u8] = a
     let bb: [u8] = b
-    let la: u64 = if ba.len() > 1 && ba[ba.len() - 1] == 0x2eu8 { ba.len() - 1 } else { ba.len() }
-    let lb: u64 = if bb.len() > 1 && bb[bb.len() - 1] == 0x2eu8 { bb.len() - 1 } else { bb.len() }
+    let la: u64 = if has_unescaped_trailing_dot(ba) { ba.len() - 1 } else { ba.len() }
+    let lb: u64 = if has_unescaped_trailing_dot(bb) { bb.len() - 1 } else { bb.len() }
     if la == 0 && lb == 1 && bb[0] == 0x2eu8 { return true }
     if lb == 0 && la == 1 && ba[0] == 0x2eu8 { return true }
     if la != lb { return false }
@@ -387,6 +426,114 @@ pub fn eq_domain_name(a: str, b: str) -> bool {
         if ascii_lower_byte(ba[i]) != ascii_lower_byte(bb[i]) { return false }
     }
     true
+}
+
+/// RFC 4343 case-insensitive, trailing-dot-insensitive, RFC 1035 §5.1 escape-aware DNS domain
+/// name comparison (compares parsed unescaped wire labels, falling back to raw ASCII-ci
+/// comparison only if either input is malformed).
+pub fn eq_domain_name(a: str, b: str) -> bool {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    if !has_backslash(ba) && !has_backslash(bb) {
+        return eq_domain_name_raw(a, b)
+    }
+    let .Ok(la) = try parse_name_labels(a) else { return eq_domain_name_raw(a, b) }
+    let .Ok(lb) = try parse_name_labels(b) else { return eq_domain_name_raw(a, b) }
+    if la.len() != lb.len() { return false }
+    for i in 0..la.len() {
+        if !labels_equal_ci(la[i].view_of(), lb[i].view_of()) { return false }
+    }
+    true
+}
+
+priv fn clone_rdata(r: Rdata) -> Rdata {
+    match r {
+        .A(ip) => .A(ip),
+        .Aaaa(ip) => .Aaaa(ip),
+        .Ns(s) => .Ns(s.clone()),
+        .Cname(s) => .Cname(s.clone()),
+        .Ptr(s) => .Ptr(s.clone()),
+        .Mx { preference, exchange } => .Mx { preference, exchange: exchange.clone() },
+        .Txt(parts) => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity(parts.len())
+            for i in 0..parts.len() { out.push(parts[i].clone()) }
+            .Txt(out)
+        },
+        .Soa { mname, rname, serial, refresh, retry, expire, minimum } => .Soa {
+            mname: mname.clone(), rname: rname.clone(), serial, refresh, retry, expire, minimum,
+        },
+        .Srv { priority, weight, port, target } => .Srv { priority, weight, port, target: target.clone() },
+        .Naptr { order, preference, flags, service, regexp, replacement } => .Naptr {
+            order, preference, flags: flags.clone(), service: service.clone(),
+            regexp: regexp.clone(), replacement: replacement.clone(),
+        },
+        .Ds { key_tag, algorithm, digest_type, digest } => .Ds {
+            key_tag, algorithm, digest_type, digest: digest.clone(),
+        },
+        .Sshfp { algorithm, fp_type, fingerprint } => .Sshfp {
+            algorithm, fp_type, fingerprint: fingerprint.clone(),
+        },
+        .Rrsig { type_covered, algorithm, labels, original_ttl, sig_expiration, sig_inception, key_tag, signer_name, signature } => .Rrsig {
+            type_covered, algorithm, labels, original_ttl, sig_expiration, sig_inception,
+            key_tag, signer_name: signer_name.clone(), signature: signature.clone(),
+        },
+        .Nsec { next_domain, types } => .Nsec { next_domain: next_domain.clone(), types: types.clone() },
+        .Dnskey { flags, protocol, algorithm, public_key } => .Dnskey {
+            flags, protocol, algorithm, public_key: public_key.clone(),
+        },
+        .Nsec3 { hash_alg, flags, iterations, salt, next_hashed, types } => .Nsec3 {
+            hash_alg, flags, iterations, salt: salt.clone(), next_hashed: next_hashed.clone(), types: types.clone(),
+        },
+        .Nsec3Param { hash_alg, flags, iterations, salt } => .Nsec3Param {
+            hash_alg, flags, iterations, salt: salt.clone(),
+        },
+        .Tlsa { usage, selector, matching_type, cert_data } => .Tlsa {
+            usage, selector, matching_type, cert_data: cert_data.clone(),
+        },
+        .Svcb { priority, target, params } => {
+            let ps: Vec<SvcbParam> = Vec.with_capacity(params.len())
+            for i in 0..params.len() { ps.push(SvcbParam { key: params[i].key, value: params[i].value.clone() }) }
+            .Svcb { priority, target: target.clone(), params: ps }
+        },
+        .Tsig { algorithm, time_signed, fudge, mac, original_id, error, other_data } => .Tsig {
+            algorithm: algorithm.clone(), time_signed, fudge, mac: mac.clone(),
+            original_id, error, other_data: other_data.clone(),
+        },
+        .Caa { flags, tag, value } => .Caa { flags, tag: tag.clone(), value: value.clone() },
+        .Opt { udp_payload_size, ext_rcode, version, dnssec_ok, data } =>
+            .Opt { udp_payload_size, ext_rcode, version, dnssec_ok, data: data.clone() },
+        .Raw(b) => .Raw(b.clone()),
+    }
+}
+
+priv fn clone_record(rec: Record) -> Record {
+    Record {
+        name: rec.name.clone(),
+        rtype: rec.rtype,
+        rclass: rec.rclass,
+        ttl: rec.ttl,
+        rdata: clone_rdata(rec.rdata),
+    }
+}
+
+priv fn clone_records(xs: Vec<Record>) -> Vec<Record> {
+    let out: Vec<Record> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() { out.push(clone_record(xs[i])) }
+    out
+}
+
+priv fn clone_message(m: Message) -> Message {
+    let qs: Vec<Question> = Vec.with_capacity(m.questions.len())
+    for i in 0..m.questions.len() {
+        qs.push(Question { name: m.questions[i].name.clone(), qtype: m.questions[i].qtype, qclass: m.questions[i].qclass })
+    }
+    Message {
+        header: m.header,
+        questions: qs,
+        answers: clone_records(m.answers),
+        authorities: clone_records(m.authorities),
+        additionals: clone_records(m.additionals),
+    }
 }
 
 /// Builds the reverse-DNS `in-addr.arpa` PTR name for IPv4 address `ip`.
