@@ -1,0 +1,586 @@
+/// Reusable UDP, RFC 6587 TCP, RFC 5425 TLS 1.3, and local Unix-domain stream Syslog collector
+/// listeners (`UdpCollector`, `TcpCollector`, `TlsCollector`, `UnixStreamCollector`) and the
+/// `CollectorHandler` trait (`namespace net.syslog`). Zero FFI.
+namespace net.syslog
+
+/// Transport peer identity attached to a [[ReceivedLog]].
+@derive(std.Eq, std.Show)
+pub enum CollectorPeer {
+    Udp(std.sys.SocketAddr),
+    Tcp,
+    Tls,
+    Unix { path: str },
+    Relp,
+}
+
+/// One Syslog message received by a collector listener, preserving both exact raw wire payload
+/// bytes and the decoded [[Message]].
+@derive(std.Eq, std.Show)
+pub struct ReceivedLog {
+    pub peer: CollectorPeer,
+    pub raw: Vec<u8>,
+    pub parsed: Message,
+}
+
+/// Reusable handler trait implemented by callers of Syslog collectors (`UdpCollector`,
+/// `TcpCollector`, `TlsCollector`, `UnixStreamCollector`, and `RelpServer`).
+pub trait CollectorHandler {
+    /// Processes one received Syslog message.
+    fn handle(mut h: Self, log: ReceivedLog);
+}
+
+// ---------------------------------------------------------------------------
+// UDP Syslog Collector (`UdpCollector`, RFC 5426 / RFC 3164)
+// ---------------------------------------------------------------------------
+
+/// Reusable linear UDP Syslog collector holding a non-blocking UDP socket and persistent [[std.sys.Poller]].
+pub linear struct UdpCollector {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv max_datagram_len: u64,
+}
+
+/// Binds a non-blocking UDP Syslog collector on `addr` (port `0` selects an ephemeral port).
+pub fn UdpCollector.bind(
+    addr: std.sys.SocketAddr,
+) -> UdpCollector needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    UdpCollector.bind_with_max(addr, MAX_FRAME_LEN)?
+}
+
+pub fn UdpCollector.bind_with_max(
+    addr: std.sys.SocketAddr,
+    max_datagram_len: u64,
+) -> UdpCollector needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if max_datagram_len == 0u64 { fail .BadFrame }
+    let fd: std.os.Fd = std.sys.bind_udp(addr) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { kind }
+    }
+    let poller: std.sys.Poller = match try open_poller_for_fd(fd.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    UdpCollector { fd, poller, max_datagram_len }
+}
+
+pub fn UdpCollector.local_port(c: UdpCollector) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(c.fd) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+}
+
+pub fn UdpCollector.borrow_fd(c: UdpCollector) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+priv fn udp_serve_one_deadline<H: CollectorHandler>(
+    mut c: UdpCollector,
+    mut handler: H,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let cap: u64 = if c.max_datagram_len < 4096u64 { c.max_datagram_len } else { 4096u64 }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    loop {
+        if !wait_on_poller(mut c.poller, deadline_ns)? { return false }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_from(c.fd, mut rx, c.max_datagram_len)
+        let info: std.sys.DatagramInfo = match recv_res {
+            .Ok(i) => i,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+        }
+        let raw: Vec<u8> = rx.view_of().to_vec()
+        let line: str = try { rx.to_str()? } catch { _ => fail .BadUtf8 }
+        let parsed: Message = decode_auto(line)?
+        handler.handle(ReceivedLog { peer: .Udp(info.addr), raw, parsed })
+        return true
+    }
+}
+
+/// Waits up to `timeout_ms` for one UDP Syslog datagram and dispatches it to `handler`.
+/// Returns `true` if a datagram was delivered, `false` on timeout.
+pub fn UdpCollector.serve_once<H: CollectorHandler>(
+    mut c: UdpCollector,
+    mut handler: H,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    udp_serve_one_deadline(mut c, mut handler, deadline_ns)?
+}
+
+/// Receives up to `max_messages` UDP datagrams within a single cumulative `timeout_ms` deadline.
+pub fn UdpCollector.serve_n<H: CollectorHandler>(
+    mut c: UdpCollector,
+    mut handler: H,
+    max_messages: u64,
+    timeout_ms: u32,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let count: u64 = 0u64
+    while max_messages == 0u64 || count < max_messages {
+        if !udp_serve_one_deadline(mut c, mut handler, deadline_ns)? { break }
+        count += 1u64
+    }
+    count
+}
+
+pub fn UdpCollector.close(move c: UdpCollector) needs { std.sys.Net, std.sys.Poll } {
+    let UdpCollector { fd, poller, .. } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ---------------------------------------------------------------------------
+// TCP Syslog Collector (`TcpCollector`, RFC 6587 Octet-Counted + LF/NUL)
+// ---------------------------------------------------------------------------
+
+/// Reusable linear RFC 6587 TCP Syslog collector supporting octet-counting, LF/CRLF, and NUL framing.
+pub linear struct TcpCollector {
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv max_frame_len: u64,
+    priv max_buf: u64,
+}
+
+pub fn TcpCollector.bind(
+    addr: std.sys.SocketAddr,
+) -> TcpCollector needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    TcpCollector.bind_with_limits(addr, MAX_FRAME_LEN, DEFAULT_MAX_BUFFER)?
+}
+
+pub fn TcpCollector.bind_with_limits(
+    addr: std.sys.SocketAddr,
+    max_frame_len: u64,
+    max_buf: u64,
+) -> TcpCollector needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let _ = Stream.with_limits(max_frame_len, max_buf)?
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move listener)
+        fail .Io { kind }
+    }
+    let poller: std.sys.Poller = match try open_poller_for_fd(listener.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    TcpCollector { listener, poller, max_frame_len, max_buf }
+}
+
+pub fn TcpCollector.local_port(c: TcpCollector) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(c.listener) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+}
+
+pub fn TcpCollector.borrow_fd(c: TcpCollector) -> std.os.BorrowedFd from { c } {
+    c.listener.borrow()
+}
+
+/// Accepts one TCP connection within `timeout_ms` and delivers up to `max_messages` (`0` = until EOF)
+/// RFC 6587 messages to `handler` under a cumulative deadline. Fails `Error.Truncated` if EOF
+/// arrives with partial unframed bytes buffered.
+pub fn TcpCollector.serve_one_conn<H: CollectorHandler>(
+    mut c: TcpCollector,
+    mut handler: H,
+    timeout_ms: u32,
+    max_messages: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let .Some(conn) = accept_fd_deadline(c.listener, mut c.poller, deadline_ns)? else {
+        return 0u64
+    }
+    let conn_poller: std.sys.Poller = match try open_poller_for_fd(conn.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let stream_res = try Stream.with_limits(c.max_frame_len, c.max_buf)
+    let stream: Stream = match stream_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_poller_quiet(mut conn_poller)
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let served: u64 = 0u64
+    let res: Result<u64, Error> = try {
+        while max_messages == 0u64 || served < max_messages {
+            match recv_stream_raw_polled(conn, mut conn_poller, mut stream, deadline_ns)? {
+                .Some((raw, parsed)) => {
+                    handler.handle(ReceivedLog { peer: .Tcp, raw, parsed })
+                    served += 1u64
+                },
+                .None => break,
+            }
+        }
+        served
+    }
+    close_poller_quiet(mut conn_poller)
+    std.sys.Net.close_quiet(move conn)
+    res?
+}
+
+pub fn TcpCollector.close(move c: TcpCollector) needs { std.sys.Net, std.sys.Poll } {
+    let TcpCollector { listener, poller, .. } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}
+
+// ---------------------------------------------------------------------------
+// TLS 1.3 Syslog Collector (`TlsCollector`, RFC 5425 over `tls.io.Handshake.server_manual`)
+// ---------------------------------------------------------------------------
+
+/// Reusable linear RFC 5425 Syslog-over-TLS 1.3 collector listener with explicit `tls.Tls`
+/// capability, persistent pollers, `borrow_fd()`, cumulative deadlines, and clean linear shutdown.
+pub linear struct TlsCollector {
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv tls_server: tls.Server,
+    priv max_frame_len: u64,
+    priv max_buf: u64,
+}
+
+pub fn TlsCollector.bind(
+    addr: std.sys.SocketAddr,
+    move config: tls.ServerConfig,
+) -> TlsCollector needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    TlsCollector.bind_with_limits(addr, move config, MAX_FRAME_LEN, DEFAULT_MAX_BUFFER)?
+}
+
+pub fn TlsCollector.bind_with_limits(
+    addr: std.sys.SocketAddr,
+    move config: tls.ServerConfig,
+    max_frame_len: u64,
+    max_buf: u64,
+) -> TlsCollector needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let tls_server: tls.Server = tls.Tls.open_server(move config) catch {
+        _ => fail .TlsError { detail: "open_server failed" }
+    }
+    if (try Stream.with_limits(max_frame_len, max_buf)) is .Err(e) {
+        tls.Tls.close_server(move tls_server)
+        fail e.clone()
+    }
+    let listener: std.os.Fd = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
+        .Ok(fd) => move fd,
+        .Err(std.sys.IoError { kind, .. }) => {
+            tls.Tls.close_server(move tls_server)
+            fail .Io { kind }
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move listener)
+        tls.Tls.close_server(move tls_server)
+        fail .Io { kind }
+    }
+    let poller: std.sys.Poller = match try open_poller_for_fd(listener.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            tls.Tls.close_server(move tls_server)
+            fail e
+        },
+    }
+    TlsCollector { listener, poller, tls_server, max_frame_len, max_buf }
+}
+
+pub fn TlsCollector.local_port(c: TlsCollector) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(c.listener) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+}
+
+pub fn TlsCollector.borrow_fd(c: TlsCollector) -> std.os.BorrowedFd from { c } {
+    c.listener.borrow()
+}
+
+/// Accepts one RFC 5425 TLS 1.3 connection via `tls.io.Handshake.server_manual`, receives up to
+/// `max_messages` (`0` = until clean TLS `close_notify`) RFC 6587 messages, and dispatches them
+/// to `handler` under a cumulative `timeout_ms` deadline.
+pub fn TlsCollector.serve_one_conn<H: CollectorHandler>(
+    mut c: TlsCollector,
+    mut handler: H,
+    timeout_ms: u32,
+    max_messages: u64,
+) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let .Some(conn) = accept_fd_deadline(c.listener, mut c.poller, deadline_ns)? else {
+        return 0u64
+    }
+    let seed: [u8; 32] = match try random_seed_32() {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let conn_poller: std.sys.Poller = match try open_poller_for_fd(
+        conn.borrow(),
+        std.sys.Interest.of(.Readable),
+    ) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    if std.perf.now_ns() >= deadline_ns {
+        close_poller_quiet(mut conn_poller)
+        std.sys.Net.close_quiet(move conn)
+        fail .Timeout
+    }
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.server_manual(
+        c.tls_server,
+        move conn,
+        seed,
+    ) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(mut conn_poller)
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    let stream: tls.io.Stream = match try drive_tls_handshake_polled(move init_hs, mut conn_poller, deadline_ns) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            close_poller_quiet(mut conn_poller)
+            fail e
+        },
+    }
+
+    let framer: Stream = match try Stream.with_limits(c.max_frame_len, c.max_buf) {
+        .Ok(f) => f,
+        .Err(e) => {
+            let cap_500: u64 = deadline_from_ms(500u32)
+            let sd_deadline: u64 = if deadline_ns < cap_500 { deadline_ns } else { cap_500 }
+            tls_shutdown_write_deadline(move stream, mut conn_poller, sd_deadline)
+            close_poller_quiet(mut conn_poller)
+            fail e
+        },
+    }
+
+    let cur: tls.io.Stream = move stream
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let served: u64 = 0u64
+    let loop_err: Option<Error> = .None
+
+    while (max_messages == 0u64 || served < max_messages) && loop_err.is_none() {
+        // First drain any already-buffered frames from previous TLS records.
+        let drained: bool = false
+        while (max_messages == 0u64 || served < max_messages) && loop_err.is_none() {
+            match try framer.next_raw_and_message() {
+                .Ok(.Some((raw, parsed))) => {
+                    handler.handle(ReceivedLog { peer: .Tls, raw, parsed })
+                    served += 1u64
+                    drained = true
+                },
+                .Ok(.None) => break,
+                .Err(e) => {
+                    loop_err = .Some(e)
+                    break
+                },
+            }
+        }
+        if (max_messages != 0u64 && served >= max_messages) || loop_err.is_some() {
+            break
+        }
+        if drained { continue }
+        if framer.remaining_capacity() == 0u64 {
+            loop_err = .Some(.BufferOverflow)
+            break
+        }
+
+        tmp.clear()
+        let (next, recv_err) = tls_recv_some_deadline(move cur, mut conn_poller, mut tmp, deadline_ns)
+        cur = move next
+        match recv_err {
+            .None => {
+                // Feed decrypted TLS record in slices bounded by `framer.remaining_capacity()`,
+                // draining complete frames between slices so coalesced small frames never spuriously
+                // overflow a tight `max_buf`.
+                let chunk: [u8] = tmp.view_of()
+                let pos: u64 = 0u64
+                while pos < chunk.len() && (max_messages == 0u64 || served < max_messages) && loop_err.is_none() {
+                    let cap: u64 = framer.remaining_capacity()
+                    if cap == 0u64 {
+                        loop_err = .Some(.BufferOverflow)
+                        break
+                    }
+                    let rem: u64 = chunk.len() - pos
+                    let take: u64 = if rem < cap { rem } else { cap }
+                    if (try framer.push_checked(chunk[pos..pos + take])) is .Err(e) {
+                        loop_err = .Some(e)
+                        break
+                    }
+                    pos += take
+                    while (max_messages == 0u64 || served < max_messages) && loop_err.is_none() {
+                        match try framer.next_raw_and_message() {
+                            .Ok(.Some((raw, parsed))) => {
+                                handler.handle(ReceivedLog { peer: .Tls, raw, parsed })
+                                served += 1u64
+                            },
+                            .Ok(.None) => break,
+                            .Err(e) => {
+                                loop_err = .Some(e)
+                                break
+                            },
+                        }
+                    }
+                }
+            },
+            .Some(.ConnectionClosed) => {
+                if (try framer.finish()) is .Err(e) {
+                    loop_err = .Some(e)
+                }
+                break
+            },
+            .Some(e) => {
+                loop_err = .Some(e)
+                break
+            },
+        }
+    }
+
+    if std.perf.now_ns() >= deadline_ns {
+        let _ = cur.shutdown_write().close()
+    } else {
+        let cap_500: u64 = deadline_from_ms(500u32)
+        let sd_deadline: u64 = if deadline_ns < cap_500 { deadline_ns } else { cap_500 }
+        tls_shutdown_write_deadline(move cur, mut conn_poller, sd_deadline)
+    }
+    close_poller_quiet(mut conn_poller)
+    if loop_err is .Some(e) { fail e }
+    served
+}
+
+pub fn TlsCollector.close(move c: TlsCollector) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let TlsCollector { listener, poller, tls_server, .. } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+    tls.Tls.close_server(move tls_server)
+}
+
+// ---------------------------------------------------------------------------
+// Local Unix-domain Stream Collector (`UnixStreamCollector`, `std.sys.Unix.listen`)
+// ---------------------------------------------------------------------------
+
+/// Reusable linear Unix-domain stream (`AF_UNIX`, `SOCK_STREAM`) Syslog collector using
+/// `std.sys.Unix.listen` (zero FFI), persistent pollers, and RFC 6587 framing (octet-counting,
+/// LF/CRLF, and NUL `0x00`).
+pub linear struct UnixStreamCollector {
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv path: str,
+    priv max_frame_len: u64,
+    priv max_buf: u64,
+}
+
+pub fn UnixStreamCollector.bind(
+    path: str,
+) -> UnixStreamCollector needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    UnixStreamCollector.bind_with_limits(path, MAX_FRAME_LEN, DEFAULT_MAX_BUFFER)?
+}
+
+pub fn UnixStreamCollector.bind_with_limits(
+    path: str,
+    max_frame_len: u64,
+    max_buf: u64,
+) -> UnixStreamCollector needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    let _ = Stream.with_limits(max_frame_len, max_buf)?
+    let listener: std.os.Fd = std.sys.Unix.listen(path, 128i32) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move listener)
+        fail .Io { kind }
+    }
+    let poller: std.sys.Poller = match try open_poller_for_fd(listener.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    UnixStreamCollector { listener, poller, path: path.clone(), max_frame_len, max_buf }
+}
+
+pub fn UnixStreamCollector.path(c: UnixStreamCollector) -> str {
+    c.path.clone()
+}
+
+pub fn UnixStreamCollector.borrow_fd(c: UnixStreamCollector) -> std.os.BorrowedFd from { c } {
+    c.listener.borrow()
+}
+
+/// Accepts one Unix-stream connection within `timeout_ms` and delivers up to `max_messages`
+/// (`0` = until EOF) messages to `handler` under a cumulative deadline.
+pub fn UnixStreamCollector.serve_one_conn<H: CollectorHandler>(
+    mut c: UnixStreamCollector,
+    mut handler: H,
+    timeout_ms: u32,
+    max_messages: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let .Some(conn) = accept_fd_deadline(c.listener, mut c.poller, deadline_ns)? else {
+        return 0u64
+    }
+    let conn_poller: std.sys.Poller = match try open_poller_for_fd(conn.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let stream: Stream = match try Stream.with_limits(c.max_frame_len, c.max_buf) {
+        .Ok(s) => s,
+        .Err(e) => {
+            close_poller_quiet(mut conn_poller)
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let sock_path: str = c.path.clone()
+    let served: u64 = 0u64
+    let res: Result<u64, Error> = try {
+        while max_messages == 0u64 || served < max_messages {
+            match recv_stream_raw_polled(conn, mut conn_poller, mut stream, deadline_ns)? {
+                .Some((raw, parsed)) => {
+                    handler.handle(ReceivedLog { peer: .Unix { path: sock_path.clone() }, raw, parsed })
+                    served += 1u64
+                },
+                .None => break,
+            }
+        }
+        served
+    }
+    close_poller_quiet(mut conn_poller)
+    std.sys.Net.close_quiet(move conn)
+    res?
+}
+
+pub fn UnixStreamCollector.close(move c: UnixStreamCollector) needs { std.sys.Net, std.sys.Poll } {
+    let UnixStreamCollector { listener, poller, .. } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Closes the listener and poller, and best-effort unlinks the Unix socket path from the filesystem.
+pub fn UnixStreamCollector.close_and_unlink(move c: UnixStreamCollector) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let UnixStreamCollector { listener, poller, path, .. } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}

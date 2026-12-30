@@ -1,0 +1,819 @@
+/// Live loopback integration tests for `net.ipfix.io`:
+/// - `UdpExporter` <-> `UdpCollector`: IPFIX v10 (packed records + sequence gap), NetFlow v9
+///   (Options scope + data), NetFlow v5 (sampling mode/rate unpack)
+/// - `TcpExporter` <-> `TcpCollector`: chunked / pipelined IPFIX v10, RFC 6313 structured data,
+///   RFC 5103 biflows, `borrow_fd()`
+/// - `TlsExporter` <-> `TlsCollector`: live RFC 7011 §11 IPFIX-over-TLS 1.3 via `tls.Unaudited`
+namespace net.ipfix.io
+
+priv fn make_test_certs() -> (Vec<u8>, Vec<u8>, tls.TrustStore) needs { std.sys.Clock } fails { Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now.ns + 86_400_000_000_000i64 },
+    }
+    let ca_key: [u8; 32] = [0x13u8; 32]
+    let leaf_key: [u8; 32] = [0x27u8; 32]
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood-net ipfix tls test ca",
+        key: ca_key,
+        serial: [0x01u8; 16],
+        validity,
+    }) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        "127.0.0.1",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0x02u8; 16],
+    ) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der.view_of()) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    (move leaf_der, move ca_der, move roots)
+}
+
+priv fn make_test_server_config(leaf_der: [u8], ca_der: [u8]) -> tls.ServerConfig fails { Error } {
+    let skey: tls.ServerKey = tls.ServerKey.p256([0x27u8; 32]) catch {
+        e => fail .TlsError { detail: std.text.show(e) }
+    }
+    let id: tls.ServerIdentity = tls.ServerIdentity {
+        chain: [std.slice.to_vec(leaf_der), std.slice.to_vec(ca_der)],
+        key: move skey,
+        names: [],
+    }
+    tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+    }
+}
+
+priv fn mk_udp_ipfix_rec(host: u8, bytes: u64) -> net.ipfix.DataRecord {
+    net.ipfix.DataRecord {
+        template_id: 256u16,
+        fields: [
+            net.ipfix.DataField {
+                element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS,
+                value: .Ipv4(std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, host])),
+            },
+            net.ipfix.DataField {
+                element_id: net.ipfix.IE_OCTET_DELTA_COUNT,
+                value: .Uint(bytes),
+            },
+        ],
+    }
+}
+
+test "live UDP loopback exchanges IPFIX v10, NetFlow v9, and NetFlow v5 with sequence gap detection" {
+    provide { std.sys.Host } {
+        let col: UdpCollector = UdpCollector.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer UdpCollector.close(move col)
+        let _col_fd: std.os.BorrowedFd = col.borrow_fd()
+        let port: u16 = col.local_port()?
+
+        let exp: UdpExporter = UdpExporter.open(std.sys.SocketAddr.localhost(port), 77u32)?
+        defer UdpExporter.close(move exp)
+        let _exp_fd: std.os.BorrowedFd = exp.borrow_fd()
+
+        // 1. IPFIX v10: template + 2 packed records (seq=0), then 1 record (seq=2), then simulated gap (seq=10).
+        let t_ipfix: net.ipfix.Template = net.ipfix.Template {
+            id: 256u16,
+            fields: [
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, length: 4u16 },
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_OCTET_DELTA_COUNT, length: 8u16 },
+            ],
+        }
+        let s0: u32 = exp.send_ipfix(net.ipfix.Message {
+            templates: [t_ipfix],
+            records: [mk_udp_ipfix_rec(1u8, 1000u64), mk_udp_ipfix_rec(2u8, 2000u64)],
+        })?
+        assert s0 == 0u32 && exp.ipfix_sequence() == 2u32
+
+        let r0: ReceivedPacket = match col.recv(3_000u32)? {
+            .Some(p) => p,
+            .None => { assert false; fail Error.Timeout },
+        }
+        assert r0.sequence_event == net.ipfix.SequenceEvent.Initial { seq: 0u32 }
+        assert r0.packet is .Flow(net.ipfix.Message { version: 10, domain_id: 77, records, .. }) && records.len() == 2u64
+
+        // Second packet uses cached template on both exporter and collector (seq=2 -> InOrder).
+        let s1: u32 = exp.send_ipfix(net.ipfix.Message { records: [mk_udp_ipfix_rec(3u8, 3000u64)] })?
+        assert s1 == 2u32 && exp.ipfix_sequence() == 3u32
+        let r1: ReceivedPacket = match col.recv(3_000u32)? {
+            .Some(p) => p,
+            .None => { assert false; fail Error.Timeout },
+        }
+        assert r1.sequence_event == net.ipfix.SequenceEvent.InOrder
+
+        // Inject a 7-record drop by advancing exporter sequence to 10 (expected 3 -> Gap missing=7).
+        exp.set_ipfix_sequence(10u32)
+        let _ = exp.send_ipfix(net.ipfix.Message { records: [mk_udp_ipfix_rec(4u8, 4000u64)] })?
+        let r2: ReceivedPacket = match col.recv(3_000u32)? {
+            .Some(p) => p,
+            .None => { assert false; fail Error.Timeout },
+        }
+        assert r2.sequence_event == net.ipfix.SequenceEvent.Gap { expected: 3u32, got: 10u32, missing: 7u32 }
+        assert col.total_dropped() == 7u64 && col.total_gaps() == 1u64
+
+        // 2. NetFlow v9: Options Template with RFC 3954 Scope Type Interface (2) + Data Record.
+        let t_nf9: net.ipfix.Template = net.ipfix.Template {
+            id: 260u16,
+            scope_count: 1u16,
+            fields: [
+                net.ipfix.FieldSpec { element_id: net.ipfix.NF9_SCOPE_INTERFACE, length: 4u16 },
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_SAMPLING_INTERVAL, length: 4u16 },
+            ],
+        }
+        let nf9_rec: net.ipfix.DataRecord = net.ipfix.DataRecord {
+            template_id: 260u16,
+            fields: [
+                net.ipfix.DataField {
+                    element_id: net.ipfix.NF9_SCOPE_INTERFACE,
+                    nf9_scope: .Some(.Interface),
+                    value: .Uint(12u64),
+                },
+                net.ipfix.DataField {
+                    element_id: net.ipfix.IE_SAMPLING_INTERVAL,
+                    value: .Uint(500u64),
+                },
+            ],
+        }
+        let _ = exp.send_nfv9(net.ipfix.Message {
+            version: net.ipfix.VERSION_NF9,
+            sys_uptime_ms: 42_000u32,
+            templates: [t_nf9],
+            records: [nf9_rec.clone()],
+        })?
+        let r_nf9: ReceivedPacket = match col.recv(3_000u32)? {
+            .Some(p) => p,
+            .None => { assert false; fail Error.Timeout },
+        }
+        assert r_nf9.sequence_event == net.ipfix.SequenceEvent.Initial { seq: 0u32 }
+        assert r_nf9.packet is .Flow(net.ipfix.Message { version: 9, records, .. }) && records == [nf9_rec]
+
+        // 3. NetFlow v5: sampling mode/rate unpack + sequence auto-increment.
+        let v5_hdr: net.ipfix.NetflowV5Header = (net.ipfix.NetflowV5Header {
+            count: 1u16,
+            sys_uptime_ms: 99_000u32,
+            engine_type: 1u8,
+            engine_id: 3u8,
+        }).with_sampling(net.ipfix.NF5_SAMPLING_DETERMINISTIC, 2048u16)
+        let v5_rec: net.ipfix.NetflowV5Record = net.ipfix.NetflowV5Record {
+            src_addr: std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 10u8]),
+            dst_addr: std.sys.Ipv4Addr.from_octets([1u8, 1u8, 1u8, 1u8]),
+            next_hop: std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 1u8]),
+            packets: 50u32,
+            octets: 64_000u32,
+            protocol: 6u8,
+        }
+        let _ = exp.send_nfv5(net.ipfix.NetflowV5Packet { header: v5_hdr, records: [v5_rec] })?
+        assert exp.nf5_sequence() == 1u32
+        let r_nf5: ReceivedPacket = match col.recv(3_000u32)? {
+            .Some(p) => p,
+            .None => { assert false; fail Error.Timeout },
+        }
+        match r_nf5.packet {
+            .V5(pkt) => {
+                assert pkt.records.len() == 1u64
+                assert pkt.header.sampling() == (net.ipfix.NF5_SAMPLING_DETERMINISTIC, 2048u16)
+            },
+            _ => assert false,
+        }
+        assert r_nf5.sequence_event == net.ipfix.SequenceEvent.Initial { seq: 0u32 }
+
+        // Second NFv5 packet with 2 records -> InOrder, sequence advances to 3.
+        let _ = exp.send_nfv5(net.ipfix.NetflowV5Packet { header: v5_hdr, records: [v5_rec, v5_rec] })?
+        assert exp.nf5_sequence() == 3u32
+        let r_nf5_2: ReceivedPacket = match col.recv(3_000u32)? {
+            .Some(p) => p,
+            .None => { assert false; fail Error.Timeout },
+        }
+        assert r_nf5_2.sequence_event == net.ipfix.SequenceEvent.InOrder
+        assert r_nf5_2.packet is .V5(net.ipfix.NetflowV5Packet { records, .. }) && records.len() == 2u64
+
+        // Timeout returns .None cleanly.
+        assert col.recv(30u32)? is .None
+    }
+}
+
+priv fn run_tcp_exporter(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let exp: TcpExporter = TcpExporter.connect(std.sys.SocketAddr.localhost(port), 500u32, 3_000u32)?
+    let _fd: std.os.BorrowedFd = exp.borrow_fd()
+    let res: Result<bool, Error> = try {
+        let tmpl: net.ipfix.Template = net.ipfix.Template {
+            id: 300u16,
+            fields: [
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_OCTET_DELTA_COUNT, length: 8u16 },
+                net.ipfix.reverse_ie(net.ipfix.IE_OCTET_DELTA_COUNT),
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_BIFLOW_DIRECTION, length: 1u16 },
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_BGP_SOURCE_COMMUNITY_LIST, length: net.ipfix.VARLEN_INDICATOR },
+            ],
+        }
+        let rec: net.ipfix.DataRecord = net.ipfix.DataRecord {
+            template_id: 300u16,
+            fields: [
+                net.ipfix.DataField { element_id: net.ipfix.IE_OCTET_DELTA_COUNT, value: .Uint(10_000u64) },
+                net.ipfix.reverse_data_field(net.ipfix.IE_OCTET_DELTA_COUNT, .Uint(5_000u64)),
+                net.ipfix.DataField { element_id: net.ipfix.IE_BIFLOW_DIRECTION, value: .Uint(1u64) },
+                net.ipfix.DataField {
+                    element_id: net.ipfix.IE_BGP_SOURCE_COMMUNITY_LIST,
+                    value: .BasicList(net.ipfix.BasicListValue {
+                        semantic: .AllOf,
+                        field: net.ipfix.FieldSpec { element_id: net.ipfix.IE_BGP_COMMUNITY, length: 4u16 },
+                        elements: [.Uint(0x0001_0002u64), .Uint(0x0003_0004u64)],
+                    }),
+                },
+            ],
+        }
+        let _ = exp.send_ipfix(net.ipfix.Message { templates: [tmpl] })?
+        let _ = exp.send_ipfix(net.ipfix.Message { records: [rec.clone(), rec] })?
+        exp.sequence_number() == 2u32
+    }
+    TcpExporter.close(move exp)
+    res?
+}
+
+test "live TCP loopback drives TcpExporter and TcpCollector with biflows and RFC 6313 basicList" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let col: TcpCollector = TcpCollector.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer TcpCollector.close(move col)
+        let _col_fd: std.os.BorrowedFd = col.borrow_fd()
+        let port: u16 = col.local_port()?
+
+        let ok: bool = scope {
+            let cli = fork { run_tcp_exporter(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match col.accept(3_000u32)? {
+                    .None => false,
+                    .Some(sess) => {
+                        let _sfd: std.os.BorrowedFd = sess.borrow_fd()
+                        let inner: Result<bool, Error> = try {
+                            let m1: ReceivedMessage = match sess.next_message(3_000u32)? {
+                                .Some(m) => m,
+                                .None => fail Error.Timeout,
+                            }
+                            assert m1.message.templates.len() == 1u64
+                            assert m1.sequence_event == net.ipfix.SequenceEvent.Initial { seq: 0u32 }
+
+                            let m2: ReceivedMessage = match sess.next_message(3_000u32)? {
+                                .Some(m) => m,
+                                .None => fail Error.Timeout,
+                            }
+                            assert m2.sequence_event == net.ipfix.SequenceEvent.InOrder
+                            assert m2.message.records.len() == 2u64
+                            let r: net.ipfix.DataRecord = m2.message.records[0]
+                            assert r.is_biflow()
+                            assert r.biflow_direction() == .Some(.Initiator)
+                            assert r.find_reverse_field(net.ipfix.IE_OCTET_DELTA_COUNT) is .Some(
+                                net.ipfix.DataField { value: .Uint(5_000), .. }
+                            )
+                            assert r.find_field(net.ipfix.IE_BGP_SOURCE_COMMUNITY_LIST) is .Some(
+                                net.ipfix.DataField { value: .BasicList(net.ipfix.BasicListValue { elements, .. }), .. }
+                            ) && elements.len() == 2u64
+
+                            // Peer closes -> ConnectionClosed.
+                            let eof_res = try sess.next_message(3_000u32)
+                            eof_res is .Err(.ConnectionClosed)
+                        }
+                        TcpSession.close(move sess)
+                        inner?
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok
+    }
+}
+
+priv fn run_tls_exporter(
+    port: u16,
+    ca_der: [u8],
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let exp: TlsExporter = TlsExporter.connect_with_roots(
+        TlsExporterOptions {
+            collector: std.sys.SocketAddr.localhost(port),
+            server_name: "127.0.0.1",
+            domain_id: 901u32,
+            timeout_ms: 5_000u32,
+        },
+        move roots,
+    )?
+    let _fd: std.os.BorrowedFd = exp.borrow_fd()
+    let res: Result<bool, Error> = try {
+        let tmpl: net.ipfix.Template = net.ipfix.Template {
+            id: 400u16,
+            fields: [
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, length: 4u16 },
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_DATA_RECORDS_RELIABILITY, length: 1u16 },
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_SAMPLING_PROBABILITY, length: 8u16 },
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_FLOW_START_MICROSECONDS, length: 8u16 },
+            ],
+        }
+        let rec: net.ipfix.DataRecord = net.ipfix.DataRecord {
+            template_id: 400u16,
+            fields: [
+                net.ipfix.DataField {
+                    element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS,
+                    value: .Ipv4(std.sys.Ipv4Addr.from_octets([10u8, 20u8, 30u8, 40u8])),
+                },
+                net.ipfix.DataField {
+                    element_id: net.ipfix.IE_DATA_RECORDS_RELIABILITY,
+                    value: .Bool(true),
+                },
+                net.ipfix.DataField {
+                    element_id: net.ipfix.IE_SAMPLING_PROBABILITY,
+                    value: net.ipfix.FieldValue.from_f64(0.01f64),
+                },
+                net.ipfix.DataField {
+                    element_id: net.ipfix.IE_FLOW_START_MICROSECONDS,
+                    value: .DateTimeNtp { seconds: 3_975_788_800u32, fraction: 0x4000_0000u32 },
+                },
+            ],
+        }
+        let _ = exp.send_ipfix(net.ipfix.Message { templates: [tmpl], records: [rec.clone()] })?
+        let _ = exp.send_ipfix(net.ipfix.Message { records: [rec] })?
+        exp.sequence_number() == 2u32
+    }
+    TlsExporter.close(move exp)
+    res?
+}
+
+test "live TLS 1.3 loopback drives TlsExporter and TlsCollector via tls.Unaudited" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (leaf_der, ca_der, _roots) = make_test_certs()?
+        let scfg: tls.ServerConfig = make_test_server_config(leaf_der.view_of(), ca_der.view_of())?
+        let col: TlsCollector = TlsCollector.bind(std.sys.SocketAddr.localhost(0u16), move scfg)?
+        defer TlsCollector.close(move col)
+        let _col_fd: std.os.BorrowedFd = col.borrow_fd()
+        let port: u16 = col.local_port()?
+
+        let ok: bool = scope {
+            let cli = fork { run_tls_exporter(port, ca_der.view_of())? }
+            let srv_res: Result<bool, Error> = try {
+                match col.accept(5_000u32)? {
+                    .None => false,
+                    .Some(sess) => {
+                        let _sfd: std.os.BorrowedFd = sess.borrow_fd()
+                        let inner: Result<bool, Error> = try {
+                            let m1: ReceivedMessage = match sess.next_message(5_000u32)? {
+                                .Some(m) => m,
+                                .None => fail Error.Timeout,
+                            }
+                            assert m1.message.domain_id == 901u32
+                            assert m1.message.records.len() == 1u64
+                            assert m1.sequence_event == net.ipfix.SequenceEvent.Initial { seq: 0u32 }
+                            assert m1.message.records[0].fields[1].value == net.ipfix.FieldValue.Bool(true)
+                            assert m1.message.records[0].fields[2].value.as_f64() == .Some(0.01f64)
+
+                            let m2: ReceivedMessage = match sess.next_message(5_000u32)? {
+                                .Some(m) => m,
+                                .None => fail Error.Timeout,
+                            }
+                            assert m2.sequence_event == net.ipfix.SequenceEvent.InOrder
+                            assert m2.message.records.len() == 1u64
+
+                            let eof_res = try sess.next_message(5_000u32)
+                            eof_res is .Err(.ConnectionClosed)
+                        }
+                        TlsSession.close(move sess)
+                        inner?
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok
+    }
+}
+
+test "UDP collector ignores spoofed IPFIX template withdrawals and UDP exporter rejects sending them" {
+    provide { std.sys.Host } {
+        let col: UdpCollector = UdpCollector.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer UdpCollector.close(move col)
+        let port: u16 = col.local_port()?
+
+        let exp: UdpExporter = UdpExporter.open(std.sys.SocketAddr.localhost(port), 77u32)?
+        defer UdpExporter.close(move exp)
+
+        let t256: net.ipfix.Template = net.ipfix.Template {
+            id: 256u16,
+            fields: [
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, length: 4u16 },
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_OCTET_DELTA_COUNT, length: 8u16 },
+            ],
+        }
+        let _ = exp.send_ipfix(net.ipfix.Message {
+            templates: [t256],
+            records: [mk_udp_ipfix_rec(1u8, 1000u64)],
+        })?
+        let _ = match col.recv(3_000u32)? {
+            .Some(p) => p,
+            .None => { assert false; fail Error.Timeout },
+        }
+        assert col.template_count() == 1u64
+
+        // UdpExporter MUST refuse sending IPFIX Template Withdrawals per RFC 7011 §8.1.
+        let seq_before: u32 = exp.ipfix_sequence()
+        assert (try exp.send_ipfix(net.ipfix.Message { withdrawn_template_ids: [256u16] })) is .Err(.Protocol(.InvalidWithdrawal))
+        assert (try exp.send_ipfix(net.ipfix.Message { withdrawn_template_ids: [net.ipfix.SET_ID_IPFIX_TEMPLATE] })) is .Err(.Protocol(.InvalidWithdrawal))
+        assert exp.ipfix_sequence() == seq_before
+
+        // Even if a spoofed raw 24-byte UDP withdrawal arrives, UdpCollector ignores it without wiping cache!
+        let dummy_cache: net.ipfix.TemplateCache = net.ipfix.TemplateCache.new()
+        let spoof_single: Vec<u8> = net.ipfix.encode_ipfix(
+            net.ipfix.Message { domain_id: 77u32, sequence_number: 1u32, withdrawn_template_ids: [256u16] },
+            dummy_cache,
+        )?
+        let spoof_all: Vec<u8> = net.ipfix.encode_ipfix(
+            net.ipfix.Message {
+                domain_id: 77u32,
+                sequence_number: 1u32,
+                withdrawn_template_ids: [net.ipfix.SET_ID_IPFIX_TEMPLATE],
+            },
+            dummy_cache,
+        )?
+        exp.send_raw(spoof_single.view_of())?
+        let rw1: ReceivedPacket = match col.recv(3_000u32)? {
+            .Some(p) => p,
+            .None => { assert false; fail Error.Timeout },
+        }
+        assert rw1.packet is .Flow(net.ipfix.Message { withdrawn_template_ids, .. }) && withdrawn_template_ids.is_empty()
+        assert col.template_count() == 1u64
+
+        exp.send_raw(spoof_all.view_of())?
+        let rw2: ReceivedPacket = match col.recv(3_000u32)? {
+            .Some(p) => p,
+            .None => { assert false; fail Error.Timeout },
+        }
+        assert rw2.packet is .Flow(net.ipfix.Message { withdrawn_template_ids, .. }) && withdrawn_template_ids.is_empty()
+        assert col.template_count() == 1u64
+
+        // Cached template 256 still decodes subsequent data records cleanly!
+        let _ = exp.send_ipfix(net.ipfix.Message { records: [mk_udp_ipfix_rec(2u8, 2000u64)] })?
+        let r_after: ReceivedPacket = match col.recv(3_000u32)? {
+            .Some(p) => p,
+            .None => { assert false; fail Error.Timeout },
+        }
+        assert r_after.packet is .Flow(net.ipfix.Message { records, skipped_template_ids, .. })
+            && records.len() == 1u64
+            && skipped_template_ids.is_empty()
+    }
+}
+
+priv fn run_bad_tcp_sender(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let exp: TcpExporter = TcpExporter.connect(std.sys.SocketAddr.localhost(port), 1u32, 3_000u32)?
+    let res: Result<bool, Error> = try {
+        // Invalid version 0x1234 in 16-byte header -> UnsupportedVersion framing error.
+        let bad: [u8; 16] = [
+            0x12u8, 0x34u8, 0x00u8, 0x10u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        exp.send_raw(bad)?
+        true
+    }
+    TcpExporter.close(move exp)
+    res?
+}
+
+priv fn run_slow_drip_tcp_sender(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let exp: TcpExporter = TcpExporter.connect(std.sys.SocketAddr.localhost(port), 1u32, 3_000u32)?
+    // Valid 16-byte IPFIX header claiming 100 bytes, dripped 1 byte every 15ms (total ~120ms).
+    let partial: [u8; 8] = [0x00u8, 0x0au8, 0x00u8, 0x64u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0..8u64 {
+        let _ = try exp.send_raw(partial[i..i + 1u64])
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+    TcpExporter.close(move exp)
+    true
+}
+
+test "TcpSession poisons on framing errors and enforces cumulative deadline against slow-drip peers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let col: TcpCollector = TcpCollector.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer TcpCollector.close(move col)
+        let port: u16 = col.local_port()?
+
+        // 1. Framing error poisons TcpSession so subsequent calls immediately fail ConnectionClosed.
+        let ok_poison: bool = scope {
+            let cli = fork { run_bad_tcp_sender(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match col.accept(3_000u32)? {
+                    .None => false,
+                    .Some(sess) => {
+                        let r1 = try sess.next_message(3_000u32)
+                        let r2 = try sess.next_message(3_000u32)
+                        TcpSession.close(move sess)
+                        (r1 is .Err(.Protocol(.UnsupportedVersion { got: 0x1234u16 })))
+                            && (r2 is .Err(.ConnectionClosed))
+                    },
+                }
+            }
+            let _ = cli.join()?
+            srv_res?
+        }
+        assert ok_poison
+
+        // 2. Slow-drip peer does NOT overrun TcpSession.next_message cumulative deadline.
+        let ok_drip: bool = scope {
+            let cli = fork { run_slow_drip_tcp_sender(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match col.accept(3_000u32)? {
+                    .None => false,
+                    .Some(sess) => {
+                        let inner: Result<bool, Error> = try {
+                            let start_ns: u64 = std.perf.now_ns()
+                            let r = sess.next_message(45u32)?
+                            let elapsed_ms: u64 = (std.perf.now_ns() - start_ns) / 1_000_000u64
+                            (r is .None) && elapsed_ms < 500u64
+                        }
+                        TcpSession.close(move sess)
+                        inner?
+                    },
+                }
+            }
+            let _ = cli.join()?
+            srv_res?
+        }
+        assert ok_drip
+    }
+}
+
+priv fn mk_tls_coalesced_rec(h: u8, o: u64) -> net.ipfix.DataRecord {
+    net.ipfix.DataRecord {
+        template_id: 420u16,
+        fields: [
+            net.ipfix.DataField {
+                element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS,
+                value: .Ipv4(std.sys.Ipv4Addr.from_octets([10u8, 0u8, 0u8, h])),
+            },
+            net.ipfix.DataField {
+                element_id: net.ipfix.IE_OCTET_DELTA_COUNT,
+                value: .Uint(o),
+            },
+        ],
+    }
+}
+
+priv fn run_tls_coalesced_and_oversized_exporter(
+    port: u16,
+    ca_der: [u8],
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let exp: TlsExporter = TlsExporter.connect_with_roots(
+        TlsExporterOptions {
+            collector: std.sys.SocketAddr.localhost(port),
+            server_name: "127.0.0.1",
+            domain_id: 902u32,
+            timeout_ms: 5_000u32,
+        },
+        move roots,
+    )?
+    let res: Result<bool, Error> = try {
+        let tx: net.ipfix.TemplateCache = net.ipfix.TemplateCache.new()
+        let tmpl: net.ipfix.Template = net.ipfix.Template {
+            id: 420u16,
+            fields: [
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_SOURCE_IPV4_ADDRESS, length: 4u16 },
+                net.ipfix.FieldSpec { element_id: net.ipfix.IE_OCTET_DELTA_COUNT, length: 8u16 },
+            ],
+        }
+        let m1: Vec<u8> = net.ipfix.encode_ipfix(
+            net.ipfix.Message {
+                domain_id: 902u32,
+                sequence_number: 0u32,
+                templates: [tmpl.clone()],
+                records: [mk_tls_coalesced_rec(1u8, 100u64)],
+            },
+            tx,
+        ) catch { e => fail .Protocol(e) }
+        tx.insert(902u32, tmpl)
+        let m2: Vec<u8> = net.ipfix.encode_ipfix(
+            net.ipfix.Message { domain_id: 902u32, sequence_number: 1u32, records: [mk_tls_coalesced_rec(2u8, 200u64)] },
+            tx,
+        ) catch { e => fail .Protocol(e) }
+        let m3: Vec<u8> = net.ipfix.encode_ipfix(
+            net.ipfix.Message { domain_id: 902u32, sequence_number: 2u32, records: [mk_tls_coalesced_rec(3u8, 300u64)] },
+            tx,
+        ) catch { e => fail .Protocol(e) }
+        let m4: Vec<u8> = net.ipfix.encode_ipfix(
+            net.ipfix.Message { domain_id: 902u32, sequence_number: 3u32, records: [mk_tls_coalesced_rec(4u8, 400u64)] },
+            tx,
+        ) catch { e => fail .Protocol(e) }
+
+        // Coalesce all 4 IPFIX messages (> 128B max_buf total) into ONE TLS record write!
+        let coalesced: std.bytes.Bytes = std.bytes.Bytes.new()
+        coalesced.push_bytes(m1.view_of())
+        coalesced.push_bytes(m2.view_of())
+        coalesced.push_bytes(m3.view_of())
+        coalesced.push_bytes(m4.view_of())
+        assert coalesced.len() > 128u64
+        exp.send_raw(coalesced.view_of())?
+
+        // Now send a single oversized 200-byte IPFIX frame (> 128B max_buf) to verify BufferOverflow + poisoning!
+        let huge: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+        huge.push_u16_be(net.ipfix.VERSION_IPFIX)
+        huge.push_u16_be(200u16)
+        for _ in 0..196u64 { huge.push_byte(0u8) }
+        exp.send_raw(huge.view_of())?
+        true
+    }
+    TlsExporter.close(move exp)
+    res?
+}
+
+test "TlsSession drains coalesced TLS records with small max_buf and poisons on oversized single frame" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (leaf_der, ca_der, _roots) = make_test_certs()?
+        let scfg: tls.ServerConfig = make_test_server_config(leaf_der.view_of(), ca_der.view_of())?
+        let col: TlsCollector = TlsCollector.bind_with_max_buffer(
+            std.sys.SocketAddr.localhost(0u16),
+            move scfg,
+            128u64,
+        )?
+        defer TlsCollector.close(move col)
+        let port: u16 = col.local_port()?
+
+        let ok: bool = scope {
+            let cli = fork { run_tls_coalesced_and_oversized_exporter(port, ca_der.view_of())? }
+            let srv_res: Result<bool, Error> = try {
+                match col.accept(5_000u32)? {
+                    .None => false,
+                    .Some(sess) => {
+                        let inner: Result<bool, Error> = try {
+                            // All 4 coalesced messages MUST decode cleanly with zero dropped plaintext!
+                            let r1: ReceivedMessage = match sess.next_message(5_000u32)? {
+                                .Some(m) => m,
+                                .None => fail Error.Timeout,
+                            }
+                            let r2: ReceivedMessage = match sess.next_message(5_000u32)? {
+                                .Some(m) => m,
+                                .None => fail Error.Timeout,
+                            }
+                            let r3: ReceivedMessage = match sess.next_message(5_000u32)? {
+                                .Some(m) => m,
+                                .None => fail Error.Timeout,
+                            }
+                            let r4: ReceivedMessage = match sess.next_message(5_000u32)? {
+                                .Some(m) => m,
+                                .None => fail Error.Timeout,
+                            }
+                            assert r1.message.records[0].fields[1].value == net.ipfix.FieldValue.Uint(100u64)
+                            assert r2.message.records[0].fields[1].value == net.ipfix.FieldValue.Uint(200u64)
+                            assert r3.message.records[0].fields[1].value == net.ipfix.FieldValue.Uint(300u64)
+                            assert r4.message.records[0].fields[1].value == net.ipfix.FieldValue.Uint(400u64)
+
+                            // Oversized single 200B frame MUST fail BufferOverflow AND poison session!
+                            let ovf = try sess.next_message(5_000u32)
+                            let after_poison = try sess.next_message(5_000u32)
+                            (ovf is .Err(.Protocol(.BufferOverflow)))
+                                && (after_poison is .Err(.ConnectionClosed))
+                        }
+                        TlsSession.close(move sess)
+                        inner?
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok
+    }
+}
+
+priv fn run_tcp_exporter_poison_check(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let exp: TcpExporter = TcpExporter.connect(std.sys.SocketAddr.localhost(port), 1u32, 2_000u32)?
+    // Peer immediately closes; sending a burst triggers an I/O error (EPIPE/ECONNRESET) and poisons exporter.
+    let chunk: Vec<u8> = Vec.with_capacity(65_536u64)
+    for _ in 0..65_536u64 { chunk.push(0x41u8) }
+    let failed: bool = false
+    for _ in 0..64u64 {
+        let r = try exp.send_raw(chunk.view_of())
+        if r is .Err(_) {
+            failed = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    let poisoned_ok: bool = if failed {
+        let after = try exp.send_ipfix(net.ipfix.Message {})
+        after is .Err(.ConnectionClosed)
+    } else {
+        false
+    }
+    TcpExporter.close(move exp)
+    poisoned_ok
+}
+
+test "TcpExporter poisons after write I/O error and fails subsequent sends with ConnectionClosed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let col: TcpCollector = TcpCollector.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer TcpCollector.close(move col)
+        let port: u16 = col.local_port()?
+
+        let ok: bool = scope {
+            let cli = fork { run_tcp_exporter_poison_check(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match col.accept(3_000u32)? {
+                    .None => false,
+                    .Some(sess) => {
+                        // Close immediately to trigger RST/EPIPE on exporter writes.
+                        TcpSession.close(move sess)
+                        true
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok
+    }
+}
+
+priv fn run_tls_exporter_poison_check(
+    port: u16,
+    ca_der: [u8],
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let exp: TlsExporter = TlsExporter.connect_with_roots(
+        TlsExporterOptions {
+            collector: std.sys.SocketAddr.localhost(port),
+            server_name: "127.0.0.1",
+            domain_id: 903u32,
+            timeout_ms: 2_000u32,
+        },
+        move roots,
+    )?
+    let chunk: Vec<u8> = Vec.with_capacity(65_536u64)
+    for _ in 0..65_536u64 { chunk.push(0x42u8) }
+    let failed: bool = false
+    for _ in 0..64u64 {
+        let r = try exp.send_raw(chunk.view_of())
+        if r is .Err(_) {
+            failed = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    let poisoned_ok: bool = if failed {
+        let after = try exp.send_ipfix(net.ipfix.Message {})
+        after is .Err(.ConnectionClosed)
+    } else {
+        false
+    }
+    TlsExporter.close(move exp)
+    poisoned_ok
+}
+
+test "TlsExporter poisons after TLS write failure and fails subsequent sends with ConnectionClosed" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (leaf_der, ca_der, _roots) = make_test_certs()?
+        let scfg: tls.ServerConfig = make_test_server_config(leaf_der.view_of(), ca_der.view_of())?
+        let col: TlsCollector = TlsCollector.bind(std.sys.SocketAddr.localhost(0u16), move scfg)?
+        defer TlsCollector.close(move col)
+        let port: u16 = col.local_port()?
+
+        let ok: bool = scope {
+            let cli = fork { run_tls_exporter_poison_check(port, ca_der.view_of())? }
+            let srv_res: Result<bool, Error> = try {
+                match col.accept(5_000u32)? {
+                    .None => false,
+                    .Some(sess) => {
+                        TlsSession.close(move sess)
+                        true
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok
+    }
+}

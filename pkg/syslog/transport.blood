@@ -1,0 +1,648 @@
+/// Shared persistent `Poller` I/O helpers, RFC 5425 Syslog-over-TLS 1.3 client (`TlsClient`),
+/// and local Unix-domain stream socket client (`UnixStreamClient`) (`namespace net.syslog`).
+/// Zero FFI. Callers supply explicit `tls.Tls` capability at their root for TLS transports.
+namespace net.syslog
+
+/// Certificate trust root selection for RFC 5425 [[TlsClient]].
+@derive(std.Eq, std.Show)
+pub enum TlsTrust {
+    /// Uses the host OS certificate trust store via `std.sys.TlsRoots`.
+    System,
+    /// Replaces the root store with the given PEM certificate bundle.
+    CaPem { pem: str },
+}
+
+/// Connection and framing configuration for RFC 5425 Syslog-over-TLS 1.3 ([[TlsClient]]).
+@derive(std.Eq, std.Show)
+pub struct TlsClientOptions {
+    pub server: std.sys.SocketAddr,
+    /// Hostname (for SNI and SAN verification) or IP literal; if empty, derived from `server`.
+    pub server_name: str = "",
+    pub trust: TlsTrust = .System,
+    /// RFC 5425 §4.3 defaults to RFC 6587 octet-counting framing.
+    pub framing: Framing = .OctetCounted,
+    pub format: WireFormat = .Rfc5424,
+    pub timeout_ms: u32 = 10_000,
+}
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
+    std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+}
+
+priv fn random_seed_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+        std.os.Errno { code } => fail .RandomFailed { kind: .Other { code } }
+    }
+    if raw.len() != 32u64 { fail .TlsError { detail: "short CSPRNG read" } }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = raw[i] }
+    seed
+}
+
+priv fn open_poller_for_fd(
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let reg_res = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest)
+    if reg_res is .Err(std.sys.IoError { kind, .. }) {
+        let close_res = try std.sys.Poll.close(mut poller)
+        if close_res is .Err(std.sys.IoError { kind: ck, .. }) { fail .Io { kind: ck } }
+        fail .Io { kind }
+    }
+    poller
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn modify_poller_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+) needs { std.sys.Poll } fails { Error } {
+    std.sys.Poll.modify_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+}
+
+priv fn restore_readable_quiet(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+) needs { std.sys.Poll } {
+    match try std.sys.Poll.modify_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    ) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Waits on persistent `poller` until `deadline_ns`, automatically retrying `EINTR`.
+priv fn wait_on_poller(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+        if ready > 0u64 { return true }
+        if !poller.was_interrupted() { return false }
+    }
+}
+
+priv fn connect_tcp_nonblocking(
+    dst: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let secs: i64 = timeout_ms.to_i64() / 1000i64
+    let nsec: i64 = (timeout_ms.to_i64() % 1000i64) * 1_000_000i64
+    let fd: std.os.Fd = std.sys.Net.connect(dst, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { kind }
+    }
+    fd
+}
+
+/// Writes all bytes in `data` to non-blocking stream socket `fd` using persistent `poller`,
+/// switching to write-only `.Writable` on backpressure and restoring `.Readable` on exit.
+priv fn send_all_fd_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    data: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let off: u64 = 0u64
+    let need_restore: bool = false
+    let res: Result<(), Error> = try {
+        while off < data.len() {
+            if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+            let send_res = try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")
+            match send_res {
+                .Ok(0u64) => fail .ConnectionClosed,
+                .Ok(n) => { off += n },
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    if !need_restore {
+                        modify_poller_interest(mut poller, fd.borrow(), std.sys.Interest.of(.Writable))?
+                        need_restore = true
+                    }
+                    if !wait_on_poller(mut poller, deadline_ns)? { fail .Timeout }
+                },
+                .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+            }
+        }
+    }
+    if need_restore {
+        restore_readable_quiet(mut poller, fd.borrow())
+    }
+    res?
+}
+
+/// Accepts one non-blocking stream connection on `listener` using persistent `poller` until `deadline_ns`.
+priv fn accept_fd_deadline(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        if !wait_on_poller(mut poller, deadline_ns)? { return .None }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(conn) => return .Some(move conn),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+        }
+    }
+}
+
+/// Reads the next RFC 6587 message (with its raw payload bytes) from non-blocking stream `fd`
+/// using persistent `poller` and cumulative `deadline_ns`. Verifies `stream.finish()` on EOF.
+priv fn recv_stream_raw_polled(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut stream: Stream,
+    deadline_ns: u64,
+) -> Option<(Vec<u8>, Message)> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if stream.next_raw_and_message()? is .Some(pair) { return .Some(pair) }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let avail: u64 = stream.remaining_capacity()
+        if avail == 0u64 { fail .BufferOverflow }
+        let want: u64 = if avail < 4096u64 { avail } else { 4096u64 }
+        if !wait_on_poller(mut poller, deadline_ns)? { fail .Timeout }
+        tmp.clear()
+        let n: u64 = std.sys.Net.recv_upto(fd, mut tmp, want) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            std.sys.IoError { kind, .. } => fail .Io { kind },
+        }
+        if n == 0u64 {
+            stream.finish()?
+            return .None
+        }
+        stream.push_checked(tmp.view_of())?
+        if stream.next_raw_and_message()? is .Some(pair) { return .Some(pair) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5425 Syslog-over-TLS 1.3 helpers and `TlsClient`
+// ---------------------------------------------------------------------------
+
+priv fn build_tls_server_name(server_name: str, addr: std.sys.SocketAddr) -> tls.ServerName fails { Error } {
+    let trimmed: view str = server_name.trim()
+    if !trimmed.is_empty() {
+        let owned: str = trimmed.to_owned()
+        return tls.ServerName.parse(owned) catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        }
+    }
+    match addr {
+        .V4 { ip, .. } => {
+            let o: [u8; 4] = ip.octets()
+            tls.ServerName.Ip4 { addr: std.bytes.load_u32_be(o, 0u64) }
+        },
+        .V6 { ip, .. } => {
+            let o: [u8; 16] = ip.octets()
+            tls.ServerName.Ip6 {
+                hi: std.bytes.load_u64_be(o, 0u64),
+                lo: std.bytes.load_u64_be(o, 8u64),
+            }
+        },
+    }
+}
+
+priv fn build_tls_trust_store(trust: TlsTrust) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    match trust {
+        .System => tls.TrustStore.system() catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+        .CaPem { pem } => tls.TrustStore.from_pem(std.bytes.of_str(pem).view_of()) catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+}
+
+priv fn drive_tls_handshake_polled(
+    move init_hs: tls.io.Handshake,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> tls.io.Stream needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    loop (hs: tls.io.Handshake = move init_hs) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => {
+                restore_readable_quiet(mut poller, stream.borrow_fd())
+                break move stream
+            },
+            .Ok(.Waiting { hs: waiting }) => {
+                let interest: std.sys.Interest = if waiting.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                match try modify_poller_interest(mut poller, waiting.borrow_fd(), interest) {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        waiting.close()
+                        fail e.clone()
+                    },
+                }
+                match try wait_on_poller(mut poller, deadline_ns) {
+                    .Ok(true) => continue(waiting),
+                    .Ok(false) => {
+                        waiting.close()
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        waiting.close()
+                        fail e.clone()
+                    },
+                }
+            },
+            .Err(e) => fail .TlsError { detail: std.text.show(e) },
+        }
+    }
+}
+
+priv fn tls_send_all_deadline(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    data: [u8],
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<Error>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let off: u64 = 0u64
+    let cur: tls.io.Stream = move s
+    let need_restore: bool = false
+    let err: Option<Error> = .None
+
+    while off < data.len() {
+        if std.perf.now_ns() >= deadline_ns {
+            err = .Some(.Timeout)
+            break
+        }
+        let end: u64 = if data.len() - off > 16_384u64 { off + 16_384u64 } else { data.len() }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[off..end])
+        cur = move next
+        match flow {
+            .Moved { n } => { off += n },
+            .Blocked => {
+                if !need_restore {
+                    if (try modify_poller_interest(mut poller, cur.borrow_fd(), std.sys.Interest.of(.Writable))) is .Err(e) {
+                        err = .Some(e.clone())
+                        break
+                    }
+                    need_restore = true
+                }
+                match try wait_on_poller(mut poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => { err = .Some(.Timeout); break },
+                    .Err(e) => { err = .Some(e.clone()); break },
+                }
+            },
+            .Ended => { err = .Some(.ConnectionClosed); break },
+            .Failed { error } => { err = .Some(.TlsError { detail: std.text.show(error) }); break },
+        }
+    }
+
+    while err.is_none() && cur.wants_write() {
+        if std.perf.now_ns() >= deadline_ns {
+            err = .Some(.Timeout)
+            break
+        }
+        match cur.flush() {
+            .Done => break,
+            .Pending => {
+                if !need_restore {
+                    if (try modify_poller_interest(mut poller, cur.borrow_fd(), std.sys.Interest.of(.Writable))) is .Err(e) {
+                        err = .Some(e.clone())
+                        break
+                    }
+                    need_restore = true
+                }
+                match try wait_on_poller(mut poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => { err = .Some(.Timeout); break },
+                    .Err(e) => { err = .Some(e.clone()); break },
+                }
+            },
+            .Failed { error } => { err = .Some(.TlsError { detail: std.text.show(error) }); break },
+        }
+    }
+
+    if need_restore {
+        restore_readable_quiet(mut poller, cur.borrow_fd())
+    }
+    (move cur, err)
+}
+
+priv fn tls_recv_some_deadline(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut plain: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<Error>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let cur: tls.io.Stream = move s
+    let need_restore: bool = false
+    let res_err: Option<Error> = loop {
+        if std.perf.now_ns() >= deadline_ns { break .Some(.Timeout) }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        cur = move next
+        match flow {
+            .Moved { n } => if n > 0u64 { break .None },
+            .Blocked => {
+                if cur.wants_write() {
+                    if (try modify_poller_interest(
+                        mut poller,
+                        cur.borrow_fd(),
+                        std.sys.Interest.of(.Readable).with(.Writable),
+                    )) is .Err(e) {
+                        break .Some(e.clone())
+                    }
+                    need_restore = true
+                } else if need_restore {
+                    restore_readable_quiet(mut poller, cur.borrow_fd())
+                    need_restore = false
+                }
+                match try wait_on_poller(mut poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => break .Some(.Timeout),
+                    .Err(e) => break .Some(e.clone()),
+                }
+            },
+            .Ended => break .Some(.ConnectionClosed),
+            .Failed { error } => break .Some(.TlsError { detail: std.text.show(error) }),
+        }
+    }
+    if need_restore {
+        restore_readable_quiet(mut poller, cur.borrow_fd())
+    }
+    (move cur, res_err)
+}
+
+priv fn tls_shutdown_write_deadline(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    if std.perf.now_ns() >= deadline_ns {
+        let _ = s.shutdown_write().close()
+        return
+    }
+    let init_sd: tls.io.Shutdown = s.shutdown_write()
+    loop (sd: tls.io.Shutdown = move init_sd) {
+        match move sd {
+            .Done | .Failed { .. } => break,
+            .Pending { closing } => {
+                if (try modify_poller_interest(mut poller, closing.borrow(), std.sys.Interest.of(.Writable))) is .Err(_) {
+                    closing.close()
+                    break
+                }
+                match try wait_on_poller(mut poller, deadline_ns) {
+                    .Ok(true) => continue(closing.finish()),
+                    _ => {
+                        closing.close()
+                        break
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Reusable linear RFC 5425 Syslog-over-TLS 1.3 client with persistent [[std.sys.Poller]]
+/// and strict RFC 5424 / RFC 3164 + RFC 6587 framing.
+///
+/// Note: runs over Blood's `tls` / `tls.io` TLS 1.3 implementation (`tls.Tls` capability explicit).
+pub linear struct TlsClient {
+    priv streams: Vec<tls.io.Stream>,
+    priv poller: std.sys.Poller,
+    priv framing: Framing,
+    priv format: WireFormat,
+    priv timeout_ms: u32,
+    priv poisoned: bool = false,
+}
+
+/// Connects an RFC 5425 TLS 1.3 client using an explicit [[tls.TrustStore]] (avoids needing
+/// `std.sys.TlsRoots` when callers supply a pre-built trust store or DER test CA).
+pub fn TlsClient.connect_with_roots(
+    options: TlsClientOptions,
+    move roots: tls.TrustStore,
+) -> TlsClient needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(options.timeout_ms)
+    let sn: tls.ServerName = build_tls_server_name(options.server_name, options.server)?
+    let seed: [u8; 32] = random_seed_32()?
+    let fd: std.os.Fd = connect_tcp_nonblocking(options.server, options.timeout_ms)?
+    let poller: std.sys.Poller = match try open_poller_for_fd(
+        fd.borrow(),
+        std.sys.Interest.of(.Writable),
+    ) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: sn,
+        roots,
+    }
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.client_manual(move cfg, move fd, seed, now) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    let stream: tls.io.Stream = match try drive_tls_handshake_polled(move init_hs, mut poller, deadline_ns) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            fail e
+        },
+    }
+    TlsClient {
+        streams: [move stream],
+        poller,
+        framing: options.framing,
+        format: options.format,
+        timeout_ms: options.timeout_ms,
+        poisoned: false,
+    }
+}
+
+/// Connects an RFC 5425 TLS 1.3 client using `options.trust` (`System` or `CaPem`).
+pub fn TlsClient.connect(
+    options: TlsClientOptions,
+) -> TlsClient needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let roots: tls.TrustStore = build_tls_trust_store(options.trust)?
+    TlsClient.connect_with_roots(options, move roots)?
+}
+
+/// Exposes the underlying TCP socket descriptor for optional `net.sockopt` tuning.
+pub fn TlsClient.borrow_fd(c: TlsClient) -> std.os.BorrowedFd from { c } {
+    c.streams[0].borrow_fd()
+}
+
+pub fn TlsClient.send(mut c: TlsClient, msg: Message) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
+    let wire: Vec<u8> = encode_framed(msg, c.format, c.framing)?
+    c.send_raw(wire.view_of())?
+}
+
+pub fn TlsClient.send_batch(mut c: TlsClient, msgs: [Message]) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
+    if msgs.is_empty() { return }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..msgs.len() {
+        let framed: Vec<u8> = encode_framed(msgs[i], c.format, c.framing)?
+        out.push_bytes(framed.view_of())
+    }
+    c.send_raw(out.view_of())?
+}
+
+pub fn TlsClient.send_raw(mut c: TlsClient, framed: [u8]) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
+    if framed.is_empty() { return }
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    let s0: tls.io.Stream = c.streams.pop() catch {
+        std.NotFound {} => {
+            c.poisoned = true
+            fail .ConnectionClosed
+        }
+    }
+    let (s1, send_err) = tls_send_all_deadline(move s0, mut c.poller, framed, deadline_ns)
+    c.streams.push(move s1)
+    if send_err is .Some(e) {
+        c.poisoned = true
+        fail e
+    }
+}
+
+/// Sends a clean TLS `close_notify` alert, closes the underlying socket, and releases the poller.
+pub fn TlsClient.close(move c: TlsClient) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let TlsClient { streams, poller, timeout_ms, poisoned, .. } = move c
+    if poisoned {
+        for s in move streams {
+            let _ = s.shutdown_write().close()
+        }
+        close_poller_quiet(mut poller)
+        return
+    }
+    let shutdown_ms: u32 = if timeout_ms < 1000u32 { timeout_ms } else { 1000u32 }
+    let deadline_ns: u64 = deadline_from_ms(shutdown_ms)
+    for s in move streams {
+        tls_shutdown_write_deadline(move s, mut poller, deadline_ns)
+    }
+    close_poller_quiet(mut poller)
+}
+
+// ---------------------------------------------------------------------------
+// Local Unix-domain stream socket client (`UnixStreamClient`, e.g. `/dev/log`)
+// ---------------------------------------------------------------------------
+
+/// Reusable linear Unix-domain stream socket (`AF_UNIX`, `SOCK_STREAM`) Syslog client
+/// (e.g. `/dev/log`, rsyslog `imuxsock`, syslog-ng `unix-stream()`). Zero FFI via `std.sys.Unix.connect`.
+///
+/// Note: Blood's `std.sys.Unix` currently exposes `SOCK_STREAM` only. Callers targeting a
+/// `SOCK_DGRAM`-only `/dev/log` daemon should pair [[encode_rfc3164]] (or [[encode_rfc5424_bom_strict]])
+/// with `net.sockopt` (`unix_dgram_send`).
+pub linear struct UnixStreamClient {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv framing: Framing,
+    priv format: WireFormat,
+    priv timeout_ms: u32,
+    priv poisoned: bool = false,
+}
+
+/// Connects to a local Unix-domain stream Syslog socket at `path` with the given framing and wire format.
+pub fn UnixStreamClient.connect(
+    path: str,
+    framing: Framing,
+    format: WireFormat,
+    timeout_ms: u32,
+) -> UnixStreamClient needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = std.sys.Unix.connect(path) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { kind }
+    }
+    let poller: std.sys.Poller = match try open_poller_for_fd(fd.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    UnixStreamClient { fd, poller, framing, format, timeout_ms, poisoned: false }
+}
+
+/// Connects to `/dev/log` using traditional Unix-stream NUL-delimited RFC 3164 framing.
+pub fn UnixStreamClient.connect_dev_log(
+    timeout_ms: u32,
+) -> UnixStreamClient needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    UnixStreamClient.connect(DEFAULT_UNIX_PATH, .Nul, .Rfc3164, timeout_ms)?
+}
+
+/// Exposes the underlying Unix socket descriptor for optional `net.sockopt` tuning.
+pub fn UnixStreamClient.borrow_fd(c: UnixStreamClient) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+pub fn UnixStreamClient.send(mut c: UnixStreamClient, msg: Message) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
+    let wire: Vec<u8> = encode_framed(msg, c.format, c.framing)?
+    c.send_raw(wire.view_of())?
+}
+
+pub fn UnixStreamClient.send_batch(mut c: UnixStreamClient, msgs: [Message]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
+    if msgs.is_empty() { return }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..msgs.len() {
+        let framed: Vec<u8> = encode_framed(msgs[i], c.format, c.framing)?
+        out.push_bytes(framed.view_of())
+    }
+    c.send_raw(out.view_of())?
+}
+
+pub fn UnixStreamClient.send_raw(mut c: UnixStreamClient, framed: [u8]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
+    if framed.is_empty() { return }
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    match try send_all_fd_deadline(c.fd, mut c.poller, framed, deadline_ns) {
+        .Ok(_) => (),
+        .Err(e) => {
+            c.poisoned = true
+            fail e
+        },
+    }
+}
+
+pub fn UnixStreamClient.close(move c: UnixStreamClient) needs { std.sys.Net, std.sys.Poll } {
+    let UnixStreamClient { fd, poller, .. } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}

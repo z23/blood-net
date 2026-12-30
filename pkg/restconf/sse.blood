@@ -1,10 +1,12 @@
-/// Bounded sans-I/O RFC 8040 §6.3 / WHATWG Server-Sent Events (SSE) stream parser (`namespace net.restconf`).
+/// Bounded sans-I/O RFC 8040 §6.3 / WHATWG Server-Sent Events (SSE) stream parser,
+/// reconnect/backoff state tracker, and RFC 8040 §6.4 notification payload codec (`namespace net.restconf`).
 /// Pure `needs {}`, zero FFI.
 namespace net.restconf
 
-priv fn bytes_contain_nul(raw: [u8]) -> bool {
+priv fn bytes_contain_ctl(raw: [u8]) -> bool {
     for i in 0..raw.len() {
-        if raw[i] == 0u8 { return true }
+        let b: u8 = raw[i]
+        if b < 0x20u8 || b == 0x7fu8 { return true }
     }
     false
 }
@@ -19,6 +21,7 @@ priv fn parse_ascii_u64(raw: [u8]) -> Option<u64> {
 }
 
 /// Incremental bounded RFC 8040 §6.3 Server-Sent Events parser.
+/// Strips at most one leading UTF-8 BOM (`\xEF\xBB\xBF`) per WHATWG SSE §9.2.6.
 pub struct SseStream {
     priv buf: std.bytes.Bytes,
     priv max_buf: u64,
@@ -26,8 +29,12 @@ pub struct SseStream {
     priv has_data: bool,
     priv cur_event: Option<str>,
     priv cur_retry: Option<u64>,
+    priv last_retry: Option<u64>,
+    priv pending_retry_update: Option<u64>,
     priv pending_id: Option<str>,
     priv last_id: Option<str>,
+    priv id_cleared: bool,
+    priv bom_checked: bool,
 }
 
 pub fn SseStream.new() -> SseStream {
@@ -42,8 +49,12 @@ pub fn SseStream.with_max_buffer(max_buf: u64) -> SseStream {
         has_data: false,
         cur_event: .None,
         cur_retry: .None,
+        last_retry: .None,
+        pending_retry_update: .None,
         pending_id: .None,
         last_id: .None,
+        id_cleared: false,
+        bom_checked: false,
     }
 }
 
@@ -55,32 +66,57 @@ pub fn SseStream.push(mut s: SseStream, chunk: [u8]) fails { Error } {
     s.buf.push_bytes(chunk)
 }
 
-/// Returns the most recently seen `id:` field value across dispatched events.
+/// Returns the most recently seen non-empty `id:` field value across dispatched events.
 pub fn SseStream.last_event_id(s: SseStream) -> Option<str> {
     s.last_id.clone()
+}
+
+/// Returns the most recently parsed `retry:` interval in milliseconds, including across data-less frames.
+pub fn SseStream.retry_ms(s: SseStream) -> Option<u64> {
+    s.last_retry
+}
+
+priv fn sse_take_retry_update(mut s: SseStream) -> Option<u64> {
+    let v: Option<u64> = s.pending_retry_update
+    s.pending_retry_update = .None
+    v
+}
+
+priv fn sse_take_id_cleared(mut s: SseStream) -> bool {
+    let v: bool = s.id_cleared
+    s.id_cleared = false
+    v
 }
 
 priv fn SseStream.dispatch(mut s: SseStream) -> Option<SseEvent> {
     let next_id: Option<str> = s.pending_id.clone()
     if next_id is .Some(pid) {
-        s.last_id = .Some(pid)
         s.pending_id = .None
+        if pid.is_empty() {
+            s.last_id = .None
+            s.id_cleared = true
+        } else {
+            s.last_id = .Some(pid)
+            s.id_cleared = false
+        }
     }
     let ev: Option<SseEvent> = if s.has_data {
         let data_str: str = std.text.from_utf8_lossy(s.cur_data.view_of())
+        let retry_for_ev: Option<u64> = s.cur_retry
+        s.cur_retry = .None
         .Some(SseEvent {
             id: s.last_id.clone(),
             event: s.cur_event.clone(),
             data: data_str,
-            retry_ms: s.cur_retry,
+            retry_ms: retry_for_ev,
         })
     } else {
+        // Retain `s.cur_retry` across data-less `retry: N\n\n` frames until a data event or state tracker consumes it.
         .None
     }
     s.cur_data.clear()
     s.has_data = false
     s.cur_event = .None
-    s.cur_retry = .None
     ev
 }
 
@@ -115,19 +151,45 @@ priv fn SseStream.process_line(mut s: SseStream, line: [u8]) -> Option<SseEvent>
     } else if std.bytes.eq(field, b"event") {
         s.cur_event = .Some(std.text.from_utf8_lossy(val))
     } else if std.bytes.eq(field, b"id") {
-        if !bytes_contain_nul(val) {
+        if !bytes_contain_ctl(val) {
             s.pending_id = .Some(std.text.from_utf8_lossy(val))
         }
     } else if std.bytes.eq(field, b"retry") {
         if parse_ascii_u64(val) is .Some(ms) {
             s.cur_retry = .Some(ms)
+            s.last_retry = .Some(ms)
+            s.pending_retry_update = .Some(ms)
         }
     }
     .None
 }
 
+/// Checks and strips at most one leading UTF-8 BOM (`0xEF 0xBB 0xBF`) across chunk boundaries.
+/// Returns `false` if fewer than 3 bytes are buffered and they still match a BOM prefix.
+priv fn SseStream.check_leading_bom(mut s: SseStream) -> bool {
+    if s.bom_checked { return true }
+    let data: [u8] = s.buf.view_of()
+    if data.is_empty() { return false }
+    if data[0] != 0xefu8 {
+        s.bom_checked = true
+        return true
+    }
+    if data.len() < 2 { return false }
+    if data[1] != 0xbbu8 {
+        s.bom_checked = true
+        return true
+    }
+    if data.len() < 3 { return false }
+    if data[2] == 0xbfu8 {
+        s.buf.consume(3)
+    }
+    s.bom_checked = true
+    true
+}
+
 /// Parses buffered bytes and returns the next complete [[SseEvent]], or `.None` if more bytes are needed.
 pub fn SseStream.next_event(mut s: SseStream) -> Option<SseEvent> fails { Error } {
+    if !s.check_leading_bom() { return .None }
     loop {
         let data: [u8] = s.buf.view_of()
         if data.is_empty() { return .None }
@@ -182,4 +244,347 @@ pub fn SseStream.finish(mut s: SseStream) -> Option<SseEvent> {
     }
     s.discard_pending()
     .None
+}
+
+// --- SSE Reconnect / Exponential Backoff Helper ---
+
+/// Creates a new [[SseReconnectState]] with default 3 s base retry and 60 s max backoff.
+pub fn SseReconnectState.new() -> SseReconnectState {
+    SseReconnectState {}
+}
+
+/// Creates a configured [[SseReconnectState]].
+pub fn SseReconnectState.with_options(
+    base_retry_ms: u64,
+    max_backoff_ms: u64,
+    max_attempts: Option<u32>,
+) -> SseReconnectState {
+    SseReconnectState {
+        last_event_id: .None,
+        retry_ms: base_retry_ms,
+        max_backoff_ms,
+        attempts: 0,
+        max_attempts,
+    }
+}
+
+/// Updates `last_event_id` and `retry_ms` from a received [[SseEvent]] and resets `attempts` to `0`.
+/// Empty `id` clears `last_event_id` per WHATWG SSE §9.2.2; IDs with control bytes are ignored.
+pub fn SseReconnectState.observe_event(mut st: SseReconnectState, ev: SseEvent) {
+    if ev.id is .Some(id) {
+        if id.is_empty() {
+            st.last_event_id = .None
+        } else if !bytes_contain_ctl(id) {
+            st.last_event_id = .Some(id.clone())
+        }
+    }
+    if ev.retry_ms is .Some(ms) {
+        st.retry_ms = ms
+    }
+    st.attempts = 0
+}
+
+/// Marks the stream connection as healthy, resetting the consecutive reconnect attempt counter.
+pub fn SseReconnectState.on_connected(mut st: SseReconnectState) {
+    st.attempts = 0
+}
+
+/// Returns `("Last-Event-ID", id)` when a valid non-empty previous event ID has been recorded.
+pub fn SseReconnectState.last_event_id_header(st: SseReconnectState) -> Option<(str, str)> {
+    match st.last_event_id {
+        .Some(id) if !id.is_empty() && !bytes_contain_ctl(id) => .Some(("Last-Event-ID", id.clone())),
+        _ => .None,
+    }
+}
+
+/// Returns `true` if another reconnect attempt is permitted under `max_attempts`.
+pub fn SseReconnectState.can_retry(st: SseReconnectState) -> bool {
+    match st.max_attempts {
+        .Some(limit) => st.attempts < limit,
+        .None => true,
+    }
+}
+
+/// Computes the next backoff delay in milliseconds without advancing `attempts`.
+pub fn SseReconnectState.peek_delay_ms(st: SseReconnectState) -> Option<u64> {
+    if !st.can_retry() { return .None }
+    let base: u64 = st.retry_ms
+    if base == 0 { return .Some(0) }
+    let cap: u64 = if st.max_backoff_ms > 0 { st.max_backoff_ms } else { base }
+    let delay: u64 = base
+    let steps: u32 = if st.attempts > 30u32 { 30u32 } else { st.attempts }
+    for _ in 0..steps {
+        if delay >= cap { break }
+        if delay > cap / 2u64 {
+            delay = cap
+            break
+        }
+        delay *= 2u64
+    }
+    if delay > cap { delay = cap }
+    .Some(delay)
+}
+
+/// Computes the next backoff delay in milliseconds and saturating-increments `attempts`.
+/// Returns `.None` once `max_attempts` is exhausted.
+pub fn SseReconnectState.next_delay_ms(mut st: SseReconnectState) -> Option<u64> {
+    let .Some(delay) = st.peek_delay_ms() else { return .None }
+    if st.attempts < std.u32.MAX {
+        st.attempts += 1u32
+    }
+    .Some(delay)
+}
+
+// --- RFC 8040 §6.4 RESTCONF Notification Payload Codec (JSON & XML) ---
+
+/// Parses an RFC 8040 §6.4 JSON notification envelope (`{"ietf-restconf:notification":{...}}`).
+pub fn parse_notification_json(data: str) -> NotificationEvent fails { Error } {
+    let doc: std.json.Doc = std.json.Doc.parse(data) catch {
+        e => fail .BadResponse { detail: "invalid JSON notification: ${e.format()}" }
+    }
+    let root: std.json.DocNode = doc.root()
+    let notif: std.json.DocNode = match root.get("ietf-restconf:notification") {
+        .Some(n) => n,
+        .None => match root.get("notification") {
+            .Some(n) => n,
+            .None => fail .BadResponse { detail: "JSON notification missing 'ietf-restconf:notification' container" },
+        },
+    }
+    if !notif.is_object() {
+        fail .BadResponse { detail: "JSON notification container must be an object" }
+    }
+    let event_time: str = ""
+    let event_name: Option<str> = .None
+    let body_out: str = ""
+    let member_count: u64 = 0
+
+    let fields: std.json.DocFields = notif.fields()
+    while fields.next(notif) is .Some(f) {
+        let key: str = f.key_str()
+        if key == "eventTime" || key == "event-time" {
+            let .Some(ts) = f.value.as_str() else {
+                fail .BadResponse { detail: "JSON notification eventTime must be a string" }
+            }
+            event_time = ts
+        } else {
+            if event_name is .None {
+                event_name = .Some(key.clone())
+            }
+            if member_count == 0 {
+                body_out.push("{")
+            } else {
+                body_out.push(",")
+            }
+            body_out.push(json_escape_string(key))
+            body_out.push(":")
+            body_out.push(std.text.from_utf8_lossy(f.value.raw_bytes()))
+            member_count += 1
+        }
+    }
+    if member_count > 0 {
+        body_out.push("}")
+    }
+    if event_time.is_empty() {
+        fail .BadResponse { detail: "JSON notification missing required 'eventTime'" }
+    }
+    NotificationEvent {
+        event_time,
+        event_name,
+        body: body_out,
+        format: .Json,
+    }
+}
+
+/// Parses an RFC 8040 §6.4 / RFC 5277 XML notification envelope (`<notification><eventTime>...</eventTime>...</notification>`).
+pub fn parse_notification_xml(data: str) -> NotificationEvent fails { Error } {
+    let sc: xml.Scanner = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+
+    let tag_stack: Vec<str> = []
+    let saw_root: bool = false
+    let in_event_time: bool = false
+    let event_time_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let event_time: str = ""
+    let event_name: Option<str> = .None
+    let body_out: str = ""
+    let capture_start: Option<u64> = .None
+
+    loop {
+        let step_res = try sc.next()
+        match step_res {
+            .Ok(.Token(tok)) => {
+                let buf: [u8] = sc.buffer()
+                let local: [u8] = tok.local(buf)
+                match tok.kind {
+                    .StartTag => {
+                        tag_stack.push(std.text.from_utf8_lossy(tok.qualified(buf)))
+                        let depth: u64 = tag_stack.len()
+                        if depth == 1 {
+                            if saw_root {
+                                fail .BadResponse { detail: "XML notification has multiple root elements" }
+                            }
+                            if !std.bytes.eq(local, b"notification") {
+                                fail .BadResponse { detail: "XML notification root element must be <notification>" }
+                            }
+                            saw_root = true
+                        } else if saw_root && depth == 2 {
+                            if std.bytes.eq(local, b"eventTime") {
+                                in_event_time = true
+                                event_time_buf.clear()
+                            } else if capture_start is .None {
+                                if event_name is .None {
+                                    event_name = .Some(std.text.from_utf8_lossy(local))
+                                }
+                                capture_start = .Some(tok.start)
+                            }
+                        }
+                    },
+                    .EmptyTag => {
+                        let depth: u64 = tag_stack.len()
+                        if saw_root && depth == 1 {
+                            if !std.bytes.eq(local, b"eventTime") {
+                                if event_name is .None {
+                                    event_name = .Some(std.text.from_utf8_lossy(local))
+                                }
+                                body_out.push(std.text.from_utf8_lossy(buf[tok.start..tok.end]))
+                            }
+                        }
+                    },
+                    .EndTag => {
+                        let depth: u64 = tag_stack.len()
+                        let close_qname: str = std.text.from_utf8_lossy(tok.qualified(buf))
+                        let open_qname: str = tag_stack.pop() catch {
+                            _ => fail .BadResponse { detail: "unexpected XML closing tag </${close_qname}>" }
+                        }
+                        if open_qname != close_qname {
+                            fail .BadResponse { detail: "mismatched XML closing tag </${close_qname}> for <${open_qname}>" }
+                        }
+                        if saw_root && depth == 2 {
+                            if in_event_time && std.bytes.eq(local, b"eventTime") {
+                                event_time = std.text.from_utf8_lossy(event_time_buf.view_of()).trim()
+                                in_event_time = false
+                                event_time_buf.clear()
+                            } else if capture_start is .Some(cs) {
+                                body_out.push(std.text.from_utf8_lossy(buf[cs..tok.end]))
+                                capture_start = .None
+                            }
+                        }
+                    },
+                    .Text => {
+                        if in_event_time && tag_stack.len() == 2 {
+                            xml.decode_into(tok.content(buf), mut event_time_buf)
+                        }
+                    },
+                    .Cdata => {
+                        if in_event_time && tag_stack.len() == 2 {
+                            event_time_buf.push_bytes(tok.content(buf))
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .Ok(.Eof) => break,
+            .Ok(.NeedMore) => fail .BadResponse { detail: "truncated XML notification payload" },
+            .Err(_) => fail .BadResponse { detail: "malformed XML notification payload" },
+        }
+    }
+    if !tag_stack.is_empty() {
+        fail .BadResponse { detail: "unclosed XML element in notification payload" }
+    }
+    if !saw_root {
+        fail .BadResponse { detail: "XML notification missing <notification> root element" }
+    }
+    if event_time.is_empty() {
+        fail .BadResponse { detail: "XML notification missing required <eventTime>" }
+    }
+    NotificationEvent {
+        event_time,
+        event_name,
+        body: body_out,
+        format: .Xml,
+    }
+}
+
+/// Auto-detects and parses an RFC 8040 §6.4 notification payload in JSON or XML format.
+pub fn parse_notification(data: str) -> NotificationEvent fails { Error } {
+    let trimmed: str = data.trim()
+    if trimmed.starts_with("{") {
+        return parse_notification_json(trimmed)?
+    }
+    if trimmed.starts_with("<") {
+        return parse_notification_xml(trimmed)?
+    }
+    fail .BadResponse { detail: "notification payload is neither JSON nor XML" }
+}
+
+/// Encodes a [[NotificationEvent]] as an RFC 8040 §6.4 JSON or XML notification document.
+pub fn encode_notification(ev: NotificationEvent) -> str {
+    match ev.format {
+        .Json => {
+            let out: str = "{\"ietf-restconf:notification\":{\"eventTime\":"
+            out.push(json_escape_string(ev.event_time))
+            let b: str = ev.body.trim()
+            if !b.is_empty() {
+                let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(b)
+                match parsed {
+                    .Ok(doc) => {
+                        let root: std.json.DocNode = doc.root()
+                        let norm_raw: str = std.text.from_utf8_lossy(root.raw_bytes())
+                        if root.is_object() {
+                            let already_wrapped: bool = match ev.event_name {
+                                .Some(name) => root.get(name) is .Some(_),
+                                .None => true,
+                            }
+                            if already_wrapped {
+                                let raw: [u8] = norm_raw
+                                if raw.len() >= 2 {
+                                    let inner: str = std.text.from_utf8_lossy(raw[1..raw.len() - 1]).trim()
+                                    if !inner.is_empty() {
+                                        out.push(",")
+                                        out.push(inner)
+                                    }
+                                }
+                            } else if ev.event_name is .Some(name) {
+                                out.push(",")
+                                out.push(json_escape_string(name))
+                                out.push(":")
+                                out.push(norm_raw)
+                            }
+                        } else if ev.event_name is .Some(name) {
+                            out.push(",")
+                            out.push(json_escape_string(name))
+                            out.push(":")
+                            out.push(norm_raw)
+                        }
+                    },
+                    .Err(_) => {
+                        if ev.event_name is .Some(name) {
+                            out.push(",")
+                            out.push(json_escape_string(name))
+                            out.push(":")
+                            out.push(json_escape_string(b))
+                        }
+                    },
+                }
+            }
+            out.push("}}")
+            out
+        },
+        .Xml => {
+            let out: str = "<notification xmlns=\"urn:ietf:params:xml:ns:netconf:notification:1.0\"><eventTime>"
+            let ts_esc: std.bytes.Bytes = std.bytes.Bytes.new()
+            xml.escape_text(mut ts_esc, ev.event_time)
+            out.push(std.text.from_utf8_lossy(ts_esc.view_of()))
+            out.push("</eventTime>")
+            out.push(ev.body)
+            out.push("</notification>")
+            out
+        },
+    }
+}
+
+/// Decodes `ev.data` as an RFC 8040 §6.4 JSON or XML notification envelope.
+pub fn SseEvent.parse_notification(ev: SseEvent) -> NotificationEvent fails { Error } {
+    parse_notification(ev.data)?
 }

@@ -1,0 +1,309 @@
+/// Per-exporter, per-observation-domain sequence-number gap, wrap, out-of-order, and domain-reset
+/// tracker for IPFIX (RFC 7011 §3.1), NetFlow v9 (RFC 3954 §5.1), and NetFlow v5
+/// (`namespace net.ipfix`). Pure `needs {}`, zero FFI.
+namespace net.ipfix
+
+/// Default bounded number of tracked `(TransportSession, domain_id)` streams.
+pub const DEFAULT_MAX_SEQ_DOMAINS: u64 = 4096
+/// Default maximum forward sequence jump classified as packet/record loss (above this is a reset).
+pub const DEFAULT_MAX_SEQ_GAP: u32 = 1_000_000
+/// Default maximum backward sequence delta classified as out-of-order (above this is a reset).
+pub const DEFAULT_REORDER_WINDOW: u32 = 65_536
+
+priv const DEFAULT_SEQ_SIP_SEED: [u8; 16] = [
+    0x49, 0x50, 0x46, 0x49, 0x58, 0x2d, 0x53, 0x45,
+    0x51, 0x2d, 0x54, 0x52, 0x41, 0x43, 0x4b, 0x21,
+]
+
+@overflow(wrap)
+priv fn wrapping_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrapping_sub_u32(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+priv fn encode_seq_key(session: TransportSession, domain_id: u32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44)
+    out.push_u16_be(session.version)
+    push_ip_key(session.exporter_ip, mut out)
+    out.push_u16_be(session.exporter_port)
+    push_ip_key(session.collector_ip, mut out)
+    out.push_u16_be(session.collector_port)
+    out.push_u32_be(domain_id)
+    out.into_vec()
+}
+
+/// Classification of one observed packet's sequence number against expected modulo-`2^32` state.
+@derive(std.Eq, std.Show, Copy)
+pub enum SequenceEvent {
+    /// First packet observed for this `(session, domain_id)` stream.
+    Initial { seq: u32 },
+    /// Exact match with the expected sequence number (including modulo-`2^32` wraparound).
+    InOrder,
+    /// Forward jump within `max_gap`: `missing` Data Records (IPFIX/NFv5) or packets (NFv9) dropped.
+    Gap { expected: u32, got: u32, missing: u32 },
+    /// Delayed or duplicate packet behind `expected` within `reorder_window` (`expected` unchanged).
+    OutOfOrder { expected: u32, got: u32, behind: u32 },
+    /// Sequence jump outside both gap and reorder windows, indicating an exporter domain reset.
+    DomainReset { previous_expected: u32, new_seq: u32 },
+}
+
+/// Cumulative sequence-number statistics for one `(TransportSession, observation_domain_id)` stream.
+@derive(std.Eq, std.Show, Copy)
+pub struct SequenceStats {
+    pub expected_seq: u32,
+    pub packets_seen: u64,
+    pub records_seen: u64,
+    pub dropped_records: u64,
+    pub gap_events: u64,
+    pub out_of_order_packets: u64,
+    pub domain_resets: u64,
+}
+
+@derive(Copy)
+priv struct DomainSeqEntry {
+    stats: SequenceStats,
+    last_used_seq: u64,
+}
+
+/// Bounded, HashDoS-safe, LRU-evicting sequence-number tracker across `(TransportSession, domain_id)`
+/// streams for IPFIX (v10), NetFlow v9, and NetFlow v5 collectors.
+pub struct SequenceTracker {
+    priv map: std.SecureMap<Vec<u8>, DomainSeqEntry>,
+    priv max_domains: u64,
+    priv max_gap: u32,
+    priv reorder_window: u32,
+    priv next_lru: u64,
+    priv total_dropped_count: u64,
+    priv total_gap_events: u64,
+    priv total_ooo_packets: u64,
+    priv total_reset_events: u64,
+}
+
+/// Creates a default `SequenceTracker` with deterministic SipHash seed (for pure `caps: []` use).
+/// Live collectors should construct via [[SequenceTracker.with_seed]] with OS CSPRNG bytes.
+pub fn SequenceTracker.new() -> SequenceTracker {
+    SequenceTracker.with_options(
+        DEFAULT_SEQ_SIP_SEED,
+        DEFAULT_MAX_SEQ_DOMAINS,
+        DEFAULT_MAX_SEQ_GAP,
+        DEFAULT_REORDER_WINDOW,
+    )
+}
+
+/// Creates a `SequenceTracker` seeded with explicit 128-bit SipHash key `(k0, k1)`.
+pub fn SequenceTracker.with_seed(k0: u64, k1: u64, max_domains: u64) -> SequenceTracker {
+    SequenceTracker.with_options(
+        seed_from_u64_pair(k0, k1),
+        max_domains,
+        DEFAULT_MAX_SEQ_GAP,
+        DEFAULT_REORDER_WINDOW,
+    )
+}
+
+/// Creates a `SequenceTracker` with explicit SipHash key, domain capacity, forward gap threshold,
+/// and backward reorder window (each clamped to `<= 0x7fff_ffff` so forward and backward modulo-`2^32`
+/// half-spaces remain strictly disjoint).
+pub fn SequenceTracker.with_options(
+    seed: [u8; 16],
+    max_domains: u64,
+    max_gap: u32,
+    reorder_window: u32,
+) -> SequenceTracker {
+    let cap: u64 = if max_domains == 0u64 { 1u64 } else { max_domains }
+    let clamped_gap: u32 = if max_gap > 0x7fff_ffffu32 { 0x7fff_ffffu32 } else { max_gap }
+    let clamped_reorder: u32 = if reorder_window > 0x7fff_ffffu32 { 0x7fff_ffffu32 } else { reorder_window }
+    SequenceTracker {
+        map: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)),
+        max_domains: cap,
+        max_gap: clamped_gap,
+        reorder_window: clamped_reorder,
+        next_lru: 1u64,
+        total_dropped_count: 0u64,
+        total_gap_events: 0u64,
+        total_ooo_packets: 0u64,
+        total_reset_events: 0u64,
+    }
+}
+
+priv fn SequenceTracker.evict_lru(mut t: SequenceTracker) {
+    let vals: [DomainSeqEntry] = t.map.values_view()
+    if vals.is_empty() { return }
+    let lru_idx: u64 = 0u64
+    let lru_seq: u64 = vals[0].last_used_seq
+    for i in 1u64..vals.len() {
+        if vals[i].last_used_seq < lru_seq {
+            lru_seq = vals[i].last_used_seq
+            lru_idx = i
+        }
+    }
+    let keys: [Vec<u8>] = t.map.keys_view()
+    let victim: Vec<u8> = keys[lru_idx].clone()
+    let _ = t.map.remove(victim)
+}
+
+/// Records one packet with header sequence `seq` and expected advance `increment` (Data Record
+/// count for IPFIX/NFv5, or `1` for NetFlow v9) for `(session, domain_id)`.
+pub fn SequenceTracker.observe(
+    mut t: SequenceTracker,
+    session: TransportSession,
+    domain_id: u32,
+    seq: u32,
+    increment: u32,
+) -> SequenceEvent {
+    let key: Vec<u8> = encode_seq_key(session, domain_id)
+    let lru: u64 = t.next_lru
+    t.next_lru = std.u64.saturating_add(t.next_lru, 1u64)
+
+    if t.map.index_of_slice_opt(key.view_of()) is .Some(idx) {
+        let ev: SequenceEvent = .InOrder
+        let dropped_delta: u64 = 0u64
+        let gap_delta: u64 = 0u64
+        let ooo_delta: u64 = 0u64
+        let reset_delta: u64 = 0u64
+        let max_gap: u32 = t.max_gap
+        let reorder_win: u32 = t.reorder_window
+
+        t.map.with_value_mut(idx, { mut entry =>
+            entry.last_used_seq = lru
+            entry.stats.packets_seen = std.u64.saturating_add(entry.stats.packets_seen, 1u64)
+            entry.stats.records_seen = std.u64.saturating_add(entry.stats.records_seen, increment.to_u64())
+
+            let expected: u32 = entry.stats.expected_seq
+            let fwd: u32 = wrapping_sub_u32(seq, expected)
+            let back: u32 = wrapping_sub_u32(expected, seq)
+
+            if fwd == 0u32 {
+                entry.stats.expected_seq = wrapping_add_u32(seq, increment)
+                ev = .InOrder
+            } else if fwd <= max_gap {
+                entry.stats.dropped_records = std.u64.saturating_add(entry.stats.dropped_records, fwd.to_u64())
+                entry.stats.gap_events = std.u64.saturating_add(entry.stats.gap_events, 1u64)
+                entry.stats.expected_seq = wrapping_add_u32(seq, increment)
+                dropped_delta = fwd.to_u64()
+                gap_delta = 1u64
+                ev = .Gap { expected, got: seq, missing: fwd }
+            } else if back <= reorder_win {
+                entry.stats.out_of_order_packets = std.u64.saturating_add(entry.stats.out_of_order_packets, 1u64)
+                ooo_delta = 1u64
+                ev = .OutOfOrder { expected, got: seq, behind: back }
+            } else {
+                entry.stats.domain_resets = std.u64.saturating_add(entry.stats.domain_resets, 1u64)
+                entry.stats.expected_seq = wrapping_add_u32(seq, increment)
+                reset_delta = 1u64
+                ev = .DomainReset { previous_expected: expected, new_seq: seq }
+            }
+        })
+
+        t.total_dropped_count = std.u64.saturating_add(t.total_dropped_count, dropped_delta)
+        t.total_gap_events = std.u64.saturating_add(t.total_gap_events, gap_delta)
+        t.total_ooo_packets = std.u64.saturating_add(t.total_ooo_packets, ooo_delta)
+        t.total_reset_events = std.u64.saturating_add(t.total_reset_events, reset_delta)
+        return ev
+    }
+
+    if t.map.len() >= t.max_domains {
+        t.evict_lru()
+    }
+    let next_exp: u32 = wrapping_add_u32(seq, increment)
+    t.map.insert(
+        move key,
+        DomainSeqEntry {
+            stats: SequenceStats {
+                expected_seq: next_exp,
+                packets_seen: 1u64,
+                records_seen: increment.to_u64(),
+                dropped_records: 0u64,
+                gap_events: 0u64,
+                out_of_order_packets: 0u64,
+                domain_resets: 0u64,
+            },
+            last_used_seq: lru,
+        },
+    )
+    .Initial { seq }
+}
+
+/// Observes an IPFIX (v10) or NetFlow v9 [[Message]] using protocol-accurate increments:
+/// Data Record count for IPFIX (RFC 7011 §3.1) and `1` packet for NetFlow v9 (RFC 3954 §5.1).
+pub fn SequenceTracker.observe_message(
+    mut t: SequenceTracker,
+    session: TransportSession,
+    msg: Message,
+) -> SequenceEvent {
+    let eff: TransportSession = TransportSession {
+        version: msg.version,
+        exporter_ip: session.exporter_ip,
+        exporter_port: session.exporter_port,
+        collector_ip: session.collector_ip,
+        collector_port: session.collector_port,
+    }
+    let inc: u32 = if msg.version == VERSION_NF9 {
+        1u32
+    } else {
+        msg.records.len().to_u32()
+    }
+    t.observe(eff, msg.domain_id, msg.sequence_number, inc)
+}
+
+/// Observes any decoded [[Packet]] (NetFlow v5, NetFlow v9, or IPFIX v10).
+/// For NetFlow v5, uses `(engine_type << 8) | engine_id` as the domain ID and `records.len()`
+/// as the flow sequence increment.
+pub fn SequenceTracker.observe_packet(
+    mut t: SequenceTracker,
+    session: TransportSession,
+    pkt: Packet,
+) -> SequenceEvent {
+    match pkt {
+        .Flow(msg) => t.observe_message(session, msg),
+        .V5(v5) => {
+            let eff: TransportSession = TransportSession {
+                version: VERSION_NF5,
+                exporter_ip: session.exporter_ip,
+                exporter_port: session.exporter_port,
+                collector_ip: session.collector_ip,
+                collector_port: session.collector_port,
+            }
+            let eng_domain: u32 = (v5.header.engine_type.to_u32() << 8u32) | v5.header.engine_id.to_u32()
+            t.observe(eff, eng_domain, v5.header.flow_sequence, v5.records.len().to_u32())
+        },
+    }
+}
+
+/// Explicitly resets tracked state for `(session, domain_id)` (e.g. on session reconnect),
+/// returning `true` if the domain was previously tracked.
+pub fn SequenceTracker.reset_domain(
+    mut t: SequenceTracker,
+    session: TransportSession,
+    domain_id: u32,
+) -> bool {
+    let key: Vec<u8> = encode_seq_key(session, domain_id)
+    if t.map.remove(key) is .Some(_) {
+        t.total_reset_events = std.u64.saturating_add(t.total_reset_events, 1u64)
+        true
+    } else {
+        false
+    }
+}
+
+/// Returns cumulative sequence statistics for `(session, domain_id)`, if tracked.
+pub fn SequenceTracker.stats(
+    t: SequenceTracker,
+    session: TransportSession,
+    domain_id: u32,
+) -> Option<SequenceStats> {
+    let key: Vec<u8> = encode_seq_key(session, domain_id)
+    match t.map.get_view(key) {
+        .Some(e) => .Some(e.stats),
+        .None => .None,
+    }
+}
+
+pub fn SequenceTracker.total_dropped(t: SequenceTracker) -> u64 { t.total_dropped_count }
+pub fn SequenceTracker.total_gaps(t: SequenceTracker) -> u64 { t.total_gap_events }
+pub fn SequenceTracker.total_out_of_order(t: SequenceTracker) -> u64 { t.total_ooo_packets }
+pub fn SequenceTracker.total_resets(t: SequenceTracker) -> u64 { t.total_reset_events }
+pub fn SequenceTracker.len(t: SequenceTracker) -> u64 { t.map.len() }

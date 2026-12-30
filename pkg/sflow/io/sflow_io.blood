@@ -1,0 +1,1273 @@
+/// Live UDP/6343 sFlow v5 collector listener, per-agent sequence-loss tracker, and
+/// saturating sampling-rate scaler (`namespace net.sflow.io`).
+///
+/// Zero FFI. Uses `std.sys.Net`, `std.sys.Poll`, and `std.sys.Clock`; exposes `borrow_fd()`
+/// so callers can optionally apply `net.sockopt` socket options without pulling FFI into `net.sflow`.
+namespace net.sflow.io
+
+/// Default maximum UDP payload bytes accepted by [[UdpCollector]].
+pub const DEFAULT_MAX_DATAGRAM_BYTES: u64 = 65_507
+/// Default upper bound on distinct agents tracked by [[AgentTracker]].
+pub const DEFAULT_MAX_AGENTS: u64 = 4_096
+/// Default upper bound on distinct data sources tracked per agent by [[AgentTracker]].
+pub const DEFAULT_MAX_SOURCES_PER_AGENT: u64 = 4_096
+/// Default global upper bound on distinct data sources tracked across all agents by [[AgentTracker]].
+pub const DEFAULT_MAX_TOTAL_SOURCES: u64 = 16_384
+/// Default maximum forward sequence jump classified as packet/sample loss (above this is a reset).
+pub const DEFAULT_MAX_SEQ_GAP: u32 = 1_000_000
+/// Default maximum backward sequence delta classified as out-of-order (above this is a reset).
+pub const DEFAULT_REORDER_WINDOW: u32 = 65_536
+
+priv const U64_MAX: u64 = 0xffff_ffff_ffff_ffffu64
+/// Minimum non-wrapping uptime drop (ms) to treat a low `seq <= 16` OOO packet as an agent reboot
+/// rather than early UDP reordering (when uptime did not fall by more than 50%).
+priv const RESTART_MIN_UPTIME_DROP_MS: u32 = 10_000u32
+/// Margin (ms) across the 49.71-day `u32` uptime wraparound boundary where a forward-continuing
+/// sequence is treated as a normal uptime wrap rather than an agent reboot.
+priv const UPTIME_WRAP_MARGIN_MS: u32 = 3_600_000u32
+priv const DEFAULT_TRACKER_SIP_SEED: [u8; 16] = [
+    0x53, 0x46, 0x4c, 0x4f, 0x57, 0x2d, 0x54, 0x52,
+    0x41, 0x43, 0x4b, 0x45, 0x52, 0x2d, 0x56, 0x31,
+]
+
+/// Error raised by `net.sflow.io` collector and UDP I/O operations.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Protocol(net.sflow.Error),
+    Timeout,
+    Io(std.sys.IoError),
+}
+
+priv fn open_fd_poller(fd: std.os.BorrowedFd) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg is .Err(e) {
+        match (try std.sys.Poll.close(mut poller)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        fail .Io(e)
+    }
+    poller
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() { out.push(data[i]) }
+    out
+}
+
+/// Decoded sFlow v5 datagram paired with its UDP source address and raw wire length.
+@derive(std.Eq, std.Show)
+pub struct ReceivedDatagram {
+    pub source: std.sys.SocketAddr,
+    pub raw_len: u64,
+    pub datagram: net.sflow.Datagram,
+}
+
+// ---------------------------------------------------------------------------
+// Per-Agent & Per-Data-Source Sequence-Gap Tracker (`AgentTracker`)
+// ---------------------------------------------------------------------------
+
+/// Identifies one sFlow v5 agent / sub-agent stream (`(agent_addr, sub_agent_id)`).
+@derive(std.Eq, std.Show, Copy)
+pub struct AgentKey {
+    pub agent_addr: std.sys.IpAddr,
+    pub sub_agent_id: u32,
+}
+
+priv fn seed_from_u64_pair(k0: u64, k1: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..8u64 {
+        out[i] = ((k0 >> (i * 8u64)) & 0xffu64).to_u8()
+        out[8u64 + i] = ((k1 >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+    out
+}
+
+priv fn mix_u64(x: u64) -> u64 {
+    let z: u64 = std.u64.wrapping_add(x, 0x9e37_79b9_7f4a_7c15u64)
+    z = std.u64.wrapping_mul(z ^ (z >> 30u64), 0xbf58_476d_1ce4_e5b9u64)
+    z = std.u64.wrapping_mul(z ^ (z >> 27u64), 0x94d0_49bb_1331_11ebu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn derive_sources_seed(seed: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = seed
+    out[0] = out[0] ^ 0x53u8
+    out[15] = out[15] ^ 0xa5u8
+    out
+}
+
+priv fn push_u64_be_arr(mut dst: [u8; 21], off: u64, v: u64) requires off + 8 <= 21 {
+    dst[off] = ((v >> 56u64) & 0xffu64).to_u8()
+    dst[off + 1] = ((v >> 48u64) & 0xffu64).to_u8()
+    dst[off + 2] = ((v >> 40u64) & 0xffu64).to_u8()
+    dst[off + 3] = ((v >> 32u64) & 0xffu64).to_u8()
+    dst[off + 4] = ((v >> 24u64) & 0xffu64).to_u8()
+    dst[off + 5] = ((v >> 16u64) & 0xffu64).to_u8()
+    dst[off + 6] = ((v >> 8u64) & 0xffu64).to_u8()
+    dst[off + 7] = (v & 0xffu64).to_u8()
+}
+
+priv fn encode_agent_key(k: AgentKey) -> [u8; 21] {
+    let out: [u8; 21] = [0u8; 21]
+    match k.agent_addr {
+        .V4(v4) => {
+            out[0] = 4u8
+            push_u64_be_arr(mut out, 9u64, v4.bits().to_u64())
+        },
+        .V6(v6) => {
+            out[0] = 6u8
+            push_u64_be_arr(mut out, 1u64, v6.hi)
+            push_u64_be_arr(mut out, 9u64, v6.lo)
+        },
+    }
+    out[17] = ((k.sub_agent_id >> 24u32) & 0xffu32).to_u8()
+    out[18] = ((k.sub_agent_id >> 16u32) & 0xffu32).to_u8()
+    out[19] = ((k.sub_agent_id >> 8u32) & 0xffu32).to_u8()
+    out[20] = (k.sub_agent_id & 0xffu32).to_u8()
+    out
+}
+
+priv fn encode_source_key(ds: net.sflow.DataSource) -> [u8; 8] {
+    [
+        ((ds.source_type >> 24u32) & 0xffu32).to_u8(),
+        ((ds.source_type >> 16u32) & 0xffu32).to_u8(),
+        ((ds.source_type >> 8u32) & 0xffu32).to_u8(),
+        (ds.source_type & 0xffu32).to_u8(),
+        ((ds.source_index >> 24u32) & 0xffu32).to_u8(),
+        ((ds.source_index >> 16u32) & 0xffu32).to_u8(),
+        ((ds.source_index >> 8u32) & 0xffu32).to_u8(),
+        (ds.source_index & 0xffu32).to_u8(),
+    ]
+}
+
+/// Per-data-source sequence & agent-drop statistics tracked under one `(agent_addr, sub_agent_id)`.
+@derive(std.Eq, std.Show)
+pub struct SourceStats {
+    pub flow_samples_received: u64 = 0,
+    pub flow_seq_gaps: u64 = 0,
+    pub flow_out_of_order: u64 = 0,
+    pub flow_seq_resets: u64 = 0,
+    pub flow_last_seq: Option<u32> = .None,
+    pub flow_agent_drops: u64 = 0,
+    pub flow_last_drops: Option<u32> = .None,
+    pub counter_samples_received: u64 = 0,
+    pub counter_seq_gaps: u64 = 0,
+    pub counter_out_of_order: u64 = 0,
+    pub counter_seq_resets: u64 = 0,
+    pub counter_last_seq: Option<u32> = .None,
+    pub discard_samples_received: u64 = 0,
+    pub discard_seq_gaps: u64 = 0,
+    pub discard_out_of_order: u64 = 0,
+    pub discard_seq_resets: u64 = 0,
+    pub discard_last_seq: Option<u32> = .None,
+    pub discard_agent_drops: u64 = 0,
+    pub discard_last_drops: Option<u32> = .None,
+}
+
+/// Point-in-time summary of cumulative tracking counters for one `(agent_addr, sub_agent_id)`.
+@derive(std.Eq, std.Show)
+pub struct AgentSummary {
+    pub datagrams_received: u64 = 0,
+    pub datagram_seq_gaps: u64 = 0,
+    pub datagram_out_of_order: u64 = 0,
+    pub datagram_seq_resets: u64 = 0,
+    pub agent_restarts: u64 = 0,
+    pub last_datagram_seq: Option<u32> = .None,
+    pub last_uptime_ms: Option<u32> = .None,
+    pub total_flow_samples: u64 = 0,
+    pub total_flow_seq_gaps: u64 = 0,
+    pub total_counter_samples: u64 = 0,
+    pub total_counter_seq_gaps: u64 = 0,
+    pub total_discard_samples: u64 = 0,
+    pub total_discard_seq_gaps: u64 = 0,
+    pub source_count: u64 = 0,
+}
+
+/// Per-datagram observation report returned by [[AgentTracker.observe]].
+@derive(std.Eq, std.Show, Copy)
+pub struct DatagramReport {
+    pub datagram_seq_gap: u64 = 0,
+    pub datagram_out_of_order: bool = false,
+    pub datagram_seq_reset: bool = false,
+    pub agent_restarted: bool = false,
+    pub flow_seq_gaps: u64 = 0,
+    pub counter_seq_gaps: u64 = 0,
+    pub discard_seq_gaps: u64 = 0,
+    pub flow_samples: u64 = 0,
+    pub counter_samples: u64 = 0,
+    pub discard_samples: u64 = 0,
+}
+
+priv struct SourceEntry {
+    stats: SourceStats = SourceStats {},
+    last_seen_tick: u64 = 0,
+}
+
+priv struct AgentState {
+    datagrams_received: u64 = 0,
+    datagram_seq_gaps: u64 = 0,
+    datagram_out_of_order: u64 = 0,
+    datagram_seq_resets: u64 = 0,
+    agent_restarts: u64 = 0,
+    last_datagram_seq: Option<u32> = .None,
+    last_uptime_ms: Option<u32> = .None,
+    total_flow_samples: u64 = 0,
+    total_flow_seq_gaps: u64 = 0,
+    total_counter_samples: u64 = 0,
+    total_counter_seq_gaps: u64 = 0,
+    total_discard_samples: u64 = 0,
+    total_discard_seq_gaps: u64 = 0,
+    last_seen_tick: u64 = 0,
+    min_source_tick: u64 = U64_MAX,
+    sources: std.SecureMap<Vec<u8>, SourceEntry>,
+}
+
+priv fn new_agent_state(sources_seed: [u8; 16], tick: u64) -> AgentState {
+    AgentState {
+        last_seen_tick: tick,
+        sources: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(sources_seed)),
+    }
+}
+
+/// HashDoS-safe, bounded, LRU-evicting tracker of datagram sequence gaps, restarts, and
+/// per-data-source flow/counter/discard sample sequence loss across `(agent_addr, sub_agent_id)`.
+pub struct AgentTracker {
+    priv agents: std.SecureMap<Vec<u8>, AgentState>,
+    priv sources_seed: [u8; 16],
+    priv max_agents: u64,
+    priv max_sources_per_agent: u64,
+    priv max_total_sources: u64,
+    priv max_gap: u32,
+    priv reorder_window: u32,
+    priv next_tick: u64 = 1,
+    priv total_sources_count: u64 = 0,
+    priv agents_evicted_count: u64 = 0,
+    priv sources_evicted_count: u64 = 0,
+    priv total_datagrams: u64 = 0,
+    priv total_datagram_gaps: u64 = 0,
+    priv total_sample_gaps: u64 = 0,
+}
+
+/// Creates a default `AgentTracker` with deterministic SipHash seed (for pure `needs {}` use).
+/// Live collectors facing untrusted UDP should prefer [[AgentTracker.with_seed]],
+/// [[AgentTracker.new_seeded]], or [[UdpCollector.new_tracker]].
+pub fn AgentTracker.new() -> AgentTracker {
+    AgentTracker.with_options(
+        DEFAULT_TRACKER_SIP_SEED,
+        DEFAULT_MAX_AGENTS,
+        DEFAULT_MAX_SOURCES_PER_AGENT,
+        DEFAULT_MAX_TOTAL_SOURCES,
+        DEFAULT_MAX_SEQ_GAP,
+        DEFAULT_REORDER_WINDOW,
+    )
+}
+
+/// Creates an `AgentTracker` seeded with monotonic clock entropy (for live collectors).
+pub fn AgentTracker.new_seeded() -> AgentTracker needs { std.sys.Clock } {
+    let clk: u64 = std.sys.Clock.now()
+    let perf: u64 = std.perf.now_ns()
+    let k0: u64 = mix_u64(clk ^ std.u64.wrapping_mul(perf, 0x517c_c1b7_2722_0a95u64))
+    let k1: u64 = mix_u64(perf ^ std.u64.wrapping_add(clk, 0x9e37_79b9_7f4a_7c15u64))
+    AgentTracker.with_seed(
+        k0,
+        k1,
+        DEFAULT_MAX_AGENTS,
+        DEFAULT_MAX_SOURCES_PER_AGENT,
+        DEFAULT_MAX_TOTAL_SOURCES,
+    )
+}
+
+/// Creates an `AgentTracker` with custom agent and per-agent source caps (and default global source cap).
+pub fn AgentTracker.with_limits(max_agents: u64, max_sources_per_agent: u64) -> AgentTracker {
+    AgentTracker.with_options(
+        DEFAULT_TRACKER_SIP_SEED,
+        max_agents,
+        max_sources_per_agent,
+        DEFAULT_MAX_TOTAL_SOURCES,
+        DEFAULT_MAX_SEQ_GAP,
+        DEFAULT_REORDER_WINDOW,
+    )
+}
+
+/// Creates an `AgentTracker` with explicit 128-bit SipHash key `(k0, k1)` and memory caps.
+pub fn AgentTracker.with_seed(
+    k0: u64,
+    k1: u64,
+    max_agents: u64,
+    max_sources_per_agent: u64,
+    max_total_sources: u64,
+) -> AgentTracker {
+    AgentTracker.with_options(
+        seed_from_u64_pair(k0, k1),
+        max_agents,
+        max_sources_per_agent,
+        max_total_sources,
+        DEFAULT_MAX_SEQ_GAP,
+        DEFAULT_REORDER_WINDOW,
+    )
+}
+
+/// Creates an `AgentTracker` with explicit SipHash seed, capacity caps, and bounded sequence
+/// windows (clamped so forward-gap and backward-reorder modulo-`2^32` half-spaces stay strictly disjoint).
+pub fn AgentTracker.with_options(
+    seed: [u8; 16],
+    max_agents: u64,
+    max_sources_per_agent: u64,
+    max_total_sources: u64,
+    max_gap: u32,
+    reorder_window: u32,
+) -> AgentTracker {
+    // Forward range `[1, max_gap + 1]` and backward range `[2^32 - reorder_window, 2^32 - 1]` are
+    // strictly disjoint when `max_gap <= 0x7fff_fffe` and `reorder_window <= 0x7fff_ffff`.
+    let clamped_gap: u32 = if max_gap > 0x7fff_fffeu32 { 0x7fff_fffeu32 } else { max_gap }
+    let clamped_reorder: u32 = if reorder_window > 0x7fff_ffffu32 { 0x7fff_ffffu32 } else { reorder_window }
+    AgentTracker {
+        agents: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed)),
+        sources_seed: derive_sources_seed(seed),
+        max_agents,
+        max_sources_per_agent,
+        max_total_sources,
+        max_gap: clamped_gap,
+        reorder_window: clamped_reorder,
+    }
+}
+
+@derive(std.Eq, Copy)
+priv enum SeqStep {
+    Initial,
+    InOrder,
+    Gap(u64),
+    OutOfOrder,
+    Reset,
+}
+
+/// Evaluates one monotonic 32-bit sequence transition using disjoint bounded forward-gap and
+/// backward-reorder windows. Large jumps outside both windows recover cleanly as `.Reset`.
+priv fn step_seq32(prev: Option<u32>, seq: u32, max_gap: u32, reorder_window: u32) -> (SeqStep, u32) {
+    match prev {
+        .None => (.Initial, seq),
+        .Some(last) => {
+            let fwd: u32 = std.u32.wrapping_sub(seq, last)
+            if fwd == 0u32 {
+                return (.OutOfOrder, last)
+            }
+            if fwd == 1u32 {
+                return (.InOrder, seq)
+            }
+            if fwd - 1u32 <= max_gap {
+                return (.Gap((fwd - 1u32).to_u64()), seq)
+            }
+            let back: u32 = std.u32.wrapping_sub(last, seq)
+            if back <= reorder_window {
+                return (.OutOfOrder, last)
+            }
+            (.Reset, seq)
+        },
+    }
+}
+
+/// Evaluates a monotonic 32-bit counter delta without rewinding `last` on backward/stale readings.
+/// Returns `(delta, next_last)`.
+priv fn step_counter_delta(prev: Option<u32>, cur: u32) -> (u64, u32) {
+    match prev {
+        .None => (0u64, cur),
+        .Some(last) => {
+            let delta: u32 = std.u32.wrapping_sub(cur, last)
+            if delta < 0x8000_0000u32 {
+                (delta.to_u64(), cur)
+            } else {
+                (0u64, last)
+            }
+        },
+    }
+}
+
+/// Detects an agent reboot across the full 49.71-day `u32` `uptime_ms` range (including `pu > 0x8000_0000`)
+/// without falsely triggering on early UDP reordering (e.g. `(seq=2, uptime=5010) -> (seq=1, uptime=5000)`)
+/// or genuine 49.71-day `uptime_ms` wraparound when `seq` continues smoothly.
+priv fn is_agent_restart(
+    prev_uptime: Option<u32>,
+    prev_seq: Option<u32>,
+    uptime_ms: u32,
+    seq: u32,
+    max_gap: u32,
+    reorder_window: u32,
+) -> bool {
+    if prev_uptime is .Some(pu) && prev_seq is .Some(_) {
+        if uptime_ms >= pu {
+            return false
+        }
+        let (step, _) = step_seq32(prev_seq, seq, max_gap, reorder_window)
+        if step is .Reset {
+            return true
+        }
+        let uptime_drop: u32 = pu - uptime_ms
+        let sig_drop: bool = uptime_drop >= RESTART_MIN_UPTIME_DROP_MS
+            || (pu >= 2_000u32 && uptime_ms < pu / 2u32)
+        if seq <= 16u32 && sig_drop {
+            if step is .OutOfOrder {
+                return true
+            }
+            // Also detect reboot if `ps` happened to be near `u32::MAX` right before reboot,
+            // while excluding genuine 49.71-day `uptime_ms` wraparound (`wrap_fwd < 1 hour`).
+            let wrap_fwd_ms: u32 = std.u32.wrapping_sub(uptime_ms, pu)
+            if wrap_fwd_ms >= UPTIME_WRAP_MARGIN_MS {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn AgentTracker.take_tick(mut t: AgentTracker) -> u64 {
+    let tk: u64 = t.next_tick
+    t.next_tick = std.u64.saturating_add(t.next_tick, 1u64)
+    tk
+}
+
+priv fn AgentTracker.evict_lru_agent(mut t: AgentTracker) -> bool {
+    let vals: [AgentState] = t.agents.values_view()
+    if vals.is_empty() { return false }
+    let lru_idx: u64 = 0u64
+    let lru_tick: u64 = vals[0].last_seen_tick
+    for i in 1u64..vals.len() {
+        if vals[i].last_seen_tick < lru_tick {
+            lru_tick = vals[i].last_seen_tick
+            lru_idx = i
+        }
+    }
+    let keys: [Vec<u8>] = t.agents.keys_view()
+    let victim: Vec<u8> = keys[lru_idx].clone()
+    if t.agents.remove(victim) is .Some(evicted_agent) {
+        let dropped_sources: u64 = evicted_agent.sources.len()
+        t.total_sources_count = std.u64.saturating_sub(t.total_sources_count, dropped_sources)
+        t.agents_evicted_count = std.u64.saturating_add(t.agents_evicted_count, 1u64)
+        t.sources_evicted_count = std.u64.saturating_add(t.sources_evicted_count, dropped_sources)
+        return true
+    }
+    false
+}
+
+priv fn evict_lru_source_in_state(mut st: AgentState) -> bool {
+    let svals: [SourceEntry] = st.sources.values_view()
+    if svals.is_empty() {
+        st.min_source_tick = U64_MAX
+        return false
+    }
+    let lru_idx: u64 = 0u64
+    let min_tick: u64 = svals[0].last_seen_tick
+    let next_min_tick: u64 = U64_MAX
+    for j in 1u64..svals.len() {
+        let tk: u64 = svals[j].last_seen_tick
+        if tk < min_tick {
+            next_min_tick = min_tick
+            min_tick = tk
+            lru_idx = j
+        } else if tk < next_min_tick {
+            next_min_tick = tk
+        }
+    }
+    let skeys: [Vec<u8>] = st.sources.keys_view()
+    let victim: Vec<u8> = skeys[lru_idx].clone()
+    let removed: bool = st.sources.remove(victim) is .Some(_)
+    st.min_source_tick = next_min_tick
+    removed
+}
+
+priv fn AgentTracker.evict_lru_source_global(mut t: AgentTracker) -> bool {
+    if t.total_sources_count == 0u64 { return false }
+    loop {
+        let vals: [AgentState] = t.agents.values_view()
+        let found: bool = false
+        let best_idx: u64 = 0u64
+        let best_lb: u64 = U64_MAX
+        let second_lb: u64 = U64_MAX
+        for i in 0..vals.len() {
+            if vals[i].sources.len() == 0u64 { continue }
+            let lb: u64 = vals[i].min_source_tick
+            if !found || lb < best_lb {
+                if found { second_lb = best_lb }
+                best_lb = lb
+                best_idx = i
+                found = true
+            } else if lb < second_lb {
+                second_lb = lb
+            }
+        }
+        if !found {
+            t.total_sources_count = 0u64
+            return false
+        }
+        let evicted: bool = false
+        t.agents.with_value_mut(best_idx, { mut st =>
+            let svals: [SourceEntry] = st.sources.values_view()
+            if svals.is_empty() {
+                st.min_source_tick = U64_MAX
+            } else {
+                let lru_idx: u64 = 0u64
+                let min_tick: u64 = svals[0].last_seen_tick
+                let next_min_tick: u64 = U64_MAX
+                for j in 1u64..svals.len() {
+                    let tk: u64 = svals[j].last_seen_tick
+                    if tk < min_tick {
+                        next_min_tick = min_tick
+                        min_tick = tk
+                        lru_idx = j
+                    } else if tk < next_min_tick {
+                        next_min_tick = tk
+                    }
+                }
+                if min_tick <= second_lb {
+                    let skeys: [Vec<u8>] = st.sources.keys_view()
+                    let victim: Vec<u8> = skeys[lru_idx].clone()
+                    if st.sources.remove(victim) is .Some(_) {
+                        evicted = true
+                    }
+                    st.min_source_tick = next_min_tick
+                } else {
+                    st.min_source_tick = min_tick
+                }
+            }
+        })
+        if evicted {
+            t.total_sources_count = std.u64.saturating_sub(t.total_sources_count, 1u64)
+            t.sources_evicted_count = std.u64.saturating_add(t.sources_evicted_count, 1u64)
+            return true
+        }
+    }
+}
+
+priv fn AgentTracker.ensure_source_idx(
+    mut t: AgentTracker,
+    agent_idx: u64,
+    ds: net.sflow.DataSource,
+    tick: u64,
+) -> Option<u64> {
+    let sk: [u8; 8] = encode_source_key(ds)
+    if t.agents.values_view()[agent_idx].sources.index_of_slice_opt(sk) is .Some(sidx) {
+        return .Some(sidx)
+    }
+    if t.max_sources_per_agent == 0u64 || t.max_total_sources == 0u64 {
+        return .None
+    }
+    if t.agents.values_view()[agent_idx].sources.len() >= t.max_sources_per_agent {
+        let did_evict: bool = false
+        t.agents.with_value_mut(agent_idx, { mut st =>
+            did_evict = evict_lru_source_in_state(mut st)
+        })
+        if did_evict {
+            t.total_sources_count = std.u64.saturating_sub(t.total_sources_count, 1u64)
+            t.sources_evicted_count = std.u64.saturating_add(t.sources_evicted_count, 1u64)
+        }
+    } else if t.total_sources_count >= t.max_total_sources {
+        let _ = t.evict_lru_source_global()
+    }
+    let inserted_idx: u64 = 0u64
+    t.agents.with_value_mut(agent_idx, { mut st =>
+        inserted_idx = st.sources.put(copy_bytes(sk), SourceEntry { last_seen_tick: tick })
+        if tick < st.min_source_tick {
+            st.min_source_tick = tick
+        }
+    })
+    t.total_sources_count = std.u64.saturating_add(t.total_sources_count, 1u64)
+    .Some(inserted_idx)
+}
+
+priv fn count_datagram_samples(dg: net.sflow.Datagram, mut report: DatagramReport) {
+    for i in 0..dg.samples.len() {
+        match dg.samples[i] {
+            .Flow { .. } => report.flow_samples = std.u64.saturating_add(report.flow_samples, 1u64),
+            .Counter { .. } => report.counter_samples = std.u64.saturating_add(report.counter_samples, 1u64),
+            .DiscardedPacket { .. } => report.discard_samples = std.u64.saturating_add(report.discard_samples, 1u64),
+            .Unknown { .. } => (),
+        }
+    }
+}
+
+/// Records one decoded sFlow v5 [[net.sflow.Datagram]] and returns its sequence/sample gap report.
+pub fn AgentTracker.observe(mut t: AgentTracker, dg: net.sflow.Datagram) -> DatagramReport {
+    t.total_datagrams = std.u64.saturating_add(t.total_datagrams, 1u64)
+    let report: DatagramReport = DatagramReport {}
+    if t.max_agents == 0u64 {
+        count_datagram_samples(dg, mut report)
+        return report
+    }
+
+    let ak: [u8; 21] = encode_agent_key(AgentKey { agent_addr: dg.agent_addr, sub_agent_id: dg.sub_agent_id })
+    let dg_tick: u64 = t.take_tick()
+    let agent_idx: u64 = match t.agents.index_of_slice_opt(ak) {
+        .Some(idx) => idx,
+        .None => {
+            while t.agents.len() >= t.max_agents {
+                if !t.evict_lru_agent() { break }
+            }
+            t.agents.put(copy_bytes(ak), new_agent_state(t.sources_seed, dg_tick))
+        },
+    }
+
+    let max_gap: u32 = t.max_gap
+    let reorder_win: u32 = t.reorder_window
+    let cleared_on_restart: u64 = 0u64
+    t.agents.with_value_mut(agent_idx, { mut st =>
+        st.last_seen_tick = dg_tick
+        st.datagrams_received = std.u64.saturating_add(st.datagrams_received, 1u64)
+
+        if is_agent_restart(st.last_uptime_ms, st.last_datagram_seq, dg.uptime_ms, dg.sequence_number, max_gap, reorder_win) {
+            st.agent_restarts = std.u64.saturating_add(st.agent_restarts, 1u64)
+            st.last_datagram_seq = .Some(dg.sequence_number)
+            st.last_uptime_ms = .Some(dg.uptime_ms)
+            cleared_on_restart = st.sources.len()
+            st.sources.clear()
+            st.min_source_tick = U64_MAX
+            report.agent_restarted = true
+        } else {
+            let (step, next_seq) = step_seq32(st.last_datagram_seq, dg.sequence_number, max_gap, reorder_win)
+            st.last_datagram_seq = .Some(next_seq)
+            match step {
+                .Initial | .InOrder => {
+                    st.last_uptime_ms = .Some(dg.uptime_ms)
+                },
+                .Gap(dg_gap) => {
+                    st.last_uptime_ms = .Some(dg.uptime_ms)
+                    st.datagram_seq_gaps = std.u64.saturating_add(st.datagram_seq_gaps, dg_gap)
+                    report.datagram_seq_gap = dg_gap
+                },
+                .OutOfOrder => {
+                    // Never rewind `last_uptime_ms` on an out-of-order datagram.
+                    st.datagram_out_of_order = std.u64.saturating_add(st.datagram_out_of_order, 1u64)
+                    report.datagram_out_of_order = true
+                },
+                .Reset => {
+                    st.last_uptime_ms = .Some(dg.uptime_ms)
+                    st.datagram_seq_resets = std.u64.saturating_add(st.datagram_seq_resets, 1u64)
+                    report.datagram_seq_reset = true
+                },
+            }
+        }
+    })
+    if cleared_on_restart > 0u64 {
+        t.total_sources_count = std.u64.saturating_sub(t.total_sources_count, cleared_on_restart)
+    }
+
+    for i in 0..dg.samples.len() {
+        match dg.samples[i] {
+            .Flow { sequence_number, source_id_type, source_id_index, drops, .. } => {
+                report.flow_samples = std.u64.saturating_add(report.flow_samples, 1u64)
+                let ds: net.sflow.DataSource = net.sflow.DataSource { source_type: source_id_type, source_index: source_id_index }
+                let s_tick: u64 = t.take_tick()
+                let sidx_opt: Option<u64> = t.ensure_source_idx(agent_idx, ds, s_tick)
+                let gap_found: u64 = 0u64
+                t.agents.with_value_mut(agent_idx, { mut st =>
+                    st.total_flow_samples = std.u64.saturating_add(st.total_flow_samples, 1u64)
+                    if sidx_opt is .Some(sidx) {
+                        st.sources.with_value_mut(sidx, { mut se =>
+                            se.last_seen_tick = s_tick
+                            se.stats.flow_samples_received = std.u64.saturating_add(se.stats.flow_samples_received, 1u64)
+                            let (step, next_s) = step_seq32(se.stats.flow_last_seq, sequence_number, max_gap, reorder_win)
+                            se.stats.flow_last_seq = .Some(next_s)
+                            match step {
+                                .Initial | .InOrder => {
+                                    let (dd, next_drops) = step_counter_delta(se.stats.flow_last_drops, drops)
+                                    se.stats.flow_last_drops = .Some(next_drops)
+                                    se.stats.flow_agent_drops = std.u64.saturating_add(se.stats.flow_agent_drops, dd)
+                                },
+                                .Gap(gap) => {
+                                    se.stats.flow_seq_gaps = std.u64.saturating_add(se.stats.flow_seq_gaps, gap)
+                                    gap_found = gap
+                                    let (dd, next_drops) = step_counter_delta(se.stats.flow_last_drops, drops)
+                                    se.stats.flow_last_drops = .Some(next_drops)
+                                    se.stats.flow_agent_drops = std.u64.saturating_add(se.stats.flow_agent_drops, dd)
+                                },
+                                .OutOfOrder => {
+                                    se.stats.flow_out_of_order = std.u64.saturating_add(se.stats.flow_out_of_order, 1u64)
+                                },
+                                .Reset => {
+                                    se.stats.flow_seq_resets = std.u64.saturating_add(se.stats.flow_seq_resets, 1u64)
+                                    se.stats.flow_last_drops = .Some(drops)
+                                },
+                            }
+                        })
+                        if gap_found > 0u64 {
+                            st.total_flow_seq_gaps = std.u64.saturating_add(st.total_flow_seq_gaps, gap_found)
+                        }
+                    }
+                })
+                if gap_found > 0u64 {
+                    report.flow_seq_gaps = std.u64.saturating_add(report.flow_seq_gaps, gap_found)
+                }
+            },
+            .Counter { sequence_number, source_id_type, source_id_index, .. } => {
+                report.counter_samples = std.u64.saturating_add(report.counter_samples, 1u64)
+                let ds: net.sflow.DataSource = net.sflow.DataSource { source_type: source_id_type, source_index: source_id_index }
+                let s_tick: u64 = t.take_tick()
+                let sidx_opt: Option<u64> = t.ensure_source_idx(agent_idx, ds, s_tick)
+                let gap_found: u64 = 0u64
+                t.agents.with_value_mut(agent_idx, { mut st =>
+                    st.total_counter_samples = std.u64.saturating_add(st.total_counter_samples, 1u64)
+                    if sidx_opt is .Some(sidx) {
+                        st.sources.with_value_mut(sidx, { mut se =>
+                            se.last_seen_tick = s_tick
+                            se.stats.counter_samples_received = std.u64.saturating_add(se.stats.counter_samples_received, 1u64)
+                            let (step, next_s) = step_seq32(se.stats.counter_last_seq, sequence_number, max_gap, reorder_win)
+                            se.stats.counter_last_seq = .Some(next_s)
+                            match step {
+                                .Initial | .InOrder => (),
+                                .Gap(gap) => {
+                                    se.stats.counter_seq_gaps = std.u64.saturating_add(se.stats.counter_seq_gaps, gap)
+                                    gap_found = gap
+                                },
+                                .OutOfOrder => {
+                                    se.stats.counter_out_of_order = std.u64.saturating_add(se.stats.counter_out_of_order, 1u64)
+                                },
+                                .Reset => {
+                                    se.stats.counter_seq_resets = std.u64.saturating_add(se.stats.counter_seq_resets, 1u64)
+                                },
+                            }
+                        })
+                        if gap_found > 0u64 {
+                            st.total_counter_seq_gaps = std.u64.saturating_add(st.total_counter_seq_gaps, gap_found)
+                        }
+                    }
+                })
+                if gap_found > 0u64 {
+                    report.counter_seq_gaps = std.u64.saturating_add(report.counter_seq_gaps, gap_found)
+                }
+            },
+            .DiscardedPacket { sequence_number, source_id, drops, .. } => {
+                report.discard_samples = std.u64.saturating_add(report.discard_samples, 1u64)
+                let s_tick: u64 = t.take_tick()
+                let sidx_opt: Option<u64> = t.ensure_source_idx(agent_idx, source_id, s_tick)
+                let gap_found: u64 = 0u64
+                t.agents.with_value_mut(agent_idx, { mut st =>
+                    st.total_discard_samples = std.u64.saturating_add(st.total_discard_samples, 1u64)
+                    if sidx_opt is .Some(sidx) {
+                        st.sources.with_value_mut(sidx, { mut se =>
+                            se.last_seen_tick = s_tick
+                            se.stats.discard_samples_received = std.u64.saturating_add(se.stats.discard_samples_received, 1u64)
+                            let (step, next_s) = step_seq32(se.stats.discard_last_seq, sequence_number, max_gap, reorder_win)
+                            se.stats.discard_last_seq = .Some(next_s)
+                            match step {
+                                .Initial | .InOrder => {
+                                    let (dd, next_drops) = step_counter_delta(se.stats.discard_last_drops, drops)
+                                    se.stats.discard_last_drops = .Some(next_drops)
+                                    se.stats.discard_agent_drops = std.u64.saturating_add(se.stats.discard_agent_drops, dd)
+                                },
+                                .Gap(gap) => {
+                                    se.stats.discard_seq_gaps = std.u64.saturating_add(se.stats.discard_seq_gaps, gap)
+                                    gap_found = gap
+                                    let (dd, next_drops) = step_counter_delta(se.stats.discard_last_drops, drops)
+                                    se.stats.discard_last_drops = .Some(next_drops)
+                                    se.stats.discard_agent_drops = std.u64.saturating_add(se.stats.discard_agent_drops, dd)
+                                },
+                                .OutOfOrder => {
+                                    se.stats.discard_out_of_order = std.u64.saturating_add(se.stats.discard_out_of_order, 1u64)
+                                },
+                                .Reset => {
+                                    se.stats.discard_seq_resets = std.u64.saturating_add(se.stats.discard_seq_resets, 1u64)
+                                    se.stats.discard_last_drops = .Some(drops)
+                                },
+                            }
+                        })
+                        if gap_found > 0u64 {
+                            st.total_discard_seq_gaps = std.u64.saturating_add(st.total_discard_seq_gaps, gap_found)
+                        }
+                    }
+                })
+                if gap_found > 0u64 {
+                    report.discard_seq_gaps = std.u64.saturating_add(report.discard_seq_gaps, gap_found)
+                }
+            },
+            .Unknown { .. } => (),
+        }
+    }
+
+    t.total_datagram_gaps = std.u64.saturating_add(t.total_datagram_gaps, report.datagram_seq_gap)
+    let sgaps: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(report.flow_seq_gaps, report.counter_seq_gaps),
+        report.discard_seq_gaps,
+    )
+    t.total_sample_gaps = std.u64.saturating_add(t.total_sample_gaps, sgaps)
+    report
+}
+
+/// Returns cumulative statistics for `(agent_addr, sub_agent_id)` if seen.
+pub fn AgentTracker.agent_summary(t: AgentTracker, key: AgentKey) -> Option<AgentSummary> {
+    let ak: [u8; 21] = encode_agent_key(key)
+    match t.agents.index_of_slice_opt(ak) {
+        .None => .None,
+        .Some(idx) => {
+            let st: view AgentState = t.agents.values_view()[idx]
+            .Some(AgentSummary {
+                datagrams_received: st.datagrams_received,
+                datagram_seq_gaps: st.datagram_seq_gaps,
+                datagram_out_of_order: st.datagram_out_of_order,
+                datagram_seq_resets: st.datagram_seq_resets,
+                agent_restarts: st.agent_restarts,
+                last_datagram_seq: st.last_datagram_seq,
+                last_uptime_ms: st.last_uptime_ms,
+                total_flow_samples: st.total_flow_samples,
+                total_flow_seq_gaps: st.total_flow_seq_gaps,
+                total_counter_samples: st.total_counter_samples,
+                total_counter_seq_gaps: st.total_counter_seq_gaps,
+                total_discard_samples: st.total_discard_samples,
+                total_discard_seq_gaps: st.total_discard_seq_gaps,
+                source_count: st.sources.len(),
+            })
+        },
+    }
+}
+
+/// Returns per-data-source flow/counter/discard tracking stats for `(key, source)` if seen.
+pub fn AgentTracker.source_stats(
+    t: AgentTracker,
+    key: AgentKey,
+    source: net.sflow.DataSource,
+) -> Option<SourceStats> {
+    let ak: [u8; 21] = encode_agent_key(key)
+    match t.agents.index_of_slice_opt(ak) {
+        .None => .None,
+        .Some(aidx) => {
+            let st: view AgentState = t.agents.values_view()[aidx]
+            let sk: [u8; 8] = encode_source_key(source)
+            match st.sources.index_of_slice_opt(sk) {
+                .None => .None,
+                .Some(sidx) => {
+                    let ss: view SourceStats = st.sources.values_view()[sidx].stats
+                    .Some(SourceStats {
+                        flow_samples_received: ss.flow_samples_received,
+                        flow_seq_gaps: ss.flow_seq_gaps,
+                        flow_out_of_order: ss.flow_out_of_order,
+                        flow_seq_resets: ss.flow_seq_resets,
+                        flow_last_seq: ss.flow_last_seq,
+                        flow_agent_drops: ss.flow_agent_drops,
+                        flow_last_drops: ss.flow_last_drops,
+                        counter_samples_received: ss.counter_samples_received,
+                        counter_seq_gaps: ss.counter_seq_gaps,
+                        counter_out_of_order: ss.counter_out_of_order,
+                        counter_seq_resets: ss.counter_seq_resets,
+                        counter_last_seq: ss.counter_last_seq,
+                        discard_samples_received: ss.discard_samples_received,
+                        discard_seq_gaps: ss.discard_seq_gaps,
+                        discard_out_of_order: ss.discard_out_of_order,
+                        discard_seq_resets: ss.discard_seq_resets,
+                        discard_last_seq: ss.discard_last_seq,
+                        discard_agent_drops: ss.discard_agent_drops,
+                        discard_last_drops: ss.discard_last_drops,
+                    })
+                },
+            }
+        },
+    }
+}
+
+pub fn AgentTracker.agent_count(t: AgentTracker) -> u64 {
+    t.agents.len()
+}
+
+pub fn AgentTracker.total_sources(t: AgentTracker) -> u64 {
+    t.total_sources_count
+}
+
+pub fn AgentTracker.agents_evicted(t: AgentTracker) -> u64 {
+    t.agents_evicted_count
+}
+
+pub fn AgentTracker.sources_evicted(t: AgentTracker) -> u64 {
+    t.sources_evicted_count
+}
+
+pub fn AgentTracker.total_datagrams(t: AgentTracker) -> u64 {
+    t.total_datagrams
+}
+
+pub fn AgentTracker.total_datagram_gaps(t: AgentTracker) -> u64 {
+    t.total_datagram_gaps
+}
+
+pub fn AgentTracker.total_sample_gaps(t: AgentTracker) -> u64 {
+    t.total_sample_gaps
+}
+
+pub fn AgentTracker.reset(mut t: AgentTracker) {
+    t.agents.clear()
+    t.next_tick = 1
+    t.total_sources_count = 0
+    t.agents_evicted_count = 0
+    t.sources_evicted_count = 0
+    t.total_datagrams = 0
+    t.total_datagram_gaps = 0
+    t.total_sample_gaps = 0
+}
+
+// ---------------------------------------------------------------------------
+// Sampling-Rate Scaler (`SamplingScaler`)
+// ---------------------------------------------------------------------------
+
+/// Scaled packet & byte volume totals computed via saturating arithmetic.
+@derive(std.Eq, std.Show, Copy)
+pub struct ScaledTotals {
+    pub samples: u64 = 0,
+    pub scaled_packets: u64 = 0,
+    pub scaled_bytes: u64 = 0,
+}
+
+/// Estimated packet and bit/byte rates over an observation interval.
+@derive(std.Show, Copy)
+pub struct RateEstimate {
+    pub pps: f64 = 0.0,
+    pub bps: f64 = 0.0,
+    pub bytes_per_sec: f64 = 0.0,
+}
+
+/// Saturating sFlow v5 sampling-rate estimator (`scaled_packets = samples * sampling_rate`,
+/// `scaled_bytes = frame_len * sampling_rate`) with `bps`/`pps` rate helpers.
+@derive(std.Eq, std.Show, Copy)
+pub struct SamplingScaler {
+    pub samples: u64 = 0,
+    pub scaled_packets: u64 = 0,
+    pub scaled_bytes: u64 = 0,
+}
+
+pub fn SamplingScaler.new() -> SamplingScaler {
+    SamplingScaler {}
+}
+
+/// Computes `samples * sampling_rate` using saturating 64-bit arithmetic.
+pub fn SamplingScaler.scale_packets(samples: u64, sampling_rate: u32) -> u64 {
+    std.u64.saturating_mul(samples, sampling_rate.to_u64())
+}
+
+/// Computes `frame_len * sampling_rate` using saturating 64-bit arithmetic.
+pub fn SamplingScaler.scale_bytes(frame_len: u64, sampling_rate: u32) -> u64 {
+    std.u64.saturating_mul(frame_len, sampling_rate.to_u64())
+}
+
+/// Computes estimated bits per second (`scaled_bytes * 8 / (elapsed_ms / 1000)`), or `0.0` if `elapsed_ms == 0`.
+pub fn SamplingScaler.bps(scaled_bytes: u64, elapsed_ms: u64) -> f64 {
+    if elapsed_ms == 0u64 { return 0.0 }
+    (scaled_bytes.to_f64() * 8.0) / (elapsed_ms.to_f64() / 1000.0)
+}
+
+/// Computes estimated packets per second (`scaled_packets / (elapsed_ms / 1000)`), or `0.0` if `elapsed_ms == 0`.
+pub fn SamplingScaler.pps(scaled_packets: u64, elapsed_ms: u64) -> f64 {
+    if elapsed_ms == 0u64 { return 0.0 }
+    scaled_packets.to_f64() / (elapsed_ms.to_f64() / 1000.0)
+}
+
+/// Accumulates `sample_count` sampled packets of `frame_len` bytes at `sampling_rate` (saturating).
+/// Ignores zero-count or zero-sampling-rate samples so `samples` stays consistent with scaled totals.
+pub fn SamplingScaler.record(mut s: SamplingScaler, sample_count: u64, frame_len: u64, sampling_rate: u32) {
+    if sample_count == 0u64 || sampling_rate == 0u32 { return }
+    let pkts: u64 = SamplingScaler.scale_packets(sample_count, sampling_rate)
+    let per_pkt_bytes: u64 = SamplingScaler.scale_bytes(frame_len, sampling_rate)
+    let total_bytes: u64 = std.u64.saturating_mul(sample_count, per_pkt_bytes)
+    s.samples = std.u64.saturating_add(s.samples, sample_count)
+    s.scaled_packets = std.u64.saturating_add(s.scaled_packets, pkts)
+    s.scaled_bytes = std.u64.saturating_add(s.scaled_bytes, total_bytes)
+}
+
+priv fn extract_frame_len(records: Vec<net.sflow.FlowRecord>) -> u64 {
+    for i in 0..records.len() {
+        match records[i] {
+            .RawPacketHeader { frame_length, .. } => return frame_length.to_u64(),
+            .SampledEthernet { length, .. } => return length.to_u64(),
+            .SampledIpv4 { length, .. } => return length.to_u64(),
+            .SampledIpv6 { length, .. } => return length.to_u64(),
+            _ => (),
+        }
+    }
+    0u64
+}
+
+/// Accumulates one [[net.sflow.Sample]] (scales `.Flow` samples by their `sampling_rate` and frame length).
+pub fn SamplingScaler.record_sample(mut s: SamplingScaler, sample: net.sflow.Sample) {
+    if sample is .Flow { sampling_rate, records, .. } {
+        let frame_len: u64 = extract_frame_len(records)
+        s.record(1u64, frame_len, sampling_rate)
+    }
+}
+
+/// Accumulates all Flow samples inside one [[net.sflow.Datagram]].
+pub fn SamplingScaler.record_datagram(mut s: SamplingScaler, dg: net.sflow.Datagram) {
+    for i in 0..dg.samples.len() {
+        s.record_sample(dg.samples[i])
+    }
+}
+
+pub fn SamplingScaler.totals(s: SamplingScaler) -> ScaledTotals {
+    ScaledTotals {
+        samples: s.samples,
+        scaled_packets: s.scaled_packets,
+        scaled_bytes: s.scaled_bytes,
+    }
+}
+
+/// Computes `pps`, `bps`, and `bytes_per_sec` for accumulated totals over `elapsed_ms` milliseconds.
+pub fn SamplingScaler.rates_for_duration_ms(s: SamplingScaler, elapsed_ms: u64) -> RateEstimate {
+    if elapsed_ms == 0u64 { return RateEstimate {} }
+    let secs: f64 = elapsed_ms.to_f64() / 1000.0
+    let bytes_per_sec: f64 = s.scaled_bytes.to_f64() / secs
+    RateEstimate {
+        pps: s.scaled_packets.to_f64() / secs,
+        bps: bytes_per_sec * 8.0,
+        bytes_per_sec,
+    }
+}
+
+/// Computes `pps`, `bps`, and `bytes_per_sec` for accumulated totals over `elapsed_ns` nanoseconds.
+pub fn SamplingScaler.rates_for_duration_ns(s: SamplingScaler, elapsed_ns: u64) -> RateEstimate {
+    if elapsed_ns == 0u64 { return RateEstimate {} }
+    let secs: f64 = elapsed_ns.to_f64() / 1_000_000_000.0
+    let bytes_per_sec: f64 = s.scaled_bytes.to_f64() / secs
+    RateEstimate {
+        pps: s.scaled_packets.to_f64() / secs,
+        bps: bytes_per_sec * 8.0,
+        bytes_per_sec,
+    }
+}
+
+pub fn SamplingScaler.reset(mut s: SamplingScaler) {
+    s.samples = 0
+    s.scaled_packets = 0
+    s.scaled_bytes = 0
+}
+
+// ---------------------------------------------------------------------------
+// Live Linear UDP sFlow v5 Collector (`UdpCollector`)
+// ---------------------------------------------------------------------------
+
+/// Reusable linear non-blocking UDP sFlow v5 collector backed by a persistent `std.sys.Poller`.
+pub linear struct UdpCollector {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv rx: std.bytes.Bytes,
+    priv events: Vec<std.sys.PollEvent>,
+    priv max_datagram_bytes: u64,
+}
+
+/// Binds a non-blocking UDP sFlow v5 collector on `bind_addr` with a custom maximum datagram length.
+pub fn UdpCollector.bind_with_max_size(
+    bind_addr: std.sys.SocketAddr,
+    max_datagram_bytes: u64,
+) -> UdpCollector needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let eff_max: u64 = if max_datagram_bytes == 0u64 { DEFAULT_MAX_DATAGRAM_BYTES } else { max_datagram_bytes }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let poller_res = try open_fd_poller(fd.borrow())
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let init_cap: u64 = if eff_max < 4096u64 { eff_max } else { 4096u64 }
+    UdpCollector {
+        fd,
+        poller,
+        rx: std.bytes.Bytes.with_capacity(init_cap),
+        events: Vec.with_capacity(4u64),
+        max_datagram_bytes: eff_max,
+    }
+}
+
+/// Binds a non-blocking UDP sFlow v5 collector on `bind_addr`.
+pub fn UdpCollector.bind(
+    bind_addr: std.sys.SocketAddr,
+) -> UdpCollector needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    UdpCollector.bind_with_max_size(bind_addr, DEFAULT_MAX_DATAGRAM_BYTES)?
+}
+
+/// Binds a non-blocking UDP sFlow v5 collector on `0.0.0.0:6343` (`net.sflow.PORT_SFLOW`).
+pub fn UdpCollector.bind_default() -> UdpCollector needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    UdpCollector.bind(std.sys.SocketAddr.unspecified(net.sflow.PORT_SFLOW))?
+}
+
+/// Borrows the underlying UDP socket descriptor for optional `net.sockopt` tuning (`SO_RCVBUF`, VRF, etc.).
+pub fn UdpCollector.borrow_fd(c: UdpCollector) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+pub fn UdpCollector.local_port(c: UdpCollector) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(c.fd) catch { e => fail .Io(e) }
+}
+
+/// Creates a SipHash-seeded [[AgentTracker]] bound to this collector, mixing monotonic clock and
+/// socket port entropy into the SipHash key.
+pub fn UdpCollector.new_tracker(c: UdpCollector) -> AgentTracker needs { std.sys.Clock, std.sys.Net } {
+    let port: u64 = match (try std.sys.Net.local_port(c.fd)) {
+        .Ok(p) => p.to_u64(),
+        .Err(_) => 0u64,
+    }
+    let clk: u64 = std.sys.Clock.now()
+    let perf: u64 = std.perf.now_ns()
+    let k0: u64 = mix_u64(clk ^ std.u64.wrapping_mul(port, 0x9e37_79b9_7f4a_7c15u64))
+    let k1: u64 = mix_u64(perf ^ std.u64.wrapping_add(clk, port))
+    AgentTracker.with_seed(
+        k0,
+        k1,
+        DEFAULT_MAX_AGENTS,
+        DEFAULT_MAX_SOURCES_PER_AGENT,
+        DEFAULT_MAX_TOTAL_SOURCES,
+    )
+}
+
+/// Non-blocking single raw UDP datagram read, returning `.None` on `WouldBlock`.
+pub fn UdpCollector.try_recv_raw(
+    mut c: UdpCollector,
+) -> Option<(std.sys.SocketAddr, Vec<u8>)> needs { std.sys.Net } fails { Error } {
+    c.rx.clear()
+    match (try std.sys.Net.recv_from(c.fd, mut c.rx, c.max_datagram_bytes)) {
+        .Ok(info) => .Some((info.addr, copy_bytes(c.rx.view_of()))),
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => .None,
+        .Err(e) => fail .Io(e),
+    }
+}
+
+/// Non-blocking single decoded sFlow v5 datagram read, returning `.None` on `WouldBlock`.
+pub fn UdpCollector.try_recv(
+    mut c: UdpCollector,
+) -> Option<ReceivedDatagram> needs { std.sys.Net } fails { Error } {
+    match c.try_recv_raw()? {
+        .None => .None,
+        .Some((source, raw)) => {
+            let raw_len: u64 = raw.len()
+            let datagram: net.sflow.Datagram = net.sflow.decode_datagram(raw.view_of()) catch {
+                e => fail .Protocol(e)
+            }
+            .Some(ReceivedDatagram { source, raw_len, datagram })
+        },
+    }
+}
+
+/// Waits up to cumulative `timeout_ms` for one raw UDP datagram, retrying `Poll.wait` on EINTR.
+pub fn UdpCollector.recv_raw(
+    mut c: UdpCollector,
+    timeout_ms: u32,
+) -> Option<(std.sys.SocketAddr, Vec<u8>)> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+    loop {
+        c.rx.clear()
+        match (try std.sys.Net.recv_from(c.fd, mut c.rx, c.max_datagram_bytes)) {
+            .Ok(info) => return .Some((info.addr, copy_bytes(c.rx.view_of()))),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now: u64 = std.perf.now_ns()
+                if now >= deadline_ns { return .None }
+                let rem_ns: u64 = deadline_ns - now
+                c.events.clear()
+                let ready: u64 = std.sys.Poll.wait(mut c.poller, mut c.events, .Some(rem_ns)) catch {
+                    e => fail .Io(e)
+                }
+                if ready == 0u64 && !c.poller.was_interrupted() { return .None }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+/// Waits up to cumulative `timeout_ms` for one UDP datagram and decodes it as sFlow v5.
+pub fn UdpCollector.recv(
+    mut c: UdpCollector,
+    timeout_ms: u32,
+) -> Option<ReceivedDatagram> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    match c.recv_raw(timeout_ms)? {
+        .None => .None,
+        .Some((source, raw)) => {
+            let raw_len: u64 = raw.len()
+            let datagram: net.sflow.Datagram = net.sflow.decode_datagram(raw.view_of()) catch {
+                e => fail .Protocol(e)
+            }
+            .Some(ReceivedDatagram { source, raw_len, datagram })
+        },
+    }
+}
+
+/// Waits up to cumulative `timeout_ms` for the next valid sFlow v5 datagram, silently skipping
+/// malformed/non-sFlow UDP packets without resetting the cumulative deadline.
+pub fn UdpCollector.recv_valid(
+    mut c: UdpCollector,
+    timeout_ms: u32,
+) -> Option<ReceivedDatagram> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+    loop {
+        c.rx.clear()
+        match (try std.sys.Net.recv_from(c.fd, mut c.rx, c.max_datagram_bytes)) {
+            .Ok(info) => {
+                let raw_len: u64 = c.rx.len()
+                if (try net.sflow.decode_datagram(c.rx.view_of())) is .Ok(datagram) {
+                    return .Some(ReceivedDatagram { source: info.addr, raw_len, datagram })
+                }
+                if std.perf.now_ns() >= deadline_ns { return .None }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now: u64 = std.perf.now_ns()
+                if now >= deadline_ns { return .None }
+                let rem_ns: u64 = deadline_ns - now
+                c.events.clear()
+                let ready: u64 = std.sys.Poll.wait(mut c.poller, mut c.events, .Some(rem_ns)) catch {
+                    e => fail .Io(e)
+                }
+                if ready == 0u64 && !c.poller.was_interrupted() { return .None }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+/// Receives one valid sFlow v5 datagram within cumulative `timeout_ms`, updating both `tracker` and `scaler`.
+pub fn UdpCollector.recv_tracked(
+    mut c: UdpCollector,
+    mut tracker: AgentTracker,
+    mut scaler: SamplingScaler,
+    timeout_ms: u32,
+) -> Option<(ReceivedDatagram, DatagramReport)> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    match c.recv_valid(timeout_ms)? {
+        .None => .None,
+        .Some(rd) => {
+            let report: DatagramReport = tracker.observe(rd.datagram)
+            scaler.record_datagram(rd.datagram)
+            .Some((rd, report))
+        },
+    }
+}
+
+/// Closes the persistent poller and UDP socket owned by `c`.
+pub fn UdpCollector.close(move c: UdpCollector) needs { std.sys.Net, std.sys.Poll } {
+    let UdpCollector { fd, poller, .. } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Encodes and transmits one sFlow v5 [[net.sflow.Datagram]] to `dst` over UDP.
+pub fn send_datagram(
+    dst: std.sys.SocketAddr,
+    dg: net.sflow.Datagram,
+) needs { std.sys.Net } fails { Error } {
+    let bind_addr: std.sys.SocketAddr = match dst {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0),
+        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0),
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    let wire: Vec<u8> = net.sflow.encode_datagram(dg)
+    let _ = std.sys.Net.send_to(fd, dst, wire.view_of()) catch { e => fail .Io(e) }
+}

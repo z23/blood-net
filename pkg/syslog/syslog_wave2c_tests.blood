@@ -1,0 +1,1358 @@
+/// Comprehensive Wave 2C tests for `net.syslog`:
+/// - RFC 5424 SD validation (unescaped `]`, SD-NAME, SD-ID `@`/IANA, duplicate SD-IDs)
+/// - Leading-zero PRI rejection, non-truncating `BadVersion { got: u64 }`, `find_sd_params` & multi-IP `OriginInfo`
+/// - RFC 3164 TAGs with `-`/`_`/`.`/`/`, timestamp-less headers, colon-in-body safety, `decode_auto` fallback
+/// - Vendor BSD/structured parsers (Cisco IOS/IOS-XE/NX-OS, JunOS, FortiGate KV, Palo Alto PAN-OS CSV)
+/// - RFC 6587 NUL framing, `discard_bad_frame` / `reset`, `finish()` EOF partial-frame error, strict client encoding
+/// - Clean-room RELP codec, `RelpStream`, and live TCP loopback `RelpClient` <-> `RelpServer`
+/// - Local Unix stream `/dev/log` loopback via `std.sys.Unix.listen` / `std.sys.Unix.connect`
+/// - Live loopback `UdpCollector`, `TcpCollector`, and RFC 5425 `TlsCollector` <-> clients (`tls.Unaudited`)
+namespace net.syslog
+
+// ---------------------------------------------------------------------------
+// Test CollectorHandler helper
+// ---------------------------------------------------------------------------
+
+priv struct RecordingHandler {
+    pub logs: Vec<ReceivedLog> = [],
+}
+
+impl CollectorHandler for RecordingHandler {
+    fn handle(mut h: RecordingHandler, log: ReceivedLog) {
+        h.logs.push(log.clone())
+    }
+}
+
+priv fn make_loopback_tls_fixtures() -> (tls.ServerConfig, Vec<u8>) needs { std.sys.Clock } fails { Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now.ns + 86_400_000_000_000i64 },
+    }
+    let ca_key: [u8; 32] = [0x17u8; 32]
+    let leaf_key: [u8; 32] = [0x29u8; 32]
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood-net syslog test ca",
+        key: ca_key,
+        serial: [0x01u8; 16],
+        validity,
+    }) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        "127.0.0.1",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0x02u8; 16],
+    ) catch { e => fail .TlsError { detail: std.text.show(e) } }
+
+    let ca_copy: Vec<u8> = ca_der.clone()
+    let skey: tls.ServerKey = tls.ServerKey.p256(leaf_key) catch {
+        e => fail .TlsError { detail: std.text.show(e) }
+    }
+    let id: tls.ServerIdentity = tls.ServerIdentity {
+        chain: [move leaf_der, move ca_der],
+        key: move skey,
+        names: [],
+    }
+    let scfg: tls.ServerConfig = tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+    }
+    (move scfg, move ca_copy)
+}
+
+// ---------------------------------------------------------------------------
+// 1. RFC 5424 SD Validation, PRI Leading Zeros, BadVersion u64, Multi-IP Origin
+// ---------------------------------------------------------------------------
+
+test "rfc5424 rejects unescaped ], invalid SD-NAME/SD-ID, duplicate SD-ID, leading-zero PRI, and u8-truncating versions" {
+    // Unescaped `]` inside PARAM-VALUE MUST fail BadStructuredData; escaped `\]` MUST succeed.
+    assert (try decode_rfc5424("<14>1 - h a - - [x@32473 k=\"bad]val\"] hi")) is .Err(.BadStructuredData)
+    let ok_esc: Message = decode_rfc5424("<14>1 - h a - - [x@32473 k=\"ok\\]val\"] hi")?
+    assert ok_esc.find_sd_param("x@32473", "k") == .Some("ok]val")
+
+    // SD-ID without `@` rejected unless IANA-registered (`timeQuality`, `origin`, `meta`).
+    assert is_valid_sd_id("timeQuality")
+    assert is_valid_sd_id("origin")
+    assert is_valid_sd_id("meta")
+    assert is_valid_sd_id("peer@32473")
+    assert !is_valid_sd_id("unregistered")
+    assert !is_valid_sd_id("@32473")
+    assert !is_valid_sd_id("peer@")
+    assert !is_valid_sd_id("a@b@c")
+    assert !is_valid_sd_id("too_long_sd_id_01234567890123@999") // > 32 bytes
+
+    assert (try decode_rfc5424("<14>1 - h a - - [unregistered k=\"v\"] hi")) is .Err(.BadStructuredData)
+    assert (try decode_rfc5424("<14>1 - h a - - [peer@32473 bad\"k=\"v\"] hi")) is .Err(.BadStructuredData)
+    assert (try decode_rfc5424("<14>1 - h a - - [peer@32473 k12345678901234567890123456789012=\"v\"] hi")) is .Err(.BadStructuredData)
+    assert (try decode_rfc5424("<14>1 - h a - - [a@1 k=\"1\"][a@1 k=\"2\"] hi")) is .Err(.BadStructuredData)
+    assert (try encode_rfc5424_strict(Message { structured_data: [SdElement { id: "noat" }] })) is .Err(.BadStructuredData)
+
+    // PRI leading zeros rejected (`<00>`, `<07>`, `<006>`), while `<0>` and `<191>` succeed.
+    assert (try decode_rfc5424("<00>1 - - - - - - hi")) is .Err(.BadPri)
+    assert (try decode_rfc5424("<07>1 - - - - - - hi")) is .Err(.BadPri)
+    assert (try decode_rfc5424("<006>1 - - - - - - hi")) is .Err(.BadPri)
+    assert (try decode_rfc3164("<07>hello")) is .Err(.BadPri)
+    let pri0: Message = decode_rfc5424("<0>1 - - - - - - kern emerg")?
+    assert pri0.facility == .Kern && pri0.severity == .Emerg
+    let pri191: Message = decode_rfc5424("<191>1 - - - - - - local7 debug")?
+    assert pri191.facility == .Local7 && pri191.severity == .Debug
+
+    // BadVersion preserves full u64 without u8 truncation (e.g. 257 != 1!).
+    assert (try decode_rfc5424("<14>257 - - - - - - hi")) is .Err(.BadVersion { got: 257u64 })
+    assert (try decode_rfc5424("<14>999 - - - - - - hi")) is .Err(.BadVersion { got: 999u64 })
+    assert (try decode_rfc5424("<14>1000 - - - - - - hi")) is .Err(.BadVersion { got: 1000u64 })
+    assert (try decode_rfc5424("<14>01 - - - - - - hi")) is .Err(.BadVersion { got: 0u64 })
+    assert (try decode_rfc5424("<14>0 - - - - - - hi")) is .Err(.BadVersion { got: 0u64 })
+}
+
+test "find_sd_params returns all repeated SD values and OriginInfo supports multi-IP" {
+    let orig: SdElement = sd_origin(OriginInfo {
+        ip: .Some("192.0.2.1"),
+        ips: ["198.51.100.2", "2001:db8::10"],
+        enterprise_id: .Some("32473"),
+        software: .Some("blood-net"),
+        sw_version: .Some("2.0"),
+    })?
+    let m: Message = Message {
+        facility: .Daemon,
+        severity: .Info,
+        hostname: .Some("pe-01"),
+        app_name: .Some("bgpd"),
+        structured_data: [orig],
+        msg: "dual-stack origin",
+    }
+    let wire: str = encode_rfc5424_strict(m)?
+    let dec: Message = decode_rfc5424(wire)?
+    assert dec == m
+    assert dec.find_sd_param("origin", "ip") == .Some("192.0.2.1")
+    let all_ips: Vec<str> = find_sd_params(dec, "origin", "ip")
+    assert all_ips == ["192.0.2.1", "198.51.100.2", "2001:db8::10"]
+    assert dec.find_sd_params("origin", "ip") == all_ips
+    assert find_sd_params(dec, "origin", "missing").is_empty()
+
+    // Invalid entry inside `ips` is rejected.
+    assert (try sd_origin(OriginInfo { ips: ["192.0.2.1", "not-an-ip"] })) is .Err(.BadStructuredData)
+}
+
+// ---------------------------------------------------------------------------
+// 2. RFC 3164 BSD Fixes & decode_auto Fallback
+// ---------------------------------------------------------------------------
+
+test "rfc3164 allows - _ . / in tags, preserves timestamp-less headers, avoids URL misparse, and fixes decode_auto fallback" {
+    let tags: Vec<str> = ["sshd/pam", "systemd-journald", "bgp.daemon", "cron_job"]
+    for i in 0..tags.len() {
+        let m: Message = Message {
+            facility: .Auth,
+            severity: .Notice,
+            version: 0,
+            timestamp: .Some("Oct 11 22:14:15"),
+            hostname: .Some("edge-01"),
+            app_name: .Some(tags[i].clone()),
+            proc_id: .Some("501"),
+            msg: "event ok",
+        }
+        let wire: str = encode_rfc3164(m)?
+        let dec: Message = decode_rfc3164(wire)?
+        assert dec == m
+    }
+
+    // Timestamp-less RFC 3164 preserves `hostname` and `tag[pid]` cleanly.
+    let no_ts_tag: Message = Message {
+        facility: .Daemon,
+        severity: .Info,
+        version: 0,
+        app_name: .Some("sshd/pam"),
+        proc_id: .Some("42"),
+        msg: "session opened",
+    }
+    let wire_tag: str = encode_rfc3164(no_ts_tag)?
+    assert wire_tag == "<30>sshd/pam[42]: session opened"
+    assert decode_rfc3164(wire_tag)? == no_ts_tag
+
+    let no_ts_host_tag: Message = Message {
+        facility: .Local0,
+        severity: .Warning,
+        version: 0,
+        hostname: .Some("core-rtr-1"),
+        app_name: .Some("systemd-journald"),
+        proc_id: .Some("99"),
+        msg: "disk 85%",
+    }
+    let wire_ht: str = encode_rfc3164(no_ts_host_tag)?
+    assert wire_ht == "<132>core-rtr-1 systemd-journald[99]: disk 85%"
+    assert decode_rfc3164(wire_ht)? == no_ts_host_tag
+
+    let no_ts_host_only: Message = Message {
+        facility: .Local0,
+        severity: .Info,
+        version: 0,
+        hostname: .Some("rtr-01"),
+        msg: "rebooting",
+    }
+    assert encode_rfc3164(no_ts_host_only)? == "<134>rtr-01 rebooting"
+
+    // Tagless URLs / IPv6 addresses are NOT misparsed as TAGs.
+    let url_msg: Message = decode_rfc3164("<30>http://status.isp.example/health ok")?
+    assert url_msg.app_name is .None
+    assert url_msg.msg == "http://status.isp.example/health ok"
+    let v6_msg: Message = decode_rfc3164("<30>Oct 11 22:14:15 rtr1 2001:db8::1 unreachable")?
+    assert v6_msg.app_name is .None
+    assert v6_msg.msg == "2001:db8::1 unreachable"
+
+    // `decode_auto` falls back to RFC 3164 when `<PRI>1 ...` fails strict RFC 5424.
+    let fallback: Message = decode_auto("<189>1 Mar  1 00:01:23 rtr-01 %SYS-5-CONFIG_I: Configured")?
+    assert fallback.version == 0u8
+    assert fallback.facility == .Local7 && fallback.severity == .Notice
+    assert fallback.msg == "1 Mar  1 00:01:23 rtr-01 %SYS-5-CONFIG_I: Configured"
+}
+
+// ---------------------------------------------------------------------------
+// 3. Vendor BSD & Structured Syslog Parsers
+// ---------------------------------------------------------------------------
+
+test "vendor parsers decode Cisco IOS/IOS-XE/NX-OS, JunOS, FortiGate KV, and Palo Alto PAN-OS CSV" {
+    // Cisco IOS: sequence number + `*` unsynced clock + millis + TZ + `%FAC-SEV-MNEMONIC:`
+    let ios_line: str = "<189>12345: *Mar  1 00:01:23.456 UTC: %SYS-5-CONFIG_I: Configured from console by admin on vty0"
+    let ios: CiscoSyslog = parse_cisco_syslog(ios_line)?
+    assert ios.facility == .Local7 && ios.severity == .Notice
+    assert ios.sequence == .Some(12345u64)
+    assert ios.clock_sync == .Unsynced
+    assert ios.millis == .Some(456u16)
+    assert ios.timezone == .Some("UTC")
+    assert ios.cisco_facility == "SYS"
+    assert ios.sub_facility is .None
+    assert ios.cisco_severity == 5u8
+    assert ios.mnemonic == "CONFIG_I"
+    assert ios.message == "Configured from console by admin on vty0"
+
+    // Cisco IOS-XE with origin-id hostname, `.` NTP unsynced, leading 4-digit year, 4-part subfacility
+    let xe_line: str = "<187>42: core-rtr-01: .2026 Mar  1 14:22:33.05 EST: %BGP-SESSION-3-ADJCHANGE: neighbor 198.51.100.2 Down"
+    let xe: CiscoSyslog = parse_cisco_syslog(xe_line)?
+    assert xe.sequence == .Some(42u64)
+    assert xe.hostname == .Some("core-rtr-01")
+    assert xe.clock_sync == .NtpUnsynced
+    assert xe.year == .Some(2026u16)
+    assert xe.millis == .Some(50u16)
+    assert xe.timezone == .Some("EST")
+    assert xe.cisco_facility == "BGP"
+    assert xe.sub_facility == .Some("SESSION")
+    assert xe.cisco_severity == 3u8
+    assert xe.mnemonic == "ADJCHANGE"
+
+    // Cisco NX-OS with leading year + trailing hostname before mnemonic
+    let nx_line: str = "<189>2026 Mar  1 14:22:33.123 nexus-01 %ETHPORT-5-IF_UP: Interface Ethernet1/1 is up"
+    let nx: CiscoSyslog = parse_cisco_syslog(nx_line)?
+    assert nx.year == .Some(2026u16)
+    assert nx.millis == .Some(123u16)
+    assert nx.hostname == .Some("nexus-01")
+    assert nx.cisco_facility == "ETHPORT" && nx.mnemonic == "IF_UP"
+    assert decode_vendor(nx_line)? is .Cisco(_)
+
+    // Juniper JunOS (classic BSD and RFC 5424 structured-data)
+    let junos_bsd_line: str = "<165>Oct 11 22:14:15 mx960-re0 rpd[1234]: BGP_PREFIX_THRESH_EXCEEDED: 198.51.100.2 AS 64512"
+    let jb: JunosSyslog = parse_junos_syslog(junos_bsd_line)?
+    assert jb.hostname == .Some("mx960-re0")
+    assert jb.daemon == "rpd" && jb.proc_id == .Some("1234")
+    assert jb.event_tag == "BGP_PREFIX_THRESH_EXCEEDED"
+    assert jb.message == "198.51.100.2 AS 64512"
+    assert decode_vendor(junos_bsd_line)? is .Junos(_)
+
+    let junos_5424_line: str = "<165>1 2026-12-27T14:30:00.123Z mx960-re0 rpd 1234 BGP_PREFIX_THRESH_EXCEEDED [junos@2636.1.1.1.2.40 peer-as=\"64512\" peer-address=\"198.51.100.2\"] Threshold exceeded"
+    let j5: JunosSyslog = parse_junos_syslog(junos_5424_line)?
+    assert j5.event_tag == "BGP_PREFIX_THRESH_EXCEEDED"
+    assert j5.params.len() == 2u64
+    assert j5.params[0] == SdParam { name: "peer-as", value: "64512" }
+
+    // FortiGate FortiOS key=value syslog
+    let fg_line: str = "<189>date=2026-12-27 time=14:30:00 devname=\"FW-EDGE-01\" devid=\"FG100F0000000001\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" srcip=198.51.100.10 dstip=203.0.113.5 action=\"deny\" msg=\"Denied by \\\"Block-All\\\"\""
+    let fg: FortiGateLog = parse_fortigate_syslog(fg_line)?
+    assert fg.devname == .Some("FW-EDGE-01")
+    assert fg.devid == .Some("FG100F0000000001")
+    assert fg.logid == .Some("0000000013")
+    assert fg.log_type == .Some("traffic")
+    assert fg.subtype == .Some("forward")
+    assert fg.get("srcip") == .Some("198.51.100.10")
+    assert fg.get("msg") == .Some("Denied by \"Block-All\"")
+    assert decode_vendor(fg_line)? is .FortiGate(_)
+
+    // Palo Alto PAN-OS CSV helper + syslog parser
+    let csv_fields: Vec<str> = parse_panos_csv("1,\"hello, world\",\"a\"\"b\",,end,")?
+    assert csv_fields == ["1", "hello, world", "a\"b", "", "end", ""]
+
+    let pan_line: str = "<14>Dec 27 14:30:00 pa-5220 1,2026/12/27 14:30:00,007200001234,TRAFFIC,end,2561,2026/12/27 14:29:59,198.51.100.10,203.0.113.5,0.0.0.0,0.0.0.0,\"allow,outbound\",,,web-browsing"
+    let pan: PanOsLog = parse_panos_syslog(pan_line)?
+    assert pan.hostname == .Some("pa-5220")
+    assert pan.serial == .Some("007200001234")
+    assert pan.log_type == "TRAFFIC"
+    assert pan.subtype == .Some("end")
+    assert pan.field(7u64) == .Some("198.51.100.10")
+    assert pan.field(11u64) == .Some("allow,outbound")
+    assert pan.field(14u64) == .Some("web-browsing")
+    assert decode_vendor(pan_line)? is .PanOs(_)
+}
+
+// ---------------------------------------------------------------------------
+// 4. RFC 6587 NUL Framing, Error Recovery (`discard_bad_frame` / `reset`), EOF `finish()`
+// ---------------------------------------------------------------------------
+
+test "rfc6587 stream supports NUL framing, discard_bad_frame resync, EOF partial-frame error, and strict encode_framed" {
+    let m1: Message = Message { facility: .Daemon, severity: .Info, hostname: .Some("h1"), app_name: .Some("app1"), msg: "nul one" }
+    let m2: Message = Message { facility: .Local0, severity: .Err, hostname: .Some("h2"), app_name: .Some("app2"), msg: "line two" }
+    let m3: Message = Message { facility: .Local4, severity: .Warning, hostname: .Some("h3"), app_name: .Some("app3"), msg: "octet\nthree" }
+
+    let f_nul: Vec<u8> = encode_framed(m1, .Rfc5424, .Nul)?
+    assert f_nul[f_nul.len() - 1u64] == 0u8
+    let f_nl: Vec<u8> = encode_framed(m2, .Rfc5424, .Newline)?
+    let f_oct: Vec<u8> = encode_framed(m3, .Rfc5424, .OctetCounted)?
+
+    // Reject embedded NUL in `.Nul` framing, and enforce strict RFC 5424 in `encode_framed`.
+    assert (try encode_framed(Message { msg: "a\0b" }, .Rfc5424, .Nul)) is .Err(.BadFrame)
+    assert (try encode_framed(Message { hostname: .Some("bad host"), msg: "x" }, .Rfc5424, .OctetCounted)) is .Err(.BadHeader)
+    assert (try encode_framed(Message { structured_data: [SdElement { id: "noat" }], msg: "x" }, .Rfc5424, .OctetCounted)) is .Err(.BadStructuredData)
+
+    // Mixed NUL + LF + OctetCounted in one stream, then clean EOF `finish()`.
+    let s: Stream = Stream.new()
+    s.push_checked(f_nul.view_of())?
+    s.push_checked(f_nl.view_of())?
+    s.push_checked(f_oct.view_of())?
+    assert s.next_message()? == .Some(m1.clone())
+    assert s.next_message()? == .Some(m2)
+    assert s.next_message()? == .Some(m3.clone())
+    assert s.next_message()? is .None
+    s.finish()?
+
+    // Trailing partial frame at EOF fails `Error.Truncated`.
+    s.push_checked(b"25 <14>1 - h a")?
+    assert s.next_message()? is .None
+    assert (try s.finish()) is .Err(.Truncated)
+    s.reset()
+    assert s.buffered_len() == 0u64
+    s.finish()?
+
+    // `discard_bad_frame` recovers past a malformed NUL/LF frame without dropping the next valid frame.
+    s.push_checked(b"garbage-no-pri\0")?
+    s.push_checked(f_nul.view_of())?
+    assert (try s.next_message()) is .Err(.BadPri)
+    let skipped1: u64 = s.discard_bad_frame()
+    assert skipped1 == 15u64
+    assert s.next_message()? == .Some(m1)
+    s.finish()?
+
+    // `discard_bad_frame` recovers past a malformed octet-counted frame cleanly.
+    s.push_checked(b"10 badpayload")?
+    s.push_checked(f_oct.view_of())?
+    assert (try s.next_message()) is .Err(.BadPri)
+    let skipped2: u64 = s.discard_bad_frame()
+    assert skipped2 == 13u64
+    assert s.next_message()? == .Some(m3)
+    s.finish()?
+
+    // `with_max_frame_len` reserves +12 bytes for octet-count prefix when > DEFAULT_MAX_BUFFER.
+    let big: Stream = Stream.with_max_frame_len(2_000_000u64)
+    assert big.remaining_capacity() == 2_000_012u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. RELP Codec, RelpStream, and Live Loopback RelpClient <-> RelpServer
+// ---------------------------------------------------------------------------
+
+test "relp frame codec, offer/response parsing, and sans-IO RelpStream" {
+    let offer: RelpOffer = RelpOffer { version: 0u32, software: "blood-net,0.1", commands: ["syslog"] }
+    let offer_wire: Vec<u8> = encode_relp_offer(offer)
+    assert parse_relp_offer(offer_wire.view_of())? == offer
+
+    let open_f: RelpFrame = RelpFrame { txnr: 1u64, command: .Open, data: offer_wire }
+    let close_f: RelpFrame = RelpFrame { txnr: 9u64, command: .Close, data: [] }
+    let rsp_ok: RelpFrame = RelpFrame { txnr: 2u64, command: .Rsp, data: encode_relp_response(200u16, "OK", "")? }
+    let rsp_err: RelpFrame = RelpFrame { txnr: 3u64, command: .Rsp, data: encode_relp_response(500u16, "bad msg", "")? }
+
+    let w_open: Vec<u8> = encode_relp_frame(open_f)?
+    let w_close: Vec<u8> = encode_relp_frame(close_f)?
+    let w_ok: Vec<u8> = encode_relp_frame(rsp_ok)?
+    let w_err: Vec<u8> = encode_relp_frame(rsp_err)?
+    assert std.bytes.eq(w_close.view_of(), b"9 close 0\n")
+
+    assert decode_relp_frame(w_open.view_of())? == open_f
+    assert decode_relp_frame(w_close.view_of())? == close_f
+    let parsed_ok: RelpResponse = parse_relp_response(decode_relp_frame(w_ok.view_of())?.data.view_of())?
+    assert parsed_ok == RelpResponse { status: 200u16, message: "OK", detail: "" }
+    let parsed_err: RelpResponse = parse_relp_response(decode_relp_frame(w_err.view_of())?.data.view_of())?
+    assert parsed_err == RelpResponse { status: 500u16, message: "bad msg", detail: "" }
+
+    // Incremental chunked RelpStream + EOF partial-frame error + leading-zero rejection.
+    let rs: RelpStream = RelpStream.new()
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    all.push_bytes(w_open.view_of())
+    all.push_bytes(w_ok.view_of())
+    all.push_bytes(w_close.view_of())
+    let av: [u8] = all.view_of()
+    let got: Vec<RelpFrame> = []
+    let at: u64 = 0u64
+    while at < av.len() {
+        let end: u64 = if at + 5u64 < av.len() { at + 5u64 } else { av.len() }
+        rs.push_checked(av[at..end])?
+        while rs.next_frame()? is .Some(f) { got.push(f) }
+        at = end
+    }
+    rs.finish()?
+    assert got == [open_f, rsp_ok, close_f]
+
+    rs.push_checked(b"01 syslog 2 hi\n")?
+    assert (try rs.next_frame()) is .Err(.BadRelp)
+    rs.reset()
+    rs.push_checked(b"2 syslog 10 partial")?
+    assert rs.next_frame()? is .None
+    assert (try rs.finish()) is .Err(.Truncated)
+}
+
+test "live tcp loopback RelpClient <-> RelpServer with transaction-ID acknowledgment tracking" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let srv: RelpServer = RelpServer.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer RelpServer.close(move srv)
+        let _srv_fd = srv.borrow_fd()
+        let port: u16 = srv.local_port()?
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+
+        let m1: Message = Message { facility: .Local1, severity: .Err, hostname: .Some("rtr-1"), app_name: .Some("bgpd"), msg: "relp one" }
+        let m2: Message = Message { facility: .Local1, severity: .Warning, hostname: .Some("rtr-1"), app_name: .Some("bgpd"), msg: "relp two\nmultiline" }
+        let m3: Message = Message { facility: .Local1, severity: .Info, hostname: .Some("rtr-1"), app_name: .Some("bgpd"), msg: "relp three" }
+
+        let (logs, acks): (Vec<ReceivedLog>, Vec<u64>) = scope {
+            let cli_task = fork {
+                let c: RelpClient = RelpClient.connect(addr, 3000u32)?
+                defer RelpClient.close(move c)
+                let _cli_fd = c.borrow_fd()
+                assert c.server_offer().supports_command("syslog")
+                let tx1: u64 = c.send(m1.clone())?
+                assert tx1 == 2u64
+                assert c.acked_count() == 1u64 && c.pending_count() == 0u64
+                let batch_txns: Vec<u64> = c.send_batch([m2.clone(), m3.clone()])?
+                assert c.acked_count() == 3u64 && c.pending_count() == 0u64
+                let all_acks: Vec<u64> = [tx1]
+                for i in 0..batch_txns.len() { all_acks.push(batch_txns[i]) }
+                all_acks
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let srv_res: Result<u64, Error> = try srv.serve_one_conn(mut h, 3000u32, 3u64)
+            let cli_res = cli_task.join()
+            let n: u64 = srv_res?
+            assert n == 3u64
+            let got_acks: Vec<u64> = cli_res?
+            (h.logs, got_acks)
+        }
+        assert acks == [2u64, 3u64, 4u64]
+        assert logs.len() == 3u64
+        assert logs[0].peer == .Relp && logs[0].parsed == m1
+        assert logs[1].peer == .Relp && logs[1].parsed == m2
+        assert logs[2].peer == .Relp && logs[2].parsed == m3
+
+        // Server rejects invalid syslog payload with RELP 500 without crashing.
+        let bad_rsp: RelpResponse = scope {
+            let cli_task = fork {
+                let fd: std.os.Fd = connect_tcp_nonblocking(addr, 3000u32)?
+                defer std.sys.Net.close_quiet(move fd)
+                let poller: std.sys.Poller = open_poller_for_fd(fd.borrow(), std.sys.Interest.of(.Readable))?
+                defer close_poller_quiet(mut poller)
+                let dl: u64 = deadline_from_ms(3000u32)
+                let rs: RelpStream = RelpStream.new()
+                let open_w: Vec<u8> = encode_relp_frame(RelpFrame { txnr: 1u64, command: .Open, data: encode_relp_offer(RelpOffer {}) })?
+                send_all_fd_deadline(fd, mut poller, open_w.view_of(), dl)?
+                let _ = recv_relp_frame_polled(fd, mut poller, mut rs, dl)?
+                let bad_w: Vec<u8> = encode_relp_frame(RelpFrame { txnr: 2u64, command: .Syslog, data: std.bytes.of_str("not-syslog") })?
+                send_all_fd_deadline(fd, mut poller, bad_w.view_of(), dl)?
+                let .Some(rsp_f) = recv_relp_frame_polled(fd, mut poller, mut rs, dl)? else { fail Error.ConnectionClosed }
+                assert rsp_f.txnr == 2u64 && rsp_f.command is .Rsp
+                let parsed_r: RelpResponse = parse_relp_response(rsp_f.data.view_of())?
+                let close_w: Vec<u8> = encode_relp_frame(RelpFrame { txnr: 3u64, command: .Close, data: [] })?
+                send_all_fd_deadline(fd, mut poller, close_w.view_of(), dl)?
+                let _ = recv_relp_frame_polled(fd, mut poller, mut rs, dl)?
+                parsed_r
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let srv_res: Result<u64, Error> = try srv.serve_one_conn(mut h, 3000u32, 0u64)
+            let cli_res = cli_task.join()
+            assert srv_res? == 0u64 && h.logs.is_empty()
+            cli_res?
+        }
+        assert bad_rsp.status == 500u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Local Unix Stream `/dev/log` Loopback (`UnixStreamClient` <-> `UnixStreamCollector`)
+// ---------------------------------------------------------------------------
+
+test "live unix stream loopback UnixStreamClient <-> UnixStreamCollector with NUL-framed RFC 3164" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let (pid, seq): (i32, u64) = std.sys.Fs.temp_seed("syslog-w2c")
+        let sock_path: str = "/tmp/blood-syslog-w2c-${pid}-${seq}.sock"
+        let _ = try std.sys.Fs.remove(sock_path)
+
+        let collector: UnixStreamCollector = UnixStreamCollector.bind(sock_path)?
+        defer UnixStreamCollector.close_and_unlink(move collector)
+        let _ufd = collector.borrow_fd()
+        assert collector.path() == sock_path
+
+        let b1: Message = Message {
+            facility: .Auth,
+            severity: .Info,
+            version: 0,
+            timestamp: .Some("Dec 27 14:30:00"),
+            hostname: .Some("host-01"),
+            app_name: .Some("sshd/pam"),
+            proc_id: .Some("441"),
+            msg: "Accepted publickey for ops",
+        }
+        let b2: Message = Message {
+            facility: .Daemon,
+            severity: .Notice,
+            version: 0,
+            app_name: .Some("systemd-journald"),
+            proc_id: .Some("1"),
+            msg: "Runtime journal rotated",
+        }
+
+        let logs: Vec<ReceivedLog> = scope {
+            let cli_path: str = sock_path.clone()
+            let cli_b1: Message = b1.clone()
+            let cli_b2: Message = b2.clone()
+            let cli_task = fork {
+                let c: UnixStreamClient = UnixStreamClient.connect(cli_path, .Nul, .Rfc3164, 3000u32)?
+                defer UnixStreamClient.close(move c)
+                let _cfd = c.borrow_fd()
+                c.send(cli_b1)?
+                c.send(cli_b2)?
+                0u8
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let srv_res: Result<u64, Error> = try collector.serve_one_conn(mut h, 3000u32, 0u64)
+            let cli_res = cli_task.join()
+            let n: u64 = srv_res?
+            assert n == 2u64
+            let _ = cli_res?
+            h.logs
+        }
+
+        assert logs.len() == 2u64
+        assert logs[0].peer == .Unix { path: sock_path.clone() }
+        assert logs[0].parsed == b1
+        assert logs[1].peer == .Unix { path: sock_path }
+        assert logs[1].parsed == b2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Live Loopback UdpCollector, TcpCollector, and RFC 5425 TlsCollector (`tls.Unaudited`)
+// ---------------------------------------------------------------------------
+
+test "live loopback UdpCollector and TcpCollector receive RFC 5424/3164 and catch truncated EOF" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        // 1. UdpCollector <-> UdpClient (RFC 5424 + RFC 3164)
+        let ucol: UdpCollector = UdpCollector.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer UdpCollector.close(move ucol)
+        let _ucfd = ucol.borrow_fd()
+        let uport: u16 = ucol.local_port()?
+        let uaddr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(uport)
+
+        let um1: Message = Message {
+            facility: .Local3,
+            severity: .Warning,
+            hostname: .Some("core-1"),
+            app_name: .Some("bfdd"),
+            structured_data: [sd_origin(OriginInfo { ips: ["198.51.100.1", "2001:db8::1"] })?],
+            msg: "BFD flap",
+        }
+        let uclient: UdpClient = UdpClient.open(uaddr, .Rfc5424)?
+        defer UdpClient.close(move uclient)
+        let _ucli_fd = uclient.borrow_fd()
+
+        // Strict validation enforced before sending over UDP.
+        assert (try uclient.send(Message { hostname: .Some("bad host"), msg: "x" })) is .Err(.BadHeader)
+        uclient.send(um1)?
+
+        let uh: RecordingHandler = RecordingHandler {}
+        assert ucol.serve_once(mut uh, 2000u32)?
+        assert uh.logs.len() == 1u64
+        assert uh.logs[0].peer is .Udp(_)
+        assert uh.logs[0].parsed == um1
+
+        // 2. TcpCollector <-> TcpClient (NUL framing + OctetCounted)
+        let tcol: TcpCollector = TcpCollector.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer TcpCollector.close(move tcol)
+        let _tcfd = tcol.borrow_fd()
+        let tport: u16 = tcol.local_port()?
+        let taddr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(tport)
+
+        let tm1: Message = Message { facility: .Daemon, severity: .Err, hostname: .Some("sw1"), app_name: .Some("lldpd"), msg: "nul tcp 1" }
+        let tm2: Message = Message { facility: .Daemon, severity: .Info, hostname: .Some("sw1"), app_name: .Some("lldpd"), msg: "nul tcp 2" }
+
+        let tlogs: Vec<ReceivedLog> = scope {
+            let cli_task = fork {
+                let c: TcpClient = TcpClient.connect(taddr, .Nul, 3000u32)?
+                defer TcpClient.close(move c)
+                let _tcli_fd = c.borrow_fd()
+                c.send_batch([tm1.clone(), tm2.clone()])?
+                0u8
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let srv_res: Result<u64, Error> = try tcol.serve_one_conn(mut h, 3000u32, 0u64)
+            let cli_res = cli_task.join()
+            let n: u64 = srv_res?
+            assert n == 2u64
+            let _ = cli_res?
+            h.logs
+        }
+        assert tlogs.len() == 2u64
+        assert tlogs[0].peer == .Tcp && tlogs[0].parsed == tm1
+        assert tlogs[1].peer == .Tcp && tlogs[1].parsed == tm2
+
+        // 3. Truncated partial frame at TCP EOF surfaces Error.Truncated (not silent .None!).
+        let trunc_err: Result<u64, Error> = scope {
+            let cli_task = fork {
+                let c: TcpClient = TcpClient.connect(taddr, .OctetCounted, 3000u32)?
+                defer TcpClient.close(move c)
+                c.send_raw(b"50 <14>1 - h a")?
+                0u8
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let srv_res: Result<u64, Error> = try tcol.serve_one_conn(mut h, 3000u32, 0u64)
+            let cli_res = cli_task.join()
+            let _ = cli_res?
+            srv_res
+        }
+        assert trunc_err is .Err(.Truncated)
+    }
+}
+
+test "live loopback RFC 5425 TlsCollector <-> TlsClient over TLS 1.3 (tls.Unaudited)" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (scfg, ca_der) = make_loopback_tls_fixtures()?
+        let collector: TlsCollector = TlsCollector.bind(std.sys.SocketAddr.localhost(0u16), move scfg)?
+        defer TlsCollector.close(move collector)
+        let _sfd = collector.borrow_fd()
+        let port: u16 = collector.local_port()?
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+
+        let m1: Message = Message {
+            facility: .Local4,
+            severity: .Crit,
+            timestamp: .Some("2026-12-27T14:30:00.123Z"),
+            hostname: .Some("pe-mel01.isp.example"),
+            app_name: .Some("bgpd"),
+            proc_id: .Some("4182"),
+            msg_id: .Some("BGP-DOWN"),
+            structured_data: [
+                sd_origin(OriginInfo { ips: ["198.51.100.1", "2001:db8::42"], software: .Some("blood-net") })?,
+            ],
+            msg: "RFC 5425 TLS message 1\nwith newline",
+        }
+        let m2: Message = Message {
+            facility: .Authpriv,
+            severity: .Notice,
+            timestamp: .Some("2026-12-27T14:30:01Z"),
+            hostname: .Some("pe-mel01.isp.example"),
+            app_name: .Some("sshd"),
+            msg: "RFC 5425 TLS message 2 — utf8 ok",
+        }
+
+        let logs: Vec<ReceivedLog> = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+                let opts: TlsClientOptions = TlsClientOptions {
+                    server: addr,
+                    server_name: "127.0.0.1",
+                    framing: .OctetCounted,
+                    format: .Rfc5424,
+                    timeout_ms: 5000u32,
+                }
+                let c: TlsClient = TlsClient.connect_with_roots(opts, move roots)?
+                defer TlsClient.close(move c)
+                let _cfd = c.borrow_fd()
+                // Strict RFC 5424 validation enforced on TLS client too.
+                assert (try c.send(Message { structured_data: [SdElement { id: "missing_at" }], msg: "x" })) is .Err(.BadStructuredData)
+                c.send(m1.clone())?
+                c.send_batch([m2.clone()])?
+                0u8
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let srv_res: Result<u64, Error> = try collector.serve_one_conn(mut h, 5000u32, 0u64)
+            let cli_res = cli_task.join()
+            let n: u64 = srv_res?
+            assert n == 2u64
+            let _ = cli_res?
+            h.logs
+        }
+
+        assert logs.len() == 2u64
+        assert logs[0].peer == .Tls && logs[0].parsed == m1
+        assert logs[1].peer == .Tls && logs[1].parsed == m2
+
+        // Also exercise `TlsClient.connect` with `TlsTrust.CaPem` (PEM-encoded test CA).
+        let ca_b64: str = std.enc.base64_str(ca_der.view_of(), std.enc.Base64.Standard)
+        let ca_pem: str = "-----BEGIN CERTIFICATE-----\n${ca_b64}\n-----END CERTIFICATE-----\n"
+        let pem_logs: Vec<ReceivedLog> = scope {
+            let cli_task = fork {
+                let opts: TlsClientOptions = TlsClientOptions {
+                    server: addr,
+                    server_name: "127.0.0.1",
+                    trust: .CaPem { pem: ca_pem.clone() },
+                    framing: .OctetCounted,
+                    format: .Rfc5424,
+                    timeout_ms: 5000u32,
+                }
+                let c: TlsClient = TlsClient.connect(opts)?
+                defer TlsClient.close(move c)
+                c.send(m2.clone())?
+                0u8
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let srv_res: Result<u64, Error> = try collector.serve_one_conn(mut h, 5000u32, 0u64)
+            let cli_res = cli_task.join()
+            assert srv_res? == 1u64
+            let _ = cli_res?
+            h.logs
+        }
+        assert pem_logs.len() == 1u64 && pem_logs[0].parsed == m2
+
+        // Untrusted CA (empty TrustStore) MUST fail TLS certificate verification!
+        let bad_res: Result<u8, Error> = scope {
+            let cli_task = fork {
+                let opts: TlsClientOptions = TlsClientOptions {
+                    server: addr,
+                    server_name: "127.0.0.1",
+                    timeout_ms: 3000u32,
+                }
+                try {
+                    let c: TlsClient = TlsClient.connect_with_roots(opts, tls.TrustStore.new())?
+                    TlsClient.close(move c)
+                    0u8
+                }
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let _ = try collector.serve_one_conn(mut h, 3000u32, 0u64)
+            match cli_task.join() {
+                .Ok(inner) => inner,
+                .Err(_) => .Err(.Timeout),
+            }
+        }
+        assert bad_res is .Err(.TlsError { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Regression Tests for Adversarial Review Findings (1-7)
+// ---------------------------------------------------------------------------
+
+test "finding 1: NUL framing rejects embedded LF and CR to prevent syslog record smuggling" {
+    assert (try encode_framed(Message { msg: "ok\n<13>1 - h a - - - forged" }, .Rfc5424, .Nul)) is .Err(.BadFrame)
+    assert (try encode_framed(Message { msg: "ok\rforged" }, .Rfc5424, .Nul)) is .Err(.BadFrame)
+    assert (try encode_framed(Message { msg: "ok\r" }, .Rfc5424, .Nul)) is .Err(.BadFrame)
+    assert (try encode_framed(Message { msg: "ok\0forged" }, .Rfc5424, .Nul)) is .Err(.BadFrame)
+    assert (try encode_framed(Message { version: 0, msg: "ok\n<13>forged" }, .Rfc3164, .Nul)) is .Err(.BadFrame)
+    assert (try encode_framed(Message { version: 0, msg: "ok\rforged" }, .Rfc3164, .Nul)) is .Err(.BadFrame)
+
+    let clean: Message = Message { facility: .Daemon, severity: .Info, hostname: .Some("h"), app_name: .Some("a"), msg: "safe payload" }
+    let wire: Vec<u8> = encode_framed(clean, .Rfc5424, .Nul)?
+    let s: Stream = Stream.new()
+    s.push_checked(wire.view_of())?
+    assert s.next_message()? == .Some(clean)
+    assert s.next_message()? is .None
+    s.finish()?
+}
+
+test "finding 3: RELP 9-digit uints, txnr rules, wraparound, offer version, empty rsp, and encode_relp_response validation" {
+    // `txnr == 0` allowed ONLY for `.ServerClose`; `1..=999_999_999` for all other commands.
+    let sc: RelpFrame = RelpFrame { txnr: 0u64, command: .ServerClose, data: [] }
+    let sc_wire: Vec<u8> = encode_relp_frame(sc)?
+    assert std.bytes.eq(sc_wire.view_of(), b"0 serverclose 0\n")
+    assert decode_relp_frame(sc_wire.view_of())? == sc
+
+    assert (try encode_relp_frame(RelpFrame { txnr: 1u64, command: .ServerClose, data: [] })) is .Err(.BadRelp)
+    assert (try encode_relp_frame(RelpFrame { txnr: 0u64, command: .Open, data: [] })) is .Err(.BadRelp)
+    assert (try encode_relp_frame(RelpFrame { txnr: 0u64, command: .Syslog, data: [] })) is .Err(.BadRelp)
+    assert (try encode_relp_frame(RelpFrame { txnr: 0u64, command: .Rsp, data: [] })) is .Err(.BadRelp)
+    assert (try encode_relp_frame(RelpFrame { txnr: 0u64, command: .Close, data: [] })) is .Err(.BadRelp)
+    assert (try encode_relp_frame(RelpFrame { txnr: 1_000_000_000u64, command: .Close, data: [] })) is .Err(.BadRelp)
+
+    let max_f: RelpFrame = RelpFrame { txnr: 999_999_999u64, command: .Close, data: [] }
+    let max_w: Vec<u8> = encode_relp_frame(max_f)?
+    assert decode_relp_frame(max_w.view_of())? == max_f
+    assert relp_next_txnr(999_999_999u64) == 1u64
+    assert relp_next_txnr(1u64) == 2u64
+
+    assert (try decode_relp_frame(b"1 serverclose 0\n")) is .Err(.BadRelp)
+    assert (try decode_relp_frame(b"0 syslog 2 hi\n")) is .Err(.BadRelp)
+    assert (try decode_relp_frame(b"0 open 0\n")) is .Err(.BadRelp)
+    assert (try decode_relp_frame(b"0 close 0\n")) is .Err(.BadRelp)
+    assert (try decode_relp_frame(b"1000000000 close 0\n")) is .Err(.BadRelp)
+    assert (try decode_relp_frame(b"1 syslog 1000000000 x\n")) is .Err(.BadRelp)
+
+    // Leading `+` and leading zero rejected in `parse_relp_offer` `relp_version`.
+    assert (try parse_relp_offer(b"relp_version=+0\ncommands=syslog")) is .Err(.BadRelp)
+    assert (try parse_relp_offer(b"relp_version=00\ncommands=syslog")) is .Err(.BadRelp)
+    let ok_offer: RelpOffer = parse_relp_offer(b"relp_version=0\ncommands=syslog")?
+    assert ok_offer.version == 0u32
+
+    // `encode_relp_response` enforces 100..=999 status and rejects CR/LF in message.
+    assert (try encode_relp_response(0u16, "bad", "")) is .Err(.BadRelp)
+    assert (try encode_relp_response(99u16, "bad", "")) is .Err(.BadRelp)
+    assert (try encode_relp_response(1000u16, "bad", "")) is .Err(.BadRelp)
+    assert (try encode_relp_response(200u16, "OK\nrelp_version=0", "")) is .Err(.BadRelp)
+    assert (try encode_relp_response(200u16, "OK\r", "")) is .Err(.BadRelp)
+    assert (try parse_relp_response(b"099 bad")) is .Err(.BadRelp)
+    let ok100: Vec<u8> = encode_relp_response(100u16, "Continue", "")?
+    assert parse_relp_response(ok100.view_of())?.status == 100u16
+    let ok999: Vec<u8> = encode_relp_response(999u16, "End", "")?
+    assert parse_relp_response(ok999.view_of())?.status == 999u16
+    // Empty `rsp` payload permitted on `close` acks only (verified below on live client too).
+    assert parse_relp_response(b"")?.status == 200u16
+}
+
+test "finding 2 & 3 & 5: RelpClient atomic send_batch, poisoning, open/syslog empty-rsp & version checks, txnr wrap, and RelpServer prompt max_messages close" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let m1: Message = Message { facility: .Local0, severity: .Info, hostname: .Some("r1"), app_name: .Some("app"), msg: "one" }
+        let m2: Message = Message { facility: .Local0, severity: .Info, hostname: .Some("r1"), app_name: .Some("app"), msg: "two" }
+        let bad_m: Message = Message { facility: .Local0, severity: .Info, hostname: .Some("bad host"), app_name: .Some("app"), msg: "bad" }
+
+        // 1. Atomic send_batch encoding (no state corruption on encode error) + txnr wrap 999_999_999 -> 1
+        //    + RelpServer prompt close after max_messages with `0 serverclose 0\n` (no 3000ms stall!).
+        let srv: RelpServer = RelpServer.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer RelpServer.close(move srv)
+        let port: u16 = srv.local_port()?
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+
+        let (srv_elapsed_ms, cli_txns): (u64, Vec<u64>) = scope {
+            let cli_task = fork {
+                let c: RelpClient = RelpClient.connect(addr, 3000u32)?
+                defer RelpClient.close(move c)
+                // Second message fails encoding; first message MUST NOT mutate next_txnr or pending_txns.
+                assert (try c.send_batch([m1.clone(), bad_m.clone()])) is .Err(.BadHeader)
+                assert c.pending_count() == 0u64 && c.acked_count() == 0u64 && !c.poisoned
+                let tx_first: u64 = c.send(m1.clone())?
+                assert tx_first == 2u64
+                assert c.pending_count() == 0u64 && c.acked_count() == 1u64
+
+                // Verify txnr wrap 999_999_999 -> 1 across a live batch.
+                c.next_txnr = 999_999_999u64
+                let wrapped: Vec<u64> = c.send_batch([m1.clone(), m2.clone()])?
+                assert wrapped == [999_999_999u64, 1u64]
+                assert c.next_txnr == 2u64
+                // Server hit max_messages == 3 and sent `0 serverclose 0\n` promptly; next send fails & poisons!
+                assert (try c.send(m1.clone())) is .Err(.ConnectionClosed)
+                assert c.poisoned
+                // Fail-fast on subsequent send when poisoned.
+                assert (try c.send(m2.clone())) is .Err(.ConnectionClosed)
+                wrapped
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let t0: u64 = std.perf.now_ns()
+            let srv_res: Result<u64, Error> = try srv.serve_one_conn(mut h, 3000u32, 3u64)
+            let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+            let cli_res = cli_task.join()
+            assert srv_res? == 3u64
+            let got_txns: Vec<u64> = cli_res?
+            (elapsed_ms, got_txns)
+        }
+        assert cli_txns == [999_999_999u64, 1u64]
+        assert srv_elapsed_ms < 1500u64
+
+        // 2. RelpServer replies 200 OK to an already-pipelined `close` after max_messages without sending `serverclose`.
+        let pipelined_rsps: Vec<RelpFrame> = scope {
+            let cli_task = fork {
+                let fd: std.os.Fd = connect_tcp_nonblocking(addr, 3000u32)?
+                defer std.sys.Net.close_quiet(move fd)
+                let poller: std.sys.Poller = open_poller_for_fd(fd.borrow(), std.sys.Interest.of(.Readable))?
+                defer close_poller_quiet(mut poller)
+                let dl: u64 = deadline_from_ms(3000u32)
+                let rs: RelpStream = RelpStream.new()
+                let open_w: Vec<u8> = encode_relp_frame(RelpFrame { txnr: 1u64, command: .Open, data: encode_relp_offer(RelpOffer {}) })?
+                send_all_fd_deadline(fd, mut poller, open_w.view_of(), dl)?
+                let _ = recv_relp_frame_polled(fd, mut poller, mut rs, dl)?
+
+                // Pipeline 1 syslog frame + 1 close frame together in a single write.
+                let pipe: std.bytes.Bytes = std.bytes.Bytes.new()
+                let s_w: Vec<u8> = encode_relp_frame(RelpFrame { txnr: 2u64, command: .Syslog, data: encode_rfc5424_bom_strict(m1)? })?
+                let c_w: Vec<u8> = encode_relp_frame(RelpFrame { txnr: 3u64, command: .Close, data: [] })?
+                pipe.push_bytes(s_w.view_of())
+                pipe.push_bytes(c_w.view_of())
+                send_all_fd_deadline(fd, mut poller, pipe.view_of(), dl)?
+
+                let frames: Vec<RelpFrame> = []
+                while recv_relp_frame_polled(fd, mut poller, mut rs, dl)? is .Some(f) {
+                    frames.push(f)
+                }
+                frames
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let srv_res: Result<u64, Error> = try srv.serve_one_conn(mut h, 3000u32, 1u64)
+            let cli_res = cli_task.join()
+            assert srv_res? == 1u64
+            cli_res?
+        }
+        assert pipelined_rsps.len() == 2u64
+        assert pipelined_rsps[0].txnr == 2u64 && pipelined_rsps[0].command is .Rsp
+        assert pipelined_rsps[1].txnr == 3u64 && pipelined_rsps[1].command is .Rsp
+
+        // 3. Mock RELP peer tests:
+        //    (a) open with empty rsp (DATALEN == 0) rejected with BadRelp
+        //    (b) open with wrong relp_version=1 rejected with RelpRejected
+        //    (c) syslog with empty rsp (DATALEN == 0) rejected with BadRelp + poisons client
+        //    (d) mid-batch RelpRejected poisons client and skips transmitting `close` on RelpClient.close
+        let mock_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move mock_l)
+        let mport: u16 = std.sys.Net.local_port(mock_l)?
+        let maddr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(mport)
+
+        // (a) Empty `open` rsp rejected
+        let open_empty_res: Result<u8, Error> = scope {
+            let srv_task = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(mock_l) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                defer std.sys.Net.close_quiet(move conn)
+                std.sys.Net.set_nonblocking(conn, true) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let p: std.sys.Poller = open_poller_for_fd(conn.borrow(), std.sys.Interest.of(.Readable))?
+                defer close_poller_quiet(mut p)
+                let rs: RelpStream = RelpStream.new()
+                let dl: u64 = deadline_from_ms(2000u32)
+                let _ = recv_relp_frame_polled(conn, mut p, mut rs, dl)?
+                send_all_fd_deadline(conn, mut p, b"1 rsp 0\n", dl)?
+                0u8
+            }
+            let cli_res: Result<u8, Error> = try {
+                let c: RelpClient = RelpClient.connect(maddr, 2000u32)?
+                RelpClient.close(move c)
+                0u8
+            }
+            let _ = srv_task.join()
+            cli_res
+        }
+        assert open_empty_res is .Err(.BadRelp)
+
+        // (b) Wrong `relp_version=1` in server open offer rejected
+        let open_badver_res: Result<u8, Error> = scope {
+            let srv_task = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(mock_l) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                defer std.sys.Net.close_quiet(move conn)
+                std.sys.Net.set_nonblocking(conn, true) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let p: std.sys.Poller = open_poller_for_fd(conn.borrow(), std.sys.Interest.of(.Readable))?
+                defer close_poller_quiet(mut p)
+                let rs: RelpStream = RelpStream.new()
+                let dl: u64 = deadline_from_ms(2000u32)
+                let _ = recv_relp_frame_polled(conn, mut p, mut rs, dl)?
+                let bad_offer: Vec<u8> = encode_relp_offer(RelpOffer { version: 1u32, software: "other", commands: ["syslog"] })
+                let detail: str = std.text.from_utf8_lossy(bad_offer.view_of())
+                relp_send_rsp(conn, mut p, 1u64, 200u16, "OK", detail, dl)?
+                0u8
+            }
+            let cli_res: Result<u8, Error> = try {
+                let c: RelpClient = RelpClient.connect(maddr, 2000u32)?
+                RelpClient.close(move c)
+                0u8
+            }
+            let _ = srv_task.join()
+            cli_res
+        }
+        assert open_badver_res is .Err(.RelpRejected { .. })
+
+        // (c) Empty `syslog` rsp rejected & poisons client + skips `close`
+        let (syslog_empty_saw_close, _): (bool, u8) = scope {
+            let srv_task = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(mock_l) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                defer std.sys.Net.close_quiet(move conn)
+                std.sys.Net.set_nonblocking(conn, true) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let p: std.sys.Poller = open_poller_for_fd(conn.borrow(), std.sys.Interest.of(.Readable))?
+                defer close_poller_quiet(mut p)
+                let rs: RelpStream = RelpStream.new()
+                let dl: u64 = deadline_from_ms(2000u32)
+                let _ = recv_relp_frame_polled(conn, mut p, mut rs, dl)?
+                let ok_o: Vec<u8> = encode_relp_offer(RelpOffer {})
+                relp_send_rsp(conn, mut p, 1u64, 200u16, "OK", std.text.from_utf8_lossy(ok_o.view_of()), dl)?
+                let _ = recv_relp_frame_polled(conn, mut p, mut rs, dl)?
+                send_all_fd_deadline(conn, mut p, b"2 rsp 0\n", dl)?
+                // Poisoned client must NOT transmit `close` — expect clean EOF (.None).
+                match try recv_relp_frame_polled(conn, mut p, mut rs, dl) {
+                    .Ok(.Some(_)) => true,
+                    _ => false,
+                }
+            }
+            let cli_res: Result<u8, Error> = try {
+                let c: RelpClient = RelpClient.connect(maddr, 2000u32)?
+                defer RelpClient.close(move c)
+                assert (try c.send(m1)) is .Err(.BadRelp)
+                assert c.poisoned
+                assert (try c.send(m2)) is .Err(.ConnectionClosed)
+                0u8
+            }
+            let saw_extra: bool = srv_task.join()?
+            let _ = cli_res?
+            (saw_extra, 0u8)
+        }
+        assert !syslog_empty_saw_close
+
+        // (d) Mid-batch `.RelpRejected` poisons client & skips `close`
+        let mid_batch_saw_close: bool = scope {
+            let srv_task = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(mock_l) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                defer std.sys.Net.close_quiet(move conn)
+                std.sys.Net.set_nonblocking(conn, true) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let p: std.sys.Poller = open_poller_for_fd(conn.borrow(), std.sys.Interest.of(.Readable))?
+                defer close_poller_quiet(mut p)
+                let rs: RelpStream = RelpStream.new()
+                let dl: u64 = deadline_from_ms(2000u32)
+                let _ = recv_relp_frame_polled(conn, mut p, mut rs, dl)?
+                let ok_o: Vec<u8> = encode_relp_offer(RelpOffer {})
+                relp_send_rsp(conn, mut p, 1u64, 200u16, "OK", std.text.from_utf8_lossy(ok_o.view_of()), dl)?
+                let _ = recv_relp_frame_polled(conn, mut p, mut rs, dl)?
+                let _ = recv_relp_frame_polled(conn, mut p, mut rs, dl)?
+                // Reject first frame of 2-frame batch while second frame is still pending.
+                relp_send_rsp(conn, mut p, 2u64, 500u16, "rejected", "", dl)?
+                match try recv_relp_frame_polled(conn, mut p, mut rs, dl) {
+                    .Ok(.Some(_)) => true,
+                    _ => false,
+                }
+            }
+            let cli_res: Result<u8, Error> = try {
+                let c: RelpClient = RelpClient.connect(maddr, 2000u32)?
+                defer RelpClient.close(move c)
+                assert (try c.send_batch([m1.clone(), m2.clone()])) is .Err(.RelpRejected { code: 500u16, .. })
+                assert c.poisoned
+                assert (try c.send(m1)) is .Err(.ConnectionClosed)
+                0u8
+            }
+            let saw_extra: bool = srv_task.join()?
+            let _ = cli_res?
+            saw_extra
+        }
+        assert !mid_batch_saw_close
+
+        // (e) `open` response `200 OK` without server offer detail rejected with BadRelp
+        let open_no_offer_res: Result<u8, Error> = scope {
+            let srv_task = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(mock_l) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                defer std.sys.Net.close_quiet(move conn)
+                std.sys.Net.set_nonblocking(conn, true) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let p: std.sys.Poller = open_poller_for_fd(conn.borrow(), std.sys.Interest.of(.Readable))?
+                defer close_poller_quiet(mut p)
+                let rs: RelpStream = RelpStream.new()
+                let dl: u64 = deadline_from_ms(2000u32)
+                let _ = recv_relp_frame_polled(conn, mut p, mut rs, dl)?
+                relp_send_rsp(conn, mut p, 1u64, 200u16, "OK", "", dl)?
+                0u8
+            }
+            let cli_res: Result<u8, Error> = try {
+                let c: RelpClient = RelpClient.connect(maddr, 2000u32)?
+                RelpClient.close(move c)
+                0u8
+            }
+            let _ = srv_task.join()
+            cli_res
+        }
+        assert open_no_offer_res is .Err(.BadRelp)
+    }
+}
+
+test "finding 2: TcpClient, UnixStreamClient, and TlsClient poison on timeout/error and fail fast on subsequent sends" {
+    provide {
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemFs,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let good: Message = Message { facility: .Daemon, severity: .Info, hostname: .Some("h"), app_name: .Some("a"), msg: "ok" }
+        let bad: Message = Message { facility: .Daemon, severity: .Info, hostname: .Some("bad host"), app_name: .Some("a"), msg: "x" }
+
+        // 1. TcpClient poisoning on timeout (while encode error does NOT poison)
+        let tl: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tl)
+        let taddr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(tl)?)
+        scope {
+            let srv = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(tl) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                defer std.sys.Net.close_quiet(move conn)
+                let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                let _ = try std.sys.Net.recv_upto(conn, mut tmp, 256u64)
+                0u8
+            }
+            let cli_res: Result<u8, Error> = try {
+                let c: TcpClient = TcpClient.connect(taddr, .OctetCounted, 2000u32)?
+                defer TcpClient.close(move c)
+                assert (try c.send(bad)) is .Err(.BadHeader)
+                assert !c.poisoned
+                c.send(good)?
+                c.timeout_ms = 0u32
+                assert (try c.send(good)) is .Err(.Timeout)
+                assert c.poisoned
+                c.timeout_ms = 2000u32
+                assert (try c.send(good)) is .Err(.ConnectionClosed)
+                assert (try c.send_batch([good.clone()])) is .Err(.ConnectionClosed)
+                assert (try c.send_raw(b"5 <14>1")) is .Err(.ConnectionClosed)
+                0u8
+            }
+            let _ = srv.join()
+            let _ = cli_res?
+        }
+
+        // 2. UnixStreamClient poisoning on timeout (while encode error does NOT poison)
+        let (pid, seq): (i32, u64) = std.sys.Fs.temp_seed("syslog-poison")
+        let sock_path: str = "/tmp/blood-syslog-poison-${pid}-${seq}.sock"
+        let _ = try std.sys.Fs.remove(sock_path)
+        let ul: std.os.Fd = std.sys.Unix.listen(sock_path, 16i32)?
+        defer {
+            std.sys.Net.close_quiet(move ul)
+            let _ = try std.sys.Fs.remove(sock_path)
+        }
+        scope {
+            let srv = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(ul) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                defer std.sys.Net.close_quiet(move conn)
+                let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                let _ = try std.sys.Net.recv_upto(conn, mut tmp, 256u64)
+                0u8
+            }
+            let cli_res: Result<u8, Error> = try {
+                let c: UnixStreamClient = UnixStreamClient.connect(sock_path, .Nul, .Rfc5424, 2000u32)?
+                defer UnixStreamClient.close(move c)
+                assert (try c.send(bad)) is .Err(.BadHeader)
+                assert !c.poisoned
+                c.send(good)?
+                c.timeout_ms = 0u32
+                assert (try c.send(good)) is .Err(.Timeout)
+                assert c.poisoned
+                c.timeout_ms = 2000u32
+                assert (try c.send(good)) is .Err(.ConnectionClosed)
+                assert (try c.send_batch([good.clone()])) is .Err(.ConnectionClosed)
+                assert (try c.send_raw(b"<14>1\0")) is .Err(.ConnectionClosed)
+                0u8
+            }
+            let _ = srv.join()
+            let _ = cli_res?
+        }
+
+        // 3. TlsClient poisoning on timeout (while encode error does NOT poison)
+        let (scfg, ca_der) = make_loopback_tls_fixtures()?
+        let collector: TlsCollector = TlsCollector.bind(std.sys.SocketAddr.localhost(0u16), move scfg)?
+        defer TlsCollector.close(move collector)
+        let tls_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(collector.local_port()?)
+        scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+                let opts: TlsClientOptions = TlsClientOptions {
+                    server: tls_addr,
+                    server_name: "127.0.0.1",
+                    framing: .OctetCounted,
+                    format: .Rfc5424,
+                    timeout_ms: 3000u32,
+                }
+                let c: TlsClient = TlsClient.connect_with_roots(opts, move roots)?
+                defer TlsClient.close(move c)
+                assert (try c.send(bad.clone())) is .Err(.BadHeader)
+                assert !c.poisoned
+                c.send(good.clone())?
+                c.timeout_ms = 0u32
+                assert (try c.send(good.clone())) is .Err(.Timeout)
+                assert c.poisoned
+                c.timeout_ms = 3000u32
+                assert (try c.send(good.clone())) is .Err(.ConnectionClosed)
+                assert (try c.send_batch([good.clone()])) is .Err(.ConnectionClosed)
+                assert (try c.send_raw(b"5 <14>1")) is .Err(.ConnectionClosed)
+                0u8
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let _ = try collector.serve_one_conn(mut h, 3000u32, 1u64)
+            let _ = cli_task.join()?
+        }
+    }
+}
+
+test "finding 4: TlsCollector handles coalesced TLS records exceeding tight max_buf, clamps shutdown deadline, and uses server_manual without Clock" {
+    let (scfg, ca_der) = provide { std.sys.Clock.Live } {
+        make_loopback_tls_fixtures()?
+    }
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        // Bind with tight limits: max_frame_len = 64, max_buf = 80.
+        // Three ~42-byte frames sent via send_batch (~126 bytes total) coalesce into a single TLS
+        // record larger than max_buf (80), yet MUST all decode cleanly via bounded slicing + draining!
+        let collector: TlsCollector = TlsCollector.bind_with_limits(
+            std.sys.SocketAddr.localhost(0u16),
+            move scfg,
+            64u64,
+            80u64,
+        )?
+        defer TlsCollector.close(move collector)
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(collector.local_port()?)
+
+        let m1: Message = Message { facility: .Local2, severity: .Info, hostname: .Some("h1"), app_name: .Some("a"), msg: "coalesced-1" }
+        let m2: Message = Message { facility: .Local2, severity: .Info, hostname: .Some("h1"), app_name: .Some("a"), msg: "coalesced-2" }
+        let m3: Message = Message { facility: .Local2, severity: .Info, hostname: .Some("h1"), app_name: .Some("a"), msg: "coalesced-3" }
+
+        let logs: Vec<ReceivedLog> = scope {
+            let cli_task = fork {
+                provide { std.sys.Clock.Live } {
+                    let roots: tls.TrustStore = tls.TrustStore.new()
+                    roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+                    let opts: TlsClientOptions = TlsClientOptions {
+                        server: addr,
+                        server_name: "127.0.0.1",
+                        framing: .OctetCounted,
+                        format: .Rfc5424,
+                        timeout_ms: 5000u32,
+                    }
+                    let c: TlsClient = TlsClient.connect_with_roots(opts, move roots)?
+                    defer TlsClient.close(move c)
+                    c.send_batch([m1.clone(), m2.clone(), m3.clone()])?
+                    0u8
+                }
+            }
+            // Note: outer block intentionally does NOT provide `std.sys.Clock`!
+            let h: RecordingHandler = RecordingHandler {}
+            let srv_res: Result<u64, Error> = try collector.serve_one_conn(mut h, 5000u32, 0u64)
+            let cli_res = cli_task.join()
+            assert srv_res? == 3u64
+            let _ = cli_res?
+            h.logs
+        }
+        assert logs.len() == 3u64
+        assert logs[0].parsed == m1 && logs[1].parsed == m2 && logs[2].parsed == m3
+
+        // Verify elapsed deadline skips shutdown polling (timeout_ms = 80 finishes well under 400ms).
+        let (to_res, to_elapsed_ms): (Result<u64, Error>, u64) = scope {
+            let cli_task = fork {
+                provide { std.sys.Clock.Live } {
+                    let roots: tls.TrustStore = tls.TrustStore.new()
+                    roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+                    let opts: TlsClientOptions = TlsClientOptions {
+                        server: addr,
+                        server_name: "127.0.0.1",
+                        framing: .OctetCounted,
+                        format: .Rfc5424,
+                        timeout_ms: 3000u32,
+                    }
+                    let c: TlsClient = TlsClient.connect_with_roots(opts, move roots)?
+                    defer TlsClient.close(move c)
+                    // Wait until server closes connection on timeout without sending any syslog message.
+                    let p: std.sys.Poller = open_poller_for_fd(c.borrow_fd(), std.sys.Interest.of(.Readable))?
+                    defer close_poller_quiet(mut p)
+                    let _ = try wait_on_poller(mut p, deadline_from_ms(1000u32))
+                    0u8
+                }
+            }
+            let h: RecordingHandler = RecordingHandler {}
+            let t0: u64 = std.perf.now_ns()
+            let srv_res: Result<u64, Error> = try collector.serve_one_conn(mut h, 80u32, 1u64)
+            let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+            let _ = cli_task.join()
+            (srv_res, elapsed_ms)
+        }
+        assert to_res is .Err(.Timeout)
+        assert to_elapsed_ms < 450u64
+    }
+}
+
+test "finding 6: SD-ID enterprise ID validation, CRLF exact max_frame_len boundary, and RFC 3164 timestamp delimiter" {
+    // 1. `is_valid_sd_id` enforces dotted-decimal SMI PEN after `@`.
+    assert is_valid_sd_id("foo@32473")
+    assert is_valid_sd_id("foo@32473.1.2")
+    assert !is_valid_sd_id("foo@bar")
+    assert !is_valid_sd_id("foo@1..2")
+    assert !is_valid_sd_id("foo@.1")
+    assert !is_valid_sd_id("foo@1.")
+    assert (try decode_rfc5424("<14>1 - h a - - [foo@bar k=\"v\"] hi")) is .Err(.BadStructuredData)
+    assert (try decode_rfc5424("<14>1 - h a - - [foo@1..2 k=\"v\"] hi")) is .Err(.BadStructuredData)
+    assert (try encode_rfc5424_strict(Message { structured_data: [SdElement { id: "foo@bar" }] })) is .Err(.BadStructuredData)
+
+    // 2. `Stream.next_raw_and_message` accepts CRLF frame of exact length `max_frame_len` (including split `\r` / `\n`).
+    let s: Stream = Stream.with_limits(6u64, 18u64)?
+    s.push_checked(b"<30>hi\r\n")?
+    let .Some((raw1, m1)) = s.next_raw_and_message()? else { assert false; return }
+    assert std.bytes.eq(raw1.view_of(), b"<30>hi")
+    assert m1.msg == "hi"
+    s.finish()?
+
+    // Split CRLF across chunks at exact `max_frame_len` boundary.
+    s.push_checked(b"<30>hi\r")?
+    assert s.next_raw_and_message()? is .None
+    s.push_checked(b"\n")?
+    let .Some((_, m2)) = s.next_raw_and_message()? else { assert false; return }
+    assert m2.msg == "hi"
+    s.finish()?
+
+    // Reject payload exceeding `max_frame_len` by 1 byte (CRLF, LF, NUL, or non-CR at max_frame_len).
+    s.push_checked(b"<30>hi!\r\n")?
+    assert (try s.next_raw_and_message()) is .Err(.MessageTooLarge)
+    s.reset()
+    s.push_checked(b"<30>hi\r\0")?
+    assert (try s.next_raw_and_message()) is .Err(.MessageTooLarge)
+    s.reset()
+    s.push_checked(b"<30>hi!")?
+    assert (try s.next_raw_and_message()) is .Err(.MessageTooLarge)
+    s.reset()
+
+    // 3. `decode_rfc3164` requires `' '` or end-of-input immediately after the 15-byte BSD timestamp.
+    let frac: Message = decode_rfc3164("<30>Oct 11 22:14:15.123 rtr1 bgpd: hi")?
+    assert frac.timestamp is .None
+    assert frac.hostname is .None
+    assert frac.msg == "Oct 11 22:14:15.123 rtr1 bgpd: hi"
+
+    let exact_eoi: Message = decode_rfc3164("<30>Oct 11 22:14:15")?
+    assert exact_eoi.timestamp == .Some("Oct 11 22:14:15")
+    assert exact_eoi.hostname is .None
+    assert exact_eoi.msg == ""
+}
+
+test "finding 7: Cisco ASA standalone colon separator, PAN-OS IPTAG, and JunOS junos@2636 exact/dot match" {
+    // 1. Cisco ASA `logging device-id hostname` format (`host : %ASA-...`).
+    let asa_line: str = "<166>Mar  1 14:22:33 asa-fw-01 : %ASA-6-302013: Built outbound TCP connection 42"
+    let asa: CiscoSyslog = parse_cisco_syslog(asa_line)?
+    assert asa.hostname == .Some("asa-fw-01")
+    assert asa.cisco_facility == "ASA"
+    assert asa.cisco_severity == 6u8
+    assert asa.mnemonic == "302013"
+    assert asa.message == "Built outbound TCP connection 42"
+    assert decode_vendor(asa_line)? is .Cisco(_)
+
+    let asa_no_ts: str = "<166>asa-fw-02 : %ASA-4-106023: Deny udp src outside"
+    let asa2: CiscoSyslog = parse_cisco_syslog(asa_no_ts)?
+    assert asa2.hostname == .Some("asa-fw-02") && asa2.cisco_facility == "ASA" && asa2.mnemonic == "106023"
+
+    // 2. PAN-OS `IPTAG` log type (and typo `IPTAg` rejected).
+    let iptag_line: str = "<14>Dec 27 14:30:00 pa-5220 1,2026/12/27 14:30:00,007200001234,IPTAG,register,1,2026/12/27 14:29:59"
+    let pan: PanOsLog = parse_panos_syslog(iptag_line)?
+    assert pan.log_type == "IPTAG" && pan.subtype == .Some("register")
+    assert decode_vendor(iptag_line)? is .PanOs(_)
+
+    let bad_iptag: str = "<14>Dec 27 14:30:00 pa-5220 1,2026/12/27 14:30:00,007200001234,IPTAg,register,1,2026/12/27 14:29:59"
+    assert (try parse_panos_syslog(bad_iptag)) is .Err(.BadHeader)
+
+    // 3. JunOS RFC 5424 matches `junos@2636` and `junos@2636.*`, NOT `junos@26360`.
+    let j_exact: JunosSyslog = parse_junos_syslog("<165>1 2026-12-27T14:30:00Z mx01 rpd 12 event [junos@2636 peer=\"1.2.3.4\"] ok")?
+    assert j_exact.params == [SdParam { name: "peer", value: "1.2.3.4" }]
+
+    let j_dot: JunosSyslog = parse_junos_syslog("<165>1 2026-12-27T14:30:00Z mx01 rpd 12 event [junos@2636.1.1 peer=\"1.2.3.4\"] ok")?
+    assert j_dot.params == [SdParam { name: "peer", value: "1.2.3.4" }]
+
+    // `junos@26360` is enterprise ID 26360 (not Juniper's 2636): must NOT be treated as JunOS SD!
+    assert (try parse_junos_syslog("<165>1 2026-12-27T14:30:00Z mx01 rpd 12 event [junos@26360 peer=\"1.2.3.4\"] ok")) is .Err(.BadHeader)
+    let j_other_sd: JunosSyslog = parse_junos_syslog("<165>1 2026-12-27T14:30:00Z mx01 rpd 12 BGP_EVENT [junos@26360 peer=\"1.2.3.4\"] ok")?
+    assert j_other_sd.params.is_empty()
+}

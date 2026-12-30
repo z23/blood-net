@@ -1,0 +1,1440 @@
+/// Live UDP, TCP, and TLS 1.3 IPFIX/NetFlow collectors and exporters (`namespace net.ipfix.io`).
+///
+/// Zero FFI, zero `std.Unsafe`. Seeds `TemplateCache` and `SequenceTracker` from OS CSPRNG
+/// (`std.sys.Random.bytes(16)`), uses persistent pollers with `EINTR` retry and cumulative
+/// deadlines, uses write-only `Interest.of(.Writable)` on write waits, requires explicit
+/// `tls.Tls` capability on TLS transports, and exposes `borrow_fd()` on every transport for
+/// optional `net.sockopt` tuning.
+namespace net.ipfix.io
+
+/// Error raised by `net.ipfix.io` live UDP, TCP, and TLS collectors and exporters.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Protocol(net.ipfix.Error),
+    Timeout,
+    ConnectionClosed,
+    TlsError { detail: str },
+    RandomFailed(std.os.Errno),
+    Io(std.sys.IoError),
+}
+
+/// Certificate trust root selection for [[TlsExporter]].
+@derive(std.Eq, std.Show)
+pub enum TlsTrust {
+    /// Uses the host OS certificate trust store via `std.sys.TlsRoots`.
+    System,
+    /// Uses an explicit PEM certificate bundle as the trust anchor store.
+    CaPem { pem: str },
+}
+
+/// Connection options for RFC 7011 §11 IPFIX-over-TLS 1.3 ([[TlsExporter]]).
+@derive(std.Eq, std.Show)
+pub struct TlsExporterOptions {
+    pub collector: std.sys.SocketAddr,
+    /// Hostname (SNI + SAN verification) or IP literal; if empty, derived from `collector`.
+    pub server_name: str = "",
+    pub domain_id: u32 = 0,
+    pub trust: TlsTrust = .System,
+    pub timeout_ms: u32 = 5_000,
+}
+
+/// One decoded UDP flow datagram with its source endpoint and sequence-number tracking result.
+@derive(std.Eq, std.Show)
+pub struct ReceivedPacket {
+    pub source: std.sys.SocketAddr,
+    pub packet: net.ipfix.Packet,
+    pub sequence_event: net.ipfix.SequenceEvent,
+}
+
+/// One decoded TCP or TLS IPFIX message paired with its sequence-number tracking result.
+@derive(std.Eq, std.Show)
+pub struct ReceivedMessage {
+    pub message: net.ipfix.Message,
+    pub sequence_event: net.ipfix.SequenceEvent,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: CSPRNG seeds, deadlines, persistent poller, EINTR retry
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn wrapping_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+priv fn now_wall_secs() -> u64 needs { std.sys.Clock } {
+    let ts: std.time.Timestamp = std.sys.Clock.wall()
+    if ts.ns > 0i64 { (ts.ns / 1_000_000_000i64).to_u64() } else { 0u64 }
+}
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
+    std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+}
+
+priv fn random_sip_pair() -> (u64, u64) needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64) catch { e => fail .RandomFailed(e) }
+    if raw.len() != 16u64 { fail .TlsError { detail: "short CSPRNG read" } }
+    let k0: u64 = std.bytes.load_u64_le(raw.view_of(), 0u64)
+    let k1: u64 = std.bytes.load_u64_le(raw.view_of(), 8u64)
+    (k0, k1)
+}
+
+priv fn random_tls_seed() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch { e => fail .RandomFailed(e) }
+    if raw.len() != 32u64 { fail .TlsError { detail: "short CSPRNG read" } }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = raw[i] }
+    seed
+}
+
+priv fn seeded_template_cache(
+    max_templates: u64,
+    ttl_secs: u64,
+) -> net.ipfix.TemplateCache needs { std.sys.Random } fails { Error } {
+    let (k0, k1) = random_sip_pair()?
+    net.ipfix.TemplateCache.with_seed_and_ttl(k0, k1, max_templates, ttl_secs)
+}
+
+priv fn seeded_sequence_tracker(
+    max_domains: u64,
+) -> net.ipfix.SequenceTracker needs { std.sys.Random } fails { Error } {
+    let (k0, k1) = random_sip_pair()?
+    net.ipfix.SequenceTracker.with_seed(k0, k1, max_domains)
+}
+
+priv fn open_fd_poller(
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest)
+    if reg is .Err(e) {
+        match (try std.sys.Poll.close(mut poller)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        fail .Io(e)
+    }
+    poller
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn restore_readable_quiet(mut poller: std.sys.Poller, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    match (try std.sys.Poll.modify_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Waits on `poller` until `deadline_ns`, automatically retrying `EINTR` interruptions
+/// (`poller.was_interrupted()`) with the remaining cumulative budget.
+priv fn wait_poller_deadline(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            e => fail .Io(e)
+        }
+        if ready > 0u64 { return true }
+        if !poller.was_interrupted() { return false }
+    }
+}
+
+priv fn modify_and_wait(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    std.sys.Poll.modify_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest) catch {
+        e => fail .Io(e)
+    }
+    wait_poller_deadline(mut poller, deadline_ns)?
+}
+
+priv fn connect_tcp_nonblocking(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let secs: i64 = timeout_ms.to_i64() / 1000i64
+    let nsec: i64 = (timeout_ms.to_i64() % 1000i64) * 1_000_000i64
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        e => fail .Io(e)
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    fd
+}
+
+priv fn is_framing_error(e: net.ipfix.Error) -> bool {
+    match e {
+        .UnsupportedVersion { .. } | .BadLength | .BufferOverflow => true,
+        _ => false,
+    }
+}
+
+/// Sends all `bytes` on non-blocking TCP `fd` before `deadline_ns`, switching poller interest
+/// to write-only `Interest.of(.Writable)` on `WouldBlock` and restoring `.Readable` on return.
+/// Marks `poisoned = true` on any mid-frame failure (`off > 0`) or non-timeout I/O/EOF error.
+priv fn send_all_fd_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    bytes: [u8],
+    deadline_ns: u64,
+    mut poisoned: bool,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let off: u64 = 0u64
+    let need_restore: bool = false
+    let res: Result<(), Error> = try {
+        while off < bytes.len() {
+            if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+            let send_res = try std.sys.Net.send_vectored2(fd, bytes[off..bytes.len()], b"")
+            match send_res {
+                .Ok(0u64) => fail .ConnectionClosed,
+                .Ok(n) => { off += n },
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    if !need_restore {
+                        std.sys.Poll.modify_fd(
+                            mut poller,
+                            fd.borrow(),
+                            std.sys.Token { raw: 1u64 },
+                            std.sys.Interest.of(.Writable),
+                        ) catch { e => fail .Io(e) }
+                        need_restore = true
+                    }
+                    if !wait_poller_deadline(mut poller, deadline_ns)? { fail .Timeout }
+                },
+                .Err(e) => fail .Io(e),
+            }
+        }
+    }
+    if need_restore {
+        restore_readable_quiet(mut poller, fd.borrow())
+    }
+    match res {
+        .Ok(()) => (),
+        .Err(.Timeout) => {
+            if off > 0u64 { poisoned = true }
+            fail .Timeout
+        },
+        .Err(e) => {
+            poisoned = true
+            fail e
+        },
+    }
+}
+
+priv fn ip_and_port(addr: std.sys.SocketAddr) -> (std.sys.IpAddr, u16) {
+    match addr {
+        .V4 { ip, port } => (.V4(ip), port),
+        .V6 { ip, port, .. } => (.V6(ip), port),
+    }
+}
+
+priv fn with_local_port(addr: std.sys.SocketAddr, port: u16) -> std.sys.SocketAddr {
+    match addr {
+        .V4 { ip, .. } => .V4 { ip, port },
+        .V6 { ip, scope_id, .. } => .V6 { ip, port, scope_id },
+    }
+}
+
+priv fn sync_exporter_cache(
+    mut cache: net.ipfix.TemplateCache,
+    session: net.ipfix.TransportSession,
+    msg: net.ipfix.Message,
+    now_secs: u64,
+) {
+    for i in 0..msg.withdrawn_template_ids.len() {
+        let wid: u16 = msg.withdrawn_template_ids[i]
+        if wid == net.ipfix.SET_ID_IPFIX_TEMPLATE {
+            let _ = cache.withdraw_all_session(session, msg.domain_id, false)
+        } else if wid == net.ipfix.SET_ID_IPFIX_OPTIONS {
+            let _ = cache.withdraw_all_session(session, msg.domain_id, true)
+        } else if wid >= net.ipfix.SET_ID_DATA_MIN {
+            let _ = cache.withdraw_session(session, msg.domain_id, wid, .None)
+        }
+    }
+    for i in 0..msg.templates.len() {
+        cache.insert_session(session, msg.domain_id, msg.templates[i].clone(), now_secs)
+    }
+}
+
+priv fn prepare_ipfix_msg(
+    msg: net.ipfix.Message,
+    default_domain_id: u32,
+    seq: u32,
+    now_secs: u64,
+) -> net.ipfix.Message {
+    let eff_domain: u32 = if msg.domain_id == 0u32 { default_domain_id } else { msg.domain_id }
+    let eff_time: u32 = if msg.export_time == 0u32 { now_secs.to_u32() } else { msg.export_time }
+    net.ipfix.Message {
+        version: net.ipfix.VERSION_IPFIX,
+        export_time: eff_time,
+        sequence_number: seq,
+        domain_id: eff_domain,
+        sys_uptime_ms: 0u32,
+        templates: msg.templates.clone(),
+        records: msg.records.clone(),
+        skipped_template_ids: [],
+        withdrawn_template_ids: msg.withdrawn_template_ids.clone(),
+    }
+}
+
+priv fn prepare_nf9_msg(
+    msg: net.ipfix.Message,
+    default_domain_id: u32,
+    seq: u32,
+    now_secs: u64,
+) -> net.ipfix.Message {
+    let eff_domain: u32 = if msg.domain_id == 0u32 { default_domain_id } else { msg.domain_id }
+    let eff_time: u32 = if msg.export_time == 0u32 { now_secs.to_u32() } else { msg.export_time }
+    net.ipfix.Message {
+        version: net.ipfix.VERSION_NF9,
+        export_time: eff_time,
+        sequence_number: seq,
+        domain_id: eff_domain,
+        sys_uptime_ms: msg.sys_uptime_ms,
+        templates: msg.templates.clone(),
+        records: msg.records.clone(),
+        skipped_template_ids: [],
+        withdrawn_template_ids: [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Live UDP Collector (`UdpCollector`) & UDP Exporter (`UdpExporter`)
+// ---------------------------------------------------------------------------
+
+/// Reusable linear UDP collector receiving IPFIX v10, NetFlow v9, and NetFlow v5 datagrams,
+/// auto-dispatching by protocol version with CSPRNG-seeded `TemplateCache` and `SequenceTracker`,
+/// a persistent `Poller` with `EINTR` retry, and cumulative deadlines.
+pub linear struct UdpCollector {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv local_addr: std.sys.SocketAddr,
+    priv cache: net.ipfix.TemplateCache,
+    priv seq: net.ipfix.SequenceTracker,
+}
+
+/// Binds a non-blocking UDP collector on `bind_addr` with default bounded capacities and no TTL expiry.
+pub fn UdpCollector.bind(
+    bind_addr: std.sys.SocketAddr,
+) -> UdpCollector needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    UdpCollector.bind_with_options(bind_addr, net.ipfix.DEFAULT_MAX_TEMPLATES, 0u64)?
+}
+
+/// Binds a non-blocking UDP collector on `bind_addr` with explicit template capacity and optional TTL.
+pub fn UdpCollector.bind_with_options(
+    bind_addr: std.sys.SocketAddr,
+    max_templates: u64,
+    template_ttl_secs: u64,
+) -> UdpCollector needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let cache: net.ipfix.TemplateCache = seeded_template_cache(max_templates, template_ttl_secs)?
+    let seq: net.ipfix.SequenceTracker = seeded_sequence_tracker(net.ipfix.DEFAULT_MAX_SEQ_DOMAINS)?
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let port: u16 = match try std.sys.Net.local_port(fd) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io(e)
+        },
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    UdpCollector {
+        fd,
+        poller,
+        local_addr: with_local_port(bind_addr, port),
+        cache,
+        seq,
+    }
+}
+
+/// Exposes the underlying UDP socket descriptor for optional `net.sockopt` tuning (e.g. `SO_RCVBUF`).
+pub fn UdpCollector.borrow_fd(c: UdpCollector) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+pub fn UdpCollector.local_port(c: UdpCollector) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(c.fd) catch { e => fail .Io(e) }
+}
+
+/// Receives and decodes the next IPFIX v10, NetFlow v9, or NetFlow v5 datagram within `timeout_ms`,
+/// updating the transport-session-scoped `TemplateCache` and `SequenceTracker`. Returns `.None` on timeout.
+pub fn UdpCollector.recv(
+    mut c: UdpCollector,
+    timeout_ms: u32,
+) -> Option<ReceivedPacket> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_535u64)
+    let (col_ip, col_port) = ip_and_port(c.local_addr)
+
+    loop {
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_from(c.fd, mut rx, 65_535u64)
+        match recv_res {
+            .Ok(info) => {
+                let (exp_ip, exp_port) = ip_and_port(info.addr)
+                let sess: net.ipfix.TransportSession = net.ipfix.TransportSession {
+                    version: net.ipfix.VERSION_IPFIX,
+                    exporter_ip: exp_ip,
+                    exporter_port: exp_port,
+                    collector_ip: col_ip,
+                    collector_port: col_port,
+                }
+                let pkt: net.ipfix.Packet = net.ipfix.decode_packet_session_options(
+                    rx.view_of(),
+                    sess,
+                    now_wall_secs(),
+                    false,
+                    mut c.cache,
+                ) catch { e => fail .Protocol(e) }
+                let seq_ev: net.ipfix.SequenceEvent = c.seq.observe_packet(sess, pkt)
+                return .Some(ReceivedPacket {
+                    source: info.addr,
+                    packet: move pkt,
+                    sequence_event: seq_ev,
+                })
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_poller_deadline(mut c.poller, deadline_ns)? { return .None }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+pub fn UdpCollector.template_count(c: UdpCollector) -> u64 { c.cache.len() }
+pub fn UdpCollector.purge_expired(mut c: UdpCollector) -> u64 needs { std.sys.Clock } {
+    c.cache.purge_expired(now_wall_secs())
+}
+pub fn UdpCollector.sequence_stats(
+    c: UdpCollector,
+    session: net.ipfix.TransportSession,
+    domain_id: u32,
+) -> Option<net.ipfix.SequenceStats> {
+    c.seq.stats(session, domain_id)
+}
+pub fn UdpCollector.total_dropped(c: UdpCollector) -> u64 { c.seq.total_dropped() }
+pub fn UdpCollector.total_gaps(c: UdpCollector) -> u64 { c.seq.total_gaps() }
+pub fn UdpCollector.total_out_of_order(c: UdpCollector) -> u64 { c.seq.total_out_of_order() }
+pub fn UdpCollector.total_resets(c: UdpCollector) -> u64 { c.seq.total_resets() }
+
+pub fn UdpCollector.close(move c: UdpCollector) needs { std.sys.Net, std.sys.Poll } {
+    let UdpCollector { fd, poller, .. } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Reusable linear UDP exporter sending IPFIX v10, NetFlow v9, and NetFlow v5 datagrams with
+/// protocol-accurate auto-incrementing sequence numbers and a CSPRNG-seeded template cache.
+pub linear struct UdpExporter {
+    priv fd: std.os.Fd,
+    priv dst: std.sys.SocketAddr,
+    priv domain_id: u32,
+    priv ipfix_seq: u32,
+    priv nf9_seq: u32,
+    priv nf5_seq: u32,
+    priv cache: net.ipfix.TemplateCache,
+}
+
+/// Opens a UDP exporter targeting `dst` with default `domain_id`.
+pub fn UdpExporter.open(
+    dst: std.sys.SocketAddr,
+    domain_id: u32,
+) -> UdpExporter needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let cache: net.ipfix.TemplateCache = seeded_template_cache(net.ipfix.DEFAULT_MAX_TEMPLATES, 0u64)?
+    let bind_addr: std.sys.SocketAddr = match dst {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0u16),
+        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0u16),
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
+    UdpExporter {
+        fd,
+        dst,
+        domain_id,
+        ipfix_seq: 0u32,
+        nf9_seq: 0u32,
+        nf5_seq: 0u32,
+        cache,
+    }
+}
+
+pub fn UdpExporter.borrow_fd(e: UdpExporter) -> std.os.BorrowedFd from { e } { e.fd.borrow() }
+
+pub fn UdpExporter.local_port(e: UdpExporter) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(e.fd) catch { err => fail .Io(err) }
+}
+
+pub fn UdpExporter.ipfix_sequence(e: UdpExporter) -> u32 { e.ipfix_seq }
+pub fn UdpExporter.nf9_sequence(e: UdpExporter) -> u32 { e.nf9_seq }
+pub fn UdpExporter.nf5_sequence(e: UdpExporter) -> u32 { e.nf5_seq }
+pub fn UdpExporter.set_ipfix_sequence(mut e: UdpExporter, seq: u32) { e.ipfix_seq = seq }
+pub fn UdpExporter.set_nf9_sequence(mut e: UdpExporter, seq: u32) { e.nf9_seq = seq }
+pub fn UdpExporter.set_nf5_sequence(mut e: UdpExporter, seq: u32) { e.nf5_seq = seq }
+
+/// Encodes and sends one IPFIX v10 message over UDP, caching sent templates and advancing
+/// `ipfix_seq` by `msg.records.len()` (RFC 7011 §3.1). Rejects IPFIX Template Withdrawals
+/// per RFC 7011 §8.1 (`InvalidWithdrawal`). Returns the sequence number sent.
+pub fn UdpExporter.send_ipfix(
+    mut e: UdpExporter,
+    msg: net.ipfix.Message,
+) -> u32 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if !msg.withdrawn_template_ids.is_empty() {
+        fail .Protocol(.InvalidWithdrawal)
+    }
+    let now_s: u64 = now_wall_secs()
+    let sent_seq: u32 = e.ipfix_seq
+    let out_msg: net.ipfix.Message = prepare_ipfix_msg(msg, e.domain_id, sent_seq, now_s)
+    let sess: net.ipfix.TransportSession = net.ipfix.TransportSession { version: net.ipfix.VERSION_IPFIX }
+    let wire: Vec<u8> = net.ipfix.encode_ipfix_session(out_msg, e.cache, sess, now_s) catch {
+        err => fail .Protocol(err)
+    }
+    let _ = std.sys.Net.send_to(e.fd, e.dst, wire.view_of()) catch { err => fail .Io(err) }
+    sync_exporter_cache(mut e.cache, sess, out_msg, now_s)
+    e.ipfix_seq = wrapping_add_u32(e.ipfix_seq, out_msg.records.len().to_u32())
+    sent_seq
+}
+
+/// Encodes and sends one NetFlow v9 message over UDP, caching sent templates and advancing
+/// `nf9_seq` by `1` packet (RFC 3954 §5.1). Returns the sequence number sent.
+pub fn UdpExporter.send_nfv9(
+    mut e: UdpExporter,
+    msg: net.ipfix.Message,
+) -> u32 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let now_s: u64 = now_wall_secs()
+    let sent_seq: u32 = e.nf9_seq
+    let out_msg: net.ipfix.Message = prepare_nf9_msg(msg, e.domain_id, sent_seq, now_s)
+    let sess: net.ipfix.TransportSession = net.ipfix.TransportSession { version: net.ipfix.VERSION_NF9 }
+    let wire: Vec<u8> = net.ipfix.encode_netflow_v9_session(out_msg, e.cache, sess, now_s) catch {
+        err => fail .Protocol(err)
+    }
+    let _ = std.sys.Net.send_to(e.fd, e.dst, wire.view_of()) catch { err => fail .Io(err) }
+    sync_exporter_cache(mut e.cache, sess, out_msg, now_s)
+    e.nf9_seq = wrapping_add_u32(e.nf9_seq, 1u32)
+    sent_seq
+}
+
+/// Encodes and sends one NetFlow v5 datagram over UDP, stamping `flow_sequence` and advancing
+/// `nf5_seq` by `pkt.records.len()`. Returns the flow sequence number sent.
+pub fn UdpExporter.send_nfv5(
+    mut e: UdpExporter,
+    pkt: net.ipfix.NetflowV5Packet,
+) -> u32 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let now_s: u64 = now_wall_secs()
+    let sent_seq: u32 = e.nf5_seq
+    let hdr: net.ipfix.NetflowV5Header = net.ipfix.NetflowV5Header {
+        count: pkt.records.len().to_u16(),
+        sys_uptime_ms: pkt.header.sys_uptime_ms,
+        unix_secs: if pkt.header.unix_secs == 0u32 { now_s.to_u32() } else { pkt.header.unix_secs },
+        unix_nsecs: pkt.header.unix_nsecs,
+        flow_sequence: sent_seq,
+        engine_type: pkt.header.engine_type,
+        engine_id: pkt.header.engine_id,
+        sampling_interval: pkt.header.sampling_interval,
+    }
+    let out_pkt: net.ipfix.NetflowV5Packet = net.ipfix.NetflowV5Packet {
+        header: hdr,
+        records: pkt.records.clone(),
+    }
+    let wire: Vec<u8> = net.ipfix.encode_netflow_v5(out_pkt) catch { err => fail .Protocol(err) }
+    let _ = std.sys.Net.send_to(e.fd, e.dst, wire.view_of()) catch { err => fail .Io(err) }
+    e.nf5_seq = wrapping_add_u32(e.nf5_seq, out_pkt.records.len().to_u32())
+    sent_seq
+}
+
+/// Sends raw pre-encoded bytes over UDP without modifying sequence counters.
+pub fn UdpExporter.send_raw(mut e: UdpExporter, bytes: [u8]) needs { std.sys.Net } fails { Error } {
+    let _ = std.sys.Net.send_to(e.fd, e.dst, bytes) catch { err => fail .Io(err) }
+}
+
+pub fn UdpExporter.close(move e: UdpExporter) needs { std.sys.Net } {
+    let UdpExporter { fd, .. } = move e
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Live TCP Collector (`TcpCollector` / `TcpSession`) & TCP Exporter (`TcpExporter`)
+// ---------------------------------------------------------------------------
+
+/// One connected RFC 7011 §10.4 IPFIX-over-TCP collector session with its own `net.ipfix.TcpStream`,
+/// CSPRNG-seeded `TemplateCache`, and `SequenceTracker`.
+pub linear struct TcpSession {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv stream: net.ipfix.TcpStream,
+    priv session: net.ipfix.TransportSession,
+    priv cache: net.ipfix.TemplateCache,
+    priv seq: net.ipfix.SequenceTracker,
+    priv poisoned: bool = false,
+}
+
+/// Wraps an accepted TCP `fd` into a [[TcpSession]].
+pub fn TcpSession.from_fd(
+    move fd: std.os.Fd,
+    max_buf: u64,
+) -> TcpSession needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let cache: net.ipfix.TemplateCache = match try seeded_template_cache(net.ipfix.DEFAULT_MAX_TEMPLATES, 0u64) {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let seq: net.ipfix.SequenceTracker = match try seeded_sequence_tracker(net.ipfix.DEFAULT_MAX_SEQ_DOMAINS) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    TcpSession {
+        fd,
+        poller,
+        stream: net.ipfix.TcpStream.with_max_buffer(max_buf),
+        session: net.ipfix.TransportSession { version: net.ipfix.VERSION_IPFIX },
+        cache,
+        seq,
+        poisoned: false,
+    }
+}
+
+pub fn TcpSession.borrow_fd(s: TcpSession) -> std.os.BorrowedFd from { s } { s.fd.borrow() }
+
+/// Reads and decodes the next complete IPFIX message on `s` before `timeout_ms`, returning `.None`
+/// on timeout and `.Err(.ConnectionClosed)` on clean peer EOF or once the stream is poisoned.
+pub fn TcpSession.next_message(
+    mut s: TcpSession,
+    timeout_ms: u32,
+) -> Option<ReceivedMessage> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if s.poisoned { fail .ConnectionClosed }
+    let first_res = try s.stream.next_message_session(s.session, now_wall_secs(), mut s.cache)
+    match first_res {
+        .Ok(.Some(msg)) => {
+            let ev: net.ipfix.SequenceEvent = s.seq.observe_message(s.session, msg)
+            return .Some(ReceivedMessage { message: move msg, sequence_event: ev })
+        },
+        .Ok(.None) => (),
+        .Err(e) => {
+            if is_framing_error(e) { s.poisoned = true }
+            fail .Protocol(e)
+        },
+    }
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return .None }
+        let avail: u64 = s.stream.remaining_capacity()
+        if avail == 0u64 {
+            s.poisoned = true
+            fail .Protocol(.BufferOverflow)
+        }
+        let want: u64 = if avail < 4096u64 { avail } else { 4096u64 }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_upto(s.fd, mut rx, want)
+        match recv_res {
+            .Ok(0u64) => {
+                s.poisoned = true
+                fail .ConnectionClosed
+            },
+            .Ok(_) => {
+                let push_res = try s.stream.push(rx.view_of())
+                if push_res is .Err(e) {
+                    if is_framing_error(e) { s.poisoned = true }
+                    fail .Protocol(e)
+                }
+                let dec_res = try s.stream.next_message_session(s.session, now_wall_secs(), mut s.cache)
+                match dec_res {
+                    .Ok(.Some(msg)) => {
+                        let ev: net.ipfix.SequenceEvent = s.seq.observe_message(s.session, msg)
+                        return .Some(ReceivedMessage { message: move msg, sequence_event: ev })
+                    },
+                    .Ok(.None) => (),
+                    .Err(e) => {
+                        if is_framing_error(e) { s.poisoned = true }
+                        fail .Protocol(e)
+                    },
+                }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                match try wait_poller_deadline(mut s.poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => return .None,
+                    .Err(e) => {
+                        s.poisoned = true
+                        fail e.clone()
+                    },
+                }
+            },
+            .Err(e) => {
+                s.poisoned = true
+                fail .Io(e)
+            },
+        }
+    }
+}
+
+pub fn TcpSession.template_count(s: TcpSession) -> u64 { s.cache.len() }
+pub fn TcpSession.total_dropped(s: TcpSession) -> u64 { s.seq.total_dropped() }
+pub fn TcpSession.total_gaps(s: TcpSession) -> u64 { s.seq.total_gaps() }
+pub fn TcpSession.total_out_of_order(s: TcpSession) -> u64 { s.seq.total_out_of_order() }
+pub fn TcpSession.total_resets(s: TcpSession) -> u64 { s.seq.total_resets() }
+
+pub fn TcpSession.close(move s: TcpSession) needs { std.sys.Net, std.sys.Poll } {
+    let TcpSession { fd, poller, .. } = move s
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Reusable linear TCP listener accepting inbound RFC 7011 §10.4 IPFIX-over-TCP connections.
+pub linear struct TcpCollector {
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv max_buf: u64,
+}
+
+pub fn TcpCollector.bind(
+    bind_addr: std.sys.SocketAddr,
+) -> TcpCollector needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    TcpCollector.bind_with_max_buffer(bind_addr, net.ipfix.DEFAULT_TCP_MAX_BUF)?
+}
+
+pub fn TcpCollector.bind_with_max_buffer(
+    bind_addr: std.sys.SocketAddr,
+    max_buf: u64,
+) -> TcpCollector needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let listener: std.os.Fd = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {}) catch {
+        e => fail .Io(e)
+    }
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(listener.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    TcpCollector { listener, poller, max_buf }
+}
+
+pub fn TcpCollector.borrow_fd(c: TcpCollector) -> std.os.BorrowedFd from { c } { c.listener.borrow() }
+
+pub fn TcpCollector.local_port(c: TcpCollector) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(c.listener) catch { e => fail .Io(e) }
+}
+
+/// Accepts one inbound IPFIX TCP exporter session before `timeout_ms`, returning `.None` on timeout.
+pub fn TcpCollector.accept(
+    mut c: TcpCollector,
+    timeout_ms: u32,
+) -> Option<TcpSession> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        let acc = try std.sys.Net.accept_nonblocking(c.listener)
+        match move acc {
+            .Ok(peer_fd) => return .Some(TcpSession.from_fd(move peer_fd, c.max_buf)?),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_poller_deadline(mut c.poller, deadline_ns)? { return .None }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+pub fn TcpCollector.close(move c: TcpCollector) needs { std.sys.Net, std.sys.Poll } {
+    let TcpCollector { listener, poller, .. } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Reusable linear RFC 7011 §10.4 IPFIX-over-TCP exporter with write-only `.Writable` waits,
+/// cumulative deadlines, CSPRNG-seeded template cache, and auto-incrementing `sequence_number`.
+pub linear struct TcpExporter {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv domain_id: u32,
+    priv seq: u32,
+    priv cache: net.ipfix.TemplateCache,
+    priv timeout_ms: u32,
+    priv poisoned: bool = false,
+}
+
+pub fn TcpExporter.connect(
+    addr: std.sys.SocketAddr,
+    domain_id: u32,
+    timeout_ms: u32,
+) -> TcpExporter needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let cache: net.ipfix.TemplateCache = seeded_template_cache(net.ipfix.DEFAULT_MAX_TEMPLATES, 0u64)?
+    let fd: std.os.Fd = connect_tcp_nonblocking(addr, timeout_ms)?
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    TcpExporter { fd, poller, domain_id, seq: 0u32, cache, timeout_ms, poisoned: false }
+}
+
+pub fn TcpExporter.borrow_fd(e: TcpExporter) -> std.os.BorrowedFd from { e } { e.fd.borrow() }
+pub fn TcpExporter.sequence_number(e: TcpExporter) -> u32 { e.seq }
+pub fn TcpExporter.set_sequence_number(mut e: TcpExporter, seq: u32) { e.seq = seq }
+
+/// Encodes and transmits one IPFIX v10 message over TCP with cumulative deadline `e.timeout_ms`.
+pub fn TcpExporter.send_ipfix(
+    mut e: TcpExporter,
+    msg: net.ipfix.Message,
+) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if e.poisoned { fail .ConnectionClosed }
+    let now_s: u64 = now_wall_secs()
+    let sent_seq: u32 = e.seq
+    let out_msg: net.ipfix.Message = prepare_ipfix_msg(msg, e.domain_id, sent_seq, now_s)
+    let sess: net.ipfix.TransportSession = net.ipfix.TransportSession { version: net.ipfix.VERSION_IPFIX }
+    let wire: Vec<u8> = net.ipfix.encode_ipfix_session(out_msg, e.cache, sess, now_s) catch {
+        err => fail .Protocol(err)
+    }
+    let deadline_ns: u64 = deadline_from_ms(e.timeout_ms)
+    send_all_fd_deadline(e.fd, mut e.poller, wire.view_of(), deadline_ns, mut e.poisoned)?
+    sync_exporter_cache(mut e.cache, sess, out_msg, now_s)
+    e.seq = wrapping_add_u32(e.seq, out_msg.records.len().to_u32())
+    sent_seq
+}
+
+/// Sends raw IPFIX bytes over TCP (useful for chunked / pipelined framing tests).
+pub fn TcpExporter.send_raw(
+    mut e: TcpExporter,
+    bytes: [u8],
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if e.poisoned { fail .ConnectionClosed }
+    let deadline_ns: u64 = deadline_from_ms(e.timeout_ms)
+    send_all_fd_deadline(e.fd, mut e.poller, bytes, deadline_ns, mut e.poisoned)?
+}
+
+pub fn TcpExporter.close(move e: TcpExporter) needs { std.sys.Net, std.sys.Poll } {
+    let TcpExporter { fd, poller, .. } = move e
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live TLS 1.3 Collector (`TlsCollector` / `TlsSession`) & Exporter (`TlsExporter`)
+// ---------------------------------------------------------------------------
+
+priv fn tls_server_name(server_name: str, addr: std.sys.SocketAddr) -> tls.ServerName fails { Error } {
+    let trimmed: view str = server_name.trim()
+    if !trimmed.is_empty() {
+        let owned: str = trimmed.to_owned()
+        return tls.ServerName.parse(owned) catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        }
+    }
+    match addr {
+        .V4 { ip, .. } => {
+            let o: [u8; 4] = ip.octets()
+            tls.ServerName.Ip4 { addr: std.bytes.load_u32_be(o, 0u64) }
+        },
+        .V6 { ip, .. } => {
+            let o: [u8; 16] = ip.octets()
+            tls.ServerName.Ip6 {
+                hi: std.bytes.load_u64_be(o, 0u64),
+                lo: std.bytes.load_u64_be(o, 8u64),
+            }
+        },
+    }
+}
+
+priv fn tls_trust_store(trust: TlsTrust) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    match trust {
+        .System => tls.TrustStore.system() catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+        .CaPem { pem } => tls.TrustStore.from_pem(std.bytes.of_str(pem).view_of()) catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+}
+
+priv fn drive_tls_handshake_loop(
+    move init_hs: tls.io.Handshake,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> tls.io.Stream needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    loop (hs: tls.io.Handshake = move init_hs) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => {
+                restore_readable_quiet(mut poller, stream.borrow_fd())
+                break move stream
+            },
+            .Ok(.Waiting { hs: waiting }) => {
+                let interest: std.sys.Interest = if waiting.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                match try modify_and_wait(mut poller, waiting.borrow_fd(), interest, deadline_ns) {
+                    .Ok(true) => continue(waiting),
+                    .Ok(false) => {
+                        waiting.close()
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        waiting.close()
+                        fail e.clone()
+                    },
+                }
+            },
+            .Err(e) => fail .TlsError { detail: std.text.show(e) },
+        }
+    }
+}
+
+/// Sends and flushes `data` over TLS 1.3 before `deadline_ns`, using write-only
+/// `Interest.of(.Writable)` whenever blocked on socket writes. Marks `poisoned = true` on any
+/// mid-frame failure (`off > 0` or `cur.wants_write()`) or non-timeout I/O/TLS/EOF error.
+priv fn send_tls_deadline(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    data: [u8],
+    deadline_ns: u64,
+    mut poisoned: bool,
+) -> (tls.io.Stream, Option<Error>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let off: u64 = 0u64
+    let cur: tls.io.Stream = move s
+    let need_restore: bool = false
+    let err: Option<Error> = .None
+
+    while off < data.len() {
+        if std.perf.now_ns() >= deadline_ns {
+            err = .Some(.Timeout)
+            break
+        }
+        let end: u64 = if data.len() - off > 16_384u64 { off + 16_384u64 } else { data.len() }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[off..end])
+        cur = move next
+        match flow {
+            .Moved { n } => off += n,
+            .Blocked => {
+                if !need_restore {
+                    if (try std.sys.Poll.modify_fd(
+                        mut poller,
+                        cur.borrow_fd(),
+                        std.sys.Token { raw: 1u64 },
+                        std.sys.Interest.of(.Writable),
+                    )) is .Err(ioe) {
+                        err = .Some(.Io(ioe))
+                        break
+                    }
+                    need_restore = true
+                }
+                match try wait_poller_deadline(mut poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => { err = .Some(.Timeout); break },
+                    .Err(e) => { err = .Some(e.clone()); break },
+                }
+            },
+            .Ended => { err = .Some(.ConnectionClosed); break },
+            .Failed { error } => { err = .Some(.TlsError { detail: std.text.show(error) }); break },
+        }
+    }
+
+    while err.is_none() && cur.wants_write() {
+        if std.perf.now_ns() >= deadline_ns {
+            err = .Some(.Timeout)
+            break
+        }
+        match cur.flush() {
+            .Done => break,
+            .Pending => {
+                if !need_restore {
+                    if (try std.sys.Poll.modify_fd(
+                        mut poller,
+                        cur.borrow_fd(),
+                        std.sys.Token { raw: 1u64 },
+                        std.sys.Interest.of(.Writable),
+                    )) is .Err(ioe) {
+                        err = .Some(.Io(ioe))
+                        break
+                    }
+                    need_restore = true
+                }
+                match try wait_poller_deadline(mut poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => { err = .Some(.Timeout); break },
+                    .Err(e) => { err = .Some(e.clone()); break },
+                }
+            },
+            .Failed { error } => { err = .Some(.TlsError { detail: std.text.show(error) }); break },
+        }
+    }
+
+    if need_restore {
+        restore_readable_quiet(mut poller, cur.borrow_fd())
+    }
+    if err is .Some(.Timeout) {
+        if off > 0u64 || cur.wants_write() { poisoned = true }
+    } else if err.is_some() {
+        poisoned = true
+    }
+    (move cur, err)
+}
+
+priv fn recv_some_tls_deadline(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut plain: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<Error>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let cur: tls.io.Stream = move s
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return (move cur, .Some(.Timeout)) }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        cur = move next
+        match flow {
+            .Moved { n } => if n > 0u64 { return (move cur, .None) },
+            .Blocked => {
+                let interest: std.sys.Interest = if cur.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                match try modify_and_wait(mut poller, cur.borrow_fd(), interest, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Timeout)),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Ended => return (move cur, .Some(.ConnectionClosed)),
+            .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+}
+
+priv fn feed_framer_chunk(
+    mut framer: net.ipfix.TcpStream,
+    mut pending: std.bytes.Bytes,
+) fails { net.ipfix.Error } {
+    let avail: u64 = framer.remaining_capacity()
+    if avail == 0u64 { fail .BufferOverflow }
+    let take: u64 = if pending.len() < avail { pending.len() } else { avail }
+    framer.push(pending.view_of()[0..take])?
+    pending.consume(take)
+}
+
+/// One connected RFC 7011 §11 IPFIX-over-TLS 1.3 collector session (explicit `tls.Tls`),
+/// with its own `net.ipfix.TcpStream`, leftover plaintext staging buffer, CSPRNG-seeded
+/// `TemplateCache`, and `SequenceTracker`.
+pub linear struct TlsSession {
+    priv streams: Vec<tls.io.Stream>,
+    priv poller: std.sys.Poller,
+    priv framer: net.ipfix.TcpStream,
+    priv pending_plain: std.bytes.Bytes,
+    priv session: net.ipfix.TransportSession,
+    priv cache: net.ipfix.TemplateCache,
+    priv seq: net.ipfix.SequenceTracker,
+    priv poisoned: bool = false,
+}
+
+pub fn TlsSession.borrow_fd(s: TlsSession) -> std.os.BorrowedFd from { s } {
+    s.streams[0].borrow_fd()
+}
+
+priv fn TlsSession.drain_buffered(
+    mut s: TlsSession,
+) -> Option<ReceivedMessage> needs { std.sys.Clock } fails { Error } {
+    loop {
+        let dec_res = try s.framer.next_message_session(s.session, now_wall_secs(), mut s.cache)
+        match dec_res {
+            .Ok(.Some(msg)) => {
+                let ev: net.ipfix.SequenceEvent = s.seq.observe_message(s.session, msg)
+                return .Some(ReceivedMessage { message: move msg, sequence_event: ev })
+            },
+            .Ok(.None) => (),
+            .Err(e) => {
+                if is_framing_error(e) { s.poisoned = true }
+                fail .Protocol(e)
+            },
+        }
+        if s.pending_plain.is_empty() { return .None }
+        let feed_res = try feed_framer_chunk(mut s.framer, mut s.pending_plain)
+        if feed_res is .Err(e) {
+            if is_framing_error(e) { s.poisoned = true }
+            fail .Protocol(e)
+        }
+    }
+}
+
+/// Reads and decodes the next complete IPFIX message over TLS 1.3 within `timeout_ms`.
+/// Returns `.None` on timeout and `.Err(.ConnectionClosed)` on clean TLS `close_notify`/EOF
+/// or once the stream is poisoned.
+pub fn TlsSession.next_message(
+    mut s: TlsSession,
+    timeout_ms: u32,
+) -> Option<ReceivedMessage> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if s.poisoned { fail .ConnectionClosed }
+    if s.drain_buffered()? is .Some(rec) { return .Some(move rec) }
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return .None }
+        if s.framer.remaining_capacity() == 0u64 {
+            s.poisoned = true
+            fail .Protocol(.BufferOverflow)
+        }
+        let cur: tls.io.Stream = s.streams.pop() catch {
+            std.NotFound {} => {
+                s.poisoned = true
+                fail .ConnectionClosed
+            },
+        }
+        let (next, recv_err) = recv_some_tls_deadline(
+            move cur,
+            mut s.poller,
+            mut s.pending_plain,
+            deadline_ns,
+        )
+        s.streams.push(move next)
+        match recv_err {
+            .Some(.Timeout) => return .None,
+            .Some(e) => {
+                s.poisoned = true
+                fail e
+            },
+            .None => (),
+        }
+        if s.drain_buffered()? is .Some(rec) { return .Some(move rec) }
+    }
+}
+
+pub fn TlsSession.template_count(s: TlsSession) -> u64 { s.cache.len() }
+pub fn TlsSession.total_dropped(s: TlsSession) -> u64 { s.seq.total_dropped() }
+pub fn TlsSession.total_gaps(s: TlsSession) -> u64 { s.seq.total_gaps() }
+pub fn TlsSession.total_out_of_order(s: TlsSession) -> u64 { s.seq.total_out_of_order() }
+pub fn TlsSession.total_resets(s: TlsSession) -> u64 { s.seq.total_resets() }
+
+pub fn TlsSession.close(move s: TlsSession) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let TlsSession { streams, poller, .. } = move s
+    close_poller_quiet(mut poller)
+    for stream in move streams {
+        let _ = stream.shutdown_write().close()
+    }
+}
+
+/// Reusable linear RFC 7011 §11 IPFIX-over-TLS 1.3 collector listener (explicit `tls.Tls`).
+pub linear struct TlsCollector {
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv tls_server: tls.Server,
+    priv max_buf: u64,
+}
+
+pub fn TlsCollector.bind(
+    bind_addr: std.sys.SocketAddr,
+    move server_config: tls.ServerConfig,
+) -> TlsCollector needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    TlsCollector.bind_with_max_buffer(bind_addr, move server_config, net.ipfix.DEFAULT_TCP_MAX_BUF)?
+}
+
+pub fn TlsCollector.bind_with_max_buffer(
+    bind_addr: std.sys.SocketAddr,
+    move server_config: tls.ServerConfig,
+    max_buf: u64,
+) -> TlsCollector needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let tls_server: tls.Server = tls.Tls.open_server(move server_config) catch {
+        _ => fail .TlsError { detail: "open_server failed" },
+    }
+    let listener: std.os.Fd = match try std.sys.Net.listen(bind_addr, std.sys.ListenOptions {}) {
+        .Ok(fd) => move fd,
+        .Err(e) => {
+            tls.Tls.close_server(move tls_server)
+            fail .Io(e)
+        },
+    }
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        tls.Tls.close_server(move tls_server)
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(listener.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            tls.Tls.close_server(move tls_server)
+            fail e
+        },
+    }
+    TlsCollector { listener, poller, tls_server, max_buf }
+}
+
+pub fn TlsCollector.borrow_fd(c: TlsCollector) -> std.os.BorrowedFd from { c } { c.listener.borrow() }
+
+pub fn TlsCollector.local_port(c: TlsCollector) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(c.listener) catch { e => fail .Io(e) }
+}
+
+/// Accepts one TCP connection and completes the TLS 1.3 server handshake within cumulative
+/// `timeout_ms`. Returns `.None` if no TCP connection arrives before `timeout_ms`.
+pub fn TlsCollector.accept(
+    mut c: TlsCollector,
+    timeout_ms: u32,
+) -> Option<TlsSession> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let conn: std.os.Fd = loop {
+        let acc = try std.sys.Net.accept_nonblocking(c.listener)
+        match move acc {
+            .Ok(peer_fd) => break move peer_fd,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_poller_deadline(mut c.poller, deadline_ns)? { return .None }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+
+    let seed: [u8; 32] = match try random_tls_seed() {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let cache: net.ipfix.TemplateCache = match try seeded_template_cache(net.ipfix.DEFAULT_MAX_TEMPLATES, 0u64) {
+        .Ok(tc) => tc,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let seq: net.ipfix.SequenceTracker = match try seeded_sequence_tracker(net.ipfix.DEFAULT_MAX_SEQ_DOMAINS) {
+        .Ok(st) => st,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let sess_poller: std.sys.Poller = match try open_fd_poller(
+        conn.borrow(),
+        std.sys.Interest.of(.Readable).with(.Writable),
+    ) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.server_manual(c.tls_server, move conn, seed) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(mut sess_poller)
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    let stream: tls.io.Stream = match try drive_tls_handshake_loop(move init_hs, mut sess_poller, deadline_ns) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            close_poller_quiet(mut sess_poller)
+            fail e
+        },
+    }
+    .Some(TlsSession {
+        streams: [move stream],
+        poller: sess_poller,
+        framer: net.ipfix.TcpStream.with_max_buffer(c.max_buf),
+        pending_plain: std.bytes.Bytes.new(),
+        session: net.ipfix.TransportSession { version: net.ipfix.VERSION_IPFIX },
+        cache,
+        seq,
+        poisoned: false,
+    })
+}
+
+pub fn TlsCollector.close(move c: TlsCollector) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let TlsCollector { listener, poller, tls_server, .. } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+    tls.Tls.close_server(move tls_server)
+}
+
+/// Reusable linear RFC 7011 §11 IPFIX-over-TLS 1.3 exporter (explicit `tls.Tls`),
+/// supporting custom `tls.TrustStore` / CA PEM bundles or system roots, write-only `.Writable`
+/// waits, cumulative deadlines, CSPRNG-seeded template cache, and `borrow_fd()`.
+pub linear struct TlsExporter {
+    priv streams: Vec<tls.io.Stream>,
+    priv poller: std.sys.Poller,
+    priv domain_id: u32,
+    priv seq: u32,
+    priv cache: net.ipfix.TemplateCache,
+    priv timeout_ms: u32,
+    priv poisoned: bool = false,
+}
+
+/// Connects an IPFIX-over-TLS 1.3 exporter using an explicit [[tls.TrustStore]]
+/// (avoids needing `std.sys.TlsRoots`).
+pub fn TlsExporter.connect_with_roots(
+    options: TlsExporterOptions,
+    move roots: tls.TrustStore,
+) -> TlsExporter needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(options.timeout_ms)
+    let sn: tls.ServerName = tls_server_name(options.server_name, options.collector)?
+    let cache: net.ipfix.TemplateCache = seeded_template_cache(net.ipfix.DEFAULT_MAX_TEMPLATES, 0u64)?
+    let seed: [u8; 32] = random_tls_seed()?
+    let fd: std.os.Fd = connect_tcp_nonblocking(options.collector, options.timeout_ms)?
+    let poller: std.sys.Poller = match try open_fd_poller(
+        fd.borrow(),
+        std.sys.Interest.of(.Readable).with(.Writable),
+    ) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: sn,
+        roots,
+    }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.client_manual(move cfg, move fd, seed, now) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    let stream: tls.io.Stream = match try drive_tls_handshake_loop(move init_hs, mut poller, deadline_ns) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            fail e
+        },
+    }
+    TlsExporter {
+        streams: [move stream],
+        poller,
+        domain_id: options.domain_id,
+        seq: 0u32,
+        cache,
+        timeout_ms: options.timeout_ms,
+        poisoned: false,
+    }
+}
+
+/// Connects an IPFIX-over-TLS 1.3 exporter using `options.trust` (`System` or `CaPem`).
+pub fn TlsExporter.connect(
+    options: TlsExporterOptions,
+) -> TlsExporter needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let roots: tls.TrustStore = tls_trust_store(options.trust)?
+    TlsExporter.connect_with_roots(options, move roots)?
+}
+
+pub fn TlsExporter.borrow_fd(e: TlsExporter) -> std.os.BorrowedFd from { e } {
+    e.streams[0].borrow_fd()
+}
+
+pub fn TlsExporter.sequence_number(e: TlsExporter) -> u32 { e.seq }
+pub fn TlsExporter.set_sequence_number(mut e: TlsExporter, seq: u32) { e.seq = seq }
+
+/// Encodes and transmits one IPFIX v10 message over TLS 1.3 with cumulative deadline `e.timeout_ms`.
+pub fn TlsExporter.send_ipfix(
+    mut e: TlsExporter,
+    msg: net.ipfix.Message,
+) -> u32 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if e.poisoned { fail .ConnectionClosed }
+    let now_s: u64 = now_wall_secs()
+    let sent_seq: u32 = e.seq
+    let out_msg: net.ipfix.Message = prepare_ipfix_msg(msg, e.domain_id, sent_seq, now_s)
+    let sess: net.ipfix.TransportSession = net.ipfix.TransportSession { version: net.ipfix.VERSION_IPFIX }
+    let wire: Vec<u8> = net.ipfix.encode_ipfix_session(out_msg, e.cache, sess, now_s) catch {
+        err => fail .Protocol(err)
+    }
+    let deadline_ns: u64 = deadline_from_ms(e.timeout_ms)
+    let s0: tls.io.Stream = e.streams.pop() catch {
+        std.NotFound {} => {
+            e.poisoned = true
+            fail .ConnectionClosed
+        },
+    }
+    let (s1, send_err) = send_tls_deadline(
+        move s0,
+        mut e.poller,
+        wire.view_of(),
+        deadline_ns,
+        mut e.poisoned,
+    )
+    e.streams.push(move s1)
+    if send_err is .Some(err) { fail err }
+    sync_exporter_cache(mut e.cache, sess, out_msg, now_s)
+    e.seq = wrapping_add_u32(e.seq, out_msg.records.len().to_u32())
+    sent_seq
+}
+
+/// Sends raw IPFIX bytes over TLS 1.3.
+pub fn TlsExporter.send_raw(
+    mut e: TlsExporter,
+    bytes: [u8],
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    if e.poisoned { fail .ConnectionClosed }
+    let deadline_ns: u64 = deadline_from_ms(e.timeout_ms)
+    let s0: tls.io.Stream = e.streams.pop() catch {
+        std.NotFound {} => {
+            e.poisoned = true
+            fail .ConnectionClosed
+        },
+    }
+    let (s1, send_err) = send_tls_deadline(move s0, mut e.poller, bytes, deadline_ns, mut e.poisoned)
+    e.streams.push(move s1)
+    if send_err is .Some(err) { fail err }
+}
+
+pub fn TlsExporter.close(move e: TlsExporter) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let TlsExporter { streams, poller, .. } = move e
+    close_poller_quiet(mut poller)
+    for stream in move streams {
+        let _ = stream.shutdown_write().close()
+    }
+}

@@ -1,0 +1,827 @@
+/// Wave 2C tests for `net.sflow`: InterfaceFormat (compact & expanded discard/multicast),
+/// ExtendedGateway AS_SET/AS_SEQUENCE & address_type == 0, DiscardedPacket (0:5),
+/// new flow/counter records, IEEE-754 f32 helpers, and expanded header parser.
+namespace net.sflow
+
+test "compact and expanded flow sample interface format bits preserve discard reason and multicast count" {
+    // Build a compact Flow Sample (0:1) on the wire with:
+    //   source_id = (2 << 24) | 77  (entPhysicalEntry #77)
+    //   input     = 0x4000_0102     (PacketDiscarded, reason = 258 ACL)
+    //   output    = 0x8000_000c     (MultipleDestinations, count = 12)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_u32_be(VERSION_5)
+    raw.push_u32_be(1); raw.push_bytes([192, 0, 2, 1])
+    raw.push_u32_be(0); raw.push_u32_be(42); raw.push_u32_be(5000); raw.push_u32_be(1)
+
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_u32_be(9)                        // sequence_number
+    sb.push_u32_be((2u32 << 24u32) | 77u32)  // compact source_id
+    sb.push_u32_be(1000)                     // sampling_rate
+    sb.push_u32_be(50_000)                   // sample_pool
+    sb.push_u32_be(3)                        // drops
+    sb.push_u32_be(0x4000_0102u32)           // input: PacketDiscarded(258 = DROP_REASON_ACL)
+    sb.push_u32_be(0x8000_000cu32)           // output: MultipleDestinations(12)
+    sb.push_u32_be(0)                        // 0 records
+    raw.push_u32_be(SAMPLE_FLOW)
+    raw.push_u32_be(sb.len().to_u32())
+    raw.push_bytes(sb.view_of())
+
+    let dec: Datagram = decode_datagram(raw.view_of())?
+    assert dec.samples.len() == 1
+    assert dec.samples[0].data_source() == .Some(DataSource { source_type: 2, source_index: 77 })
+    assert dec.samples[0].input_interface() == .Some(InterfaceRef.discarded(DROP_REASON_ACL))
+    assert dec.samples[0].output_interface() == .Some(InterfaceRef.multiple(12))
+
+    // Round-trip via encode_datagram (Expanded Flow 0:3) preserves format bits & values losslessly!
+    let re_wire: Vec<u8> = encode_datagram(dec)
+    let dec2: Datagram = decode_datagram(re_wire.view_of())?
+    assert dec2 == dec
+
+    // Compact pack/unpack helpers
+    assert InterfaceRef.from_compact(0x0000_002au32) == InterfaceRef.single(42)
+    assert InterfaceRef.to_compact(InterfaceRef.discarded(DROP_REASON_ACL)) == .Some(0x4000_0102u32)
+    assert InterfaceRef.to_compact(InterfaceRef.multiple(0x3fff_ffffu32)) == .Some(0xbfff_ffffu32)
+    assert InterfaceRef.to_compact(InterfaceRef.single(0x4000_0000u32)) is .None
+    assert DataSource.from_compact((2u32 << 24u32) | 77u32) == DataSource { source_type: 2, source_index: 77 }
+    assert DataSource.to_compact(DataSource { source_type: 2, source_index: 77 }) == .Some((2u32 << 24u32) | 77u32)
+    assert DataSource.to_compact(DataSource { source_type: 256, source_index: 1 }) is .None
+}
+
+test "extended gateway preserves AS_SET and AS_SEQUENCE segments and allows address_type == 0" {
+    let gw: FlowRecord = .ExtendedGateway {
+        next_hop: .None,
+        my_as: 65001,
+        src_as: 65000,
+        src_peer_as: 65000,
+        dst_as_path: [
+            AsPathSegment.as_sequence([3356, 2914]),
+            AsPathSegment.as_set([13335, 15169, 32934]),
+            AsPathSegment.as_sequence([64512]),
+        ],
+        communities: [0x0d1c_0064, 0x0b62_00c8],
+        local_pref: 200,
+    }
+    let router: FlowRecord = .ExtendedRouter {
+        next_hop: .None,
+        src_mask_len: 22,
+        dst_mask_len: 24,
+    }
+    let dg: Datagram = Datagram {
+        agent_addr: .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 10])),
+        sequence_number: 1,
+        uptime_ms: 10_000,
+        samples: [
+            .Flow {
+                sequence_number: 1,
+                source_id_type: 0,
+                source_id_index: 1,
+                sampling_rate: 1024,
+                sample_pool: 1024,
+                drops: 0,
+                input_format: .SingleInterface,
+                input_if: 1,
+                output_format: .SingleInterface,
+                output_if: 2,
+                records: [router, gw],
+            },
+        ],
+    }
+
+    let wire: Vec<u8> = encode_datagram(dg)
+    let dec: Datagram = decode_datagram(wire.view_of())?
+    assert dec == dg
+
+    match dec.samples[0] {
+        .Flow { records, .. } => {
+            assert records[0] is .ExtendedRouter { next_hop: .None, src_mask_len: 22, dst_mask_len: 24 }
+            assert records[1].flat_as_path() == [3356u32, 2914u32, 13335u32, 15169u32, 32934u32, 64512u32]
+            match records[1] {
+                .ExtendedGateway { next_hop, dst_as_path, .. } => {
+                    assert next_hop is .None
+                    assert dst_as_path.len() == 3
+                    assert dst_as_path[0].segment_type == .AsSequence && dst_as_path[0].asns == [3356u32, 2914u32]
+                    assert dst_as_path[1].segment_type == .AsSet && dst_as_path[1].asns == [13335u32, 15169u32, 32934u32]
+                    assert dst_as_path[2].segment_type == .AsSequence && dst_as_path[2].asns == [64512u32]
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "discarded packet sample (0:5) and all new flow records (tunnels, decap, vni, acl, function, transit, queue) round-trip" {
+    let dg: Datagram = Datagram {
+        agent_addr: .V6(std.sys.Ipv6Addr.parse("2001:db8::cafe")?),
+        sub_agent_id: 7,
+        sequence_number: 88,
+        uptime_ms: 420_000,
+        samples: [
+            .DiscardedPacket {
+                sequence_number: 14,
+                source_id: DataSource { source_type: 0, source_index: 25 },
+                drops: 120,
+                input: 25,
+                output: 30,
+                drop_reason: DROP_REASON_ACL,
+                records: [
+                    .ExtendedAcl { number: 101, name: "edge-in-deny", direction: 1 },
+                    .ExtendedFunction { symbol: "ip_rcv_core" },
+                    .ExtendedEgressQueue { queue: 3 },
+                    .ExtendedTransit { delay_ns: 4_500 },
+                    .ExtendedQueue { depth: 65_536 },
+                ],
+            },
+            .Flow {
+                sequence_number: 99,
+                source_id_type: 0,
+                source_id_index: 25,
+                sampling_rate: 512,
+                sample_pool: 51_200,
+                drops: 0,
+                input_format: .SingleInterface,
+                input_if: 25,
+                output_format: .MultipleDestinations,
+                output_if: 4,
+                records: [
+                    .ExtendedL2TunnelOut(SampledEthernetHeader {
+                        length: 1514,
+                        src_mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+                        dst_mac: [0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb],
+                        ethertype: 0x0800,
+                    }),
+                    .ExtendedL2TunnelIn(SampledEthernetHeader {
+                        length: 1500,
+                        src_mac: [0xaa, 0xbb, 0xcc, 0x00, 0x00, 0x01],
+                        dst_mac: [0xaa, 0xbb, 0xcc, 0x00, 0x00, 0x02],
+                        ethertype: 0x86dd,
+                    }),
+                    .ExtendedTunnelIpv4Out(SampledIpv4Header {
+                        length: 1450,
+                        protocol: 17,
+                        src_ip: std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]),
+                        dst_ip: std.sys.Ipv4Addr.from_octets([10, 0, 0, 2]),
+                        src_port: 55123,
+                        dst_port: 4789,
+                        tcp_flags: 0,
+                        tos: 0xb8,
+                    }),
+                    .ExtendedTunnelIpv4In(SampledIpv4Header {
+                        length: 1400,
+                        protocol: 47,
+                        src_ip: std.sys.Ipv4Addr.from_octets([10, 1, 0, 1]),
+                        dst_ip: std.sys.Ipv4Addr.from_octets([10, 1, 0, 2]),
+                        src_port: 0,
+                        dst_port: 0,
+                        tcp_flags: 0,
+                        tos: 0,
+                    }),
+                    .ExtendedTunnelIpv6Out(SampledIpv6Header {
+                        length: 1280,
+                        protocol: 17,
+                        src_ip: std.sys.Ipv6Addr.parse("2001:db8:1::1")?,
+                        dst_ip: std.sys.Ipv6Addr.parse("2001:db8:1::2")?,
+                        src_port: 61000,
+                        dst_port: 6081,
+                        tcp_flags: 0,
+                        priority: 4,
+                    }),
+                    .ExtendedTunnelIpv6In(SampledIpv6Header {
+                        length: 1200,
+                        protocol: 41,
+                        src_ip: std.sys.Ipv6Addr.parse("2001:db8:2::1")?,
+                        dst_ip: std.sys.Ipv6Addr.parse("2001:db8:2::2")?,
+                        src_port: 0,
+                        dst_port: 0,
+                        tcp_flags: 0,
+                        priority: 0,
+                    }),
+                    .ExtendedDecapOut { inner_header_offset: 50 },
+                    .ExtendedDecapIn { inner_header_offset: 54 },
+                    .ExtendedVniOut { vni: 10_001 },
+                    .ExtendedVniIn { vni: 20_002 },
+                ],
+            },
+        ],
+    }
+
+    let wire: Vec<u8> = encode_datagram(dg)
+    let dec: Datagram = decode_datagram(wire.view_of())?
+    assert dec == dg
+    assert dec.samples[0].data_source() == .Some(DataSource { source_type: 0, source_index: 25 })
+    assert dec.samples[0].input_interface() == .Some(InterfaceRef.single(25))
+    assert dec.samples[0].output_interface() == .Some(InterfaceRef.single(30))
+}
+
+test "new counter records (PortName, OpticalSfp, Pfc, HostDisk, Mib2*, HttpCounters, AppCounters) and f32 helpers round-trip" {
+    let cpu: HostCpuCounters = HostCpuCounters { cpu_num: 32, uptime: 123_456 }.with_loads(1.5f32, 0.75f32, 0.25f32)
+    assert cpu.load_1m() == 1.5f32
+    assert cpu.load_5m() == 0.75f32
+    assert cpu.load_15m() == 0.25f32
+
+    // Verify load_f32_be / f32_from_ieee754_bits / f32_to_ieee754_bits
+    let fbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    fbuf.push_u32_be(f32_to_ieee754_bits(3.25f32))
+    assert load_f32_be(fbuf.view_of(), 0)? == 3.25f32
+    assert f32_from_ieee754_bits(0x3fc0_0000u32) == 1.5f32
+    assert (try load_f32_be(fbuf.view_of(), 2)) is .Err(.Truncated)
+
+    let sfp: OpticalSfpCounters = OpticalSfpCounters {
+        module_id: 4,
+        module_total_lanes: 4,
+        module_supply_voltage: 3300,
+        module_temperature: -5500, // -5.5 °C (signed negative temperature!)
+        lanes: [
+            OpticalLane {
+                lane_index: 1,
+                tx_bias_current: 35_000, // 35.0 mA
+                tx_power: 1000,          // 1.0 mW = 0.0 dBm
+                tx_power_min: 500,
+                tx_power_max: 2000,
+                tx_wavelength: 1310,
+                rx_power: 100,           // 0.1 mW = -10.0 dBm
+                rx_power_min: 50,
+                rx_power_max: 1500,
+                rx_wavelength: 1310,
+            },
+            OpticalLane {
+                lane_index: 2,
+                tx_bias_current: 36_000,
+                tx_power: 0,
+                rx_power: 0,
+                tx_wavelength: 1310,
+                rx_wavelength: 1310,
+            },
+        ],
+    }
+    assert sfp.supply_voltage_v() == 3.3f32
+    assert sfp.temperature_c() == -5.5f32
+    assert sfp.lanes[0].tx_bias_ma() == 35.0f32
+    assert sfp.lanes[0].tx_power_mw() == 1.0f32
+    assert sfp.lanes[0].rx_power_mw() == 0.1f32
+    assert sfp.lanes[0].tx_power_dbm() is .Some(dbm) && dbm > -0.01f32 && dbm < 0.01f32
+    assert sfp.lanes[0].rx_power_dbm() is .Some(rdbm) && rdbm > -10.01f32 && rdbm < -9.99f32
+    assert sfp.lanes[1].tx_power_dbm() is .None && sfp.lanes[1].rx_power_dbm() is .None
+
+    let dg: Datagram = Datagram {
+        agent_addr: .V4(std.sys.Ipv4Addr.from_octets([10, 20, 30, 40])),
+        sequence_number: 77,
+        uptime_ms: 999_000,
+        samples: [
+            .Counter {
+                sequence_number: 5,
+                source_id_type: 0,
+                source_id_index: 12,
+                records: [
+                    .PortName { name: "Ethernet1/12" },
+                    .OpticalSfp(sfp),
+                    .Pfc(PfcCounters { requests: 10, indications: 20, pause_duration: 500, storm_detected: 1, storm_restored: 1 }),
+                    .HostCpu(cpu),
+                    .HostDisk(HostDiskCounters {
+                        disk_total: 4_000_000_000_000,
+                        disk_free: 1_500_000_000_000,
+                        part_max_used: 6250,
+                        reads: 100_000,
+                        bytes_read: 9_000_000_000,
+                        read_time: 12_345,
+                        writes: 50_000,
+                        bytes_written: 4_500_000_000,
+                        write_time: 6_789,
+                    }),
+                    .Mib2Ip(Mib2IpCounters {
+                        ip_forwarding: 1,
+                        ip_default_ttl: 64,
+                        ip_in_receives: 500_000,
+                        ip_in_delivers: 499_900,
+                        ip_out_requests: 300_000,
+                        ip_frag_creates: 12,
+                    }),
+                    .Mib2Icmp(Mib2IcmpCounters {
+                        icmp_in_msgs: 200,
+                        icmp_in_echos: 150,
+                        icmp_out_msgs: 195,
+                        icmp_out_echo_reps: 150,
+                        icmp_out_addr_mask_reps: 2,
+                    }),
+                    .Mib2Tcp(Mib2TcpCounters {
+                        tcp_rto_algorithm: 4,
+                        tcp_rto_min: 200,
+                        tcp_rto_max: 120_000,
+                        tcp_max_conn: 65_535,
+                        tcp_active_opens: 1200,
+                        tcp_passive_opens: 3400,
+                        tcp_curr_estab: 88,
+                        tcp_in_segs: 900_000,
+                        tcp_out_segs: 850_000,
+                        tcp_retrans_segs: 42,
+                        tcp_in_csum_errors: 3,
+                    }),
+                    .Mib2Udp(Mib2UdpCounters {
+                        udp_in_datagrams: 70_000,
+                        udp_no_ports: 15,
+                        udp_in_errors: 2,
+                        udp_out_datagrams: 68_000,
+                        udp_rcvbuf_errors: 4,
+                        udp_sndbuf_errors: 1,
+                        udp_in_csum_errors: 0,
+                    }),
+                    .HttpCounters(HttpCounters {
+                        method_option_count: 10,
+                        method_get_count: 50_000,
+                        method_post_count: 12_000,
+                        status_2xx_count: 60_000,
+                        status_4xx_count: 1_900,
+                        status_5xx_count: 110,
+                    }),
+                    .AppCounters(AppCounters {
+                        application: "checkout-api",
+                        status_ok: 99_500,
+                        errors_timeout: 12,
+                        errors_internal_error: 3,
+                        errors_unauthorized: 7,
+                    }),
+                ],
+            },
+        ],
+    }
+
+    let wire: Vec<u8> = encode_datagram(dg)
+    assert decode_datagram(wire.view_of())? == dg
+
+    // Adversarial huge num_lanes in OpticalSfp fails cleanly without OOM!
+    let evil: std.bytes.Bytes = std.bytes.Bytes.new()
+    evil.push_u32_be(VERSION_5)
+    evil.push_u32_be(1); evil.push_bytes([10, 0, 0, 1])
+    evil.push_u32_be(0); evil.push_u32_be(1); evil.push_u32_be(1); evil.push_u32_be(1)
+    let cs: std.bytes.Bytes = std.bytes.Bytes.new()
+    cs.push_u32_be(1); cs.push_u32_be(0); cs.push_u32_be(1); cs.push_u32_be(1)
+    cs.push_u32_be(COUNTER_OPTICAL_SFP); cs.push_u32_be(20)
+    cs.push_u32_be(1); cs.push_u32_be(4); cs.push_u32_be(3300); cs.push_u32_be(40_000)
+    cs.push_u32_be(0xffff_ffffu32) // bogus lane count
+    evil.push_u32_be(SAMPLE_EXPANDED_COUNTER); evil.push_u32_be(cs.len().to_u32()); evil.push_bytes(cs.view_of())
+    assert (try decode_datagram(evil.view_of())) is .Err(.Truncated)
+}
+
+test "headers: 0x9100 3-VLAN stack, ARP, PPPoE, IP-in-IP, SCTP, ESP" {
+    // 1. 3-VLAN stack: 0x9100 (VID 100, PCP 5, DEI true) -> 0x88a8 (VID 200) -> 0x8100 (VID 300) -> IPv4 SCTP
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    b1.push_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    b1.push_u16_be(0x9100); b1.push_u16_be((5u16 << 13u16) | 0x1000u16 | 100u16)
+    b1.push_u16_be(0x88a8); b1.push_u16_be(200u16)
+    b1.push_u16_be(0x8100); b1.push_u16_be(300u16)
+    b1.push_u16_be(0x0800)
+    // IPv4 proto=132 (SCTP)
+    b1.push_bytes([0x45, 0x00, 0x00, 0x20, 0, 1, 0, 0, 64, 132, 0, 0, 198, 51, 100, 1, 203, 0, 113, 1])
+    // SCTP: sport=2905, dport=2906, vtag=0xdead_beef
+    b1.push_u16_be(2905); b1.push_u16_be(2906); b1.push_u32_be(0xdead_beefu32)
+    let s1: HeaderSummary = parse_header_summary(HEADER_ETHERNET_ISO88023, b1.view_of())?
+    assert s1.vlans.len() == 3
+    assert s1.vlans[0] == VlanTag { tpid: 0x9100, pcp: 5, dei: true, vid: 100 }
+    assert s1.vlans[1] == VlanTag { tpid: 0x88a8, pcp: 0, dei: false, vid: 200 }
+    assert s1.vlans[2] == VlanTag { tpid: 0x8100, pcp: 0, dei: false, vid: 300 }
+    assert s1.outer_vlan_id == .Some(100u16) && s1.vlan_id == .Some(300u16)
+    assert s1.ip_proto == .Some(132u8)
+    assert s1.src_port == .Some(2905u16) && s1.dst_port == .Some(2906u16)
+    assert s1.sctp_vtag == .Some(0xdead_beefu32)
+
+    // 2. ARP request over Ethernet (0x0806)
+    let b_arp: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_arp.push_bytes([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01, 0x08, 0x06])
+    b_arp.push_u16_be(1); b_arp.push_u16_be(0x0800); b_arp.push_byte(6); b_arp.push_byte(4); b_arp.push_u16_be(1)
+    b_arp.push_bytes([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01, 192, 0, 2, 10])
+    b_arp.push_bytes([0, 0, 0, 0, 0, 0, 192, 0, 2, 1])
+    let s_arp: HeaderSummary = parse_header_summary(HEADER_ETHERNET_ISO88023, b_arp.view_of())?
+    assert s_arp.ethertype == 0x0806u16
+    assert s_arp.arp == .Some(ArpSummary {
+        operation: 1,
+        sender_mac: MacAddr { octets: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01] },
+        sender_ip: std.sys.Ipv4Addr.from_octets([192, 0, 2, 10]),
+        target_mac: MacAddr { octets: [0, 0, 0, 0, 0, 0] },
+        target_ip: std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]),
+    })
+
+    // 3. PPPoE Session (0x8864, session_id=0x1234, PPP=0x0021 IPv4 -> ESP proto=50)
+    let b_ppp: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_ppp.push_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x88, 0x64])
+    b_ppp.push_byte(0x11); b_ppp.push_byte(0x00); b_ppp.push_u16_be(0x1234); b_ppp.push_u16_be(30)
+    b_ppp.push_u16_be(0x0021) // PPP IPv4
+    b_ppp.push_bytes([0x45, 0x00, 0x00, 0x1c, 0, 1, 0, 0, 64, 50, 0, 0, 198, 51, 100, 5, 203, 0, 113, 9])
+    b_ppp.push_u32_be(0x1122_3344u32); b_ppp.push_u32_be(42u32) // ESP SPI + seq
+    let s_ppp: HeaderSummary = parse_header_summary(HEADER_ETHERNET_ISO88023, b_ppp.view_of())?
+    assert s_ppp.pppoe_session_id == .Some(0x1234u16)
+    assert s_ppp.pppoe_protocol == .Some(0x0021u16)
+    assert s_ppp.ethertype == 0x0800u16
+    assert s_ppp.ip_proto == .Some(50u8)
+    assert s_ppp.esp_spi == .Some(0x1122_3344u32) && s_ppp.esp_seq == .Some(42u32)
+
+    // 4. IPv4-in-IPv4 (proto=4) and IPv6-in-IPv4 (proto=41)
+    let b_ip4: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_ip4.push_bytes([0x45, 0x00, 0x00, 0x3c, 0, 1, 0, 0, 64, 4, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    b_ip4.push_bytes([0x45, 0xb8, 0x00, 0x28, 0, 2, 0, 0, 55, 6, 0, 0, 172, 16, 0, 1, 172, 16, 0, 2])
+    b_ip4.push_u16_be(44444); b_ip4.push_u16_be(443)
+    b_ip4.push_bytes([0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x12, 0xff, 0xff]) // SYN+ACK (0x12)
+    let s_ip4: HeaderSummary = parse_header_summary(HEADER_IPV4, b_ip4.view_of())?
+    assert s_ip4.ip_proto == .Some(4u8)
+    assert s_ip4.inner_src_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([172, 16, 0, 1])))
+    assert s_ip4.inner_dst_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([172, 16, 0, 2])))
+    assert s_ip4.inner_dscp == .Some(46u8) && s_ip4.inner_ttl == .Some(55u8)
+    assert s_ip4.inner_src_port == .Some(44444u16) && s_ip4.inner_dst_port == .Some(443u16)
+    assert s_ip4.inner_tcp_flags == .Some(0x12u8)
+
+    let b_ip6: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_ip6.push_bytes([0x45, 0x00, 0x00, 0x40, 0, 1, 0, 0, 64, 41, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    b_ip6.push_bytes([0x60, 0x00, 0x00, 0x00, 0x00, 0x08, 58, 60]) // IPv6 ICMPv6 (58), hop=60
+    b_ip6.push_bytes(std.sys.Ipv6Addr.parse("2001:db8::a")?.octets())
+    b_ip6.push_bytes(std.sys.Ipv6Addr.parse("2001:db8::b")?.octets())
+    b_ip6.push_bytes([128, 0, 0, 0, 0, 0, 0, 0]) // Echo Request
+    let s_ip6: HeaderSummary = parse_header_summary(HEADER_IPV4, b_ip6.view_of())?
+    assert s_ip6.ip_proto == .Some(41u8)
+    assert s_ip6.inner_src_ip == .Some(.V6(std.sys.Ipv6Addr.parse("2001:db8::a")?))
+    assert s_ip6.inner_ttl == .Some(60u8)
+    assert s_ip6.inner_icmp_type == .Some(128u8) && s_ip6.inner_icmp_code == .Some(0u8)
+}
+
+test "headers: custom VXLAN/Geneve ports, inner MAC/VLAN/L4, MPLS BoS & PW control word, GRE v0 routing & v1 PPTP" {
+    // 1. Linux VXLAN on UDP/8472 with inner MAC + VLAN 777 + TCP SYN
+    let vx: std.bytes.Bytes = std.bytes.Bytes.new()
+    vx.push_bytes([0x45, 0x00, 0x00, 0x64, 0, 1, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    vx.push_u16_be(54321); vx.push_u16_be(8472); vx.push_u16_be(72); vx.push_u16_be(0)
+    vx.push_bytes([0x08, 0, 0, 0, 0x01, 0x02, 0x03, 0x00]) // VNI = 0x010203 = 66051
+    vx.push_bytes([0xde, 0xad, 0x00, 0x00, 0x00, 0x02, 0xde, 0xad, 0x00, 0x00, 0x00, 0x01])
+    vx.push_u16_be(0x8100); vx.push_u16_be(777u16); vx.push_u16_be(0x0800)
+    vx.push_bytes([0x45, 0x00, 0x00, 0x28, 0, 2, 0, 0, 64, 6, 0, 0, 192, 168, 10, 1, 192, 168, 10, 2])
+    vx.push_u16_be(12345); vx.push_u16_be(80)
+    vx.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0x50, 0x02, 0, 0])
+
+    // Default options ignore UDP/8472
+    let svx_def: HeaderSummary = parse_header_summary(HEADER_IPV4, vx.view_of())?
+    assert svx_def.vxlan_vni is .None && svx_def.inner_src_ip is .None
+
+    // Linux VXLAN options parse VNI + inner MAC/VLAN/TCP flags
+    let svx_lin: HeaderSummary = parse_header_summary_with_options(HEADER_IPV4, vx.view_of(), ParseOptions.with_linux_vxlan())?
+    assert svx_lin.vxlan_vni == .Some(0x010203u32)
+    assert svx_lin.inner_src_mac == .Some(MacAddr { octets: [0xde, 0xad, 0x00, 0x00, 0x00, 0x01] })
+    assert svx_lin.inner_dst_mac == .Some(MacAddr { octets: [0xde, 0xad, 0x00, 0x00, 0x00, 0x02] })
+    assert svx_lin.inner_vlans.len() == 1 && svx_lin.inner_vlans[0].vid == 777u16
+    assert svx_lin.inner_tcp_flags == .Some(0x02u8)
+
+    // 2. Custom Geneve port 6082
+    let gn: std.bytes.Bytes = std.bytes.Bytes.new()
+    gn.push_bytes([0x45, 0x00, 0x00, 0x50, 0, 1, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    gn.push_u16_be(50000); gn.push_u16_be(6082); gn.push_u16_be(56); gn.push_u16_be(0)
+    gn.push_bytes([0x00, 0x00, 0x08, 0x00, 0x00, 0x22, 0x33, 0x00]) // VNI=0x2233, proto=IPv4
+    gn.push_bytes([0x45, 0x00, 0x00, 0x1c, 0, 2, 0, 0, 64, 17, 0, 0, 10, 9, 8, 7, 10, 9, 8, 8])
+    gn.push_u16_be(9000); gn.push_u16_be(9001)
+    let gn_opts: ParseOptions = ParseOptions { vxlan_ports: [4789u16], geneve_ports: [6081u16, 6082u16] }
+    let sgn: HeaderSummary = parse_header_summary_with_options(HEADER_IPV4, gn.view_of(), gn_opts)?
+    assert sgn.geneve_vni == .Some(0x002233u32)
+    assert sgn.inner_src_port == .Some(9000u16) && sgn.inner_dst_port == .Some(9001u16)
+
+    // 3. MPLS without BoS after >16 labels must NOT misinterpret next byte (0x45) as IPv4!
+    let m_nobos: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..16u32 {
+        m_nobos.push_u32_be(((100u32 + i) << 12u32) | 0x40u32) // BoS = 0 on all 16
+    }
+    m_nobos.push_bytes([0x45, 0x00, 0x00, 0x14, 0, 1, 0, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    let sm_no: HeaderSummary = parse_header_summary(HEADER_MPLS, m_nobos.view_of())?
+    assert sm_no.mpls_labels.len() == 16 && sm_no.src_ip is .None && sm_no.ethertype == 0u16
+
+    // 4. MPLS + RFC 4385 Pseudowire Control Word (nibble == 0) -> inner Ethernet + IPv4/UDP
+    let m_pw: std.bytes.Bytes = std.bytes.Bytes.new()
+    m_pw.push_bytes([0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x88, 0x47])
+    m_pw.push_u32_be((50001u32 << 12u32) | 0x0000_0140u32) // BoS = 1
+    m_pw.push_u32_be(0x0000_002au32) // RFC 4385 PW Control Word (first nibble = 0, seq = 42)
+    m_pw.push_bytes([0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0x08, 0x00])
+    m_pw.push_bytes([0x45, 0x00, 0x00, 0x1c, 0, 1, 0, 0, 64, 17, 0, 0, 192, 0, 2, 5, 192, 0, 2, 6])
+    m_pw.push_u16_be(5353); m_pw.push_u16_be(5353)
+    let sm_pw: HeaderSummary = parse_header_summary(HEADER_ETHERNET_ISO88023, m_pw.view_of())?
+    assert sm_pw.mpls_labels == [50001u32]
+    assert sm_pw.mpls_pw_control_word == .Some(0x0000_002au32)
+    assert sm_pw.inner_src_mac == .Some(MacAddr { octets: [0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb] })
+    assert sm_pw.inner_src_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 5])))
+    assert sm_pw.inner_dst_port == .Some(5353u16)
+
+    // 5. GRE v0 with Routing flag (R=1, C=0): Checksum+Offset (4B) + 1 SRE (4B hdr + 4B data) + terminator SRE (4B)
+    let gre_r: std.bytes.Bytes = std.bytes.Bytes.new()
+    gre_r.push_bytes([0x45, 0x00, 0x00, 0x48, 0, 1, 0, 0, 64, 47, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    gre_r.push_u16_be(0x4000u16); gre_r.push_u16_be(0x0800u16) // R=1, Ver=0, proto=IPv4
+    gre_r.push_u16_be(0); gre_r.push_u16_be(0)                 // Checksum + Offset (present because R=1!)
+    gre_r.push_u16_be(0x0800); gre_r.push_byte(0); gre_r.push_byte(4); gre_r.push_bytes([10, 0, 0, 9]) // SRE #1
+    gre_r.push_u16_be(0); gre_r.push_byte(0); gre_r.push_byte(0) // SRE terminator (len=0)
+    gre_r.push_bytes([0x45, 0x00, 0x00, 0x1c, 0, 2, 0, 0, 64, 17, 0, 0, 172, 16, 5, 1, 172, 16, 5, 2])
+    gre_r.push_u16_be(7000); gre_r.push_u16_be(7001)
+    let sgre_r: HeaderSummary = parse_header_summary(HEADER_IPV4, gre_r.view_of())?
+    assert sgre_r.gre_protocol == .Some(0x0800u16)
+    assert sgre_r.inner_src_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([172, 16, 5, 1])))
+    assert sgre_r.inner_dst_port == .Some(7001u16)
+
+    // 6. GRE v1 (PPTP, RFC 2637) with K=1, S=1, A=1 (0x3081), proto=0x880b (PPP -> IPv4 -> TCP)
+    let gre_pptp: std.bytes.Bytes = std.bytes.Bytes.new()
+    gre_pptp.push_bytes([0x45, 0x00, 0x00, 0x50, 0, 1, 0, 0, 64, 47, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    gre_pptp.push_u16_be(0x3081u16); gre_pptp.push_u16_be(0x880bu16) // K=1, S=1, A=1, Ver=1, PPP
+    gre_pptp.push_u16_be(28); gre_pptp.push_u16_be(123)              // payload_len=28, call_id=123
+    gre_pptp.push_u32_be(10); gre_pptp.push_u32_be(9)                // seq=10, ack=9
+    gre_pptp.push_bytes([0xff, 0x03, 0x00, 0x21])                    // PPP HDLC + IPv4
+    gre_pptp.push_bytes([0x45, 0x00, 0x00, 0x18, 0, 2, 0, 0, 64, 6, 0, 0, 192, 168, 99, 1, 192, 168, 99, 2])
+    gre_pptp.push_u16_be(41000); gre_pptp.push_u16_be(22)
+    let sgre_p: HeaderSummary = parse_header_summary(HEADER_IPV4, gre_pptp.view_of())?
+    assert sgre_p.gre_protocol == .Some(0x880bu16)
+    assert sgre_p.inner_src_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([192, 168, 99, 1])))
+    assert sgre_p.inner_dst_port == .Some(22u16)
+
+    // 7. Unknown GRE version (ver=2) is safely ignored (no bogus inner parse)
+    let gre_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    gre_bad.push_bytes([0x45, 0x00, 0x00, 0x30, 0, 1, 0, 0, 64, 47, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    gre_bad.push_u16_be(0x0002u16); gre_bad.push_u16_be(0x0800u16)
+    gre_bad.push_bytes([0x45, 0x00, 0x00, 0x14, 0, 2, 0, 0, 64, 17, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2])
+    let sgre_bad: HeaderSummary = parse_header_summary(HEADER_IPV4, gre_bad.view_of())?
+    assert sgre_bad.gre_protocol is .None && sgre_bad.inner_src_ip is .None
+
+    // 8. GRE v1 PPTP ACK-only (payload_len == 0) records gre_protocol without bogus inner parse
+    let gre_ack: std.bytes.Bytes = std.bytes.Bytes.new()
+    gre_ack.push_bytes([0x45, 0x00, 0x00, 0x30, 0, 1, 0, 0, 64, 47, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    gre_ack.push_u16_be(0x2081u16); gre_ack.push_u16_be(0x880bu16) // K=1, A=1, Ver=1
+    gre_ack.push_u16_be(0); gre_ack.push_u16_be(55)                // payload_len=0 (ACK-only)
+    gre_ack.push_u32_be(99)                                        // ack=99
+    let sgre_ack: HeaderSummary = parse_header_summary(HEADER_IPV4, gre_ack.view_of())?
+    assert sgre_ack.gre_protocol == .Some(0x880bu16) && sgre_ack.inner_src_ip is .None
+
+    // 9. PPPoE Session carrying IPv6 (0x0057) -> ESP (payload_len = 2B PPP + 40B IPv6 + 8B ESP = 50B)
+    let b_ppp6: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_ppp6.push_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x88, 0x64])
+    b_ppp6.push_byte(0x11); b_ppp6.push_byte(0x00); b_ppp6.push_u16_be(0x0042); b_ppp6.push_u16_be(50)
+    b_ppp6.push_u16_be(0x0057) // PPP IPv6
+    b_ppp6.push_bytes([0x60, 0x00, 0x00, 0x00, 0x00, 0x08, 50, 64]) // next_hdr=50 (ESP)
+    b_ppp6.push_bytes(std.sys.Ipv6Addr.parse("2001:db8::1")?.octets())
+    b_ppp6.push_bytes(std.sys.Ipv6Addr.parse("2001:db8::2")?.octets())
+    b_ppp6.push_u32_be(0xaabb_ccddu32); b_ppp6.push_u32_be(7u32)
+    let s_ppp6: HeaderSummary = parse_header_summary(HEADER_ETHERNET_ISO88023, b_ppp6.view_of())?
+    assert s_ppp6.pppoe_session_id == .Some(0x0042u16)
+    assert s_ppp6.pppoe_protocol == .Some(0x0057u16)
+    assert s_ppp6.ethertype == 0x86ddu16
+    assert s_ppp6.esp_spi == .Some(0xaabb_ccddu32) && s_ppp6.esp_seq == .Some(7u32)
+}
+
+test "legacy short Mib2Tcp/Mib2Udp, compact counter sample (0:2), and OOM safety on DiscardedPacket & ExtendedGateway" {
+    // 1. Compact Counter Sample (0:2) with legacy 56B Mib2Tcp (14 u32s) and 16B Mib2Udp (4 u32s)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_u32_be(VERSION_5)
+    raw.push_u32_be(1); raw.push_bytes([198, 51, 100, 2])
+    raw.push_u32_be(0); raw.push_u32_be(1); raw.push_u32_be(500); raw.push_u32_be(1)
+    let cs: std.bytes.Bytes = std.bytes.Bytes.new()
+    cs.push_u32_be(10)                       // seq
+    cs.push_u32_be((1u32 << 24u32) | 400u32) // compact source_id (VLAN 400)
+    cs.push_u32_be(2)                        // 2 records
+    cs.push_u32_be(COUNTER_MIB2_TCP); cs.push_u32_be(56)
+    for i in 1..15u32 { cs.push_u32_be(i) }
+    cs.push_u32_be(COUNTER_MIB2_UDP); cs.push_u32_be(16)
+    cs.push_u32_be(100); cs.push_u32_be(2); cs.push_u32_be(1); cs.push_u32_be(95)
+    raw.push_u32_be(SAMPLE_COUNTER); raw.push_u32_be(cs.len().to_u32()); raw.push_bytes(cs.view_of())
+
+    let dec: Datagram = decode_datagram(raw.view_of())?
+    assert dec.samples.len() == 1
+    assert dec.samples[0].data_source() == .Some(DataSource { source_type: 1, source_index: 400 })
+    match dec.samples[0] {
+        .Counter { records, .. } => {
+            assert records.len() == 2
+            assert records[0] is .Mib2Tcp(t) && t.tcp_rto_algorithm == 1 && t.tcp_out_rsts == 14 && t.tcp_in_csum_errors == 0
+            assert records[1] is .Mib2Udp(u) && u.udp_in_datagrams == 100 && u.udp_out_datagrams == 95 && u.udp_rcvbuf_errors == 0
+        },
+        _ => assert false,
+    }
+
+    // 2. DiscardedPacket (0:5) with huge record count fails Truncated cleanly without OOM
+    let evil_dp: std.bytes.Bytes = std.bytes.Bytes.new()
+    evil_dp.push_u32_be(VERSION_5)
+    evil_dp.push_u32_be(1); evil_dp.push_bytes([10, 0, 0, 1])
+    evil_dp.push_u32_be(0); evil_dp.push_u32_be(1); evil_dp.push_u32_be(1); evil_dp.push_u32_be(1)
+    let dp: std.bytes.Bytes = std.bytes.Bytes.new()
+    dp.push_u32_be(1); dp.push_u32_be(0); dp.push_u32_be(5)
+    dp.push_u32_be(0); dp.push_u32_be(5); dp.push_u32_be(6); dp.push_u32_be(DROP_REASON_TTL_EXCEEDED)
+    dp.push_u32_be(0xffff_ffffu32) // bogus record count
+    evil_dp.push_u32_be(SAMPLE_DISCARDED_PACKET); evil_dp.push_u32_be(dp.len().to_u32()); evil_dp.push_bytes(dp.view_of())
+    assert (try decode_datagram(evil_dp.view_of())) is .Err(.Truncated)
+}
+
+test "mib2_icmp (0:2008) exact 100-byte 25-field wire layout and exact sflow_drops.txt reason constants" {
+    // Exact sflow_drops.txt EnumSFLDropReason constants (no shifted >= 256 values).
+    assert DROP_REASON_NET_UNREACHABLE == 0u32
+    assert DROP_REASON_HOST_UNREACHABLE == 1u32
+    assert DROP_REASON_PROTOCOL_UNREACHABLE == 2u32
+    assert DROP_REASON_PORT_UNREACHABLE == 3u32
+    assert DROP_REASON_FRAG_NEEDED == 4u32
+    assert DROP_REASON_UNKNOWN == 256u32
+    assert DROP_REASON_TTL_EXCEEDED == 257u32
+    assert DROP_REASON_ACL == 258u32
+    assert DROP_REASON_NO_BUFFER_SPACE == 259u32
+    assert DROP_REASON_RED == 260u32
+    assert DROP_REASON_TRAFFIC_SHAPING == 261u32
+    assert DROP_REASON_PKT_TOO_BIG == 262u32
+    assert DROP_REASON_SRC_MAC_IS_MULTICAST == 263u32
+
+    // Encode Mib2IcmpCounters (0:2008) and assert the wire record length is EXACTLY 100 bytes (25 u32s).
+    let icmp: Mib2IcmpCounters = Mib2IcmpCounters {
+        icmp_in_msgs: 1,
+        icmp_in_errors: 2,
+        icmp_in_dest_unreachs: 3,
+        icmp_in_time_excds: 4,
+        icmp_in_parm_probs: 5,
+        icmp_in_src_quenchs: 6,
+        icmp_in_redirects: 7,
+        icmp_in_echos: 8,
+        icmp_in_echo_reps: 9,
+        icmp_in_timestamps: 10,
+        icmp_in_addr_masks: 11,
+        icmp_in_addr_mask_reps: 12,
+        icmp_out_msgs: 13,
+        icmp_out_errors: 14,
+        icmp_out_dest_unreachs: 15,
+        icmp_out_time_excds: 16,
+        icmp_out_parm_probs: 17,
+        icmp_out_src_quenchs: 18,
+        icmp_out_redirects: 19,
+        icmp_out_echos: 20,
+        icmp_out_echo_reps: 21,
+        icmp_out_timestamps: 22,
+        icmp_out_timestamp_reps: 23,
+        icmp_out_addr_masks: 24,
+        icmp_out_addr_mask_reps: 25,
+    }
+    let dg: Datagram = Datagram {
+        agent_addr: .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 9])),
+        sequence_number: 1,
+        uptime_ms: 1000,
+        samples: [
+            .Counter {
+                sequence_number: 1,
+                source_id_type: 0,
+                source_id_index: 1,
+                records: [.Mib2Icmp(icmp)],
+            },
+        ],
+    }
+    let wire: Vec<u8> = encode_datagram(dg)
+    // Datagram header (IPv4): 28B; Expanded Counter sample header (tag+len+seq+stype+sidx+rcount): 24B;
+    // Counter record header: tag at 52..56, length at 56..60, body at 60..160 (100B).
+    assert wire.len() == 160u64
+    assert std.bytes.load_u32_be(wire.view_of(), 52) == COUNTER_MIB2_ICMP
+    assert std.bytes.load_u32_be(wire.view_of(), 56) == 100u32
+    assert decode_datagram(wire.view_of())? == dg
+
+    // Decode a raw 100-byte wire 0:2008 record built directly from 25 big-endian u32s (101..=125).
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_u32_be(VERSION_5)
+    raw.push_u32_be(1); raw.push_bytes([192, 0, 2, 8])
+    raw.push_u32_be(0); raw.push_u32_be(2); raw.push_u32_be(2000); raw.push_u32_be(1)
+    let cs: std.bytes.Bytes = std.bytes.Bytes.new()
+    cs.push_u32_be(1); cs.push_u32_be(0); cs.push_u32_be(1); cs.push_u32_be(1)
+    cs.push_u32_be(COUNTER_MIB2_ICMP); cs.push_u32_be(100)
+    for v in 101u32..126u32 { cs.push_u32_be(v) }
+    raw.push_u32_be(SAMPLE_EXPANDED_COUNTER); raw.push_u32_be(cs.len().to_u32()); raw.push_bytes(cs.view_of())
+
+    let dec_raw: Datagram = decode_datagram(raw.view_of())?
+    assert dec_raw.samples[0] is .Counter { records, .. }
+        && records.len() == 1
+        && records[0] is .Mib2Icmp(ic)
+        && ic.icmp_in_msgs == 101u32
+        && ic.icmp_in_timestamps == 110u32
+        && ic.icmp_in_addr_masks == 111u32
+        && ic.icmp_in_addr_mask_reps == 112u32
+        && ic.icmp_out_msgs == 113u32
+        && ic.icmp_out_timestamps == 122u32
+        && ic.icmp_out_timestamp_reps == 123u32
+        && ic.icmp_out_addr_masks == 124u32
+        && ic.icmp_out_addr_mask_reps == 125u32
+
+    // Truncated 96-byte (24-field) 0:2008 record must fail Truncated.
+    let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad.push_u32_be(VERSION_5)
+    bad.push_u32_be(1); bad.push_bytes([192, 0, 2, 8])
+    bad.push_u32_be(0); bad.push_u32_be(3); bad.push_u32_be(3000); bad.push_u32_be(1)
+    let cs_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    cs_bad.push_u32_be(1); cs_bad.push_u32_be(0); cs_bad.push_u32_be(1); cs_bad.push_u32_be(1)
+    cs_bad.push_u32_be(COUNTER_MIB2_ICMP); cs_bad.push_u32_be(96)
+    for v in 1u32..25u32 { cs_bad.push_u32_be(v) }
+    bad.push_u32_be(SAMPLE_EXPANDED_COUNTER); bad.push_u32_be(cs_bad.len().to_u32()); bad.push_bytes(cs_bad.view_of())
+    assert (try decode_datagram(bad.view_of())) is .Err(.Truncated)
+}
+
+test "headers regressions: max_tunnel_depth exactness, stale inner L3/L4 clearing, IP version nibble, GRE SRE terminator, PPPoE payload_len" {
+    // 1. max_tunnel_depth exactness: outer IPv4 + 4 nested IPv4-in-IPv4 tunnels -> UDP 4001->4002
+    let nest: std.bytes.Bytes = std.bytes.Bytes.new()
+    nest.push_bytes([0x45, 0x00, 0x00, 0x6c, 0, 1, 0, 0, 64, 4, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]) // outer
+    nest.push_bytes([0x45, 0x00, 0x00, 0x58, 0, 2, 0, 0, 63, 4, 0, 0, 10, 1, 0, 1, 10, 1, 0, 2]) // tunnel depth 1
+    nest.push_bytes([0x45, 0x00, 0x00, 0x44, 0, 3, 0, 0, 62, 4, 0, 0, 10, 2, 0, 1, 10, 2, 0, 2]) // tunnel depth 2
+    nest.push_bytes([0x45, 0x00, 0x00, 0x30, 0, 4, 0, 0, 61, 4, 0, 0, 10, 3, 0, 1, 10, 3, 0, 2]) // tunnel depth 3
+    nest.push_bytes([0x45, 0x00, 0x00, 0x1c, 0, 5, 0, 0, 60, 17, 0, 0, 10, 4, 0, 1, 10, 4, 0, 2]) // tunnel depth 4
+    nest.push_u16_be(4001); nest.push_u16_be(4002); nest.push_u16_be(8); nest.push_u16_be(0)
+
+    let sd0: HeaderSummary = parse_header_summary_with_options(HEADER_IPV4, nest.view_of(), ParseOptions { max_tunnel_depth: 0u8 })?
+    assert sd0.src_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])))
+    assert sd0.inner_src_ip is .None
+
+    let sd1: HeaderSummary = parse_header_summary_with_options(HEADER_IPV4, nest.view_of(), ParseOptions { max_tunnel_depth: 1u8 })?
+    assert sd1.inner_src_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 1, 0, 1])))
+    assert sd1.inner_dst_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 1, 0, 2])))
+    assert sd1.inner_ip_proto == .Some(4u8)
+
+    let sd2: HeaderSummary = parse_header_summary_with_options(HEADER_IPV4, nest.view_of(), ParseOptions { max_tunnel_depth: 2u8 })?
+    assert sd2.inner_src_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 2, 0, 1])))
+
+    let sd4: HeaderSummary = parse_header_summary(HEADER_IPV4, nest.view_of())? // default max_tunnel_depth == 4
+    assert sd4.inner_src_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 4, 0, 1])))
+    assert sd4.inner_dst_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 4, 0, 2])))
+    assert sd4.inner_src_port == .Some(4001u16) && sd4.inner_dst_port == .Some(4002u16)
+
+    // 2. Stale middle-layer L3/L4 fields cleared before ARP early return:
+    //    Outer IPv4 -> GRE -> Middle IPv4/UDP(50000->4789) -> VXLAN -> Inner Eth -> ARP
+    let gva: std.bytes.Bytes = std.bytes.Bytes.new()
+    gva.push_bytes([0x45, 0x00, 0x00, 0x70, 0, 1, 0, 0, 64, 47, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    gva.push_u16_be(0x0000u16); gva.push_u16_be(0x0800u16) // GRE -> IPv4
+    gva.push_bytes([0x45, 0xb8, 0x00, 0x58, 0, 2, 0, 0, 55, 17, 0, 0, 172, 16, 1, 1, 172, 16, 1, 2]) // middle IPv4
+    gva.push_u16_be(50000); gva.push_u16_be(4789); gva.push_u16_be(68); gva.push_u16_be(0) // middle UDP VXLAN
+    gva.push_bytes([0x08, 0, 0, 0, 0x00, 0x03, 0xe7, 0x00]) // VXLAN VNI=999
+    gva.push_bytes([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xaa, 0xbb, 0xcc, 0x00, 0x00, 0x01, 0x08, 0x06]) // inner Eth ARP
+    gva.push_u16_be(1); gva.push_u16_be(0x0800); gva.push_byte(6); gva.push_byte(4); gva.push_u16_be(1)
+    gva.push_bytes([0xaa, 0xbb, 0xcc, 0x00, 0x00, 0x01, 192, 0, 2, 10])
+    gva.push_bytes([0, 0, 0, 0, 0, 0, 192, 0, 2, 1])
+
+    let sgva: HeaderSummary = parse_header_summary(HEADER_IPV4, gva.view_of())?
+    assert sgva.vxlan_vni == .Some(999u32)
+    assert sgva.inner_ethertype == .Some(0x0806u16)
+    assert sgva.arp is .Some(a) && a.operation == 1u16
+    assert sgva.inner_src_ip is .None && sgva.inner_dst_ip is .None
+    assert sgva.inner_ip_proto is .None && sgva.inner_dscp is .None && sgva.inner_ttl is .None
+    assert sgva.inner_src_port is .None && sgva.inner_dst_port is .None
+
+    // Stale middle-layer L3/L4 fields cleared before truncated inner IPv4 (`l3.src_ip is .None`) early return
+    let gvt: std.bytes.Bytes = std.bytes.Bytes.new()
+    gvt.push_bytes([0x45, 0x00, 0x00, 0x50, 0, 1, 0, 0, 64, 47, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    gvt.push_u16_be(0x0000u16); gvt.push_u16_be(0x0800u16)
+    gvt.push_bytes([0x45, 0xb8, 0x00, 0x38, 0, 2, 0, 0, 55, 17, 0, 0, 172, 16, 1, 1, 172, 16, 1, 2])
+    gvt.push_u16_be(50000); gvt.push_u16_be(4789); gvt.push_u16_be(36); gvt.push_u16_be(0)
+    gvt.push_bytes([0x08, 0, 0, 0, 0x00, 0x03, 0xe8, 0x00])
+    gvt.push_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x08, 0x00]) // inner Eth -> IPv4
+    gvt.push_bytes([0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0]) // truncated IPv4 (8B < 20B)
+
+    let sgvt: HeaderSummary = parse_header_summary(HEADER_IPV4, gvt.view_of())?
+    assert sgvt.inner_ethertype == .Some(0x0800u16)
+    assert sgvt.inner_src_ip is .None && sgvt.inner_dst_ip is .None
+    assert sgvt.inner_ip_proto is .None && sgvt.inner_dscp is .None && sgvt.inner_ttl is .None
+    assert sgvt.inner_src_port is .None && sgvt.inner_dst_port is .None
+
+    // 3. IPv4/IPv6 version nibble enforcement in parse_l3
+    let bad_v4: Vec<u8> = [0x65u8, 0, 0, 20, 0, 1, 0, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]
+    let s_bad_v4: HeaderSummary = parse_header_summary(HEADER_IPV4, bad_v4.view_of())?
+    assert s_bad_v4.src_ip is .None && s_bad_v4.dst_ip is .None && s_bad_v4.ip_proto is .None
+
+    let bad_v6: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_v6.push_bytes([0x40, 0, 0, 0, 0, 8, 17, 64]) // version nibble 4 instead of 6
+    bad_v6.push_bytes([0u8; 32])
+    let s_bad_v6: HeaderSummary = parse_header_summary(HEADER_IPV6, bad_v6.view_of())?
+    assert s_bad_v6.src_ip is .None && s_bad_v6.dst_ip is .None && s_bad_v6.ip_proto is .None
+
+    // 4. GRE v0 SRE terminator requires BOTH Address Family == 0x0000 && sre_len == 0 (RFC 1701 §2.1)
+    let gre_sre: std.bytes.Bytes = std.bytes.Bytes.new()
+    gre_sre.push_bytes([0x45, 0x00, 0x00, 0x50, 0, 1, 0, 0, 64, 47, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    gre_sre.push_u16_be(0x4000u16); gre_sre.push_u16_be(0x0800u16) // R=1, Ver=0, proto=IPv4
+    gre_sre.push_u16_be(0); gre_sre.push_u16_be(0)                 // Checksum + Offset
+    gre_sre.push_u16_be(0x0800); gre_sre.push_byte(0); gre_sre.push_byte(0) // non-NULL empty SRE (AF != 0!)
+    gre_sre.push_u16_be(0x0800); gre_sre.push_byte(0); gre_sre.push_byte(4); gre_sre.push_bytes([10, 0, 0, 9]) // SRE #2
+    gre_sre.push_u16_be(0x0000); gre_sre.push_byte(0); gre_sre.push_byte(0) // NULL SRE terminator (AF=0, len=0)
+    gre_sre.push_bytes([0x45, 0x00, 0x00, 0x1c, 0, 2, 0, 0, 64, 17, 0, 0, 172, 16, 8, 1, 172, 16, 8, 2])
+    gre_sre.push_u16_be(8000); gre_sre.push_u16_be(8001)
+    let s_gre_sre: HeaderSummary = parse_header_summary(HEADER_IPV4, gre_sre.view_of())?
+    assert s_gre_sre.gre_protocol == .Some(0x0800u16)
+    assert s_gre_sre.inner_src_ip == .Some(.V4(std.sys.Ipv4Addr.from_octets([172, 16, 8, 1])))
+    assert s_gre_sre.inner_src_port == .Some(8000u16) && s_gre_sre.inner_dst_port == .Some(8001u16)
+
+    // 5. PPPoE Session payload_len == 0 and clamped payload_len prevent parsing Ethernet trailing padding
+    let ppp_zero: std.bytes.Bytes = std.bytes.Bytes.new()
+    ppp_zero.push_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x88, 0x64])
+    ppp_zero.push_byte(0x11); ppp_zero.push_byte(0x00); ppp_zero.push_u16_be(0x7777); ppp_zero.push_u16_be(0) // payload_len = 0
+    ppp_zero.push_u16_be(0x0021) // trailing Ethernet padding that looks like PPP IPv4!
+    ppp_zero.push_bytes([0x45, 0x00, 0x00, 0x14, 0, 1, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2])
+    let s_pz: HeaderSummary = parse_header_summary(HEADER_ETHERNET_ISO88023, ppp_zero.view_of())?
+    assert s_pz.pppoe_session_id == .Some(0x7777u16)
+    assert s_pz.pppoe_protocol is .None && s_pz.ethertype == 0u16 && s_pz.src_ip is .None
+
+    let ppp_short: std.bytes.Bytes = std.bytes.Bytes.new()
+    ppp_short.push_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x88, 0x64])
+    ppp_short.push_byte(0x11); ppp_short.push_byte(0x00); ppp_short.push_u16_be(0x8888); ppp_short.push_u16_be(2) // payload_len = 2 (PPP proto only)
+    ppp_short.push_u16_be(0x0021) // PPP IPv4
+    ppp_short.push_bytes([0x45, 0x00, 0x00, 0x14, 0, 1, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]) // trailing padding outside payload_len!
+    let s_ps: HeaderSummary = parse_header_summary(HEADER_ETHERNET_ISO88023, ppp_short.view_of())?
+    assert s_ps.pppoe_session_id == .Some(0x8888u16)
+    assert s_ps.pppoe_protocol == .Some(0x0021u16)
+    assert s_ps.ethertype == 0x0800u16
+    assert s_ps.src_ip is .None
+
+    let ppp_one: std.bytes.Bytes = std.bytes.Bytes.new()
+    ppp_one.push_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x88, 0x64])
+    ppp_one.push_byte(0x11); ppp_one.push_byte(0x00); ppp_one.push_u16_be(0x9999); ppp_one.push_u16_be(1) // payload_len = 1 (truncated 2-byte PPP proto)
+    ppp_one.push_u16_be(0x0021)
+    let s_p1: HeaderSummary = parse_header_summary(HEADER_ETHERNET_ISO88023, ppp_one.view_of())?
+    assert s_p1.pppoe_session_id == .Some(0x9999u16)
+    assert s_p1.pppoe_protocol is .None && s_p1.ethertype == 0u16
+}
