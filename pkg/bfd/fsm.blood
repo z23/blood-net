@@ -15,9 +15,9 @@ priv fn max_u64(a: u64, b: u64) -> u64 {
 /// Returns `0` when `base_us == 0`.
 pub fn apply_tx_jitter(base_us: u64, detect_mult: u8, rand_u32: u32) -> u64 {
     if base_us == 0u64 { return 0u64 }
-    let lo: u64 = (base_us * 75u64 + 99u64) / 100u64
+    let lo: u64 = (base_us / 100u64) * 75u64 + ((base_us % 100u64) * 75u64 + 99u64) / 100u64
     let hi_raw: u64 = if detect_mult == 1u8 {
-        (base_us * 90u64) / 100u64
+        (base_us / 100u64) * 90u64 + ((base_us % 100u64) * 90u64) / 100u64
     } else {
         base_us
     }
@@ -31,6 +31,16 @@ pub fn apply_tx_jitter(base_us: u64, detect_mult: u8, rand_u32: u32) -> u64 {
         rand_u32.to_u64() % (span + 1u64)
     }
     eff_lo + offset
+}
+
+priv fn clamped_tx_interval_us(interval_us: u64, detect_mult: u8) -> u64 {
+    if interval_us == 0u64 { return 0u64 }
+    if detect_mult == 1u8 {
+        let capped: u64 = (interval_us / 100u64) * 90u64 + ((interval_us % 100u64) * 90u64) / 100u64
+        if capped == 0u64 { 1u64 } else { capped }
+    } else {
+        interval_us
+    }
 }
 
 /// RFC 5880 BFD asynchronous/demand/echo-mode session state machine (sans-I/O, microsecond timestamps).
@@ -65,6 +75,8 @@ pub struct Session {
     pub local_demand: bool = false,
     pub remote_demand: bool = false,
     pub demand_poll_started_us: Option<u64> = .None,
+    priv demand_exiting: bool = false,
+    priv pending_tx_seq_bump: bool = false,
 }
 
 /// Creates a new BFD session starting in `State.Down` with slow initial intervals per RFC 5880 §6.8.3.
@@ -101,6 +113,8 @@ pub fn Session.new(config: SessionConfig) -> Session {
         local_demand: config.demand,
         remote_demand: false,
         demand_poll_started_us: .None,
+        demand_exiting: false,
+        pending_tx_seq_bump: false,
     }
 }
 
@@ -149,11 +163,27 @@ pub fn Session.detect_time_us(s: Session) -> u64 {
     mult * base
 }
 
+/// Current Demand-mode Poll detection timeout in microseconds (`detect_mult * tx_interval_us`)
+/// per RFC 5880 §6.8.4. Returns `0` when `tx_interval_us()` is `0`.
+pub fn Session.demand_detect_time_us(s: Session) -> u64 {
+    let base: u64 = s.tx_interval_us()
+    if base == 0u64 { return 0u64 }
+    let mult: u64 = if s.detect_mult == 0u8 { 1u64 } else { s.detect_mult.to_u64() }
+    mult * base
+}
+
+priv fn local_demand_active(s: Session) -> bool {
+    s.state == .Up && s.remote_state == .Up && (s.local_demand || s.demand_exiting)
+}
+
+priv fn remote_demand_active(s: Session) -> bool {
+    s.state == .Up && s.remote_state == .Up && s.remote_demand
+}
+
 /// Negotiated Echo transmit interval in microseconds when Echo mode is active (`0` otherwise).
 pub fn Session.echo_interval_us(s: Session) -> u64 {
-    if !s.echo_active || s.state != .Up { return 0u64 }
-    let base: u64 = max_u64(s.echo_tx_interval_us.to_u64(), s.remote_min_echo_rx_us.to_u64())
-    if base > 0u64 { base } else { s.required_min_echo_rx_us.to_u64() }
+    if !s.echo_active || s.state != .Up || s.remote_min_echo_rx_us == 0u32 { return 0u64 }
+    max_u64(s.echo_tx_interval_us.to_u64(), s.remote_min_echo_rx_us.to_u64())
 }
 
 /// Current Echo detection timeout in microseconds (`detect_mult * echo_interval_us`), or `0`
@@ -174,6 +204,7 @@ pub fn Session.enable_echo(mut s: Session, desired_echo_tx_us: u32, now_us: u64)
     s.echo_active = true
     s.echo_tx_interval_us = desired_echo_tx_us
     s.last_echo_rx_us = .Some(now_us)
+    s.last_echo_seq = s.echo_tx_seq
     s.next_echo_tx_us = now_us
     true
 }
@@ -190,7 +221,8 @@ pub fn Session.build_echo(mut s: Session, now_us: u64) -> Option<EchoPacket> {
     if !s.echo_active || s.state != .Up || s.local_disc == 0u32 || s.remote_min_echo_rx_us == 0u32 {
         return .None
     }
-    s.echo_tx_seq = s.echo_tx_seq + 1u32
+    let next_seq: u32 = s.echo_tx_seq + 1u32
+    s.echo_tx_seq = if next_seq == 0u32 { 1u32 } else { next_seq }
     .Some(EchoPacket {
         discriminator: s.local_disc,
         seq: s.echo_tx_seq,
@@ -200,12 +232,19 @@ pub fn Session.build_echo(mut s: Session, now_us: u64) -> Option<EchoPacket> {
 }
 
 /// Processes a looped-back RFC 5880 §5 Echo packet at `now_us`, refreshing the Echo detection
-/// timer if `s` is `Up`, Echo mode is active, and `pkt.discriminator == s.local_disc`.
+/// timer if `s` is `Up`, Echo mode is active, `pkt.discriminator == s.local_disc`, and `pkt.seq`
+/// lies within the in-flight modulo-`2^32` window `(s.last_echo_seq, s.echo_tx_seq]`.
+@overflow(wrap)
 pub fn Session.receive_echo(mut s: Session, pkt: EchoPacket, now_us: u64) -> bool {
-    if s.state != .Up || !s.echo_active || s.local_disc == 0u32 {
+    if s.state != .Up || !s.echo_active || s.local_disc == 0u32 || s.echo_tx_seq == 0u32 {
         return false
     }
     if pkt.discriminator != s.local_disc {
+        return false
+    }
+    let in_flight: u32 = s.echo_tx_seq - s.last_echo_seq
+    let delta: u32 = pkt.seq - s.last_echo_seq
+    if in_flight == 0u32 || delta == 0u32 || delta > in_flight {
         return false
     }
     s.last_echo_rx_us = .Some(now_us)
@@ -256,10 +295,13 @@ priv fn set_state(mut s: Session, next: State, diag: Diag, mut events: Vec<Sessi
     let prev: State = s.state
     s.state = next
     s.local_diag = diag
+    s.pending_tx_seq_bump = true
     if prev == .Up && next != .Up {
+        s.poll_active = false
         s.echo_active = false
         s.last_echo_rx_us = .None
         s.demand_poll_started_us = .None
+        s.demand_exiting = false
         s.remote_demand = false
         s.active_min_tx_us = s.desired_min_tx_us
         s.active_min_rx_us = s.required_min_rx_us
@@ -297,11 +339,19 @@ pub fn Session.start_poll(mut s: Session, new_min_tx_us: u32, new_min_rx_us: u32
 }
 
 /// Enables or disables local RFC 5880 §6.6 Demand mode, initiating a Poll sequence if `Up`
-/// so the remote learns the updated `D` bit promptly.
+/// so the remote learns the updated `D` bit promptly. When leaving active Demand mode while `Up`,
+/// keeps Demand-mode Poll detection active until `Final` or the next async Control packet arrives
+/// so stale `last_rx_us` from the Demand idle period never falsely drops the session.
 pub fn Session.set_demand(mut s: Session, enabled: bool) -> Vec<SessionEvent> {
+    let was_active_demand: bool = local_demand_active(s)
     s.local_demand = enabled
+    s.demand_poll_started_us = .None
     if !enabled {
-        s.demand_poll_started_us = .None
+        if was_active_demand {
+            s.demand_exiting = true
+        }
+    } else {
+        s.demand_exiting = false
     }
     if s.state == .Up && s.local_disc != 0u32 {
         if !s.poll_active {
@@ -343,6 +393,7 @@ pub fn Session.admin_down(mut s: Session) -> Vec<SessionEvent> {
     s.echo_active = false
     s.last_echo_rx_us = .None
     s.demand_poll_started_us = .None
+    s.demand_exiting = false
     s.active_min_tx_us = s.desired_min_tx_us
     s.active_min_rx_us = s.required_min_rx_us
     set_state(mut s, .AdminDown, .AdminDown, mut events)
@@ -357,11 +408,21 @@ pub fn Session.admin_up(mut s: Session) -> Vec<SessionEvent> {
     let events: Vec<SessionEvent> = []
     if s.state == .AdminDown {
         s.remote_disc = 0
+        s.remote_state = .Down
+        s.remote_min_tx_us = 1_000_000
+        s.remote_min_rx_us = 1_000_000
+        s.remote_min_echo_rx_us = 0
+        s.remote_detect_mult = s.detect_mult
         s.last_rx_us = .None
         s.last_echo_rx_us = .None
         s.echo_active = false
+        s.poll_active = false
         s.remote_demand = false
+        s.demand_exiting = false
         s.demand_poll_started_us = .None
+        s.active_min_tx_us = s.desired_min_tx_us
+        s.active_min_rx_us = s.required_min_rx_us
+        s.next_tx_us = 0
         set_state(mut s, .Down, .None, mut events)
         if s.local_disc != 0u32 {
             events.push(.Send(s.build_packet(.None)))
@@ -373,6 +434,14 @@ pub fn Session.admin_up(mut s: Session) -> Vec<SessionEvent> {
 /// Initializes `s.auth_replay` for both RX replay tracking and TX sequence numbering.
 pub fn Session.enable_auth(mut s: Session, initial_tx_seq: u32, meticulous: bool) {
     s.auth_replay = .Some(AuthReplayState.new(initial_tx_seq, meticulous))
+}
+
+/// Returns and clears the sticky flag indicating a state transition occurred since the last
+/// authenticated outbound packet was signed.
+pub fn Session.take_pending_tx_seq_bump(mut s: Session) -> bool {
+    let pending: bool = s.pending_tx_seq_bump
+    s.pending_tx_seq_bump = false
+    pending
 }
 
 /// Advances and returns the next outbound authentication sequence number on `s.auth_replay`
@@ -390,18 +459,32 @@ pub fn Session.next_tx_auth_seq(mut s: Session, auth_type: AuthType, force_incre
 }
 
 /// Signs an outbound Control packet using `key` and the next TX sequence number tracked in
-/// `s.auth_replay`. Pass `force_increment = true` on state transitions for non-meticulous modes.
+/// `s.auth_replay`, automatically consuming any pending state-transition sequence bump so
+/// non-meticulous MD5/SHA-1 always increments `xmit_auth_seq` after state transitions.
 pub fn Session.sign_packet(
     mut s: Session,
     pkt: ControlPacket,
     key: AuthKey,
     force_increment: bool,
 ) -> Vec<u8> fails { Error } {
-    let seq: u32 = s.next_tx_auth_seq(key.auth_type, force_increment)
-    sign_control(pkt, key, seq)?
+    let should_inc: bool = force_increment || s.pending_tx_seq_bump
+    let meticulous: bool = auth_type_is_meticulous(key.auth_type)
+    let replay: AuthReplayState = match s.auth_replay {
+        .Some(r) => r,
+        .None => AuthReplayState.new(0u32, meticulous),
+    }
+    replay.meticulous = meticulous
+    let seq: u32 = replay.next_tx_seq(should_inc)
+    let wire: Vec<u8> = sign_control(pkt, key, seq)?
+    s.auth_replay = .Some(replay)
+    s.pending_tx_seq_bump = false
+    wire
 }
 
 priv fn packet_targets_session(s: Session, pkt: ControlPacket) -> bool {
+    if pkt.version != VERSION_1 || pkt.detect_mult == 0u8 || (pkt.poll && pkt.final_bit) {
+        return false
+    }
     if s.local_disc == 0u32 || pkt.my_discriminator == 0u32 || pkt.multipoint {
         return false
     }
@@ -412,8 +495,7 @@ priv fn packet_targets_session(s: Session, pkt: ControlPacket) -> bool {
     }
 }
 
-/// Processes a received BFD Control packet at timestamp `now_us` per RFC 5880 §6.8.6.
-pub fn Session.receive(mut s: Session, pkt: ControlPacket, now_us: u64) -> Vec<SessionEvent> {
+priv fn session_receive_inner(mut s: Session, pkt: ControlPacket, now_us: u64) -> Vec<SessionEvent> {
     let events: Vec<SessionEvent> = []
     if !packet_targets_session(s, pkt) {
         return events
@@ -437,8 +519,11 @@ pub fn Session.receive(mut s: Session, pkt: ControlPacket, now_us: u64) -> Vec<S
     if pkt.final_bit {
         s.poll_active = false
         s.demand_poll_started_us = .None
+        s.demand_exiting = false
         s.active_min_tx_us = s.desired_min_tx_us
         s.active_min_rx_us = s.required_min_rx_us
+    } else if s.demand_exiting && !s.local_demand && !pkt.poll {
+        s.demand_exiting = false
     }
 
     if s.state == .AdminDown {
@@ -468,13 +553,13 @@ pub fn Session.receive(mut s: Session, pkt: ControlPacket, now_us: u64) -> Vec<S
 
     // RFC 5880 §6.8.7: pull `next_tx_us` forward on state transitions (including Down -> Init -> Up
     // so slow-start 1s backoff never starves fast Up detection timers) and whenever the negotiated
-    // TX interval shrinks (e.g. remote lowers `required_min_rx_us` or Final commits faster TX).
+    // TX interval shrinks (capping at 90% when `detect_mult == 1`).
     if prev_state != s.state {
         if s.next_tx_us > now_us {
             s.next_tx_us = now_us
         }
     } else {
-        let cur_interval: u64 = s.tx_interval_us()
+        let cur_interval: u64 = clamped_tx_interval_us(s.tx_interval_us(), s.detect_mult)
         if cur_interval > 0u64 {
             let max_next_tx: u64 = std.u64.saturating_add(now_us, cur_interval)
             if s.next_tx_us > max_next_tx {
@@ -489,6 +574,15 @@ pub fn Session.receive(mut s: Session, pkt: ControlPacket, now_us: u64) -> Vec<S
     events
 }
 
+/// Processes a received unauthenticated BFD Control packet at timestamp `now_us` per RFC 5880 §6.8.6.
+/// Discards packets carrying an Authentication Section (`pkt.auth is .Some(_)`) per RFC 5880 §6.8.6.
+pub fn Session.receive(mut s: Session, pkt: ControlPacket, now_us: u64) -> Vec<SessionEvent> {
+    if pkt.auth is .Some(_) {
+        return []
+    }
+    session_receive_inner(mut s, pkt, now_us)
+}
+
 priv fn replay_detect_mult(s: Session) -> u8 {
     if s.remote_disc != 0u32 && s.remote_detect_mult != 0u8 {
         s.remote_detect_mult
@@ -498,7 +592,7 @@ priv fn replay_detect_mult(s: Session) -> u8 {
 }
 
 /// Verifies an authenticated Control packet using `s.auth_replay` (with RFC 5880 §6.7.3/§6.7.4
-/// `3 * remote_detect_mult` replay window and §6.8.1 `2 * detect_time_us` silence reset) and
+/// `3 * pkt.detect_mult` replay window and §6.8.1 `2 * detect_time_us` silence reset) and
 /// delivers it to `s`.
 pub fn Session.receive_authenticated(
     mut s: Session,
@@ -523,7 +617,7 @@ pub fn Session.receive_authenticated(
         return []
     }
     s.auth_replay = .Some(replay)
-    s.receive(pkt, now_us)
+    session_receive_inner(mut s, pkt, now_us)
 }
 
 /// Verifies an authenticated Control packet against `chain` (supporting zero-downtime key
@@ -550,18 +644,28 @@ pub fn Session.receive_authenticated_keychain(
         return []
     }
     s.auth_replay = .Some(replay)
-    s.receive(pkt, now_us)
+    session_receive_inner(mut s, pkt, now_us)
 }
 
-priv fn expire_session(mut s: Session, diag: Diag, mut events: Vec<SessionEvent>) {
+priv fn expire_session(mut s: Session, diag: Diag, now_us: u64, mut events: Vec<SessionEvent>) {
     s.remote_disc = 0
+    s.remote_state = .Down
+    s.remote_min_tx_us = 1_000_000
+    s.remote_min_rx_us = 1_000_000
+    s.remote_min_echo_rx_us = 0
+    s.remote_detect_mult = s.detect_mult
     s.last_rx_us = .None
     s.last_echo_rx_us = .None
     s.echo_active = false
     s.poll_active = false
+    s.remote_demand = false
+    s.demand_exiting = false
     s.demand_poll_started_us = .None
     s.active_min_tx_us = s.desired_min_tx_us
     s.active_min_rx_us = s.required_min_rx_us
+    if s.next_tx_us > now_us {
+        s.next_tx_us = now_us
+    }
     set_state(mut s, .Down, diag, mut events)
 }
 
@@ -580,20 +684,20 @@ priv fn tick_inner(mut s: Session, now_us: u64, rand_opt: Option<u32>) -> Vec<Se
         let echo_detect: u64 = s.echo_detect_time_us()
         if echo_detect > 0u64 && s.last_echo_rx_us is .Some(last_echo) {
             if now_us >= last_echo && (now_us - last_echo) >= echo_detect {
-                expire_session(mut s, .EchoFunctionFailed, mut events)
+                expire_session(mut s, .EchoFunctionFailed, now_us, mut events)
             }
         }
     }
 
-    // Control detection timeout (RFC 5880 §6.8.4 / §6.6 Demand mode / §6.8.7 ReqMinRx == 0 guard).
-    if s.state == .Up && s.local_demand {
+    // Control detection timeout (RFC 5880 §6.8.4 / §6.6 / §6.8.1 Demand mode / §6.8.7 ReqMinRx == 0 guard).
+    if local_demand_active(s) {
         if s.poll_active {
             match s.demand_poll_started_us {
                 .None => { s.demand_poll_started_us = .Some(now_us) },
                 .Some(started) => {
-                    let detect: u64 = s.detect_time_us()
+                    let detect: u64 = s.demand_detect_time_us()
                     if detect > 0u64 && now_us >= started && (now_us - started) >= detect {
-                        expire_session(mut s, .ControlDetectionTimeExpired, mut events)
+                        expire_session(mut s, .ControlDetectionTimeExpired, now_us, mut events)
                     }
                 },
             }
@@ -601,12 +705,12 @@ priv fn tick_inner(mut s: Session, now_us: u64, rand_opt: Option<u32>) -> Vec<Se
     } else if (s.state == .Init || s.state == .Up) && s.last_rx_us is .Some(last) {
         let detect: u64 = s.detect_time_us()
         if detect > 0u64 && now_us >= last && (now_us - last) >= detect {
-            expire_session(mut s, .ControlDetectionTimeExpired, mut events)
+            expire_session(mut s, .ControlDetectionTimeExpired, now_us, mut events)
         }
     }
 
-    // Periodic Control TX (suppressed in Up when remote is in Demand mode unless a Poll is active).
-    let suppress_tx: bool = s.state == .Up && s.remote_demand && !s.poll_active
+    // Periodic Control TX (suppressed when both endpoints are Up and remote is in Demand mode, unless a Poll is active).
+    let suppress_tx: bool = remote_demand_active(s) && !s.poll_active
     let base_interval: u64 = s.tx_interval_us()
     if !suppress_tx && base_interval > 0u64 && now_us >= s.next_tx_us {
         let step_interval: u64 = match rand_opt {

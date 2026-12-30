@@ -753,7 +753,7 @@ test "bgp-ls, sr-te policy, tunnel encap, srv6 prefix-sid, evpn types 6-8 + 24-b
         .SelectiveMulticast {
             rd, eth_tag: 100,
             src_ip: .Some(.V4(std.sys.Ipv4Addr.from_octets([10, 1, 1, 1]))),
-            grp_ip: .V4(std.sys.Ipv4Addr.from_octets([239, 1, 1, 1])),
+            grp_ip: .Some(.V4(std.sys.Ipv4Addr.from_octets([239, 1, 1, 1]))),
             orig_ip: .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])),
             flags: 0x01u8,
         },
@@ -774,6 +774,29 @@ test "bgp-ls, sr-te policy, tunnel encap, srv6 prefix-sid, evpn types 6-8 + 24-b
         },
     ]
     assert decode_evpn_nlri(encode_evpn_nlri(evpn678.clone())?.view_of())? == evpn678
+
+    // RFC 9251 §9.2 exact wire length for Type 7 (*, G) IPv4: 2B header + 34B route = 36B (no 4B Reserved!).
+    let join_wire: Vec<u8> = encode_evpn_nlri([evpn678[1].clone()])?
+    assert join_wire.len() == 36 && join_wire[0] == 7u8 && join_wire[1] == 34u8 && join_wire[35] == 0x02u8
+    // A 38-byte body (with erroneous 4B Reserved) must be rejected with .BadNlri.
+    let bad_join7: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_join7.push_byte(7u8)
+    bad_join7.push_byte(38u8)
+    bad_join7.push_bytes(join_wire.view_of()[2..35])
+    bad_join7.push_u32_be(0u32)
+    bad_join7.push_byte(0x02u8)
+    assert (try decode_evpn_nlri(bad_join7.view_of())) is .Err(.BadNlri)
+    // RFC 9572 Type 6 (*, *) wildcard (src_bits=0, grp_bits=0): 2B header + 20B route = 22B.
+    let smet_star: EvpnRoute = .SelectiveMulticast {
+        rd, eth_tag: 100,
+        src_ip: .None,
+        grp_ip: .None,
+        orig_ip: .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])),
+        flags: 0x01u8,
+    }
+    let smet_star_wire: Vec<u8> = encode_evpn_nlri([smet_star.clone()])?
+    assert smet_star_wire.len() == 22 && smet_star_wire[0] == 6u8 && smet_star_wire[1] == 20u8
+    assert decode_evpn_nlri(smet_star_wire.view_of())? == [smet_star]
 
     // 4. FlowSpec VPN (SAFI 134)
     let fs_vpn: Vec<FlowSpecVpnRule> = [
@@ -901,4 +924,384 @@ test "rtr v2 aspa verification, rfc 7606 next_hop, as_set med fix, gr/rr/collisi
     rib.flush_peer_stale(p_b)
     rib.withdraw(Prefix.v4(203, 0, 113, 0, 24), p_a, 0)
     assert rib.loc_rib_len() == 0
+}
+
+test "adversarial review regressions: rfc 8654 caps, attr 29/40 discard, srv6 struct, aspa validation, vrp bounds, and stream/bmp ordering" {
+    // 1. RFC 8654 §4 / RFC 9072 §3: OPEN > 4096 rejected on both encode and decode even with extended_message == true.
+    let huge_caps: Vec<Capability> = []
+    for _ in 0..25u64 {
+        huge_caps.push(.Unknown { code: 200u8, data: [0u8; 200].to_vec() })
+    }
+    let big_open: Message = .Open {
+        version: 4, my_asn: 65001, hold_time: 90,
+        bgp_id: std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]),
+        capabilities: huge_caps,
+    }
+    assert (try encode_message(big_open, true)) is .Err(.MessageTooLarge)
+
+    let fake_big_open: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..16u64 { fake_big_open.push_byte(0xffu8) }
+    fake_big_open.push_u16_be(4097u16)
+    fake_big_open.push_byte(MSG_OPEN)
+    assert (try decode_message_with(fake_big_open.view_of(), DecodeOptions { extended_message: true })) is .Err(.BadLength)
+    // decode_update_rfc7606 enforces max_len (4096 when extended_message == false) BEFORE truncation check.
+    let fake_big_upd: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..16u64 { fake_big_upd.push_byte(0xffu8) }
+    fake_big_upd.push_u16_be(5000u16)
+    fake_big_upd.push_byte(MSG_UPDATE)
+    assert (try decode_update_rfc7606(fake_big_upd.view_of(), DecodeOptions { extended_message: false })) is .Err(.BadLength)
+
+    // 2. Attr 29 (BGP-LS) & Attr 40 (Prefix-SID) are discardable under RFC 7606, and SRv6 SID Structure len != 6 fails.
+    let disc2940: Message = .Update {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsSegment { kind: .AsSequence, asns: [65001] }]),
+            .NextHop(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])),
+            .Unknown { flags: ATTR_FLAG_OPTIONAL, code: ATTR_BGP_LS, data: [0u8, 1u8] },
+            .Unknown { flags: ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, code: ATTR_PREFIX_SID, data: [5u8, 0u8] },
+        ],
+        nlri: [Prefix.v4(198, 51, 100, 0, 24)],
+    }
+    let (out2940, _) = decode_update_rfc7606(encode_message(disc2940, true)?.view_of(), DecodeOptions {})?
+    assert out2940 is .Valid { discarded_attr_codes, .. } && discarded_attr_codes == [29u8, 40u8]
+
+    // SRv6 SID Structure sub-sub-TLV (type 1) with invalid length 5 must fail .BadAttribute { code: 40 }.
+    let bad_srv6_sub: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_srv6_sub.push_byte(0u8) // Reserved1
+    bad_srv6_sub.push_bytes([0u8; 16]) // SID
+    bad_srv6_sub.push_byte(0u8) // Flags
+    bad_srv6_sub.push_u16_be(19u16) // Behavior
+    bad_srv6_sub.push_byte(0u8) // Reserved2
+    bad_srv6_sub.push_byte(1u8) // Sub-Sub-TLV Type 1 (SRv6 SID Structure)
+    bad_srv6_sub.push_u16_be(5u16) // Invalid length != 6
+    bad_srv6_sub.push_bytes([32u8, 16u8, 16u8, 0u8, 0u8])
+    let bad_srv6_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_srv6_body.push_byte(0u8) // Reserved
+    bad_srv6_body.push_byte(1u8) // Sub-TLV Type 1
+    bad_srv6_body.push_u16_be(bad_srv6_sub.len().to_u16())
+    bad_srv6_body.push_bytes(bad_srv6_sub.view_of())
+    assert (try decode_srv6_service_tlv(PrefixSidTlv { kind: PREFIX_SID_SRV6_L3_SERVICE, value: bad_srv6_body.into_vec() }))
+        is .Err(.BadAttribute { code: 40 })
+
+    // 3. ASPA empty AS_PATH -> Invalid, and RTR v2 ASPA provider list validation (8210bis §5.12).
+    let aspa: AspaTable = AspaTable.new()
+    assert aspa.verify_upstream([]) == AspaState.Invalid
+    assert aspa.verify_downstream([]) == AspaState.Invalid
+    assert aspa.verify_upstream([AsSegment { kind: .AsSequence, asns: [] }]) == AspaState.Invalid
+    assert aspa.verify_downstream([AsSegment { kind: .AsSequence, asns: [] }]) == AspaState.Invalid
+
+    assert (try encode_rtr(.Aspa { version: RTR_VERSION_2, announce: true, customer_asn: 65001, provider_asns: [3356, 2914] })) is .Err(.BadLength)
+    assert (try encode_rtr(.Aspa { version: RTR_VERSION_2, announce: true, customer_asn: 65001, provider_asns: [2914, 2914] })) is .Err(.BadLength)
+    assert (try encode_rtr(.Aspa { version: RTR_VERSION_2, announce: true, customer_asn: 65001, provider_asns: [2914, 65001] })) is .Err(.BadLength)
+    assert (try encode_rtr(.Aspa { version: RTR_VERSION_2, announce: true, customer_asn: 65001, provider_asns: [0, 2914] })) is .Err(.BadLength)
+    // AS0-only provider list IS valid.
+    let as0_pdu: RtrPdu = .Aspa { version: RTR_VERSION_2, announce: true, customer_asn: 65001, provider_asns: [0] }
+    let (as0_dec, _) = decode_rtr(encode_rtr(as0_pdu)?.view_of())?
+    assert as0_dec == as0_pdu
+    // Wire-level decode_rtr also rejects unsorted / AS0+non-zero providers.
+    let bad_aspa_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_aspa_wire.push_byte(RTR_VERSION_2)
+    bad_aspa_wire.push_byte(11u8)
+    bad_aspa_wire.push_byte(1u8)
+    bad_aspa_wire.push_byte(0u8)
+    bad_aspa_wire.push_u32_be(20u32)
+    bad_aspa_wire.push_u32_be(65001u32)
+    bad_aspa_wire.push_u32_be(0u32)
+    bad_aspa_wire.push_u32_be(2914u32)
+    assert (try decode_rtr(bad_aspa_wire.view_of())) is .Err(.BadLength)
+
+    // 4. VrpTable.insert bounds checking (must reject invalid prefix_len / max_len without clamping).
+    let vrp: VrpTable = VrpTable.new()
+    vrp.insert(VrpEntry { prefix: Prefix.v4(198, 51, 100, 0, 33), max_len: 33, asn: 65001 })
+    vrp.insert(VrpEntry { prefix: Prefix.v4(198, 51, 100, 0, 24), max_len: 23, asn: 65001 })
+    vrp.insert(VrpEntry { prefix: Prefix.v4(198, 51, 100, 0, 24), max_len: 33, asn: 65001 })
+    vrp.insert(VrpEntry { prefix: .V6 { addr: std.sys.Ipv6Addr.UNSPECIFIED, len: 129 }, max_len: 129, asn: 65001 })
+    assert vrp.len() == 0
+
+    // 5. Stream.next_message validates marker before length; BmpStream checks version before length; PeerUp caps OPEN at 4096.
+    let bad_stream: Stream = Stream.new(true)
+    bad_stream.push([0u8; 19]) // bad marker AND total=0 (bad length) -> must fail .BadMarker
+    assert (try bad_stream.next_message()) is .Err(.BadMarker)
+
+    let bad_bmp_stream: BmpStream = BmpStream.new()
+    bad_bmp_stream.push([2u8, 0u8, 0u8, 0u8, 0u8, 4u8]) // version=2 AND total=0 -> must fail .BadBmpVersion
+    assert (try bad_bmp_stream.next_message()) is .Err(.BadBmpVersion { got: 2 })
+
+    let peer_hdr: BmpPeerHeader = BmpPeerHeader {
+        peer_addr: .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])),
+        peer_asn: 65002,
+        peer_bgp_id: std.sys.Ipv4Addr.from_octets([198, 51, 100, 2]),
+    }
+    let big_open_pdu: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..16u64 { big_open_pdu.push_byte(0xffu8) }
+    big_open_pdu.push_u16_be(4100u16)
+    big_open_pdu.push_byte(MSG_OPEN)
+    for _ in 0..4081u64 { big_open_pdu.push_byte(0u8) }
+    let ok_open_pdu: Vec<u8> = encode_message(
+        .Open { version: 4, my_asn: 65001, hold_time: 90, bgp_id: std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), capabilities: [] },
+        true,
+    )?
+    let bad_peer_up: Vec<u8> = encode_bmp(.PeerUp {
+        peer: peer_hdr,
+        local_addr: .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])),
+        local_port: 12345,
+        remote_port: 179,
+        sent_open: big_open_pdu.into_vec(),
+        recv_open: ok_open_pdu,
+        info: [],
+    })?
+    assert (try decode_bmp(bad_peer_up.view_of())) is .Err(.BadLength)
+}
+
+test "rib med permutation invariance (rfc 4271 §9.1.2.2c), origin_asn as_set, no_export_subconfed, and per-afi stale ops" {
+    let pfx: Prefix = Prefix.v4(203, 0, 113, 0, 24)
+    let id1: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([10, 0, 0, 1])
+    let id2: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([10, 0, 0, 2])
+    let id3: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([10, 0, 0, 3])
+    let r_a: RibRoute = RibRoute {
+        prefix: pfx, peer_ip: .V4(id1), peer_bgp_id: id1,
+        as_path: [AsSegment { kind: .AsSequence, asns: [1, 65000] }],
+        med: 100, igp_cost: 10,
+    }
+    let r_b: RibRoute = RibRoute {
+        prefix: pfx, peer_ip: .V4(id2), peer_bgp_id: id2,
+        as_path: [AsSegment { kind: .AsSequence, asns: [2, 65000] }],
+        med: 0, igp_cost: 20,
+    }
+    let r_c: RibRoute = RibRoute {
+        prefix: pfx, peer_ip: .V4(id3), peer_bgp_id: id3,
+        as_path: [AsSegment { kind: .AsSequence, asns: [1, 65000] }],
+        med: 50, igp_cost: 30,
+    }
+    // Across all 6 insertion permutations with always_compare_med == false:
+    // C (AS1, MED 50) dominates A (AS1, MED 100), leaving {B(IGP 20), C(IGP 30)} -> B MUST ALWAYS WIN!
+    let perms: Vec<Vec<RibRoute>> = [
+        [r_a.clone(), r_b.clone(), r_c.clone()],
+        [r_a.clone(), r_c.clone(), r_b.clone()],
+        [r_b.clone(), r_a.clone(), r_c.clone()],
+        [r_b.clone(), r_c.clone(), r_a.clone()],
+        [r_c.clone(), r_a.clone(), r_b.clone()],
+        [r_c.clone(), r_b.clone(), r_a.clone()],
+    ]
+    for i in 0..perms.len() {
+        let rib: Rib = Rib.new(false)
+        for j in 0..3u64 { rib.insert(perms[i][j].clone()) }
+        let .Some(w) = rib.best_route(pfx) else { assert false; return }
+        assert w.peer_bgp_id == id2
+    }
+
+    // origin_asn stops and returns .None when trailing non-confed segment is AS_SET.
+    let agg: RibRoute = RibRoute {
+        prefix: pfx, peer_ip: .V4(id1), peer_bgp_id: id1,
+        as_path: [
+            AsSegment { kind: .AsSequence, asns: [65001] },
+            AsSegment { kind: .AsSet, asns: [65002, 65003] },
+        ],
+    }
+    assert agg.origin_asn() is .None
+
+    // COMM_NO_EXPORT_SUBCONFED filtered for eBGP exports, permitted for iBGP exports.
+    let rib_exp: Rib = Rib.new(false)
+    rib_exp.insert(RibRoute {
+        prefix: pfx, peer_ip: .V4(id1), peer_bgp_id: id1,
+        communities: [COMM_NO_EXPORT_SUBCONFED],
+    })
+    let allow_all: RoutePolicy = RoutePolicy { rules: [], default_permit: true }
+    assert rib_exp.build_adj_rib_out(allow_all, true).is_empty()
+    assert rib_exp.build_adj_rib_out(allow_all, false).len() == 1
+
+    // Per-AFI GR stale marking and flushing leaves other AFIs untouched.
+    let rib_afi: Rib = Rib.new(false)
+    let p6: Prefix = .V6 { addr: std.sys.Ipv6Addr.parse("2001:db8::")?, len: 32 }
+    rib_afi.insert(RibRoute { prefix: pfx, peer_ip: .V4(id1), peer_bgp_id: id1 })
+    rib_afi.insert(RibRoute { prefix: p6, peer_ip: .V4(id1), peer_bgp_id: id1 })
+    rib_afi.mark_peer_stale_afi(.V4(id1), .Ipv4)
+    assert rib_afi.best_route(pfx) is .Some(r4) && r4.stale
+    assert rib_afi.best_route(p6) is .Some(r6) && !r6.stale
+    rib_afi.flush_peer_stale_afi(.V4(id1), .Ipv4)
+    assert rib_afi.best_route(pfx) is .None
+    assert rib_afi.best_route(p6) is .Some(_)
+}
+
+test "fsm open checks (rfc 6286/6793/7607/9494), gr re-open flush, llgr transition, and add-path stream integration" {
+    let f4: AddressFamily = AddressFamily { afi: .Ipv4, safi: .Unicast }
+    let f6: AddressFamily = AddressFamily { afi: .Ipv6, safi: .Unicast }
+    let local_id: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])
+    let peer_id: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])
+
+    // 1. RFC 6286 §2.2: reject peer_bgp_id == local_bgp_id with OPEN_BAD_BGP_ID (3).
+    let f_dup_id: Fsm = Fsm.new(SessionConfig { local_asn: 65001, peer_asn: 65002, local_bgp_id: local_id })
+    let _ = f_dup_id.start()
+    let _ = f_dup_id.tcp_connected(1000)
+    let dup_acts: Vec<FsmAction> = f_dup_id.on_message(
+        .Open { version: 4, my_asn: 65002, hold_time: 90, bgp_id: local_id, capabilities: [.FourOctetAsn(65002)] },
+        1010,
+    )
+    assert dup_acts[0] == FsmAction.Send(.Notification { code: NOTIF_OPEN_MSG, subcode: OPEN_BAD_BGP_ID, data: [] })
+
+    // 2. RFC 7607 §3: reject resolved_peer_asn == 0 even when config.peer_asn == 0.
+    let f_as0: Fsm = Fsm.new(SessionConfig { local_asn: 65001, peer_asn: 0, local_bgp_id: local_id })
+    let _ = f_as0.start()
+    let _ = f_as0.tcp_connected(1000)
+    let as0_acts: Vec<FsmAction> = f_as0.on_message(
+        .Open { version: 4, my_asn: 0, hold_time: 90, bgp_id: peer_id, capabilities: [.FourOctetAsn(0)] },
+        1010,
+    )
+    assert as0_acts[0] == FsmAction.Send(.Notification { code: NOTIF_OPEN_MSG, subcode: OPEN_BAD_PEER_AS, data: [] })
+
+    // 3. RFC 6793 §4.1: my_asn vs FourOctetAsn consistency checks.
+    let f_c1: Fsm = Fsm.new(SessionConfig { local_asn: 65001, peer_asn: 0, local_bgp_id: local_id })
+    let _ = f_c1.start()
+    let _ = f_c1.tcp_connected(1000)
+    let c1_acts: Vec<FsmAction> = f_c1.on_message(
+        .Open { version: 4, my_asn: 65003, hold_time: 90, bgp_id: peer_id, capabilities: [.FourOctetAsn(65002)] },
+        1010,
+    )
+    assert c1_acts[0] == FsmAction.Send(.Notification { code: NOTIF_OPEN_MSG, subcode: OPEN_BAD_PEER_AS, data: [] })
+
+    let f_c2: Fsm = Fsm.new(SessionConfig { local_asn: 65001, peer_asn: 0, local_bgp_id: local_id })
+    let _ = f_c2.start()
+    let _ = f_c2.tcp_connected(1000)
+    let c2_acts: Vec<FsmAction> = f_c2.on_message(
+        .Open { version: 4, my_asn: 65002, hold_time: 90, bgp_id: peer_id, capabilities: [.FourOctetAsn(133_350)] },
+        1010,
+    )
+    assert c2_acts[0] == FsmAction.Send(.Notification { code: NOTIF_OPEN_MSG, subcode: OPEN_BAD_PEER_AS, data: [] })
+
+    // 4. RFC 9494 §4.1: LLGR ignored when peer omitted GR.
+    let f_nollgr: Fsm = Fsm.new(SessionConfig { local_asn: 65001, peer_asn: 65002, local_bgp_id: local_id, families: [f4] })
+    let _ = f_nollgr.start()
+    let _ = f_nollgr.tcp_connected(1000)
+    let _ = f_nollgr.on_message(
+        .Open {
+            version: 4, my_asn: 65002, hold_time: 90, bgp_id: peer_id,
+            capabilities: [
+                .MultiProtocol { afi: .Ipv4, safi: .Unicast },
+                .LongLivedGracefulRestart([LlgrFamily { afi: .Ipv4, safi: .Unicast, forwarding_preserved: true, stale_time_secs: 3600 }]),
+            ],
+        },
+        1010,
+    )
+    assert f_nollgr.negotiated is .Some(neg_no) && neg_no.peer_llgr_families.is_empty()
+
+    // 5. GR disconnect -> LLGR transition for f4, immediate flush for non-LLGR f6 -> LLGR expiry flush for f4.
+    let f_llgr: Fsm = Fsm.new(SessionConfig { local_asn: 65001, peer_asn: 65002, local_bgp_id: local_id, families: [f4, f6] })
+    let _ = f_llgr.start()
+    let _ = f_llgr.tcp_connected(100_000)
+    let _ = f_llgr.on_message(
+        .Open {
+            version: 4, my_asn: 65002, hold_time: 90, bgp_id: peer_id,
+            capabilities: [
+                .MultiProtocol { afi: .Ipv4, safi: .Unicast },
+                .MultiProtocol { afi: .Ipv6, safi: .Unicast },
+                .GracefulRestart {
+                    restart_state: false,
+                    restart_time: 10,
+                    families: [
+                        GracefulRestartFamily { afi: .Ipv4, safi: .Unicast, forwarding_preserved: true },
+                        GracefulRestartFamily { afi: .Ipv6, safi: .Unicast, forwarding_preserved: true },
+                    ],
+                },
+                .LongLivedGracefulRestart([
+                    LlgrFamily { afi: .Ipv4, safi: .Unicast, forwarding_preserved: true, stale_time_secs: 60 },
+                ]),
+            ],
+        },
+        100_010,
+    )
+    let _ = f_llgr.on_message(.Keepalive, 100_020)
+    assert f_llgr.state == SessionState.Established
+
+    // tcp_disconnected() uses last_rx_ms (100_020), NOT 0!
+    let d_acts: Vec<FsmAction> = f_llgr.tcp_disconnected()
+    assert d_acts[0] == FsmAction.PreserveStaleRoutes { families: [f4, f6], stale_timeout_ms: 10_000 }
+    // At 105_000 (5s later), neither GR nor LLGR has expired.
+    assert f_llgr.on_tick(105_000).is_empty()
+    // At 110_020 (10s GR expiry), f6 flushes immediately while f4 transitions to 60s LLGR!
+    let t_gr: Vec<FsmAction> = f_llgr.on_tick(110_020)
+    assert t_gr.contains(FsmAction.FlushStaleRoutes(f6))
+    assert t_gr.contains(FsmAction.PreserveStaleRoutes { families: [f4], stale_timeout_ms: 60_000 })
+    // Before 170_020, f4 stays preserved; at 170_020, f4 flushes!
+    assert f_llgr.on_tick(170_019).is_empty()
+    assert f_llgr.on_tick(170_020) == [FsmAction.FlushStaleRoutes(f4)]
+
+    // 6. RFC 4724 §4.2: re-established OPEN with forwarding_preserved == false immediately flushes stale routes.
+    let _ = f_llgr.start()
+    let _ = f_llgr.tcp_connected(200_000)
+    let _ = f_llgr.on_message(
+        .Open {
+            version: 4, my_asn: 65002, hold_time: 90, bgp_id: peer_id,
+            capabilities: [
+                .MultiProtocol { afi: .Ipv4, safi: .Unicast },
+                .GracefulRestart {
+                    restart_state: false,
+                    restart_time: 30,
+                    families: [GracefulRestartFamily { afi: .Ipv4, safi: .Unicast, forwarding_preserved: true }],
+                },
+            ],
+        },
+        200_010,
+    )
+    let _ = f_llgr.on_message(.Keepalive, 200_020)
+    let _ = f_llgr.tcp_disconnected_at(200_030)
+    let _ = f_llgr.start()
+    let _ = f_llgr.tcp_connected(201_000)
+    let reopen_acts: Vec<FsmAction> = f_llgr.on_message(
+        .Open {
+            version: 4, my_asn: 65002, hold_time: 90, bgp_id: peer_id,
+            capabilities: [
+                .MultiProtocol { afi: .Ipv4, safi: .Unicast },
+                .GracefulRestart {
+                    restart_state: true,
+                    restart_time: 30,
+                    families: [GracefulRestartFamily { afi: .Ipv4, safi: .Unicast, forwarding_preserved: false }],
+                },
+            ],
+        },
+        201_010,
+    )
+    assert reopen_acts.contains(FsmAction.FlushStaleRoutes(f4))
+
+    // 7. Stream.next_item_rfc7606 + Fsm.on_stream_item handles ADD-PATH IPv4 UPDATE and updates hold timer!
+    let f_ap: Fsm = Fsm.new(SessionConfig {
+        local_asn: 65001, peer_asn: 65002, local_bgp_id: local_id, hold_time: 30,
+        families: [f4],
+        add_path: [AddPathFamily { afi: .Ipv4, safi: .Unicast, mode: .Receive }],
+    })
+    let _ = f_ap.start()
+    let _ = f_ap.tcp_connected(1000)
+    let _ = f_ap.on_message(
+        .Open {
+            version: 4, my_asn: 65002, hold_time: 30, bgp_id: peer_id,
+            capabilities: [
+                .MultiProtocol { afi: .Ipv4, safi: .Unicast },
+                .FourOctetAsn(65002),
+                .AddPath([AddPathFamily { afi: .Ipv4, safi: .Unicast, mode: .Send }]),
+            ],
+        },
+        1010,
+    )
+    let _ = f_ap.on_message(.Keepalive, 1020)
+    let .Some(neg_ap) = f_ap.negotiated else { assert false; return }
+    let ap_stream: Stream = Stream.with_options(neg_ap.decode_options(), DEFAULT_STREAM_MAX_BUF)
+    let ap_upd: AddPathUpdate = AddPathUpdate {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([AsSegment { kind: .AsSequence, asns: [65002] }]),
+            .NextHop(peer_id),
+        ],
+        nlri: [
+            AddPathPrefix { path_id: 11, prefix: Prefix.v4(203, 0, 113, 0, 24) },
+            AddPathPrefix { path_id: 12, prefix: Prefix.v4(203, 0, 113, 0, 24) },
+        ],
+    }
+    ap_stream.push(encode_add_path_update(ap_upd, true)?.view_of())
+    let .Some(item) = ap_stream.next_item_rfc7606()? else { assert false; return }
+    // Receive ADD-PATH UPDATE at t = 25_000 -> refreshes hold timer so t = 40_000 does NOT expire hold!
+    let ap_acts: Vec<FsmAction> = f_ap.on_stream_item(item, 25_000)
+    assert ap_acts == [FsmAction.ReceivedAddPathUpdate(ap_upd)]
+    let tick_after: Vec<FsmAction> = f_ap.on_tick(40_000)
+    assert f_ap.state == SessionState.Established && !tick_after.contains(FsmAction.CloseConnection)
 }

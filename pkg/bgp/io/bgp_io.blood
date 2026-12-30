@@ -40,11 +40,19 @@ priv fn open_fd_poller(fd: std.os.BorrowedFd) -> std.sys.Poller needs { std.sys.
 }
 
 priv fn wait_poller_ns(mut poller: std.sys.Poller, wait_ns: u64) -> bool needs { std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), wait_ns)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns)) catch {
-        e => fail .Io(e)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            e => fail .Io(e)
+        }
+        if ready > 0 { return true }
+        if !poller.was_interrupted() { return false }
     }
-    ready > 0
 }
 
 priv fn connect_tcp_nonblocking(
@@ -76,13 +84,12 @@ priv fn restore_readable_quiet(mut poller: std.sys.Poller, fd: std.os.BorrowedFd
     }
 }
 
-priv fn send_all_fd(
+priv fn send_all_fd_deadline(
     fd: std.os.Fd,
     mut poller: std.sys.Poller,
     bytes: [u8],
-    timeout_ms: u32,
+    deadline_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000)
     let off: u64 = 0
     let need_restore: bool = false
     let res: Result<(), Error> = try {
@@ -99,7 +106,7 @@ priv fn send_all_fd(
                             mut poller,
                             fd.borrow(),
                             std.sys.Token { raw: 1 },
-                            std.sys.Interest.of(.Readable).with(.Writable),
+                            std.sys.Interest.of(.Writable),
                         ) catch { e => fail .Io(e) }
                         need_restore = true
                     }
@@ -114,6 +121,16 @@ priv fn send_all_fd(
         restore_readable_quiet(mut poller, fd.borrow())
     }
     res?
+}
+
+priv fn send_all_fd(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    bytes: [u8],
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+    send_all_fd_deadline(fd, mut poller, bytes, deadline_ns)?
 }
 
 // ---------------------------------------------------------------------------
@@ -148,7 +165,7 @@ pub fn BgpPeer.from_fd(
     }
     let init_opts: net.bgp.DecodeOptions = net.bgp.DecodeOptions {
         four_byte_asn: config.enable_four_byte_asn,
-        extended_message: config.enable_extended_message,
+        extended_message: false,
     }
     BgpPeer {
         fd,
@@ -188,13 +205,34 @@ priv fn peer_four_byte_asn(p: BgpPeer) -> bool {
     }
 }
 
+priv fn peer_extended_message(p: BgpPeer) -> bool {
+    if !(p.fsm.state is .Established) { return false }
+    match p.fsm.negotiated {
+        .Some(neg) => neg.extended_message,
+        .None => false,
+    }
+}
+
+priv fn send_message_deadline(
+    mut p: BgpPeer,
+    msg: net.bgp.Message,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let wire: Vec<u8> = net.bgp.encode_message(msg, peer_four_byte_asn(p)) catch { e => fail .Protocol(e) }
+    // RFC 8654 §4: OPEN/KEEPALIVE never exceed 4096; other messages exceed 4096 only when extended_message negotiated.
+    let ext_allowed: bool = !(msg is .Open { .. } | .Keepalive) && peer_extended_message(p)
+    let max_wire: u64 = if ext_allowed { net.bgp.BGP_MAX_EXTENDED_LEN } else { net.bgp.BGP_MAX_STANDARD_LEN }
+    if wire.len() > max_wire { fail .Protocol(.MessageTooLarge) }
+    send_all_fd_deadline(p.fd, mut p.poller, wire.view_of(), deadline_ns)?
+}
+
 /// Encodes and writes one BGP-4 [[net.bgp.Message]] to the peer socket.
 pub fn BgpPeer.send_message(
     mut p: BgpPeer,
     msg: net.bgp.Message,
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let wire: Vec<u8> = net.bgp.encode_message(msg, peer_four_byte_asn(p)) catch { e => fail .Protocol(e) }
-    send_all_fd(p.fd, mut p.poller, wire.view_of(), 30_000u32)?
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), 30_000u64 * 1_000_000u64)
+    send_message_deadline(mut p, msg, deadline_ns)?
 }
 
 /// Sends an RFC 4271 `UPDATE` message (requires `Established` state).
@@ -204,6 +242,18 @@ pub fn BgpPeer.send_update(
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     if !(p.fsm.state is .Established) { fail .NotEstablished }
     p.send_message(upd)?
+}
+
+/// Sends an RFC 7911 ADD-PATH IPv4 `UPDATE` message (requires `Established` state).
+pub fn BgpPeer.send_add_path_update(
+    mut p: BgpPeer,
+    upd: net.bgp.AddPathUpdate,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if !(p.fsm.state is .Established) { fail .NotEstablished }
+    let wire: Vec<u8> = net.bgp.encode_add_path_update(upd, peer_four_byte_asn(p)) catch { e => fail .Protocol(e) }
+    let max_wire: u64 = if peer_extended_message(p) { net.bgp.BGP_MAX_EXTENDED_LEN } else { net.bgp.BGP_MAX_STANDARD_LEN }
+    if wire.len() > max_wire { fail .Protocol(.MessageTooLarge) }
+    send_all_fd(p.fd, mut p.poller, wire.view_of(), 30_000u32)?
 }
 
 /// Sends an RFC 4724 End-of-RIB marker for `family`.
@@ -225,16 +275,38 @@ pub fn BgpPeer.send_route_refresh(
     p.send_message(.RouteRefresh { afi, safi, subtype })?
 }
 
-priv fn execute_fsm_actions(
+priv fn execute_fsm_actions_deadline(
     mut p: BgpPeer,
     actions: Vec<net.bgp.FsmAction>,
+    deadline_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     for i in 0..actions.len() {
         match actions[i] {
-            .Send(m) => { p.send_message(m)? },
+            .Send(m) => { send_message_deadline(mut p, m, deadline_ns)? },
             .PeerEstablished(neg) => { p.stream.set_options(neg.decode_options()) },
             _ => (),
         }
+    }
+}
+
+priv fn actions_close_session(acts: Vec<net.bgp.FsmAction>) -> bool {
+    for i in 0..acts.len() {
+        if acts[i] is .CloseConnection { return true }
+    }
+    false
+}
+
+priv fn drain_buffered_items(
+    mut p: BgpPeer,
+    deadline_ns: u64,
+    mut out: Vec<net.bgp.FsmAction>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while !(p.fsm.state is .Idle) {
+        let .Some(item) = (p.stream.next_item_rfc7606() catch { e => fail .Protocol(e) }) else { break }
+        let acts: Vec<net.bgp.FsmAction> = p.fsm.on_stream_item(item, now_ms())
+        execute_fsm_actions_deadline(mut p, acts, deadline_ns)?
+        for i in 0..acts.len() { out.push(acts[i].clone()) }
+        if p.fsm.state is .Idle || actions_close_session(acts) { break }
     }
 }
 
@@ -246,12 +318,12 @@ pub fn BgpPeer.establish(
     mut p: BgpPeer,
     timeout_ms: u32,
 ) -> net.bgp.NegotiatedSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let deadline_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), timeout_ms.to_u64() * 1_000_000)
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
     if p.fsm.state is .Idle {
         let _ = p.fsm.start()
     }
     let init_acts: Vec<net.bgp.FsmAction> = p.fsm.tcp_connected(now_ms())
-    execute_fsm_actions(mut p, init_acts)?
+    execute_fsm_actions_deadline(mut p, init_acts, deadline_ns)?
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
 
     loop {
@@ -260,9 +332,9 @@ pub fn BgpPeer.establish(
             fail .NotEstablished
         }
         // Step one already-buffered message at a time so pipelined UPDATEs stay queued.
-        if (p.stream.next_message() catch { e => fail .Protocol(e) }) is .Some(msg) {
-            let acts: Vec<net.bgp.FsmAction> = p.fsm.on_message(msg, now_ms())
-            execute_fsm_actions(mut p, acts)?
+        if (p.stream.next_item_rfc7606() catch { e => fail .Protocol(e) }) is .Some(item) {
+            let acts: Vec<net.bgp.FsmAction> = p.fsm.on_stream_item(item, now_ms())
+            execute_fsm_actions_deadline(mut p, acts, deadline_ns)?
             for i in 0..acts.len() {
                 match acts[i] {
                     .ReceivedNotification { code, subcode, data } => {
@@ -277,7 +349,7 @@ pub fn BgpPeer.establish(
         }
         let tick_acts: Vec<net.bgp.FsmAction> = p.fsm.on_tick(now_ms())
         if !tick_acts.is_empty() {
-            execute_fsm_actions(mut p, tick_acts)?
+            execute_fsm_actions_deadline(mut p, tick_acts, deadline_ns)?
             for i in 0..tick_acts.len() {
                 match tick_acts[i] {
                     .ReceivedNotification { code, subcode, data } => {
@@ -288,7 +360,7 @@ pub fn BgpPeer.establish(
                 }
             }
         }
-        let now: u64 = std.sys.Clock.now()
+        let now: u64 = std.perf.now_ns()
         if now >= deadline_ns { fail .Timeout }
         let rem_ns: u64 = deadline_ns - now
         let slice_ns: u64 = if rem_ns < 100_000_000u64 { rem_ns } else { 100_000_000u64 }
@@ -318,25 +390,21 @@ pub fn BgpPeer.poll_actions(
     timeout_ms: u32,
 ) -> Vec<net.bgp.FsmAction> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let out: Vec<net.bgp.FsmAction> = []
-    let deadline_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), timeout_ms.to_u64() * 1_000_000)
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
 
     // First drain any complete messages already buffered in the stream framer.
-    while (p.stream.next_message() catch { e => fail .Protocol(e) }) is .Some(msg) {
-        let acts: Vec<net.bgp.FsmAction> = p.fsm.on_message(msg, now_ms())
-        execute_fsm_actions(mut p, acts)?
-        for i in 0..acts.len() { out.push(acts[i].clone()) }
-    }
+    drain_buffered_items(mut p, deadline_ns, mut out)?
     if !out.is_empty() { return out }
 
     loop {
         let tick_acts: Vec<net.bgp.FsmAction> = p.fsm.on_tick(now_ms())
         if !tick_acts.is_empty() {
-            execute_fsm_actions(mut p, tick_acts)?
+            execute_fsm_actions_deadline(mut p, tick_acts, deadline_ns)?
             for i in 0..tick_acts.len() { out.push(tick_acts[i].clone()) }
             return out
         }
-        let now: u64 = std.sys.Clock.now()
+        let now: u64 = std.perf.now_ns()
         if now >= deadline_ns { return out }
         let rem_ns: u64 = deadline_ns - now
         let slice_ns: u64 = if rem_ns < 100_000_000u64 { rem_ns } else { 100_000_000u64 }
@@ -348,15 +416,12 @@ pub fn BgpPeer.poll_actions(
             .Ok(0u64) => {
                 let d_acts: Vec<net.bgp.FsmAction> = p.fsm.tcp_disconnected_at(now_ms())
                 for i in 0..d_acts.len() { out.push(d_acts[i].clone()) }
+                if !out.is_empty() { return out }
                 fail .ConnectionClosed
             },
             .Ok(_) => {
                 p.stream.push_checked(rx.view_of()) catch { e => fail .Protocol(e) }
-                while (p.stream.next_message() catch { e => fail .Protocol(e) }) is .Some(msg) {
-                    let acts: Vec<net.bgp.FsmAction> = p.fsm.on_message(msg, now_ms())
-                    execute_fsm_actions(mut p, acts)?
-                    for i in 0..acts.len() { out.push(acts[i].clone()) }
-                }
+                drain_buffered_items(mut p, deadline_ns, mut out)?
                 if !out.is_empty() { return out }
             },
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => (),
@@ -372,7 +437,8 @@ pub fn BgpPeer.shutdown(
     subcode: u8,
 ) needs { std.sys.Net, std.sys.Poll } {
     let acts: Vec<net.bgp.FsmAction> = p.fsm.shutdown(code, subcode)
-    match (try execute_fsm_actions(mut p, acts)) {
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), 2_000u64 * 1_000_000u64)
+    match (try execute_fsm_actions_deadline(mut p, acts, deadline_ns)) {
         .Ok(_) => (),
         .Err(_) => (),
     }
@@ -559,27 +625,34 @@ pub fn RtrClient.borrow_fd(c: RtrClient) -> std.os.BorrowedFd from { c } {
     c.fd.borrow()
 }
 
+priv fn send_pdu_deadline(
+    mut c: RtrClient,
+    pdu: net.bgp.RtrPdu,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let wire: Vec<u8> = net.bgp.encode_rtr(pdu) catch { e => fail .Protocol(e) }
+    send_all_fd_deadline(c.fd, mut c.poller, wire.view_of(), deadline_ns)?
+}
+
 /// Encodes and sends one [[net.bgp.RtrPdu]] over the RTR TCP connection.
 pub fn RtrClient.send_pdu(
     mut c: RtrClient,
     pdu: net.bgp.RtrPdu,
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let wire: Vec<u8> = net.bgp.encode_rtr(pdu) catch { e => fail .Protocol(e) }
-    send_all_fd(c.fd, mut c.poller, wire.view_of(), 30_000u32)?
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), 30_000u64 * 1_000_000u64)
+    send_pdu_deadline(mut c, pdu, deadline_ns)?
 }
 
-/// Receives the next [[net.bgp.RtrPdu]] within `timeout_ms`, returning `.None` on timeout.
-pub fn RtrClient.recv_pdu(
+priv fn recv_pdu_deadline(
     mut c: RtrClient,
-    timeout_ms: u32,
-) -> Option<net.bgp.RtrPdu> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    deadline_ns: u64,
+) -> Option<net.bgp.RtrPdu> needs { std.sys.Net, std.sys.Poll } fails { Error } {
     if (c.stream.next_pdu() catch { e => fail .Protocol(e) }) is .Some(p) {
         return .Some(move p)
     }
-    let deadline_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), timeout_ms.to_u64() * 1_000_000)
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
     loop {
-        let now: u64 = std.sys.Clock.now()
+        let now: u64 = std.perf.now_ns()
         if now >= deadline_ns { return .None }
         if !wait_poller_ns(mut c.poller, deadline_ns - now)? { return .None }
         rx.clear()
@@ -598,19 +671,24 @@ pub fn RtrClient.recv_pdu(
     }
 }
 
-priv fn drain_rtr_sync(
+/// Receives the next [[net.bgp.RtrPdu]] within `timeout_ms`, returning `.None` on timeout.
+pub fn RtrClient.recv_pdu(
+    mut c: RtrClient,
+    timeout_ms: u32,
+) -> Option<net.bgp.RtrPdu> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+    recv_pdu_deadline(mut c, deadline_ns)?
+}
+
+priv fn drain_rtr_sync_deadline(
     mut c: RtrClient,
     mut vrps: net.bgp.VrpTable,
     mut aspas: net.bgp.AspaTable,
-    timeout_ms: u32,
-) -> (u16, u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let deadline_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), timeout_ms.to_u64() * 1_000_000)
+    deadline_ns: u64,
+) -> (u16, u32) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     loop {
-        let now: u64 = std.sys.Clock.now()
-        if now >= deadline_ns { fail .Timeout }
-        let rem_ms: u32 = ((deadline_ns - now) / 1_000_000u64).to_u32()
-        let step_ms: u32 = if rem_ms == 0u32 { 1u32 } else { rem_ms }
-        let .Some(pdu) = c.recv_pdu(step_ms)? else { fail .Timeout }
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+        let .Some(pdu) = recv_pdu_deadline(mut c, deadline_ns)? else { fail .Timeout }
         match pdu {
             .EndOfData { session_id, serial, .. } => return (session_id, serial),
             .CacheReset { .. } => {
@@ -627,16 +705,23 @@ priv fn drain_rtr_sync(
     }
 }
 
-/// Executes a full `ResetQuery` synchronization, populating `vrps` and `aspas` until `EndOfData`.
+/// Executes a full `ResetQuery` synchronization, staging updates atomically and replacing
+/// `vrps` and `aspas` upon `EndOfData` (or clearing on `CacheReset`) per RFC 8210 §6.3.
 /// Returns `(session_id, serial)`.
 pub fn RtrClient.sync_reset(
     mut c: RtrClient,
     mut vrps: net.bgp.VrpTable,
     mut aspas: net.bgp.AspaTable,
     timeout_ms: u32,
-) -> (u16, u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    c.send_pdu(.ResetQuery { version: c.version })?
-    drain_rtr_sync(mut c, mut vrps, mut aspas, timeout_ms)?
+) -> (u16, u32) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+    send_pdu_deadline(mut c, .ResetQuery { version: c.version }, deadline_ns)?
+    let staged_vrps: net.bgp.VrpTable = net.bgp.VrpTable.new()
+    let staged_aspas: net.bgp.AspaTable = net.bgp.AspaTable.new()
+    let (sid, serial): (u16, u32) = drain_rtr_sync_deadline(mut c, mut staged_vrps, mut staged_aspas, deadline_ns)?
+    vrps = move staged_vrps
+    aspas = move staged_aspas
+    (sid, serial)
 }
 
 /// Executes an incremental `SerialQuery` synchronization from `(session_id, serial)`.
@@ -647,9 +732,10 @@ pub fn RtrClient.sync_serial(
     mut vrps: net.bgp.VrpTable,
     mut aspas: net.bgp.AspaTable,
     timeout_ms: u32,
-) -> (u16, u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    c.send_pdu(.SerialQuery { version: c.version, session_id, serial })?
-    drain_rtr_sync(mut c, mut vrps, mut aspas, timeout_ms)?
+) -> (u16, u32) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+    send_pdu_deadline(mut c, .SerialQuery { version: c.version, session_id, serial }, deadline_ns)?
+    drain_rtr_sync_deadline(mut c, mut vrps, mut aspas, deadline_ns)?
 }
 
 pub fn RtrClient.close(move c: RtrClient) needs { std.sys.Net, std.sys.Poll } {

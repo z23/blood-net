@@ -10,8 +10,8 @@ pub const TSIG_ERROR_BADTIME: u16 = 18
 pub const TSIG_ERROR_BADTRUNC: u16 = 22
 
 /// RFC 8945 §5.3.1 maximum consecutive unsigned intermediate messages allowed in a multi-message
-/// TCP transfer (such as AXFR/IXFR) before a TSIG record is required.
-pub const TSIG_MAX_UNSIGNED_INTERMEDIATE: u64 = 100
+/// TCP transfer (such as AXFR/IXFR) before a TSIG record is required (signing at least every 100th).
+pub const TSIG_MAX_UNSIGNED_INTERMEDIATE: u64 = 99
 
 /// Cap on accumulated unsigned intermediate wire bytes inside a [[TsigChainVerifier]] (16 MiB).
 priv const TSIG_CHAIN_MAX_PENDING_BYTES: u64 = 16_777_216
@@ -56,11 +56,28 @@ pub fn TsigAlgorithm.from_name(name: str) -> TsigAlgorithm fails { Error } {
 }
 
 /// Shared TSIG key material for signing and verifying DNS messages (RFC 8945).
-@derive(std.Eq, std.Show)
 pub struct TsigKey {
     pub name: str,
     pub algorithm: TsigAlgorithm = .HmacSha256,
     pub secret: Vec<u8>,
+}
+
+pub impl std.Show for TsigKey {
+    fn show(k: TsigKey, mut out: str) {
+        out.push("TsigKey { name: \"")
+        out.push(k.name)
+        out.push("\", algorithm: ")
+        std.Show.show(k.algorithm, mut out)
+        out.push(", secret: <redacted> }")
+    }
+}
+
+pub impl std.Eq for TsigKey {
+    fn eq(a: TsigKey, b: TsigKey) -> bool {
+        a.name == b.name
+            && a.algorithm == b.algorithm
+            && std.crypto.ct_eq(a.secret.view_of(), b.secret.view_of())
+    }
 }
 
 priv fn clone_tsig_key(k: TsigKey) -> TsigKey {
@@ -333,6 +350,23 @@ priv fn check_signed_response_error(is_response: bool, error: u16, other_data: [
     fail .TsigError { code: error }
 }
 
+/// Returns `true` if `msg` contains any misplaced or duplicate TSIG RR (in Answers, Authorities,
+/// or any non-final position in Additionals) per RFC 8945 §5.2.
+priv fn has_misplaced_tsig(msg: Message) -> bool {
+    for i in 0..msg.answers.len() {
+        if msg.answers[i].rtype is .Tsig { return true }
+    }
+    for i in 0..msg.authorities.len() {
+        if msg.authorities[i].rtype is .Tsig { return true }
+    }
+    if msg.additionals.len() > 1 {
+        for i in 0..(msg.additionals.len() - 1) {
+            if msg.additionals[i].rtype is .Tsig { return true }
+        }
+    }
+    false
+}
+
 /// Verifies an RFC 8945 TSIG-signed DNS wire message in constant time, enforcing key name,
 /// algorithm, signed `BADTIME` (18) / unsigned `BADSIG`/`BADKEY` error handling, MAC match,
 /// and fudge time window (`|now_unix - time_signed| <= fudge`).
@@ -346,6 +380,7 @@ pub fn verify_tsig_message(
     if key.secret.len() == 0 { fail .BadTsig }
     let tsig_off: u64 = find_last_additional_offset(wire)?
     let msg: Message = decode_message(wire)?
+    if has_misplaced_tsig(msg) { fail .BadTsig }
     if msg.additionals.len() == 0 { fail .BadTsig }
     let last_idx: u64 = msg.additionals.len() - 1
     let last_rr: Record = msg.additionals[last_idx]
@@ -475,8 +510,16 @@ pub fn TsigChainSigner.sign_next(
     move out
 }
 
+/// Securely zeroes secret key material and chained MAC state held by `s`.
+pub fn TsigChainSigner.wipe(mut s: TsigChainSigner) {
+    std.crypto.Wipe.wipe_in_place(mut s.key.secret)
+    s.key.secret.clear()
+    std.crypto.Wipe.wipe_in_place(mut s.prev_mac)
+    s.prev_mac.clear()
+}
+
 /// Stateful RFC 8945 §5.3.1 multi-message TSIG verifier for AXFR/IXFR TCP transfers.
-/// Enforces that message 1 carries a valid TSIG, up to [[TSIG_MAX_UNSIGNED_INTERMEDIATE]] (100)
+/// Enforces that message 1 carries a valid TSIG, up to [[TSIG_MAX_UNSIGNED_INTERMEDIATE]] (99)
 /// consecutive intermediate messages may omit TSIG, subsequent TSIGs chain on prior MAC + timers,
 /// and [[TsigChainVerifier.finish]] requires the final message to have been TSIG-signed.
 pub struct TsigChainVerifier {
@@ -516,6 +559,7 @@ pub fn TsigChainVerifier.verify_next(
         return move msg
     }
     let msg: Message = decode_message(wire)?
+    if has_misplaced_tsig(msg) { fail .BadTsig }
     let has_tsig: bool = msg.additionals.len() > 0
         && (msg.additionals[msg.additionals.len() - 1].rtype is .Tsig)
     if !has_tsig {
@@ -542,10 +586,9 @@ pub fn TsigChainVerifier.verify_next(
     }
     let wire_alg: TsigAlgorithm = TsigAlgorithm.from_name(algorithm)?
     if wire_alg != v.key.algorithm { fail .BadTsig }
-
-    if mac.len() == 0 && msg.header.is_response && (error == TSIG_ERROR_BADSIG || error == TSIG_ERROR_BADKEY) {
-        fail .TsigError { code: error }
-    }
+    // RFC 8945 §5.3.1 timers-only chaining does not cover `error` or `other_data`, so reject any
+    // non-zero error or non-empty other_data on subsequent chunks.
+    if error != 0u16 || !other_data.is_empty() { fail .BadTsig }
     check_tsig_mac_len(v.key.algorithm, mac.len())?
 
     let unsigned: Vec<u8> = reconstruct_pre_tsig(wire, tsig_off, original_id)?
@@ -561,8 +604,6 @@ pub fn TsigChainVerifier.verify_next(
     std.crypto.Wipe.wipe_in_place(mut expected)
     if !ok { fail .BadTsig }
 
-    check_signed_response_error(msg.header.is_response, error, other_data.view_of())?
-
     let diff: u64 = if now_unix >= time_signed { now_unix - time_signed } else { time_signed - now_unix }
     if diff > fudge.to_u64() { fail .BadTsig }
 
@@ -574,12 +615,22 @@ pub fn TsigChainVerifier.verify_next(
     move msg
 }
 
+/// Securely zeroes secret key material and chained MAC state held by `v`.
+pub fn TsigChainVerifier.wipe(mut v: TsigChainVerifier) {
+    std.crypto.Wipe.wipe_in_place(mut v.key.secret)
+    v.key.secret.clear()
+    std.crypto.Wipe.wipe_in_place(mut v.prev_mac)
+    v.prev_mac.clear()
+}
+
 /// Completes a multi-message transfer verification, failing `.BadTsig` if the final message
-/// omitted a TSIG record or no messages were received (RFC 8945 §5.3.1).
-pub fn TsigChainVerifier.finish(v: TsigChainVerifier) fails { Error } {
+/// omitted a TSIG record or no messages were received (RFC 8945 §5.3.1), and securely wiping
+/// secret key material on completion.
+pub fn TsigChainVerifier.finish(mut v: TsigChainVerifier) fails { Error } {
     if v.message_index == 0 || !v.last_had_tsig {
         fail .BadTsig
     }
+    v.wipe()
 }
 
 /// Server-side RFC 8945 request verification outcome so DNS servers can emit exact
@@ -598,6 +649,7 @@ priv fn verify_server_tsig_request(
     now_unix: u64,
 ) -> ServerTsigCheck fails { Error } {
     let msg: Message = decode_message(wire)?
+    if has_misplaced_tsig(msg) { fail .BadTsig }
     if msg.additionals.len() == 0 { return .Unsigned { msg } }
     let last_rr: Record = clone_record(msg.additionals[msg.additionals.len() - 1])
     if !(last_rr.rtype is .Tsig) { return .Unsigned { msg } }

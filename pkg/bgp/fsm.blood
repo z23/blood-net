@@ -106,6 +106,7 @@ pub enum FsmAction {
     StateChanged { from: SessionState, to: SessionState },
     PeerEstablished(NegotiatedSession),
     ReceivedUpdate(Message),
+    ReceivedAddPathUpdate(AddPathUpdate),
     ReceivedEndOfRib(AddressFamily),
     ReceivedRouteRefresh { afi: Afi, safi: Safi, subtype: u8 },
     ReceivedNotification { code: u8, subcode: u8, data: Vec<u8> },
@@ -127,6 +128,26 @@ pub fn is_eor_update(msg: Message) -> Option<AddressFamily> {
     }
     if attrs.len() == 1 {
         match attrs[0] {
+            .MpUnreachNlri { afi, safi, withdrawn: w } => {
+                if w.is_empty() { return .Some(AddressFamily { afi, safi }) }
+            },
+            .MpUnreachRaw { afi, safi, raw_withdrawn } => {
+                if raw_withdrawn.is_empty() { return .Some(AddressFamily { afi, safi }) }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+/// Returns `Some(family)` when `upd` is an RFC 4724 §2 End-of-RIB (EoR) marker ADD-PATH UPDATE.
+pub fn is_eor_add_path_update(upd: AddPathUpdate) -> Option<AddressFamily> {
+    if !upd.withdrawn.is_empty() || !upd.nlri.is_empty() { return .None }
+    if upd.attrs.is_empty() {
+        return .Some(AddressFamily { afi: .Ipv4, safi: .Unicast })
+    }
+    if upd.attrs.len() == 1 {
+        match upd.attrs[0] {
             .MpUnreachNlri { afi, safi, withdrawn: w } => {
                 if w.is_empty() { return .Some(AddressFamily { afi, safi }) }
             },
@@ -169,6 +190,8 @@ pub struct Fsm {
     priv connect_retry_at_ms: u64,
     priv gr_stale_until_ms: Option<u64>,
     priv gr_stale_families: Vec<AddressFamily>,
+    priv gr_llgr_pending: Vec<LlgrFamily>,
+    priv llgr_stale_deadlines: Vec<(AddressFamily, u64)>,
 }
 
 pub fn Fsm.new(config: SessionConfig) -> Fsm {
@@ -182,6 +205,8 @@ pub fn Fsm.new(config: SessionConfig) -> Fsm {
         connect_retry_at_ms: 0,
         gr_stale_until_ms: .None,
         gr_stale_families: [],
+        gr_llgr_pending: [],
+        llgr_stale_deadlines: [],
     }
 }
 
@@ -270,14 +295,15 @@ pub fn Fsm.tcp_connected(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
 /// Handles TCP transport loss: emits `PreserveStaleRoutes` when RFC 4724 Graceful Restart was
 /// negotiated with the peer, clears negotiated state, and returns to `Idle`.
 pub fn Fsm.tcp_disconnected(mut fsm: Fsm) -> Vec<FsmAction> {
-    fsm.tcp_disconnected_at(0)
+    let now_ms: u64 = if fsm.last_rx_ms >= fsm.last_tx_ms { fsm.last_rx_ms } else { fsm.last_tx_ms }
+    fsm.tcp_disconnected_at(now_ms)
 }
 
 /// Handles TCP transport loss at monotonic timestamp `now_ms`, arming RFC 4724 / RFC 9494 stale
 /// route preservation timers when the peer advertised Graceful Restart.
 pub fn Fsm.tcp_disconnected_at(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
     let out: Vec<FsmAction> = []
-    if fsm.state is .Established && fsm.negotiated is .Some(neg) && neg.peer_graceful_restart_time > 0u16 {
+    if fsm.state is .Established && fsm.negotiated is .Some(neg) {
         let stale_fams: Vec<AddressFamily> = []
         for i in 0..neg.peer_graceful_restart_families.len() {
             let f: AddressFamily = AddressFamily {
@@ -289,10 +315,41 @@ pub fn Fsm.tcp_disconnected_at(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
             }
         }
         if !stale_fams.is_empty() {
-            let gr_ms: u64 = neg.peer_graceful_restart_time.to_u64() * 1000u64
-            fsm.gr_stale_families = stale_fams.clone()
-            fsm.gr_stale_until_ms = .Some(std.u64.saturating_add(now_ms, gr_ms))
-            out.push(.PreserveStaleRoutes { families: stale_fams, stale_timeout_ms: gr_ms })
+            for i in 0..stale_fams.len() {
+                let _ = remove_llgr_deadline(mut fsm.llgr_stale_deadlines, stale_fams[i])
+            }
+            if neg.peer_graceful_restart_time > 0u16 {
+                let gr_ms: u64 = neg.peer_graceful_restart_time.to_u64() * 1000u64
+                fsm.gr_stale_families = stale_fams.clone()
+                fsm.gr_stale_until_ms = .Some(std.u64.saturating_add(now_ms, gr_ms))
+                let pending: Vec<LlgrFamily> = []
+                for i in 0..neg.peer_llgr_families.len() {
+                    let ll: LlgrFamily = neg.peer_llgr_families[i]
+                    let f: AddressFamily = AddressFamily { afi: ll.afi, safi: ll.safi }
+                    if ll.stale_time_secs > 0u32 && has_family(stale_fams, f) && find_llgr_stale_secs(pending, f) == 0u32 {
+                        pending.push(ll)
+                    }
+                }
+                fsm.gr_llgr_pending = pending
+                out.push(.PreserveStaleRoutes { families: stale_fams, stale_timeout_ms: gr_ms })
+            } else if !neg.peer_llgr_families.is_empty() {
+                // RFC 9494 §4.2: Restart Time == 0 transitions LLGR-capable families immediately into LLGR.
+                let llgr_fams: Vec<AddressFamily> = []
+                let max_llgr_ms: u64 = 0
+                for i in 0..stale_fams.len() {
+                    let f: AddressFamily = stale_fams[i]
+                    let secs: u32 = find_llgr_stale_secs(neg.peer_llgr_families, f)
+                    if secs > 0u32 {
+                        let ms: u64 = secs.to_u64() * 1000u64
+                        llgr_fams.push(f)
+                        if ms > max_llgr_ms { max_llgr_ms = ms }
+                        fsm.llgr_stale_deadlines.push((f, std.u64.saturating_add(now_ms, ms)))
+                    }
+                }
+                if !llgr_fams.is_empty() {
+                    out.push(.PreserveStaleRoutes { families: llgr_fams, stale_timeout_ms: max_llgr_ms })
+                }
+            }
         }
     }
     fsm.negotiated = .None
@@ -309,6 +366,8 @@ pub fn Fsm.shutdown(mut fsm: Fsm, code: u8, subcode: u8) -> Vec<FsmAction> {
     fsm.negotiated = .None
     fsm.gr_stale_until_ms = .None
     fsm.gr_stale_families = []
+    fsm.gr_llgr_pending = []
+    fsm.llgr_stale_deadlines = []
     out.push(.CloseConnection)
     fsm.transition(.Idle, mut out)
     out
@@ -331,6 +390,53 @@ priv fn remove_family(mut list: Vec<AddressFamily>, fam: AddressFamily) -> bool 
     found
 }
 
+priv fn gr_family_preserved(fams: Vec<GracefulRestartFamily>, fam: AddressFamily) -> bool {
+    for i in 0..fams.len() {
+        if fams[i].afi == fam.afi && fams[i].safi == fam.safi && fams[i].forwarding_preserved {
+            return true
+        }
+    }
+    false
+}
+
+priv fn llgr_family_preserved(fams: Vec<LlgrFamily>, fam: AddressFamily) -> bool {
+    for i in 0..fams.len() {
+        if fams[i].afi == fam.afi && fams[i].safi == fam.safi && fams[i].forwarding_preserved {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_llgr_stale_secs(fams: Vec<LlgrFamily>, fam: AddressFamily) -> u32 {
+    for i in 0..fams.len() {
+        if fams[i].afi == fam.afi && fams[i].safi == fam.safi {
+            return fams[i].stale_time_secs
+        }
+    }
+    0u32
+}
+
+priv fn remove_llgr_pending(mut list: Vec<LlgrFamily>, fam: AddressFamily) {
+    let kept: Vec<LlgrFamily> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        if !(list[i].afi == fam.afi && list[i].safi == fam.safi) {
+            kept.push(list[i])
+        }
+    }
+    list = kept
+}
+
+priv fn remove_llgr_deadline(mut list: Vec<(AddressFamily, u64)>, fam: AddressFamily) -> bool {
+    let kept: Vec<(AddressFamily, u64)> = Vec.with_capacity(list.len())
+    let found: bool = false
+    for i in 0..list.len() {
+        if list[i].0 == fam { found = true } else { kept.push(list[i]) }
+    }
+    list = kept
+    found
+}
+
 @derive(Copy)
 priv struct OpenReject {
     code: u8,
@@ -346,17 +452,18 @@ priv fn negotiate_open(
 ) -> NegotiatedSession fails { OpenReject } {
     // RFC 4271 §6.2: Hold time must be 0 or >= 3 seconds.
     if peer_hold == 1 || peer_hold == 2 {
-        fail OpenReject { code: NOTIF_OPEN_MSG, subcode: 6u8 }
+        fail OpenReject { code: NOTIF_OPEN_MSG, subcode: OPEN_UNACCEPTABLE_HOLD_TIME }
     }
-    // RFC 4271 §6.2: BGP Identifier must be non-zero.
-    if ipv4_bits(peer_bgp_id) == 0u32 {
-        fail OpenReject { code: NOTIF_OPEN_MSG, subcode: 3u8 }
+    // RFC 4271 §6.2 & RFC 6286 §2.2: BGP Identifier must be non-zero and differ from local BGP ID.
+    if ipv4_bits(peer_bgp_id) == 0u32 || peer_bgp_id == cfg.local_bgp_id {
+        fail OpenReject { code: NOTIF_OPEN_MSG, subcode: OPEN_BAD_BGP_ID }
     }
 
     let peer_as4: Option<u32> = .None
     let peer_rr: bool = false
     let peer_err: bool = false
     let peer_ext: bool = false
+    let peer_saw_gr: bool = false
     let peer_fams: Vec<AddressFamily> = []
     let peer_ap: Vec<AddPathFamily> = []
     let peer_gr_time: u16 = 0u16
@@ -377,6 +484,7 @@ priv fn negotiate_open(
                 for j in 0..aps.len() { peer_ap.push(aps[j]) }
             },
             .GracefulRestart { restart_time, families, .. } => {
+                peer_saw_gr = true
                 peer_gr_time = restart_time
                 for j in 0..families.len() { peer_gr_fams.push(families[j]) }
             },
@@ -387,16 +495,35 @@ priv fn negotiate_open(
         }
     }
 
+    // RFC 9494 §4.1: LLGR capability MUST be ignored if the peer did not advertise GR.
+    if !peer_saw_gr {
+        peer_llgr_fams = []
+    }
+
     let resolved_peer_asn: u32 = if cfg.enable_four_byte_asn {
         match peer_as4 {
-            .Some(a4) => a4,
+            .Some(a4) => {
+                // RFC 6793 §4.1: My Autonomous System must equal a4 if <= 65535, or AS_TRANS if > 65535.
+                if a4 <= 65535u32 {
+                    if peer_my_asn.to_u32() != a4 {
+                        fail OpenReject { code: NOTIF_OPEN_MSG, subcode: OPEN_BAD_PEER_AS }
+                    }
+                } else if peer_my_asn != AS_TRANS {
+                    fail OpenReject { code: NOTIF_OPEN_MSG, subcode: OPEN_BAD_PEER_AS }
+                }
+                a4
+            },
             .None => peer_my_asn.to_u32(),
         }
     } else {
         peer_my_asn.to_u32()
     }
+    // RFC 7607 §3: AS 0 is reserved and MUST NOT be accepted as a peer ASN.
+    if resolved_peer_asn == 0u32 {
+        fail OpenReject { code: NOTIF_OPEN_MSG, subcode: OPEN_BAD_PEER_AS }
+    }
     if cfg.peer_asn != 0 && resolved_peer_asn != cfg.peer_asn {
-        fail OpenReject { code: NOTIF_OPEN_MSG, subcode: 2u8 }
+        fail OpenReject { code: NOTIF_OPEN_MSG, subcode: OPEN_BAD_PEER_AS }
     }
 
     // If peer advertised no MP capabilities, RFC 4760 defaults to IPv4 Unicast.
@@ -479,6 +606,41 @@ pub fn Fsm.on_message(mut fsm: Fsm, msg: Message, now_ms: u64) -> Vec<FsmAction>
             let neg_res = try negotiate_open(fsm.config, my_asn, hold_time, bgp_id, capabilities)
             match neg_res {
                 .Ok(neg) => {
+                    // RFC 4724 §4.2: flush any GR stale family immediately unless peer's new OPEN
+                    // advertises GR for that family with forwarding_preserved == true.
+                    if !fsm.gr_stale_families.is_empty() {
+                        let kept_gr: Vec<AddressFamily> = Vec.with_capacity(fsm.gr_stale_families.len())
+                        for i in 0..fsm.gr_stale_families.len() {
+                            let fam: AddressFamily = fsm.gr_stale_families[i]
+                            if gr_family_preserved(neg.peer_graceful_restart_families, fam) {
+                                kept_gr.push(fam)
+                            } else {
+                                remove_llgr_pending(mut fsm.gr_llgr_pending, fam)
+                                out.push(.FlushStaleRoutes(fam))
+                            }
+                        }
+                        fsm.gr_stale_families = kept_gr
+                        if fsm.gr_stale_families.is_empty() {
+                            fsm.gr_stale_until_ms = .None
+                            fsm.gr_llgr_pending = []
+                        }
+                    }
+                    // RFC 9494 §4.2: flush any active LLGR stale family unless forwarding was preserved
+                    // in either GR or LLGR of the re-established OPEN.
+                    if !fsm.llgr_stale_deadlines.is_empty() {
+                        let kept_llgr: Vec<(AddressFamily, u64)> = Vec.with_capacity(fsm.llgr_stale_deadlines.len())
+                        for i in 0..fsm.llgr_stale_deadlines.len() {
+                            let (fam, dl): (AddressFamily, u64) = fsm.llgr_stale_deadlines[i]
+                            if gr_family_preserved(neg.peer_graceful_restart_families, fam)
+                                || llgr_family_preserved(neg.peer_llgr_families, fam)
+                            {
+                                kept_llgr.push((fam, dl))
+                            } else {
+                                out.push(.FlushStaleRoutes(fam))
+                            }
+                        }
+                        fsm.llgr_stale_deadlines = kept_llgr
+                    }
                     fsm.negotiated = .Some(neg)
                     fsm.last_rx_ms = now_ms
                     fsm.last_tx_ms = now_ms
@@ -515,11 +677,17 @@ pub fn Fsm.on_message(mut fsm: Fsm, msg: Message, now_ms: u64) -> Vec<FsmAction>
                         fsm.eor_received.push(fam)
                     }
                     out.push(.ReceivedEndOfRib(fam))
-                    if remove_family(mut fsm.gr_stale_families, fam) {
-                        out.push(.FlushStaleRoutes(fam))
+                    let flushed_gr: bool = remove_family(mut fsm.gr_stale_families, fam)
+                    if flushed_gr {
+                        remove_llgr_pending(mut fsm.gr_llgr_pending, fam)
                         if fsm.gr_stale_families.is_empty() {
                             fsm.gr_stale_until_ms = .None
+                            fsm.gr_llgr_pending = []
                         }
+                    }
+                    let flushed_llgr: bool = remove_llgr_deadline(mut fsm.llgr_stale_deadlines, fam)
+                    if flushed_gr || flushed_llgr {
+                        out.push(.FlushStaleRoutes(fam))
                     }
                 } else {
                     out.push(.ReceivedUpdate(msg.clone()))
@@ -546,19 +714,151 @@ pub fn Fsm.on_message(mut fsm: Fsm, msg: Message, now_ms: u64) -> Vec<FsmAction>
     out
 }
 
+/// Feeds an inbound decoded RFC 7911 ADD-PATH IPv4 `UPDATE` into the FSM at timestamp `now_ms`.
+pub fn Fsm.on_add_path_update(mut fsm: Fsm, upd: AddPathUpdate, now_ms: u64) -> Vec<FsmAction> {
+    let out: Vec<FsmAction> = []
+    if fsm.state is .Established {
+        fsm.last_rx_ms = now_ms
+        if is_eor_add_path_update(upd) is .Some(fam) {
+            if !has_family(fsm.eor_received, fam) {
+                fsm.eor_received.push(fam)
+            }
+            out.push(.ReceivedEndOfRib(fam))
+            let flushed_gr: bool = remove_family(mut fsm.gr_stale_families, fam)
+            if flushed_gr {
+                remove_llgr_pending(mut fsm.gr_llgr_pending, fam)
+                if fsm.gr_stale_families.is_empty() {
+                    fsm.gr_stale_until_ms = .None
+                    fsm.gr_llgr_pending = []
+                }
+            }
+            let flushed_llgr: bool = remove_llgr_deadline(mut fsm.llgr_stale_deadlines, fam)
+            if flushed_gr || flushed_llgr {
+                out.push(.FlushStaleRoutes(fam))
+            }
+        } else {
+            out.push(.ReceivedAddPathUpdate(upd.clone()))
+        }
+    } else {
+        out.push(.Send(.Notification { code: NOTIF_FSM_ERROR, subcode: 0, data: [] }))
+        fsm.negotiated = .None
+        out.push(.CloseConnection)
+        fsm.transition(.Idle, mut out)
+    }
+    out
+}
+
+/// Feeds an RFC 7606 [[UpdateOutcome]] (from [[decode_update_rfc7606]] / [[Stream.next_item_rfc7606]])
+/// into the FSM at timestamp `now_ms`.
+pub fn Fsm.on_update_outcome(mut fsm: Fsm, outcome: UpdateOutcome, now_ms: u64) -> Vec<FsmAction> {
+    match outcome {
+        .Valid { msg, .. } => fsm.on_message(msg, now_ms),
+        .ValidAddPath { update, .. } => fsm.on_add_path_update(update, now_ms),
+        .TreatAsWithdraw { withdrawn, mp_unreach, .. } => {
+            let out: Vec<FsmAction> = []
+            if fsm.state is .Established {
+                fsm.last_rx_ms = now_ms
+                out.push(.ReceivedUpdate(.Update {
+                    withdrawn: withdrawn.clone(),
+                    attrs: mp_unreach.clone(),
+                    nlri: [],
+                }))
+            } else {
+                out.push(.Send(.Notification { code: NOTIF_FSM_ERROR, subcode: 0, data: [] }))
+                fsm.negotiated = .None
+                out.push(.CloseConnection)
+                fsm.transition(.Idle, mut out)
+            }
+            out
+        },
+        .TreatAsWithdrawAddPath { withdrawn, mp_unreach, .. } => {
+            let out: Vec<FsmAction> = []
+            if fsm.state is .Established {
+                fsm.last_rx_ms = now_ms
+                out.push(.ReceivedAddPathUpdate(AddPathUpdate {
+                    withdrawn: withdrawn.clone(),
+                    attrs: mp_unreach.clone(),
+                    nlri: [],
+                }))
+            } else {
+                out.push(.Send(.Notification { code: NOTIF_FSM_ERROR, subcode: 0, data: [] }))
+                fsm.negotiated = .None
+                out.push(.CloseConnection)
+                fsm.transition(.Idle, mut out)
+            }
+            out
+        },
+        .SessionReset { notification_code, notification_subcode, .. } => {
+            let out: Vec<FsmAction> = []
+            if fsm.state is .Established {
+                out.push(.Send(.Notification { code: notification_code, subcode: notification_subcode, data: [] }))
+            } else {
+                out.push(.Send(.Notification { code: NOTIF_FSM_ERROR, subcode: 0, data: [] }))
+            }
+            fsm.negotiated = .None
+            out.push(.CloseConnection)
+            fsm.transition(.Idle, mut out)
+            out
+        },
+    }
+}
+
+/// Feeds an inbound [[StreamItem]] from [[Stream.next_item_rfc7606]] into the FSM at timestamp `now_ms`.
+pub fn Fsm.on_stream_item(mut fsm: Fsm, item: StreamItem, now_ms: u64) -> Vec<FsmAction> {
+    match item {
+        .Message(msg) => fsm.on_message(msg, now_ms),
+        .Update(outcome) => fsm.on_update_outcome(outcome, now_ms),
+    }
+}
+
 priv const OPEN_SENT_INITIAL_HOLD_SECS: u16 = 240
 
-/// Advances hold, keepalive, Active ConnectRetry, and Graceful Restart stale timers at `now_ms`.
+/// Advances hold, keepalive, Active ConnectRetry, and Graceful Restart / LLGR stale timers at `now_ms`.
 pub fn Fsm.on_tick(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
     let out: Vec<FsmAction> = []
 
-    // Flush any Graceful Restart stale routes whose restart timer has expired.
+    // Expire RFC 4724 Graceful Restart stale timer, transitioning eligible families into RFC 9494 LLGR.
     if fsm.gr_stale_until_ms is .Some(deadline) && now_ms >= deadline {
+        let llgr_fams: Vec<AddressFamily> = []
+        let max_llgr_ms: u64 = 0
+        let enter_llgr: bool = !(fsm.state is .Established)
         for i in 0..fsm.gr_stale_families.len() {
-            out.push(.FlushStaleRoutes(fsm.gr_stale_families[i]))
+            let fam: AddressFamily = fsm.gr_stale_families[i]
+            let llgr_secs: u32 = if enter_llgr { find_llgr_stale_secs(fsm.gr_llgr_pending, fam) } else { 0u32 }
+            if llgr_secs > 0u32 {
+                let llgr_ms: u64 = llgr_secs.to_u64() * 1000u64
+                let llgr_dl: u64 = std.u64.saturating_add(deadline, llgr_ms)
+                if now_ms >= llgr_dl {
+                    out.push(.FlushStaleRoutes(fam))
+                } else {
+                    llgr_fams.push(fam)
+                    if llgr_ms > max_llgr_ms { max_llgr_ms = llgr_ms }
+                    fsm.llgr_stale_deadlines.push((fam, llgr_dl))
+                }
+            } else {
+                out.push(.FlushStaleRoutes(fam))
+            }
         }
         fsm.gr_stale_families = []
         fsm.gr_stale_until_ms = .None
+        fsm.gr_llgr_pending = []
+        if !llgr_fams.is_empty() {
+            out.push(.PreserveStaleRoutes { families: llgr_fams, stale_timeout_ms: max_llgr_ms })
+        }
+    }
+
+    // Flush any RFC 9494 LLGR stale families whose long-lived stale timer has expired.
+    if !fsm.llgr_stale_deadlines.is_empty() {
+        let kept_llgr: Vec<(AddressFamily, u64)> = Vec.with_capacity(fsm.llgr_stale_deadlines.len())
+        for i in 0..fsm.llgr_stale_deadlines.len() {
+            let (fam, dl): (AddressFamily, u64) = fsm.llgr_stale_deadlines[i]
+            if now_ms >= dl {
+                out.push(.FlushStaleRoutes(fam))
+            } else {
+                kept_llgr.push((fam, dl))
+            }
+        }
+        fsm.llgr_stale_deadlines = kept_llgr
     }
 
     if fsm.state is .Active {
