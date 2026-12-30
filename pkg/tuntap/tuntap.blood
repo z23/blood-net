@@ -1,0 +1,536 @@
+/// Cross-platform TUN/TAP virtual network interface API, pure IP packet validators,
+/// linear OS [[Device]], and mockable [[Interface]] service (`namespace net.tuntap`).
+///
+/// TEMPORARY SHIM (`anomalyco/blood#3972`, `GAP-NET-06`):
+/// Live OS operations delegate to `net.tuntap.Sys` (`blood_tuntap_*`) with zero `std.Unsafe`.
+/// Tests and privilege-free callers can wire [[Interface.Mock]] over [[MockDevice]] with
+/// deterministic paired virtual RX/TX queues.
+namespace net.tuntap
+
+/// Extracts the IP version nibble (`4` for IPv4, `6` for IPv6) from the first byte of a
+/// raw Layer 3 packet, returning `.None` for empty packets or any other version nibble.
+pub fn ip_version(pkt: [u8]) -> Option<u8> {
+    if pkt.is_empty() { return .None }
+    let ver: u8 = pkt[0] >> 4u8
+    if ver == 4u8 || ver == 6u8 { return .Some(ver) }
+    .None
+}
+
+/// Validates whether `pkt` is a structurally well-formed Layer 3 IPv4 or IPv6 TUN packet.
+///
+/// Checks:
+/// - IPv4 (`version == 4`): at least 20 bytes, `IHL >= 5`, `IHL * 4 <= pkt.len()`, and
+///   header `Total Length` within `[IHL * 4, pkt.len()]`.
+/// - IPv6 (`version == 6`): at least 40 bytes and `40 + Payload Length <= pkt.len()`.
+pub fn is_valid_tun_packet(pkt: [u8]) -> bool {
+    let .Some(ver) = ip_version(pkt) else { return false }
+    if ver == 4u8 {
+        if pkt.len() < 20u64 { return false }
+        let ihl: u64 = (pkt[0] & 0x0fu8).to_u64()
+        if ihl < 5u64 { return false }
+        let hdr_len: u64 = ihl * 4u64
+        if hdr_len > pkt.len() { return false }
+        let total_len: u64 = std.bytes.load_u16_be(pkt, 2u64).to_u64()
+        return total_len >= hdr_len && total_len <= pkt.len()
+    }
+    if pkt.len() < 40u64 { return false }
+    let payload_len: u64 = std.bytes.load_u16_be(pkt, 4u64).to_u64()
+    40u64 + payload_len <= pkt.len()
+}
+
+/// TEMPORARY SHIM (`anomalyco/blood#3972`, `GAP-NET-06`): Queries the kernel MTU of an OS
+/// network interface by name (e.g., `"lo"`, `"lo0"`, `"tun0"`, `"utun3"`) via `SIOCGIFMTU`.
+pub fn query_mtu(name: str) -> u32 needs { Sys } fails { Error } {
+    if std.os.target() is .Wasm { fail .Unsupported }
+    let raw: [u8] = name
+    let rc: i32 = Sys.mtu(raw)
+    if rc < 0 { fail map_neg_errno_i32(rc) }
+    rc.to_u32()
+}
+
+/// Linear handle to a live OS TUN/TAP virtual network interface.
+///
+/// TEMPORARY SHIM (`anomalyco/blood#3972`, `GAP-NET-06`): Must be released via [[Device.close]]
+/// (enforced linearly via the internal `std.sync.Shared` state). On macOS, 4-byte `utun`
+/// protocol headers are transparently stripped on read and prepended on write so callers
+/// observe identical raw IPv4/IPv6 packets across Linux and macOS.
+pub struct Device {
+    priv handle: i64,
+    priv dev_mode: Mode,
+    priv dev_name: str,
+    priv stats: std.sync.Shared<std.sync.Mutex<Stats>>,
+}
+
+/// TEMPORARY SHIM (`anomalyco/blood#3972`, `GAP-NET-06`): Opens an OS TUN or TAP device.
+pub fn Device.open(config: Config) -> Device needs { Sys } fails { Error } {
+    if std.os.target() is .Wasm { fail .Unsupported }
+    if config.mtu_hint < MIN_MTU { fail .InvalidArgument }
+
+    let req_name: str = match config.name {
+        .Some(n) => {
+            if n.is_empty() { fail .InvalidArgument }
+            n.clone()
+        },
+        .None => "",
+    }
+    let req_bytes: [u8] = req_name
+    let out_buf: [u8; 32] = [0u8; 32]
+    let out_len: u64 = 0u64
+
+    let handle: i64 = Sys.open(raw_mode(config.mode), req_bytes, mut out_buf, mut out_len)
+    if handle <= 0i64 { fail map_neg_errno_i64(handle) }
+
+    if out_len == 0u64 || out_len > 32u64 {
+        let _ = Sys.close(handle)
+        fail .InvalidArgument
+    }
+    let assigned: str = std.text.from_utf8_slice(out_buf[0..out_len]) catch {
+        std.Malformed { .. } => {
+            let _ = Sys.close(handle)
+            fail .InvalidArgument
+        },
+    }
+
+    Device {
+        handle,
+        dev_mode: config.mode,
+        dev_name: move assigned,
+        stats: std.sync.Shared.new_mutex(Stats {}),
+    }
+}
+
+/// Returns the kernel-assigned interface name (e.g. `"tun0"`, `"utun3"`).
+pub fn Device.name(d: Device) -> str {
+    d.dev_name.clone()
+}
+
+/// Returns the operating mode (`Mode.Tun` or `Mode.Tap`).
+pub fn Device.mode(d: Device) -> Mode {
+    d.dev_mode
+}
+
+/// TEMPORARY SHIM (`anomalyco/blood#3972`, `GAP-NET-06`): Returns the underlying OS file
+/// descriptor, or `-1` if already closed via [[Interface.close]].
+pub fn Device.raw_fd(d: Device) -> i32 needs { Sys } {
+    let fd: i32 = Sys.raw_fd(d.handle)
+    if fd < 0 { -1 } else { fd }
+}
+
+/// TEMPORARY SHIM (`anomalyco/blood#3972`, `GAP-NET-06`): Queries the live OS interface MTU.
+pub fn Device.mtu(d: Device) -> u32 needs { Sys } fails { Error } {
+    if d.raw_fd() < 0 { fail .Closed }
+    query_mtu(d.dev_name)?
+}
+
+/// TEMPORARY SHIM (`anomalyco/blood#3972`, `GAP-NET-06`): Reads one packet or Ethernet frame,
+/// waiting up to `timeout_ms` milliseconds (`< 0` indefinite, `0` non-blocking, `> 0` ms).
+/// Returns `.None` when no packet arrives before the timeout expires.
+pub fn Device.read(
+    d: Device,
+    max_bytes: u64,
+    timeout_ms: i32,
+) -> Option<Vec<u8>> needs { Sys } fails { Error } {
+    if d.raw_fd() < 0 { fail .Closed }
+    if max_bytes == 0u64 || max_bytes > MAX_PACKET_BYTES { fail .InvalidArgument }
+
+    let buf: Vec<u8> = Vec.filled(max_bytes, 0u8)
+    let n: i64 = Sys.read(d.handle, mut buf.items.slice_mut(0u64, max_bytes), timeout_ms)
+    if n < 0i64 {
+        let err: Error = map_neg_errno_i64(n)
+        if err == .Timeout { return .None }
+        std.sync.Shared.with_mutex<Stats, ()>(d.stats, { mut st => st.rx_drops += 1u64 })
+        fail err
+    }
+    if n == 0i64 { return .None }
+
+    let got: u64 = n.to_u64()
+    let clamped: u64 = if got > max_bytes { max_bytes } else { got }
+    buf.truncate(clamped)
+    std.sync.Shared.with_mutex<Stats, ()>(d.stats, { mut st =>
+        st.rx_packets += 1u64
+        st.rx_bytes += clamped
+    })
+    .Some(move buf)
+}
+
+/// TEMPORARY SHIM (`anomalyco/blood#3972`, `GAP-NET-06`): Writes one packet or Ethernet frame,
+/// waiting up to `timeout_ms` milliseconds (`< 0` indefinite, `0` non-blocking, `> 0` ms).
+/// Returns the number of payload bytes written.
+pub fn Device.write(
+    d: Device,
+    pkt: [u8],
+    timeout_ms: i32,
+) -> u64 needs { Sys } fails { Error } {
+    if d.raw_fd() < 0 { fail .Closed }
+    if pkt.is_empty() { fail .InvalidArgument }
+    if pkt.len() > MAX_PACKET_BYTES { fail .PacketTooLarge }
+    if d.dev_mode == .Tun && ip_version(pkt) is .None { fail .InvalidArgument }
+
+    let n: i64 = Sys.write(d.handle, pkt, timeout_ms)
+    if n < 0i64 {
+        std.sync.Shared.with_mutex<Stats, ()>(d.stats, { mut st => st.tx_drops += 1u64 })
+        fail map_neg_errno_i64(n)
+    }
+
+    let written: u64 = n.to_u64()
+    std.sync.Shared.with_mutex<Stats, ()>(d.stats, { mut st =>
+        st.tx_packets += 1u64
+        st.tx_bytes += written
+    })
+    written
+}
+
+/// Returns cumulative RX/TX packet and byte counters for this device.
+pub fn Device.stats(d: Device) -> Stats {
+    std.sync.Shared.with_mutex<Stats, Stats>(d.stats, { mut st => st })
+}
+
+priv fn device_close_handle(d: Device) needs { Sys } fails { Error } {
+    let rc: i32 = Sys.close(d.handle)
+    if rc < 0 { fail map_neg_errno_i32(rc) }
+}
+
+/// TEMPORARY SHIM (`anomalyco/blood#3972`, `GAP-NET-06`): Closes the OS descriptor and
+/// consumes the linear [[Device]] handle (idempotent if [[Interface.close]] already ran).
+pub fn Device.close(move d: Device) needs { Sys } {
+    let Device { handle, stats, .. } = move d
+    let _ = Sys.close(handle)
+    std.sync.Shared.release_mutex(move stats)
+}
+
+// --- Deterministic in-memory MockDevice (paired virtual RX/TX queues) ---
+
+priv struct PacketQueue {
+    packets: Vec<Vec<u8>>,
+    head: u64,
+}
+
+priv fn packet_queue_new() -> PacketQueue {
+    PacketQueue { packets: [], head: 0u64 }
+}
+
+priv fn packet_queue_push(mut q: PacketQueue, move pkt: Vec<u8>) {
+    q.packets.push(move pkt)
+}
+
+priv fn packet_queue_pop(mut q: PacketQueue) -> Option<Vec<u8>> {
+    if q.head >= q.packets.len() { return .None }
+    let pkt: Vec<u8> = q.packets[q.head].clone()
+    q.head += 1u64
+    if q.head == q.packets.len() {
+        q.packets.clear()
+        q.head = 0u64
+    } else if q.head >= 64u64 && q.head * 2u64 >= q.packets.len() {
+        let rem: u64 = q.packets.len() - q.head
+        let next: Vec<Vec<u8>> = Vec.with_capacity(rem)
+        for i in q.head..q.packets.len() {
+            next.push(q.packets[i].clone())
+        }
+        q.packets = move next
+        q.head = 0u64
+    }
+    .Some(move pkt)
+}
+
+priv fn packet_queue_len(q: PacketQueue) -> u64 {
+    if q.head >= q.packets.len() { 0u64 } else { q.packets.len() - q.head }
+}
+
+priv struct MockMeta {
+    name: str,
+    mode: Mode,
+    mtu: u32,
+    closed: bool,
+    stats: Stats,
+}
+
+priv fn resolve_mock_name(config: Config, fallback_idx: u64) -> str fails { Error } {
+    match config.name {
+        .Some(n) => {
+            if n.is_empty() { fail .InvalidArgument }
+            let raw: [u8] = n
+            if raw.len() >= 16u64 { fail .InvalidArgument }
+            for i in 0..raw.len() {
+                if raw[i] == 0u8 { fail .InvalidArgument }
+            }
+            n.clone()
+        },
+        .None => match config.mode {
+            .Tun => "mock-tun${fallback_idx}",
+            .Tap => "mock-tap${fallback_idx}",
+        },
+    }
+}
+
+/// Thread-safe, deterministic in-memory virtual TUN/TAP endpoint backing [[Interface.Mock]].
+///
+/// Supports both single-endpoint testing (via [[MockDevice.new]], [[MockDevice.inject_rx]], and
+/// [[MockDevice.take_tx]]) and cross-wired bidirectional virtual links (via [[MockDevice.pair]],
+/// where one side's TX queue is the peer's RX queue). Must be released via [[MockDevice.close]].
+pub struct MockDevice {
+    priv rx: std.sync.Shared<std.sync.Mutex<PacketQueue>>,
+    priv tx: std.sync.Shared<std.sync.Mutex<PacketQueue>>,
+    priv meta: std.sync.Shared<std.sync.Mutex<MockMeta>>,
+}
+
+/// Creates a standalone in-memory [[MockDevice]] with independent RX and TX queues.
+pub fn MockDevice.new(config: Config) -> MockDevice fails { Error } {
+    if config.mtu_hint < MIN_MTU { fail .InvalidArgument }
+    let name: str = resolve_mock_name(config, 0u64)?
+    MockDevice {
+        rx: std.sync.Shared.new_mutex(packet_queue_new()),
+        tx: std.sync.Shared.new_mutex(packet_queue_new()),
+        meta: std.sync.Shared.new_mutex(MockMeta {
+            name: move name,
+            mode: config.mode,
+            mtu: config.mtu_hint,
+            closed: false,
+            stats: Stats {},
+        }),
+    }
+}
+
+/// Creates a cross-wired pair `(left, right)` of [[MockDevice]] endpoints where `left`'s TX
+/// queue feeds `right`'s RX queue and `right`'s TX queue feeds `left`'s RX queue.
+pub fn MockDevice.pair(left: Config, right: Config) -> (MockDevice, MockDevice) fails { Error } {
+    if left.mtu_hint < MIN_MTU || right.mtu_hint < MIN_MTU { fail .InvalidArgument }
+    let left_name: str = resolve_mock_name(left, 0u64)?
+    let right_name: str = resolve_mock_name(right, 1u64)?
+
+    let l_to_r: std.sync.Shared<std.sync.Mutex<PacketQueue>> = std.sync.Shared.new_mutex(packet_queue_new())
+    let r_to_l: std.sync.Shared<std.sync.Mutex<PacketQueue>> = std.sync.Shared.new_mutex(packet_queue_new())
+
+    let left_dev: MockDevice = MockDevice {
+        rx: std.sync.Shared.share(r_to_l),
+        tx: std.sync.Shared.share(l_to_r),
+        meta: std.sync.Shared.new_mutex(MockMeta {
+            name: move left_name,
+            mode: left.mode,
+            mtu: left.mtu_hint,
+            closed: false,
+            stats: Stats {},
+        }),
+    }
+    let right_dev: MockDevice = MockDevice {
+        rx: move l_to_r,
+        tx: move r_to_l,
+        meta: std.sync.Shared.new_mutex(MockMeta {
+            name: move right_name,
+            mode: right.mode,
+            mtu: right.mtu_hint,
+            closed: false,
+            stats: Stats {},
+        }),
+    }
+    (move left_dev, move right_dev)
+}
+
+/// Enqueues an inbound packet/frame onto this mock's RX queue for [[Interface.read]].
+pub fn MockDevice.inject_rx(m: MockDevice, pkt: [u8]) {
+    let owned: Vec<u8> = pkt.to_vec()
+    std.sync.Shared.with_mutex<PacketQueue, ()>(m.rx, { mut q =>
+        packet_queue_push(mut q, move owned)
+    })
+}
+
+/// Dequeues the oldest outbound packet/frame written via [[Interface.write]], or `.None`.
+pub fn MockDevice.take_tx(m: MockDevice) -> Option<Vec<u8>> {
+    std.sync.Shared.with_mutex<PacketQueue, Option<Vec<u8>>>(m.tx, { mut q =>
+        packet_queue_pop(mut q)
+    })
+}
+
+/// Returns the number of packets currently waiting in the RX queue.
+pub fn MockDevice.pending_rx(m: MockDevice) -> u64 {
+    std.sync.Shared.with_mutex<PacketQueue, u64>(m.rx, { mut q => packet_queue_len(q) })
+}
+
+/// Returns the number of packets currently waiting in the TX queue.
+pub fn MockDevice.pending_tx(m: MockDevice) -> u64 {
+    std.sync.Shared.with_mutex<PacketQueue, u64>(m.tx, { mut q => packet_queue_len(q) })
+}
+
+/// Returns whether this mock endpoint has been closed.
+pub fn MockDevice.is_closed(m: MockDevice) -> bool {
+    std.sync.Shared.with_mutex<MockMeta, bool>(m.meta, { mut st => st.closed })
+}
+
+/// Returns the mock interface's name.
+pub fn MockDevice.name(m: MockDevice) -> str {
+    std.sync.Shared.with_mutex<MockMeta, str>(m.meta, { mut st => st.name.clone() })
+}
+
+/// Returns the mock interface's mode.
+pub fn MockDevice.mode(m: MockDevice) -> Mode {
+    std.sync.Shared.with_mutex<MockMeta, Mode>(m.meta, { mut st => st.mode })
+}
+
+/// Updates the mock interface's MTU dynamically (must be `>= MIN_MTU`).
+pub fn MockDevice.set_mtu(m: MockDevice, mtu: u32) fails { Error } {
+    if mtu < MIN_MTU { fail .InvalidArgument }
+    std.sync.Shared.with_mutex<MockMeta, Result<(), Error>>(m.meta, { mut st =>
+        if st.closed { return .Err(.Closed) }
+        st.mtu = mtu
+        .Ok(())
+    })?
+}
+
+/// Returns a snapshot of cumulative RX/TX statistics.
+pub fn MockDevice.stats(m: MockDevice) -> Stats {
+    std.sync.Shared.with_mutex<MockMeta, Stats>(m.meta, { mut st => st.stats })
+}
+
+/// Marks the mock closed and releases this handle's shared state.
+pub fn MockDevice.close(move m: MockDevice) {
+    let MockDevice { rx, tx, meta } = move m
+    std.sync.Shared.with_mutex<MockMeta, ()>(meta, { mut st => st.closed = true })
+    std.sync.Shared.release_mutex(move rx)
+    std.sync.Shared.release_mutex(move tx)
+    std.sync.Shared.release_mutex(move meta)
+}
+
+// --- Mockable `Interface` service + `Interface.Live` & `Interface.Mock` ---
+
+/// Mockable virtual network interface service (TUN L3 or TAP L2).
+///
+/// Production code wires [[Interface.Live]] over an opened OS [[Device]]; tests and
+/// privilege-free simulations wire [[Interface.Mock]] over a [[MockDevice]].
+pub shareable service Interface {
+    /// Returns the assigned interface name (e.g., `"tun0"`, `"utun3"`, `"mock-tun0"`).
+    fn name() -> str
+    /// Returns the interface mode (`Mode.Tun` or `Mode.Tap`).
+    fn mode() -> Mode
+    /// Queries the interface MTU in bytes; fails with `Error.Closed` after [[Interface.close]].
+    fn mtu() -> u32 fails { Error }
+    /// Reads one packet/frame (up to `max_bytes`), waiting up to `timeout_ms` milliseconds.
+    /// Returns `.None` on timeout or when no packet is queued; fails `Error.Closed` after close.
+    fn read(max_bytes: u64, timeout_ms: i32) -> Option<Vec<u8>> fails { Error }
+    /// Writes one packet/frame, waiting up to `timeout_ms` milliseconds, returning bytes written.
+    fn write(pkt: [u8], timeout_ms: i32) -> u64 fails { Error }
+    /// Returns cumulative RX/TX packet and byte counters.
+    fn stats() -> Stats
+    /// Closes the interface; subsequent I/O and MTU queries fail with `Error.Closed`.
+    fn close() fails { Error }
+}
+
+/// TEMPORARY SHIM (`anomalyco/blood#3972`, `GAP-NET-06`):
+/// Live OS-backed layer for [[Interface]], delegating to an opened [[Device]] and [[Sys]].
+pub layer Interface.Live(dev: Device): Interface needs { Sys } {
+    fn name() -> str {
+        dev.name()
+    }
+
+    fn mode() -> Mode {
+        dev.mode()
+    }
+
+    fn mtu() -> u32 fails { Error } {
+        dev.mtu()?
+    }
+
+    fn read(max_bytes: u64, timeout_ms: i32) -> Option<Vec<u8>> fails { Error } {
+        dev.read(max_bytes, timeout_ms)?
+    }
+
+    fn write(pkt: [u8], timeout_ms: i32) -> u64 fails { Error } {
+        dev.write(pkt, timeout_ms)?
+    }
+
+    fn stats() -> Stats {
+        dev.stats()
+    }
+
+    fn close() fails { Error } {
+        device_close_handle(dev)?
+    }
+}
+
+/// Deterministic, privilege-free in-memory layer for [[Interface]] backed by [[MockDevice]].
+pub layer Interface.Mock(mock: MockDevice): Interface {
+    fn name() -> str {
+        mock.name()
+    }
+
+    fn mode() -> Mode {
+        mock.mode()
+    }
+
+    fn mtu() -> u32 fails { Error } {
+        std.sync.Shared.with_mutex<MockMeta, Result<u32, Error>>(mock.meta, { mut st =>
+            if st.closed { return .Err(.Closed) }
+            .Ok(st.mtu)
+        })?
+    }
+
+    fn read(max_bytes: u64, _timeout_ms: i32) -> Option<Vec<u8>> fails { Error } {
+        let is_closed: bool = std.sync.Shared.with_mutex<MockMeta, bool>(mock.meta, { mut st => st.closed })
+        if is_closed { fail .Closed }
+        if max_bytes == 0u64 || max_bytes > MAX_PACKET_BYTES { fail .InvalidArgument }
+
+        let popped: Option<Vec<u8>> = std.sync.Shared.with_mutex<PacketQueue, Option<Vec<u8>>>(mock.rx, { mut q =>
+            packet_queue_pop(mut q)
+        })
+        let .Some(pkt) = popped else { return .None }
+        let truncated: bool = pkt.len() > max_bytes
+        if truncated {
+            pkt.truncate(max_bytes)
+        }
+        let n: u64 = pkt.len()
+        std.sync.Shared.with_mutex<MockMeta, ()>(mock.meta, { mut st =>
+            st.stats.rx_packets += 1u64
+            st.stats.rx_bytes += n
+            if truncated { st.stats.rx_drops += 1u64 }
+        })
+        .Some(move pkt)
+    }
+
+    fn write(pkt: [u8], _timeout_ms: i32) -> u64 fails { Error } {
+        let (closed, mode, mtu): (bool, Mode, u32) =
+            std.sync.Shared.with_mutex<MockMeta, (bool, Mode, u32)>(mock.meta, { mut st =>
+                (st.closed, st.mode, st.mtu)
+            })
+        if closed { fail .Closed }
+        if pkt.is_empty() { fail .InvalidArgument }
+
+        let max_len: u64 = match mode {
+            .Tun => mtu.to_u64(),
+            .Tap => mtu.to_u64() + TAP_HEADER_OVERHEAD,
+        }
+        let hard_cap: u64 = if max_len > MAX_PACKET_BYTES { MAX_PACKET_BYTES } else { max_len }
+        if pkt.len() > hard_cap {
+            std.sync.Shared.with_mutex<MockMeta, ()>(mock.meta, { mut st =>
+                st.stats.tx_drops += 1u64
+            })
+            fail .PacketTooLarge
+        }
+        if mode == .Tun && ip_version(pkt) is .None {
+            std.sync.Shared.with_mutex<MockMeta, ()>(mock.meta, { mut st =>
+                st.stats.tx_drops += 1u64
+            })
+            fail .InvalidArgument
+        }
+
+        let n: u64 = pkt.len()
+        let owned: Vec<u8> = pkt.to_vec()
+        std.sync.Shared.with_mutex<PacketQueue, ()>(mock.tx, { mut q =>
+            packet_queue_push(mut q, move owned)
+        })
+        std.sync.Shared.with_mutex<MockMeta, ()>(mock.meta, { mut st =>
+            st.stats.tx_packets += 1u64
+            st.stats.tx_bytes += n
+        })
+        n
+    }
+
+    fn stats() -> Stats {
+        mock.stats()
+    }
+
+    fn close() fails { Error } {
+        std.sync.Shared.with_mutex<MockMeta, Result<(), Error>>(mock.meta, { mut st =>
+            if st.closed { return .Err(.Closed) }
+            st.closed = true
+            .Ok(())
+        })?
+    }
+}

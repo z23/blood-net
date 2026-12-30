@@ -1,0 +1,224 @@
+/// Privilege-free tests for `net.pcap.io` (`Capture.Mock` + PCAPNG save/reload + live C11 FFI check).
+namespace net.pcap.io
+
+priv fn make_eth_frame(dst_last: u8, payload_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(14u64 + payload_len)
+    // Dst MAC
+    out.push(0x00u8); out.push(0x11u8); out.push(0x22u8); out.push(0x33u8); out.push(0x44u8); out.push(dst_last)
+    // Src MAC
+    out.push(0xaau8); out.push(0xbbu8); out.push(0xccu8); out.push(0xddu8); out.push(0xeeu8); out.push(0xffu8)
+    // EtherType 0x0800 (IPv4)
+    out.push(0x08u8); out.push(0x00u8)
+    for i in 0..payload_len {
+        out.push(((i * 13u64 + 7u64) & 0xffu64).to_u8())
+    }
+    out
+}
+
+test "Capture.Mock full capture, snaplen truncation, inject, and PCAPNG save/reload pipeline" {
+    let pkt1: net.pcap.PacketRecord = net.pcap.PacketRecord {
+        ts_sec: 1_766_801_000u64,
+        ts_nsec: 123_456_789u32,
+        orig_len: 64u32,
+        data: make_eth_frame(0x01u8, 50u64),
+        interface_id: 0u32,
+    }
+    let pkt2: net.pcap.PacketRecord = net.pcap.PacketRecord {
+        ts_sec: 1_766_801_001u64,
+        ts_nsec: 500_000_000u32,
+        orig_len: 30u32,
+        data: make_eth_frame(0x02u8, 16u64),
+        interface_id: 0u32,
+    }
+    let mock: MockState = MockState.new(net.pcap.LINKTYPE_ETHERNET, [pkt1.clone(), pkt2.clone()])
+    defer MockState.close(move mock)
+    let observer: MockState = mock.share()
+    defer MockState.close(move observer)
+
+    let tx_frame: Vec<u8> = make_eth_frame(0xffu8, 20u64)
+
+    provide { Capture.Mock(mock) } {
+        let w: net.pcap.NgWriter = net.pcap.NgWriter.new()
+        let captured: Vec<net.pcap.PacketRecord> = []
+        {
+            // Snaplen = 40 truncates pkt1 (64B -> 40B) while preserving orig_len=64 and leaving pkt2 (30B) intact.
+            let sess: Session = Session.open("eth0", 40u32, .Promiscuous)?
+            defer Session.close_quiet(move sess)
+            assert sess.link_type()? == net.pcap.LINKTYPE_ETHERNET
+
+            w.write_section_header(net.pcap.SectionHeader {
+                endianness: .Little,
+                userappl: .Some("net.pcap.io mock test"),
+            })?
+            let _ = w.write_interface(net.pcap.InterfaceDescription {
+                link_type: sess.link_type()?.to_u16(),
+                snaplen: 40u32,
+                name: .Some("eth0"),
+                tsresol: .Decimal { exp: 9u8 },
+            })?
+
+            // Capture loop until mock queue empties
+            loop {
+                match sess.recv(100)? {
+                    .Some(p) => {
+                        w.write_packet(p)?
+                        captured.push(p)
+                    },
+                    .None => break,
+                }
+            }
+            assert captured.len() == 2u64
+            assert captured[0].data.len() == 40u64
+            assert captured[0].orig_len == 64u32
+            assert captured[1].data.len() == 30u64
+
+            // Inject raw L2 frame
+            let sent: u64 = sess.inject(tx_frame.view_of())?
+            assert sent == tx_frame.len()
+        }
+
+        // Reload PCAPNG wire bytes and verify round-trip fidelity
+        let ng_wire: Vec<u8> = w.into_vec()
+        let reloaded: net.pcap.CaptureFile = net.pcap.decode_auto(ng_wire.view_of())?
+        assert reloaded is .Ng(_)
+        assert reloaded.packets() == captured
+    }
+
+    assert observer.remaining_rx() == 0u64
+    let ifaces: Vec<str> = observer.opened_interfaces()
+    assert ifaces.len() == 1u64 && ifaces[0] == "eth0"
+    let injected: Vec<Vec<u8>> = observer.injected_frames()
+    assert injected.len() == 1u64 && injected[0] == tx_frame
+}
+
+test "Capture.Mock validates arguments and rejects closed sessions" {
+    let mock: MockState = MockState.new(net.pcap.LINKTYPE_RAW, [])
+    defer MockState.close(move mock)
+    let obs: MockState = mock.share()
+    defer MockState.close(move obs)
+
+    provide { Capture.Mock(mock) } {
+        assert (try Capture.open("", 1500u32, .Normal)) is .Err(.InvalidArgument)
+        assert (try Capture.open("eth0", 0u32, .Normal)) is .Err(.InvalidArgument)
+        assert (try Capture.open("eth0", MAX_SNAPLEN + 1u32, .Normal)) is .Err(.InvalidArgument)
+
+        let sid: SessionId = Capture.open("tun0", 1500u32, .Normal)?
+        assert (try Capture.inject(sid, [])) is .Err(.InvalidArgument)
+        Capture.close(sid)?
+        assert (try Capture.recv(sid, 0)) is .Err(.Closed)
+        assert (try Capture.inject(sid, [0x45u8])) is .Err(.Closed)
+        assert (try Capture.link_type(sid)) is .Err(.Closed)
+        assert (try Capture.close(sid)) is .Err(.Closed)
+    }
+}
+
+priv fn expect_invalid_open(move res: Result<LiveHandle, Error>) -> bool needs { Sys } {
+    match move res {
+        .Err(.InvalidArgument) => true,
+        .Err(.Unsupported) => std.os.target() is .Windows,
+        .Ok(h) => {
+            LiveHandle.close(move h)
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn expect_nosuch_or_perm_open(move res: Result<LiveHandle, Error>) -> bool needs { Sys } {
+    match move res {
+        .Err(.NoSuchDevice) => true,
+        .Err(.PermissionDenied) => true,
+        .Err(.Unsupported) => std.os.target() is .Windows,
+        .Ok(h) => {
+            LiveHandle.close(move h)
+            false
+        },
+        .Err(_) => false,
+    }
+}
+
+test "real C11 FFI shim links, executes, and cleanly rejects invalid or nonexistent interfaces without root" {
+    provide { Sys } {
+        // Empty interface name -> `.InvalidArgument` (or `.Unsupported` on Windows stub)
+        assert expect_invalid_open(move (try LiveHandle.open("", DEFAULT_SNAPLEN, .Normal)))
+
+        // Zero snaplen -> `.InvalidArgument` (or `.Unsupported` on Windows)
+        assert expect_invalid_open(move (try LiveHandle.open("lo", 0u32, .Normal)))
+
+        // Overlong interface name (> IFNAMSIZ) -> `.InvalidArgument` (or `.Unsupported` on Windows)
+        assert expect_invalid_open(move (try LiveHandle.open(
+            "this_interface_name_is_far_too_long_for_ifnamsiz_on_posix",
+            DEFAULT_SNAPLEN,
+            .Promiscuous,
+        )))
+
+        // Valid-format nonexistent interface -> `.NoSuchDevice` (if root/CAP_NET_RAW) or `.PermissionDenied` (unprivileged) or `.Unsupported` (Windows)
+        assert expect_nosuch_or_perm_open(move (try LiveHandle.open("bn_no_if99", DEFAULT_SNAPLEN, .Normal)))
+    }
+}
+
+test "C11 generational handle table safely rejects forged, out-of-range, and closed handles without UB" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { Sys } {
+        let forged_handles: Vec<i64> = [
+            0i64,
+            -1i64,
+            1i64,
+            42i64,
+            65_536i64,          // (gen=1 << 16) | slot=0 (unused slot)
+            (1i64 << 16i64) | 2000i64, // slot >= MAX_SLOTS
+            0x1234_5678_9abci64,       // arbitrary pointer-like value
+            std.i64.MAX,
+            std.i64.MIN,
+        ]
+        let frame: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+
+        for i in 0..forged_handles.len() {
+            let h: i64 = forged_handles[i]
+            let buf: [u8; 64] = [0u8; 64]
+            let meta: RawRxMeta = raw_rx_meta_empty()
+            assert Sys.recv(h, mut buf, 0, mut meta) == PCAP_ERR_CLOSED
+
+            let sent: u64 = 0u64
+            assert Sys.inject(h, frame, mut sent) == PCAP_ERR_CLOSED
+
+            let lt: u32 = 0u32
+            assert Sys.linktype(h, mut lt) == PCAP_ERR_CLOSED
+
+            let slen: u32 = 0u32
+            assert Sys.snaplen(h, mut slen) == PCAP_ERR_CLOSED
+
+            let os_fd: i32 = -1
+            assert Sys.fd(h, mut os_fd) == PCAP_ERR_CLOSED
+
+            assert Sys.close(h) == PCAP_ERR_CLOSED
+
+            // Verify `Capture.Live` maps every forged/closed handle to `Error.Closed`.
+            let forged_sid: SessionId = SessionId { id: h }
+            provide { Capture.Live } {
+                assert (try Capture.recv(forged_sid, 0)) is .Err(.Closed)
+                assert (try Capture.inject(forged_sid, frame)) is .Err(.Closed)
+                assert (try Capture.link_type(forged_sid)) is .Err(.Closed)
+                assert (try Capture.close(forged_sid)) is .Err(.Closed)
+            }
+        }
+
+        // If privileged enough to open loopback, also exercise live close -> use-after-close -> double-close.
+        let lo_name: str = if std.os.target() is .MacOs { "lo0" } else { "lo" }
+        provide { Capture.Live } {
+            match try Capture.open(lo_name, 128u32, .Normal) {
+                .Ok(sid) => {
+                    let _ = Capture.link_type(sid)?
+                    Capture.close(sid)?
+                    assert (try Capture.recv(sid, 0)) is .Err(.Closed)
+                    assert (try Capture.inject(sid, frame)) is .Err(.Closed)
+                    assert (try Capture.link_type(sid)) is .Err(.Closed)
+                    assert (try Capture.close(sid)) is .Err(.Closed)
+                },
+                .Err(e) => {
+                    assert e is .PermissionDenied | .NoSuchDevice | .Unsupported
+                },
+            }
+        }
+    }
+}

@@ -1,0 +1,812 @@
+/// TextFSM template parser and regex rule compiler (`namespace net.textfsm`).
+namespace net.textfsm
+
+/// Raw uncompiled rule collected during Pass 1 before all state names are known.
+priv struct RawRule {
+    line: u64,
+    raw_pattern: str,
+    transition: Transition,
+}
+
+/// Raw state section collected during Pass 1.
+priv struct RawState {
+    name: str,
+    line: u64,
+    rules: Vec<RawRule>,
+}
+
+/// Pending `${VAR}` capture tag recorded during pattern expansion.
+priv struct PendingCapture {
+    value_index: u64,
+    value_name: str,
+    tag_name: str,
+}
+
+priv fn is_hws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_valid_ident(raw: [u8]) -> bool {
+    if raw.len() == 0 { return false }
+    if !is_ident_start(raw[0]) { return false }
+    for i in 1..raw.len() {
+        if !is_ident_cont(raw[i]) { return false }
+    }
+    true
+}
+
+priv fn slice_lossy(raw: [u8], lo: u64, hi: u64) -> str {
+    if lo >= hi || hi > raw.len() { return "" }
+    std.text.from_utf8_lossy(raw[lo..hi])
+}
+
+priv fn trim_hws_bounds(raw: [u8], start: u64, end: u64) -> (u64, u64) {
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi && is_hws(raw[lo]) { lo += 1 }
+    while hi > lo && is_hws(raw[hi - 1]) { hi -= 1 }
+    (lo, hi)
+}
+
+priv fn starts_with_bytes(raw: [u8], at: u64, prefix: [u8]) -> bool {
+    if at + prefix.len() > raw.len() { return false }
+    std.bytes.eq(raw[at..at + prefix.len()], prefix)
+}
+
+/// Splits `src` into lines matching `\n` and `\r\n` boundaries (Python `splitlines` semantics).
+priv fn split_text_lines(src: str) -> Vec<str> {
+    let raw: [u8] = src
+    let out: Vec<str> = []
+    if raw.len() == 0 { return out }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '\n' {
+            let end: u64 = if i > start && raw[i - 1] == '\r' { i - 1 } else { i }
+            out.push(slice_lossy(raw, start, end))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < raw.len() {
+        let end: u64 = if raw[raw.len() - 1] == '\r' { raw.len() - 1 } else { raw.len() }
+        out.push(slice_lossy(raw, start, end))
+    }
+    out
+}
+
+/// Verifies that `raw` (a trimmed `(REGEX)` token) begins with `(` and that the opening `(`
+/// matches the final `)` at `raw.len() - 1`, respecting `\` escapes and `[...]` character classes.
+priv fn verify_outer_parens(raw: [u8], line: u64) fails { Error } {
+    let n: u64 = raw.len()
+    if n < 2 || raw[0] != '(' || raw[n - 1] != ')' {
+        fail Error.InvalidTemplate {
+            line,
+            detail: "Value regex must be enclosed in `(...)`",
+        }
+    }
+    let depth: u64 = 0
+    let in_class: bool = false
+    let class_first: bool = false
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = raw[i]
+        if b == '\\' {
+            if i + 1 >= n {
+                fail Error.InvalidTemplate {
+                    line,
+                    detail: "trailing backslash in Value regex",
+                }
+            }
+            i += 2
+            if in_class { class_first = false }
+            continue
+        }
+        if in_class {
+            if b == '[' && i + 1 < n && (raw[i + 1] == ':' || raw[i + 1] == '.' || raw[i + 1] == '=') {
+                // Skip POSIX bracket element `[:...:]`, `[....]`, `[=...=]`.
+                let delim: u8 = raw[i + 1]
+                let j: u64 = i + 2
+                let closed: bool = false
+                while j + 1 < n {
+                    if raw[j] == delim && raw[j + 1] == ']' {
+                        i = j + 2
+                        closed = true
+                        break
+                    }
+                    j += 1
+                }
+                if closed {
+                    class_first = false
+                    continue
+                }
+            }
+            if b == ']' && !class_first {
+                in_class = false
+            } else if b == '^' && class_first && i > 0 && raw[i - 1] == '[' {
+                // `[^]...]` still treats the immediately following `]` as literal.
+                class_first = true
+            } else {
+                class_first = false
+            }
+            i += 1
+            continue
+        }
+        if b == '[' {
+            in_class = true
+            class_first = true
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            if depth == 0 {
+                fail Error.InvalidTemplate {
+                    line,
+                    detail: "unbalanced `)` in Value regex",
+                }
+            }
+            depth -= 1
+            if depth == 0 && i + 1 < n {
+                fail Error.InvalidTemplate {
+                    line,
+                    detail: "Value regex must be enclosed in a single outer `(...)`",
+                }
+            }
+        }
+        i += 1
+    }
+    if in_class || depth != 0 {
+        fail Error.InvalidTemplate {
+            line,
+            detail: "unclosed `(` or `[` in Value regex",
+        }
+    }
+}
+
+priv fn parse_value_options(raw: [u8], line: u64) -> ValueOptions fails { Error } {
+    let opts: ValueOptions = ValueOptions {}
+    let n: u64 = raw.len()
+    if n == 0 {
+        fail Error.InvalidOption { line, option: "" }
+    }
+    let start: u64 = 0
+    for i in 0..n + 1 {
+        if i == n || raw[i] == ',' {
+            let tok: str = slice_lossy(raw, start, i)
+            if tok == "Required" {
+                if opts.required { fail Error.InvalidOption { line, option: tok } }
+                opts.required = true
+            } else if tok == "Filldown" {
+                if opts.filldown { fail Error.InvalidOption { line, option: tok } }
+                opts.filldown = true
+            } else if tok == "Fillup" {
+                if opts.fillup { fail Error.InvalidOption { line, option: tok } }
+                opts.fillup = true
+            } else if tok == "Key" {
+                if opts.key { fail Error.InvalidOption { line, option: tok } }
+                opts.key = true
+            } else if tok == "List" {
+                if opts.list { fail Error.InvalidOption { line, option: tok } }
+                opts.list = true
+            } else {
+                fail Error.InvalidOption { line, option: tok }
+            }
+            start = i + 1
+        }
+    }
+    opts
+}
+
+priv fn compile_regex_checked(pat: str, line: u64) -> regex.Matcher fails { Error } {
+    regex.Matcher.compile(pat, regex.CompileOptions { budget: regex.BudgetMode.Runtime }) catch {
+        e => fail Error.InvalidRegex { line, pattern: pat.clone(), detail: e.why },
+    }
+}
+
+/// Parses one `Value [Option,Option...] NAME (REGEX)` line.
+priv fn parse_value_line(raw: [u8], line: u64) -> ValueDef fails { Error } {
+    let (_, hi): (u64, u64) = trim_hws_bounds(raw, 0, raw.len())
+    // Caller verified prefix `Value` + whitespace.
+    let pos: u64 = 5
+    while pos < hi && is_hws(raw[pos]) { pos += 1 }
+    if pos >= hi {
+        fail Error.InvalidTemplate { line, detail: "incomplete `Value` declaration" }
+    }
+    let tok1_start: u64 = pos
+    while pos < hi && !is_hws(raw[pos]) { pos += 1 }
+    let tok1_end: u64 = pos
+    while pos < hi && is_hws(raw[pos]) { pos += 1 }
+    if pos >= hi {
+        fail Error.InvalidTemplate { line, detail: "missing Value regex `(...)`" }
+    }
+
+    let options: ValueOptions = ValueOptions {}
+    let name_lo: u64 = tok1_start
+    let name_hi: u64 = tok1_end
+    let regex_lo: u64 = pos
+
+    if raw[pos] != '(' {
+        // Token 1 may be the option list; read token 2 as the Value name and verify `(...)` follows.
+        let tok2_start: u64 = pos
+        while pos < hi && !is_hws(raw[pos]) { pos += 1 }
+        let tok2_end: u64 = pos
+        while pos < hi && is_hws(raw[pos]) { pos += 1 }
+        if pos >= hi || raw[pos] != '(' {
+            fail Error.InvalidTemplate { line, detail: "Value regex must be enclosed in `(...)`" }
+        }
+        options = parse_value_options(raw[tok1_start..tok1_end], line)?
+        name_lo = tok2_start
+        name_hi = tok2_end
+        regex_lo = pos
+    }
+
+    if !is_valid_ident(raw[name_lo..name_hi]) {
+        let bad_name: str = slice_lossy(raw, name_lo, name_hi)
+        fail Error.InvalidTemplate { line, detail: "invalid Value name `$bad_name`" }
+    }
+    let name: str = slice_lossy(raw, name_lo, name_hi)
+
+    let regex_slice: [u8] = raw[regex_lo..hi]
+    verify_outer_parens(regex_slice, line)?
+    let inner_pat: str = slice_lossy(regex_slice, 1, regex_slice.len() - 1)
+    let _validated: regex.Matcher = compile_regex_checked(inner_pat, line)?
+
+    ValueDef { name, pattern: inner_pat, options }
+}
+
+priv fn find_closing_quote(raw: [u8], open_q: u64, hi: u64) -> Option<u64> {
+    let j: u64 = open_q + 1
+    while j < hi {
+        if raw[j] == '\\' && j + 1 < hi {
+            j += 2
+            continue
+        }
+        if raw[j] == '"' {
+            return .Some(j)
+        }
+        j += 1
+    }
+    .None
+}
+
+/// Finds all candidate `->` action delimiters (left-to-right, outside balanced double-quoted
+/// strings) preceded by horizontal whitespace and followed by horizontal whitespace or end-of-slice.
+priv fn find_action_arrows(raw: [u8], lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = lo
+    while i < hi {
+        if raw[i] == '\\' && i + 1 < hi {
+            i += 2
+            continue
+        }
+        if raw[i] == '"' {
+            if find_closing_quote(raw, i, hi) is .Some(close_q) {
+                i = close_q + 1
+                continue
+            }
+        }
+        if i > lo && i + 2 <= hi && is_hws(raw[i - 1]) && raw[i] == '-' && raw[i + 1] == '>' {
+            let after: u64 = i + 2
+            if after == hi || is_hws(raw[after]) {
+                out.push((i - 1, after))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn looks_like_action_rhs(raw: [u8], start: u64, end: u64) -> bool {
+    let (lo, hi): (u64, u64) = trim_hws_bounds(raw, start, end)
+    if lo >= hi { return true }
+    let p: u64 = lo
+    while p < hi && !is_hws(raw[p]) { p += 1 }
+    let tok: str = slice_lossy(raw, lo, p)
+    if tok == "Error"
+        || tok == "Next"
+        || tok == "Continue"
+        || tok == "Record"
+        || tok == "NoRecord"
+        || tok == "Clear"
+        || tok == "Clearall"
+    {
+        return true
+    }
+    let traw: [u8] = tok
+    if starts_with_bytes(traw, 0, "Next.") || starts_with_bytes(traw, 0, "Continue.") {
+        return true
+    }
+    for i in 0..traw.len() {
+        if traw[i] == '.' {
+            let rhs: str = slice_lossy(traw, i + 1, traw.len())
+            if parse_record_action_token(rhs) is .Some(_) {
+                return true
+            }
+            break
+        }
+    }
+    false
+}
+
+priv fn parse_record_action_token(tok: str) -> Option<RecordAction> {
+    if tok == "NoRecord" {
+        .Some(.NoRecord)
+    } else if tok == "Record" {
+        .Some(.Record)
+    } else if tok == "Clear" {
+        .Some(.Clear)
+    } else if tok == "Clearall" {
+        .Some(.Clearall)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_line_action_token(tok: str) -> Option<LineAction> {
+    if tok == "Next" {
+        .Some(.Next)
+    } else if tok == "Continue" {
+        .Some(.Continue)
+    } else {
+        .None
+    }
+}
+
+/// Parses an action token such as `Next`, `Continue`, `Record`, `Next.Record`, `Continue.Clearall`.
+/// Returns `.None` if `tok` contains no `.` and is not a recognized action keyword (meaning it may
+/// be a bare state name). Fails if `tok` contains `.` with invalid left/right action parts.
+priv fn parse_action_spec(tok: str, line: u64) -> Option<(LineAction, RecordAction)> fails { Error } {
+    let raw: [u8] = tok
+    let dot_at: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw[i] == '.' {
+            if dot_at is .Some(_) {
+                fail Error.InvalidTemplate { line, detail: "invalid action `$tok`" }
+            }
+            dot_at = .Some(i)
+        }
+    }
+    if dot_at is .Some(dot) {
+        let lhs: str = slice_lossy(raw, 0, dot)
+        let rhs: str = slice_lossy(raw, dot + 1, raw.len())
+        let .Some(la) = parse_line_action_token(lhs) else {
+            fail Error.InvalidTemplate { line, detail: "invalid line action in `$tok`" }
+        }
+        let .Some(ra) = parse_record_action_token(rhs) else {
+            fail Error.InvalidTemplate { line, detail: "invalid record action in `$tok`" }
+        }
+        return .Some((la, ra))
+    }
+    if parse_line_action_token(tok) is .Some(la) {
+        return .Some((la, .NoRecord))
+    }
+    if parse_record_action_token(tok) is .Some(ra) {
+        return .Some((.Next, ra))
+    }
+    .None
+}
+
+priv fn strip_optional_quotes(s: str) -> str {
+    let raw: [u8] = s
+    if raw.len() >= 2 && raw[0] == '"' && raw[raw.len() - 1] == '"' {
+        slice_lossy(raw, 1, raw.len() - 1)
+    } else {
+        s
+    }
+}
+
+/// Parses the clause after `->` in a TextFSM rule.
+priv fn parse_transition(raw: [u8], start: u64, end: u64, line: u64) -> Transition fails { Error } {
+    let (lo, hi): (u64, u64) = trim_hws_bounds(raw, start, end)
+    if lo >= hi {
+        fail Error.InvalidTemplate { line, detail: "empty action after `->`" }
+    }
+    // Extract first whitespace-delimited token.
+    let p: u64 = lo
+    while p < hi && !is_hws(raw[p]) { p += 1 }
+    let tok1: str = slice_lossy(raw, lo, p)
+
+    // Special `Error [message]` action.
+    if tok1 == "Error" {
+        let (mlo, mhi): (u64, u64) = trim_hws_bounds(raw, p, hi)
+        let msg: str = strip_optional_quotes(slice_lossy(raw, mlo, mhi))
+        return .Error { message: msg }
+    }
+
+    // Check for an optional second token (`NextState`).
+    let (rest_lo, rest_hi): (u64, u64) = trim_hws_bounds(raw, p, hi)
+    if rest_lo >= rest_hi {
+        // Single token: either an action keyword/pair OR a bare NextState name.
+        if parse_action_spec(tok1, line)? is .Some((la, ra)) {
+            return .Step { line_action: la, record_action: ra, next_state: .None }
+        }
+        if !is_valid_ident(raw[lo..p]) {
+            fail Error.InvalidTemplate { line, detail: "invalid state or action `$tok1`" }
+        }
+        return .Step {
+            line_action: .Next,
+            record_action: .NoRecord,
+            next_state: .Some(tok1),
+        }
+    }
+
+    // Two tokens: `<action> <NextState>` (no trailing third token allowed).
+    let q: u64 = rest_lo
+    while q < rest_hi && !is_hws(raw[q]) { q += 1 }
+    if q < rest_hi {
+        let extra: str = slice_lossy(raw, rest_lo, rest_hi)
+        fail Error.InvalidTemplate { line, detail: "unexpected trailing tokens in action `$extra`" }
+    }
+    let .Some((la, ra)) = parse_action_spec(tok1, line)? else {
+        fail Error.InvalidTemplate { line, detail: "unknown action `$tok1` before state transition" }
+    }
+    if la is .Continue {
+        fail Error.InvalidTemplate {
+            line,
+            detail: "`Continue` action cannot specify a state transition",
+        }
+    }
+    if !is_valid_ident(raw[rest_lo..rest_hi]) {
+        let bad_st: str = slice_lossy(raw, rest_lo, rest_hi)
+        fail Error.InvalidTemplate { line, detail: "invalid target state name `$bad_st`" }
+    }
+    let target: str = slice_lossy(raw, rest_lo, rest_hi)
+    .Step {
+        line_action: la,
+        record_action: ra,
+        next_state: .Some(target),
+    }
+}
+
+/// Parses one indented rule line into a [[RawRule]].
+priv fn parse_raw_rule(raw: [u8], line: u64) -> RawRule fails { Error } {
+    let (lo, hi): (u64, u64) = trim_hws_bounds(raw, 0, raw.len())
+    if lo + 2 <= hi && raw[lo] == '-' && raw[lo + 1] == '>' && (lo + 2 == hi || is_hws(raw[lo + 2])) {
+        fail Error.InvalidTemplate { line, detail: "rule pattern before `->` cannot be empty" }
+    }
+    let candidates: Vec<(u64, u64)> = find_action_arrows(raw, lo, hi)
+    for idx in 0..candidates.len() {
+        let (pat_end_ws, act_start): (u64, u64) = candidates[idx]
+        let (plo, phi): (u64, u64) = trim_hws_bounds(raw, lo, pat_end_ws)
+        if plo >= phi {
+            fail Error.InvalidTemplate { line, detail: "rule pattern before `->` cannot be empty" }
+        }
+        match try parse_transition(raw, act_start, hi, line) {
+            .Ok(trans) => {
+                let pat: str = slice_lossy(raw, plo, phi)
+                return RawRule { line, raw_pattern: pat, transition: trans }
+            },
+            .Err(_) => (),
+        }
+    }
+    let rev: u64 = candidates.len()
+    while rev > 0 {
+        rev -= 1
+        let (_, act_start): (u64, u64) = candidates[rev]
+        if looks_like_action_rhs(raw, act_start, hi) {
+            let _ = parse_transition(raw, act_start, hi, line)?
+        }
+    }
+    let pat: str = slice_lossy(raw, lo, hi)
+    RawRule {
+        line,
+        raw_pattern: pat,
+        transition: .Step { line_action: .Next, record_action: .NoRecord, next_state: .None },
+    }
+}
+
+/// Chooses a capture-group tag prefix guaranteed not to appear in `raw_pattern` or any `Value` regex.
+priv fn choose_tag_prefix(raw_pattern: str, values: Vec<ValueDef>) -> str {
+    let prefix: str = "__tfsm_"
+    loop {
+        let collides: bool = raw_pattern.contains(prefix)
+        if !collides {
+            collides = for v in values {
+                if v.pattern.contains(prefix) { break true }
+            } else { false }
+        }
+        if !collides { return prefix }
+        prefix.push("_")
+    }
+}
+
+/// Expands `${NAME}` references (to uniquely named capture groups) and `$$` (to `$`) in a rule
+/// pattern, wrapping the whole pattern in `\A(?:...)` to enforce start-of-line TextFSM matching.
+priv fn expand_rule_pattern(
+    raw_pattern: str,
+    line: u64,
+    values: Vec<ValueDef>,
+    value_index: std.Map<str, u64>,
+) -> (str, Vec<PendingCapture>) fails { Error } {
+    let tag_prefix: str = choose_tag_prefix(raw_pattern, values)
+    let raw: [u8] = raw_pattern
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 32)
+    out.push_bytes("\\A(?:")
+
+    let pending: Vec<PendingCapture> = []
+    let seq: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = raw[i]
+        if b == '\\' {
+            if i + 2 < n
+                && raw[i + 1] == '$'
+                && raw[i + 2] == '$'
+                && !(i + 3 < n && raw[i + 3] == '{')
+            {
+                // Standard TextFSM `\$$` (e.g. `\$$(\d+)`, `\$$${AMOUNT}`) expands `$$` -> `$`
+                // while keeping `\$${VAR}` working as literal `$` + `${VAR}`.
+                out.push_byte('\\')
+                out.push_byte('$')
+                i += 3
+                continue
+            }
+            out.push_byte('\\')
+            if i + 1 < n {
+                out.push_byte(raw[i + 1])
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if b == '$' {
+            if i + 1 < n && raw[i + 1] == '$' {
+                // TextFSM `$$` -> single `$` (commonly end-of-line anchor).
+                out.push_byte('$')
+                i += 2
+                continue
+            }
+            if i + 1 < n && raw[i + 1] == '{' {
+                let name_start: u64 = i + 2
+                let close: Option<u64> = .None
+                for j in name_start..n {
+                    if raw[j] == '}' {
+                        close = .Some(j)
+                        break
+                    }
+                }
+                let .Some(close_idx) = close else {
+                    fail Error.InvalidTemplate {
+                        line,
+                        detail: r#"unclosed variable reference `${...`"#,
+                    }
+                }
+                if close_idx == name_start {
+                    fail Error.InvalidTemplate {
+                        line,
+                        detail: r#"empty variable reference `${}`"#,
+                    }
+                }
+                let var_name: str = slice_lossy(raw, name_start, close_idx)
+                let .Some(v_idx) = value_index.get_cloned_str(var_name) else {
+                    fail Error.UnknownValue { line, name: var_name }
+                }
+                let tag: str = "${tag_prefix}${seq}"
+                seq += 1
+                out.push_bytes("(?P<")
+                out.push_bytes(tag)
+                out.push_byte('>')
+                out.push_bytes(values[v_idx].pattern)
+                out.push_byte(')')
+                pending.push(PendingCapture {
+                    value_index: v_idx,
+                    value_name: var_name,
+                    tag_name: tag,
+                })
+                i = close_idx + 1
+                continue
+            }
+            // Bare `$` (not followed by `$` or `{`): preserve as regex end-of-line anchor.
+            out.push_byte('$')
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+
+    out.push_byte(')')
+    (std.text.from_utf8_lossy(out.view_of()), pending)
+}
+
+/// Parses and compiles a TextFSM template definition into an executable [[Template]].
+pub fn Template.parse(src: str) -> Template fails { Error } {
+    let lines: Vec<str> = split_text_lines(src)
+
+    let values: Vec<ValueDef> = []
+    let value_index: std.Map<str, u64> = std.Map.new<str, u64>()
+    let raw_states: Vec<RawState> = []
+    let state_index: std.Map<str, u64> = std.Map.new<str, u64>()
+    let explicit_eof: bool = false
+    let in_eof_state: bool = false
+    let saw_state: bool = false
+    let value_kw: [u8] = "Value"
+
+    for idx in 0..lines.len() {
+        let line_num: u64 = idx + 1
+        let line_str: str = lines[idx]
+        let raw: [u8] = line_str
+        let (lo, hi): (u64, u64) = trim_hws_bounds(raw, 0, raw.len())
+        if lo >= hi {
+            // Blank line.
+            continue
+        }
+        if raw[lo] == '#' {
+            // Comment line (leading whitespace allowed).
+            continue
+        }
+
+        let indented: bool = is_hws(raw[0])
+        if indented {
+            if !saw_state {
+                fail Error.InvalidTemplate {
+                    line: line_num,
+                    detail: "indented rule appeared before any state declaration",
+                }
+            }
+            if in_eof_state {
+                fail Error.InvalidTemplate {
+                    line: line_num,
+                    detail: "`EOF` state cannot contain rules",
+                }
+            }
+            let r: RawRule = parse_raw_rule(raw, line_num)?
+            let cur_idx: u64 = raw_states.len() - 1
+            raw_states[cur_idx].rules.push(move r)
+            continue
+        }
+
+        // Unindented line: either `Value ...` (before states) or a state header.
+        let is_bare_value: bool = hi - lo == 5 && starts_with_bytes(raw, lo, value_kw)
+        let is_value_decl: bool = hi - lo >= 6 && starts_with_bytes(raw, lo, value_kw) && is_hws(raw[lo + 5])
+        if is_bare_value || is_value_decl {
+            if saw_state {
+                fail Error.InvalidTemplate {
+                    line: line_num,
+                    detail: "`Value` declarations must appear before state definitions",
+                }
+            }
+            if is_bare_value {
+                fail Error.InvalidTemplate {
+                    line: line_num,
+                    detail: "incomplete `Value` declaration",
+                }
+            }
+            let vdef: ValueDef = parse_value_line(raw, line_num)?
+            if value_index.contains_str(vdef.name) {
+                fail Error.DuplicateValue { line: line_num, name: vdef.name }
+            }
+            let v_idx: u64 = values.len()
+            value_index.insert(vdef.name.clone(), v_idx)
+            values.push(move vdef)
+            continue
+        }
+
+        // State header line.
+        if !is_valid_ident(raw[lo..hi]) {
+            let bad_hdr: str = slice_lossy(raw, lo, hi)
+            fail Error.InvalidTemplate {
+                line: line_num,
+                detail: "invalid state header `$bad_hdr`",
+            }
+        }
+        let st_name: str = slice_lossy(raw, lo, hi)
+        if st_name == "End"
+            || st_name == "Error"
+            || st_name == "Record"
+            || st_name == "NoRecord"
+            || st_name == "Clear"
+            || st_name == "Clearall"
+            || st_name == "Next"
+            || st_name == "Continue"
+        {
+            fail Error.InvalidTemplate {
+                line: line_num,
+                detail: "`$st_name` is a reserved keyword and cannot be declared as a state",
+            }
+        }
+        if st_name == "EOF" {
+            if explicit_eof {
+                fail Error.DuplicateState { line: line_num, name: st_name }
+            }
+            explicit_eof = true
+            in_eof_state = true
+            saw_state = true
+            continue
+        }
+        if state_index.contains_str(st_name) {
+            fail Error.DuplicateState { line: line_num, name: st_name }
+        }
+        let s_idx: u64 = raw_states.len()
+        state_index.insert(st_name.clone(), s_idx)
+        raw_states.push(RawState { name: st_name, line: line_num, rules: [] })
+        in_eof_state = false
+        saw_state = true
+    }
+
+    let .Some(start_index) = state_index.get_cloned_str("Start") else {
+        fail Error.MissingStartState
+    }
+
+    // Pass 2: expand rules, resolve target states, and compile regex matchers.
+    let states: Vec<State> = []
+    for s_idx in 0..raw_states.len() {
+        let rs: RawState = raw_states[s_idx]
+        let compiled_rules: Vec<Rule> = []
+        for r_idx in 0..rs.rules.len() {
+            let rr: RawRule = rs.rules[r_idx]
+            let target: StateTarget = match rr.transition {
+                .Error { message: _ } => .Stay,
+                .Step { line_action: _, record_action: _, next_state } => match next_state {
+                    .None => .Stay,
+                    .Some(ns) => {
+                        if ns == "EOF" {
+                            .Eof
+                        } else if ns == "End" {
+                            .End
+                        } else if state_index.get_cloned_str(ns) is .Some(t_idx) {
+                            .Index { idx: t_idx }
+                        } else {
+                            fail Error.UnknownState { line: rr.line, state: ns.clone() }
+                        }
+                    },
+                },
+            }
+
+            let (expanded, pending): (str, Vec<PendingCapture>) = expand_rule_pattern(
+                rr.raw_pattern,
+                rr.line,
+                values,
+                value_index,
+            )?
+            let matcher: regex.Matcher = compile_regex_checked(expanded, rr.line)?
+
+            let bindings: Vec<CaptureBinding> = []
+            for p_idx in 0..pending.len() {
+                let pc: PendingCapture = pending[p_idx]
+                let .Some(group_idx) = matcher.capture_index(pc.tag_name) else {
+                    fail Error.InvalidTemplate {
+                        line: rr.line,
+                        detail: "variable `${pc.value_name}` is not inside a valid capture group",
+                    }
+                }
+                bindings.push(CaptureBinding {
+                    value_index: pc.value_index,
+                    group_index: group_idx,
+                })
+            }
+
+            compiled_rules.push(Rule {
+                raw_pattern: rr.raw_pattern.clone(),
+                expanded_pattern: expanded,
+                transition: rr.transition.clone(),
+                line: rr.line,
+                bindings,
+                matcher,
+                next_state_target: target,
+            })
+        }
+        states.push(State { name: rs.name.clone(), rules: compiled_rules })
+    }
+
+    let has_non_filldown: bool = for v in values {
+        if !v.options.filldown { break true }
+    } else { false }
+
+    Template {
+        values,
+        states,
+        explicit_eof,
+        start_index,
+        has_non_filldown,
+    }
+}

@@ -1,0 +1,3427 @@
+/// Multi-module YANG 1.0 / 1.1 schema context, resolver, path lookup, and leaf validator (`namespace net.yang`).
+namespace net.yang
+
+// ---------------------------------------------------------------------------
+// Internal resolution helpers & state enums (avoiding bool parameter flags)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, Copy)
+priv enum ConfigState {
+    True,
+    False,
+}
+
+@derive(std.Eq, Copy)
+priv enum ConfigOrigin {
+    Direct,
+    FromUses,
+    Operation,
+}
+
+@derive(std.Eq, Copy)
+priv enum PathMode {
+    Lookup,
+    Validate,
+}
+
+@derive(std.Eq, Copy)
+priv enum MatchPolicy {
+    PreferModule,
+    AnyModule,
+}
+
+@derive(std.Eq, Copy)
+priv enum ChoiceFilter {
+    DataOnly,
+    AllowChoiceCase,
+}
+
+@derive(std.Eq, Copy)
+priv enum SegmentPosition {
+    Intermediate,
+    Final,
+}
+
+priv struct PrefixRewrite {
+    from: str,
+    to: str,
+}
+
+priv struct LexicalScope {
+    parent: Option<u64>,
+    groupings: Vec<Grouping>,
+    typedefs: Vec<Typedef>,
+}
+
+@derive(Copy)
+priv struct RangeLayerResultI64 {
+    matched: bool,
+    has_bounds: bool,
+    min_v: i64,
+    max_v: i64,
+}
+
+@derive(Copy)
+priv struct RangeLayerResultU64 {
+    matched: bool,
+    has_bounds: bool,
+    min_v: u64,
+    max_v: u64,
+}
+
+priv fn is_shorthand_case_kind(kind: NodeKind) -> bool {
+    kind is .Container | .Leaf | .LeafList | .List | .Anydata | .Anyxml | .Choice
+}
+
+priv fn merge_when_cond(outer: Option<str>, inner: Option<str>) -> Option<str> {
+    match (outer, inner) {
+        (.Some(w), .Some(existing)) => .Some("(${w}) and (${existing})"),
+        (.Some(w), .None) => .Some(w.clone()),
+        (.None, .Some(existing)) => .Some(existing.clone()),
+        (.None, .None) => .None,
+    }
+}
+
+priv struct MergedModule {
+    name: str,
+    version: Version,
+    namespace_uri: str,
+    prefix: str,
+    own_prefixes: Vec<str>,
+    imports: Vec<Import>,
+    features: Vec<Feature>,
+    identities: Vec<Identity>,
+    typedefs: Vec<Typedef>,
+    groupings: Vec<Grouping>,
+    data_nodes: Vec<DataNode>,
+    augments: Vec<Augment>,
+    deviations: Vec<Deviation>,
+}
+
+priv struct TargetStep {
+    module: str,
+    name: str,
+}
+
+priv struct ResolvedBaseType {
+    base_name: str,
+    origin_module: str,
+    ranges: Vec<str>,
+    lengths: Vec<str>,
+    fraction_digits: Option<u8>,
+    path: Option<str>,
+    bases: Vec<str>,
+    bases_module: str,
+    enums: Vec<EnumItem>,
+    bits: Vec<BitItem>,
+    union_types: Vec<TypeSpec>,
+    union_module: str,
+}
+
+// ---------------------------------------------------------------------------
+// SchemaContext Registration API
+// ---------------------------------------------------------------------------
+
+/// Creates an empty [[SchemaContext]].
+pub fn SchemaContext.new() -> SchemaContext {
+    SchemaContext {}
+}
+
+/// Registers a parsed [[Module]] in `ctx`. Call [[SchemaContext.resolve]] after adding all
+/// modules and submodules to build the expanded schema tree.
+pub fn SchemaContext.add_module(mut ctx: SchemaContext, module: Module) fails { Error } {
+    for i in 0..ctx.modules.len() {
+        if ctx.modules[i].name == module.name {
+            fail .DuplicateModule { name: module.name.clone() }
+        }
+    }
+    ctx.modules.push(module.clone())
+    ctx.dirty = true
+}
+
+/// Registers a parsed [[Submodule]] in `ctx`.
+pub fn SchemaContext.add_submodule(mut ctx: SchemaContext, submodule: Submodule) fails { Error } {
+    for i in 0..ctx.submodules.len() {
+        if ctx.submodules[i].name == submodule.name {
+            fail .DuplicateModule { name: submodule.name.clone() }
+        }
+    }
+    ctx.submodules.push(submodule.clone())
+    ctx.dirty = true
+}
+
+/// Parses YANG source text (`module` or `submodule`) and registers it in `ctx`.
+pub fn SchemaContext.add_source(mut ctx: SchemaContext, src: str) -> SourceUnit fails { Error } {
+    let unit: SourceUnit = parse_source(src)?
+    match unit {
+        .Module(m) => {
+            ctx.add_module(m)?
+            .Module(m)
+        },
+        .Submodule(s) => {
+            ctx.add_submodule(s)?
+            .Submodule(s)
+        },
+    }
+}
+
+/// Looks up a resolved module by name in `ctx`.
+pub fn SchemaContext.find_module(ctx: SchemaContext, name: str) -> Option<view ResolvedModule> {
+    for i in 0..ctx.resolved.len() {
+        if ctx.resolved[i].name == name {
+            return .Some(ctx.resolved[i])
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Step 1: Submodule `include` merging
+// ---------------------------------------------------------------------------
+
+priv fn find_submodule_idx(subs: [Submodule], name: str) -> Option<u64> {
+    for i in 0..subs.len() {
+        if subs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if !xs.contains(val) {
+        xs.push(val.clone())
+    }
+}
+
+priv fn slice_contains_str(xs: [str], val: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_import_module(imports: [Import], prefix: str) -> Option<str> {
+    for i in 0..imports.len() {
+        if imports[i].prefix == prefix {
+            return .Some(imports[i].module.clone())
+        }
+    }
+    .None
+}
+
+priv fn has_import_prefix(imports: [Import], prefix: str) -> bool {
+    find_import_module(imports, prefix) is .Some(_)
+}
+
+priv fn is_prefix_in_use(merged: MergedModule, pfx: str) -> bool {
+    merged.own_prefixes.contains(pfx) || has_import_prefix(merged.imports.view_of(), pfx)
+}
+
+priv fn alloc_submodule_alias(merged: MergedModule, base_pfx: str) -> str {
+    let idx: u64 = 0u64
+    loop {
+        let cand: str = "__sub_${idx}_${base_pfx}"
+        if !is_prefix_in_use(merged, cand) {
+            return cand
+        }
+        idx += 1u64
+    }
+}
+
+priv fn rewrite_prefix(pfx: str, rewrites: [PrefixRewrite]) -> str {
+    for i in 0..rewrites.len() {
+        if rewrites[i].from == pfx {
+            return rewrites[i].to.clone()
+        }
+    }
+    pfx.clone()
+}
+
+priv fn rewrite_qname(qname: str, rewrites: [PrefixRewrite]) -> str {
+    let (pfx_opt, local): (Option<str>, str) = split_qname_loose(qname)
+    match pfx_opt {
+        .Some(p) => {
+            let mapped: str = rewrite_prefix(p, rewrites)
+            "${mapped}:${local}"
+        },
+        .None => qname.clone(),
+    }
+}
+
+priv fn is_path_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_path_ident_byte(b: u8) -> bool {
+    is_path_ident_start(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
+}
+
+priv fn rewrite_path_prefixes(path: str, rewrites: [PrefixRewrite]) -> str {
+    if rewrites.is_empty() { return path.clone() }
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let in_quote: u8 = 0u8
+    while pos < n {
+        let b: u8 = raw[pos]
+        if in_quote != 0u8 {
+            out.push_byte(b)
+            if b == '\\' && in_quote == '"' && pos + 1u64 < n {
+                out.push_byte(raw[pos + 1u64])
+                pos += 2u64
+                continue
+            }
+            if b == in_quote {
+                in_quote = 0u8
+            }
+            pos += 1u64
+            continue
+        }
+        if b == '\'' || b == '"' {
+            in_quote = b
+            out.push_byte(b)
+            pos += 1u64
+            continue
+        }
+        let prev_ok: bool = if pos == 0u64 {
+            true
+        } else {
+            let prev: u8 = raw[pos - 1u64]
+            !is_path_ident_byte(prev) && prev != ':'
+        }
+        if prev_ok && is_path_ident_start(b) {
+            let end: u64 = pos + 1u64
+            while end < n && is_path_ident_byte(raw[end]) {
+                end += 1u64
+            }
+            if end < n && raw[end] == ':' {
+                let cand: str = std.text.from_utf8_slice(raw[pos..end]) catch {
+                    std.Malformed { .. } => return path.clone()
+                }
+                let mapped: str = rewrite_prefix(cand, rewrites)
+                let mbytes: [u8] = mapped
+                for k in 0..mbytes.len() {
+                    out.push_byte(mbytes[k])
+                }
+                out.push_byte(':')
+                pos = end + 1u64
+                continue
+            }
+            for k in pos..end {
+                out.push_byte(raw[k])
+            }
+            pos = end
+            continue
+        }
+        out.push_byte(b)
+        pos += 1u64
+    }
+    out.into_str() catch {
+        std.Malformed { .. } => path.clone()
+    }
+}
+
+priv fn rewrite_type_spec(ts: TypeSpec, rewrites: [PrefixRewrite]) -> TypeSpec {
+    let pfx: Option<str> = match ts.prefix {
+        .Some(p) => .Some(rewrite_prefix(p, rewrites)),
+        .None => .None,
+    }
+    let path: Option<str> = match ts.path {
+        .Some(p) => .Some(rewrite_path_prefixes(p, rewrites)),
+        .None => .None,
+    }
+    let bases: Vec<str> = []
+    for i in 0..ts.bases.len() {
+        bases.push(rewrite_qname(ts.bases[i], rewrites))
+    }
+    let union_types: Vec<TypeSpec> = []
+    for i in 0..ts.union_types.len() {
+        union_types.push(rewrite_type_spec(ts.union_types[i].clone(), rewrites))
+    }
+    TypeSpec {
+        name: ts.name.clone(),
+        prefix: pfx,
+        range: ts.range.clone(),
+        length: ts.length.clone(),
+        extra_ranges: ts.extra_ranges.clone(),
+        extra_lengths: ts.extra_lengths.clone(),
+        patterns: ts.patterns.clone(),
+        fraction_digits: ts.fraction_digits,
+        path,
+        require_instance: ts.require_instance,
+        bases,
+        enums: ts.enums.clone(),
+        bits: ts.bits.clone(),
+        union_types,
+        extensions: ts.extensions.clone(),
+        line: ts.line,
+    }
+}
+
+priv fn rewrite_typedef(td: Typedef, rewrites: [PrefixRewrite]) -> Typedef {
+    Typedef {
+        name: td.name.clone(),
+        type_spec: rewrite_type_spec(td.type_spec, rewrites),
+        units: td.units.clone(),
+        default_value: td.default_value.clone(),
+        status: td.status,
+        description: td.description.clone(),
+        reference: td.reference.clone(),
+        extensions: td.extensions.clone(),
+        line: td.line,
+    }
+}
+
+priv fn rewrite_identity(id: Identity, rewrites: [PrefixRewrite]) -> Identity {
+    let bases: Vec<str> = []
+    for i in 0..id.bases.len() {
+        bases.push(rewrite_qname(id.bases[i], rewrites))
+    }
+    Identity {
+        name: id.name.clone(),
+        bases,
+        if_features: id.if_features.clone(),
+        status: id.status,
+        description: id.description.clone(),
+        reference: id.reference.clone(),
+        extensions: id.extensions.clone(),
+        line: id.line,
+    }
+}
+
+priv fn rewrite_refine(rf: Refine, rewrites: [PrefixRewrite]) -> Refine {
+    Refine {
+        target: rewrite_path_prefixes(rf.target, rewrites),
+        if_features: rf.if_features.clone(),
+        musts: rf.musts.clone(),
+        presence: rf.presence.clone(),
+        defaults: rf.defaults.clone(),
+        config: rf.config,
+        mandatory: rf.mandatory,
+        min_elements: rf.min_elements,
+        max_elements: rf.max_elements,
+        description: rf.description.clone(),
+        reference: rf.reference.clone(),
+        extensions: rf.extensions.clone(),
+        line: rf.line,
+    }
+}
+
+priv fn rewrite_augment(aug: Augment, rewrites: [PrefixRewrite]) -> Augment {
+    let children: Vec<DataNode> = []
+    for i in 0..aug.children.len() {
+        children.push(rewrite_data_node(aug.children[i].clone(), rewrites))
+    }
+    Augment {
+        target: rewrite_path_prefixes(aug.target, rewrites),
+        when_cond: aug.when_cond.clone(),
+        if_features: aug.if_features.clone(),
+        status: aug.status,
+        description: aug.description.clone(),
+        reference: aug.reference.clone(),
+        children,
+        extensions: aug.extensions.clone(),
+        line: aug.line,
+    }
+}
+
+priv fn rewrite_grouping(g: Grouping, rewrites: [PrefixRewrite]) -> Grouping {
+    let typedefs: Vec<Typedef> = []
+    for i in 0..g.typedefs.len() {
+        typedefs.push(rewrite_typedef(g.typedefs[i].clone(), rewrites))
+    }
+    let groupings: Vec<Grouping> = []
+    for i in 0..g.groupings.len() {
+        groupings.push(rewrite_grouping(g.groupings[i].clone(), rewrites))
+    }
+    let children: Vec<DataNode> = []
+    for i in 0..g.children.len() {
+        children.push(rewrite_data_node(g.children[i].clone(), rewrites))
+    }
+    Grouping {
+        name: g.name.clone(),
+        status: g.status,
+        description: g.description.clone(),
+        reference: g.reference.clone(),
+        typedefs,
+        groupings,
+        children,
+        extensions: g.extensions.clone(),
+        line: g.line,
+    }
+}
+
+priv fn rewrite_data_node(dn: DataNode, rewrites: [PrefixRewrite]) -> DataNode {
+    let pfx: Option<str> = match dn.prefix {
+        .Some(p) => .Some(rewrite_prefix(p, rewrites)),
+        .None => .None,
+    }
+    let type_spec: Option<TypeSpec> = match dn.type_spec {
+        .Some(ts) => .Some(rewrite_type_spec(ts, rewrites)),
+        .None => .None,
+    }
+    let refines: Vec<Refine> = []
+    for i in 0..dn.refines.len() {
+        refines.push(rewrite_refine(dn.refines[i].clone(), rewrites))
+    }
+    let augments: Vec<Augment> = []
+    for i in 0..dn.augments.len() {
+        augments.push(rewrite_augment(dn.augments[i].clone(), rewrites))
+    }
+    let typedefs: Vec<Typedef> = []
+    for i in 0..dn.typedefs.len() {
+        typedefs.push(rewrite_typedef(dn.typedefs[i].clone(), rewrites))
+    }
+    let groupings: Vec<Grouping> = []
+    for i in 0..dn.groupings.len() {
+        groupings.push(rewrite_grouping(dn.groupings[i].clone(), rewrites))
+    }
+    let children: Vec<DataNode> = []
+    for i in 0..dn.children.len() {
+        children.push(rewrite_data_node(dn.children[i].clone(), rewrites))
+    }
+    DataNode {
+        kind: dn.kind,
+        name: dn.name.clone(),
+        prefix: pfx,
+        config: dn.config,
+        status: dn.status,
+        description: dn.description.clone(),
+        reference: dn.reference.clone(),
+        when_cond: dn.when_cond.clone(),
+        if_features: dn.if_features.clone(),
+        musts: dn.musts.clone(),
+        presence: dn.presence.clone(),
+        keys: dn.keys.clone(),
+        ordered_by: dn.ordered_by,
+        min_elements: dn.min_elements,
+        max_elements: dn.max_elements,
+        uniques: dn.uniques.clone(),
+        type_spec,
+        default_value: dn.default_value.clone(),
+        defaults: dn.defaults.clone(),
+        units: dn.units.clone(),
+        mandatory: dn.mandatory,
+        refines,
+        augments,
+        typedefs,
+        groupings,
+        children,
+        extensions: dn.extensions.clone(),
+        line: dn.line,
+    }
+}
+
+priv fn rewrite_deviate(d: Deviate, rewrites: [PrefixRewrite]) -> Deviate {
+    let type_spec: Option<TypeSpec> = match d.type_spec {
+        .Some(ts) => .Some(rewrite_type_spec(ts, rewrites)),
+        .None => .None,
+    }
+    Deviate {
+        kind: d.kind,
+        type_spec,
+        units: d.units.clone(),
+        musts: d.musts.clone(),
+        uniques: d.uniques.clone(),
+        defaults: d.defaults.clone(),
+        config: d.config,
+        mandatory: d.mandatory,
+        min_elements: d.min_elements,
+        max_elements: d.max_elements,
+        extensions: d.extensions.clone(),
+        line: d.line,
+    }
+}
+
+priv fn rewrite_deviation(dev: Deviation, rewrites: [PrefixRewrite]) -> Deviation {
+    let deviates: Vec<Deviate> = []
+    for i in 0..dev.deviates.len() {
+        deviates.push(rewrite_deviate(dev.deviates[i].clone(), rewrites))
+    }
+    Deviation {
+        target: rewrite_path_prefixes(dev.target, rewrites),
+        description: dev.description.clone(),
+        reference: dev.reference.clone(),
+        deviates,
+        extensions: dev.extensions.clone(),
+        line: dev.line,
+    }
+}
+
+priv fn merge_submodule_into(
+    mut merged: MergedModule,
+    subs: [Submodule],
+    sub_name: str,
+    mut active: Vec<str>,
+    mut seen: Vec<str>,
+    depth: u64,
+) fails { Error } {
+    if depth > MAX_RESOLVE_DEPTH {
+        fail .DepthExceeded { line: 1u64, max_depth: MAX_RESOLVE_DEPTH }
+    }
+    if active.contains(sub_name) {
+        fail .CycleDetected { kind: "include", name: sub_name.clone() }
+    }
+    if seen.contains(sub_name) {
+        return
+    }
+    let .Some(sidx) = find_submodule_idx(subs, sub_name) else {
+        fail .UnknownSubmodule { name: sub_name.clone() }
+    }
+    let sub: Submodule = subs[sidx].clone()
+    if sub.belongs_to != merged.name {
+        fail .InvalidModule {
+            line: sub.line,
+            reason: "submodule '${sub.name}' belongs-to '${sub.belongs_to}', not '${merged.name}'",
+        }
+    }
+
+    active.push(sub_name.clone())
+    seen.push(sub_name.clone())
+
+    // Canonicalize submodule-scoped prefixes so collisions with the main module or other
+    // submodules never redirect references to the wrong target module.
+    let rewrites: Vec<PrefixRewrite> = []
+    if has_import_prefix(merged.imports.view_of(), sub.prefix) {
+        rewrites.push(PrefixRewrite { from: sub.prefix.clone(), to: merged.prefix.clone() })
+    } else {
+        push_unique_str(mut merged.own_prefixes, sub.prefix)
+    }
+    for i in 0..sub.imports.len() {
+        let imp: Import = sub.imports[i].clone()
+        let collides_own: bool = merged.own_prefixes.contains(imp.prefix)
+        let existing_mod: Option<str> = find_import_module(merged.imports.view_of(), imp.prefix)
+        let collides_imp: bool = match existing_mod {
+            .Some(mname) => mname != imp.module,
+            .None => false,
+        }
+        if collides_own || collides_imp {
+            let alias: str = alloc_submodule_alias(merged, imp.prefix)
+            rewrites.push(PrefixRewrite { from: imp.prefix.clone(), to: alias.clone() })
+            merged.imports.push(Import {
+                module: imp.module,
+                prefix: alias,
+                revision_date: imp.revision_date,
+                description: imp.description,
+                reference: imp.reference,
+                line: imp.line,
+            })
+        } else if existing_mod is .None {
+            merged.imports.push(imp)
+        }
+    }
+
+    for i in 0..sub.features.len() { merged.features.push(sub.features[i].clone()) }
+    if rewrites.is_empty() {
+        for i in 0..sub.identities.len() { merged.identities.push(sub.identities[i].clone()) }
+        for i in 0..sub.typedefs.len() { merged.typedefs.push(sub.typedefs[i].clone()) }
+        for i in 0..sub.groupings.len() { merged.groupings.push(sub.groupings[i].clone()) }
+        for i in 0..sub.data_nodes.len() { merged.data_nodes.push(sub.data_nodes[i].clone()) }
+        for i in 0..sub.augments.len() { merged.augments.push(sub.augments[i].clone()) }
+        for i in 0..sub.deviations.len() { merged.deviations.push(sub.deviations[i].clone()) }
+    } else {
+        let rw: [PrefixRewrite] = rewrites.view_of()
+        for i in 0..sub.identities.len() { merged.identities.push(rewrite_identity(sub.identities[i].clone(), rw)) }
+        for i in 0..sub.typedefs.len() { merged.typedefs.push(rewrite_typedef(sub.typedefs[i].clone(), rw)) }
+        for i in 0..sub.groupings.len() { merged.groupings.push(rewrite_grouping(sub.groupings[i].clone(), rw)) }
+        for i in 0..sub.data_nodes.len() { merged.data_nodes.push(rewrite_data_node(sub.data_nodes[i].clone(), rw)) }
+        for i in 0..sub.augments.len() { merged.augments.push(rewrite_augment(sub.augments[i].clone(), rw)) }
+        for i in 0..sub.deviations.len() { merged.deviations.push(rewrite_deviation(sub.deviations[i].clone(), rw)) }
+    }
+
+    for i in 0..sub.includes.len() {
+        merge_submodule_into(mut merged, subs, sub.includes[i].submodule, mut active, mut seen, depth + 1u64)?
+    }
+
+    if !active.is_empty() {
+        active.truncate(active.len() - 1u64)
+    }
+}
+
+priv fn merge_all_modules(ctx: SchemaContext) -> Vec<MergedModule> fails { Error } {
+    let out: Vec<MergedModule> = []
+    for i in 0..ctx.modules.len() {
+        let m: Module = ctx.modules[i].clone()
+        let merged: MergedModule = MergedModule {
+            name: m.name.clone(),
+            version: m.version,
+            namespace_uri: m.namespace_uri.clone(),
+            prefix: m.prefix.clone(),
+            own_prefixes: [m.prefix.clone()],
+            imports: m.imports.clone(),
+            features: m.features.clone(),
+            identities: m.identities.clone(),
+            typedefs: m.typedefs.clone(),
+            groupings: m.groupings.clone(),
+            data_nodes: m.data_nodes.clone(),
+            augments: m.augments.clone(),
+            deviations: m.deviations.clone(),
+        }
+        let active: Vec<str> = []
+        let seen: Vec<str> = []
+        for j in 0..m.includes.len() {
+            merge_submodule_into(
+                mut merged,
+                ctx.submodules.view_of(),
+                m.includes[j].submodule,
+                mut active,
+                mut seen,
+                0u64,
+            )?
+        }
+        out.push(merged)
+    }
+    out
+}
+
+priv fn find_merged_idx(mods: [MergedModule], name: str) -> Option<u64> {
+    for i in 0..mods.len() {
+        if mods[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn resolve_prefix_in_merged(
+    mods: [MergedModule],
+    cur_idx: u64,
+    prefix: Option<str>,
+) -> u64 fails { Error } {
+    let .Some(pfx) = prefix else {
+        return cur_idx
+    }
+    let cur: view MergedModule = mods[cur_idx]
+    if cur.own_prefixes.contains(pfx) {
+        return cur_idx
+    }
+    for i in 0..cur.imports.len() {
+        if cur.imports[i].prefix == pfx {
+            let target_name: str = cur.imports[i].module.clone()
+            let .Some(tidx) = find_merged_idx(mods, target_name) else {
+                fail .UnknownModule { name: target_name }
+            }
+            return tidx
+        }
+    }
+    fail .UnknownPrefix { module: cur.name.clone(), prefix: pfx.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Step 2: `uses` / `grouping` expansion, `refine`, and inline `augment`
+// ---------------------------------------------------------------------------
+
+priv fn find_typedef_in_vec(typedefs: [Typedef], name: str) -> Option<Typedef> {
+    let i: u64 = typedefs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if typedefs[i].name == name {
+            return .Some(typedefs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn find_local_typedef(
+    scopes: [LexicalScope],
+    start_scope: Option<u64>,
+    name: str,
+) -> Option<(Typedef, u64)> {
+    let cur: Option<u64> = start_scope
+    while cur is .Some(sid) {
+        if find_typedef_in_vec(scopes[sid].typedefs.view_of(), name) is .Some(td) {
+            return .Some((td, sid))
+        }
+        cur = scopes[sid].parent
+    }
+    .None
+}
+
+priv fn find_local_grouping(
+    scopes: [LexicalScope],
+    start_scope: Option<u64>,
+    name: str,
+) -> Option<(Grouping, u64)> {
+    let cur: Option<u64> = start_scope
+    while cur is .Some(sid) {
+        if find_grouping_in_vec(scopes[sid].groupings.view_of(), name) is .Some(g) {
+            return .Some((g, sid))
+        }
+        cur = scopes[sid].parent
+    }
+    .None
+}
+
+/// Resolves any reference to a lexically-scoped `typedef` (defined inside a `grouping`, `container`,
+/// `list`, `rpc`, `action`, or `notification`) into its underlying module-level or built-in [[TypeSpec]],
+/// preserving stacked `range`/`length` constraints and detecting cycles through `union` arms.
+priv fn inline_local_typedef(
+    scopes: [LexicalScope],
+    start_scope: Option<u64>,
+    spec: TypeSpec,
+    active: [str],
+    depth: u64,
+    mut steps: u64,
+) -> TypeSpec fails { Error } {
+    if depth > MAX_RESOLVE_DEPTH {
+        fail .DepthExceeded { line: spec.line, max_depth: MAX_RESOLVE_DEPTH }
+    }
+    steps += 1u64
+    if steps > MAX_VALIDATE_STEPS {
+        fail .DepthExceeded { line: spec.line, max_depth: MAX_VALIDATE_STEPS }
+    }
+
+    let cur: TypeSpec = spec.clone()
+    let cur_scope: Option<u64> = start_scope
+    let all_ranges: Vec<str> = []
+    let all_lengths: Vec<str> = []
+    let out_patterns: Vec<PatternSpec> = []
+    let out_fd: Option<u8> = .None
+    let out_path: Option<str> = .None
+    let out_req_inst: Option<bool> = .None
+    let out_bases: Vec<str> = []
+    let out_enums: Vec<EnumItem> = []
+    let out_bits: Vec<BitItem> = []
+    let out_union: Vec<TypeSpec> = []
+    let union_scope: Option<u64> = start_scope
+    let path_active: Vec<str> = active.to_vec()
+    let step_depth: u64 = depth
+
+    loop {
+        if step_depth > MAX_RESOLVE_DEPTH {
+            fail .DepthExceeded { line: cur.line, max_depth: MAX_RESOLVE_DEPTH }
+        }
+        if cur.range is .Some(r) { all_ranges.push(r.clone()) }
+        for r in cur.extra_ranges { all_ranges.push(r.clone()) }
+        if cur.length is .Some(l) { all_lengths.push(l.clone()) }
+        for l in cur.extra_lengths { all_lengths.push(l.clone()) }
+        for p in cur.patterns { out_patterns.push(p.clone()) }
+        if out_fd is .None && cur.fraction_digits is .Some(fd) { out_fd = .Some(fd) }
+        if out_path is .None && cur.path is .Some(p) { out_path = .Some(p.clone()) }
+        if out_req_inst is .None && cur.require_instance is .Some(ri) { out_req_inst = .Some(ri) }
+        if out_bases.is_empty() && !cur.bases.is_empty() { out_bases = cur.bases.clone() }
+        if out_enums.is_empty() && !cur.enums.is_empty() { out_enums = cur.enums.clone() }
+        if out_bits.is_empty() && !cur.bits.is_empty() { out_bits = cur.bits.clone() }
+        if out_union.is_empty() && !cur.union_types.is_empty() {
+            out_union = cur.union_types.clone()
+            union_scope = cur_scope
+        }
+
+        if cur.prefix is .None && !is_builtin_type(cur.name) {
+            if find_local_typedef(scopes, cur_scope, cur.name) is .Some((td, def_sid)) {
+                let key: str = "@${def_sid}:${td.name}"
+                if path_active.contains(key) {
+                    fail .CycleDetected { kind: "typedef", name: td.name }
+                }
+                path_active.push(key)
+                cur = td.type_spec
+                cur_scope = .Some(def_sid)
+                step_depth += 1u64
+                steps += 1u64
+                if steps > MAX_VALIDATE_STEPS {
+                    fail .DepthExceeded { line: cur.line, max_depth: MAX_VALIDATE_STEPS }
+                }
+                continue
+            }
+        }
+
+        let inlined_union: Vec<TypeSpec> = []
+        for arm in out_union {
+            inlined_union.push(inline_local_typedef(
+                scopes,
+                union_scope,
+                arm,
+                path_active.view_of(),
+                step_depth + 1u64,
+                mut steps,
+            )?)
+        }
+
+        let out_range: Option<str> = if all_ranges.is_empty() { .None } else { .Some(all_ranges[0].clone()) }
+        let out_extra_ranges: Vec<str> = []
+        for i in 1..all_ranges.len() {
+            out_extra_ranges.push(all_ranges[i].clone())
+        }
+        let out_length: Option<str> = if all_lengths.is_empty() { .None } else { .Some(all_lengths[0].clone()) }
+        let out_extra_lengths: Vec<str> = []
+        for i in 1..all_lengths.len() {
+            out_extra_lengths.push(all_lengths[i].clone())
+        }
+
+        return TypeSpec {
+            name: cur.name,
+            prefix: cur.prefix,
+            range: out_range,
+            length: out_length,
+            extra_ranges: out_extra_ranges,
+            extra_lengths: out_extra_lengths,
+            patterns: out_patterns,
+            fraction_digits: out_fd,
+            path: out_path,
+            require_instance: out_req_inst,
+            bases: out_bases,
+            enums: out_enums,
+            bits: out_bits,
+            union_types: inlined_union,
+            extensions: spec.extensions.clone(),
+            line: spec.line,
+        }
+    }
+}
+
+priv fn validate_scope_typedefs(scopes: [LexicalScope], sid: u64) fails { Error } {
+    for i in 0..scopes[sid].typedefs.len() {
+        let td: Typedef = scopes[sid].typedefs[i].clone()
+        let active: Vec<str> = ["@${sid}:${td.name}"]
+        let steps: u64 = 0u64
+        let _: TypeSpec = inline_local_typedef(
+            scopes,
+            .Some(sid),
+            td.type_spec,
+            active.view_of(),
+            0u64,
+            mut steps,
+        )?
+    }
+}
+
+priv fn validate_grouping_local_typedefs(
+    mut scopes: Vec<LexicalScope>,
+    parent_scope: Option<u64>,
+    g: Grouping,
+    depth: u64,
+) fails { Error } {
+    if depth > MAX_RESOLVE_DEPTH {
+        fail .DepthExceeded { line: g.line, max_depth: MAX_RESOLVE_DEPTH }
+    }
+    let next_scope: Option<u64> = if !g.groupings.is_empty() || !g.typedefs.is_empty() {
+        let sid: u64 = scopes.len()
+        scopes.push(LexicalScope {
+            parent: parent_scope,
+            groupings: g.groupings.clone(),
+            typedefs: g.typedefs.clone(),
+        })
+        validate_scope_typedefs(scopes.view_of(), sid)?
+        .Some(sid)
+    } else {
+        parent_scope
+    }
+    for i in 0..g.groupings.len() {
+        validate_grouping_local_typedefs(mut scopes, next_scope, g.groupings[i].clone(), depth + 1u64)?
+    }
+}
+
+priv fn find_grouping_in_vec(groupings: [Grouping], name: str) -> Option<Grouping> {
+    let i: u64 = groupings.len()
+    while i > 0u64 {
+        i -= 1u64
+        if groupings[i].name == name {
+            return .Some(groupings[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn set_config_false_recursive(mut node: SchemaNode) {
+    node.config = false
+    for child in mut node.children {
+        set_config_false_recursive(mut child)
+    }
+}
+
+priv fn set_config_true_propagate(mut node: SchemaNode) {
+    if node.kind is .Rpc | .Action | .Notification | .Input | .Output {
+        return
+    }
+    node.config = true
+    for child in mut node.children {
+        if child.explicit_config == .Some(false) {
+            continue
+        }
+        set_config_true_propagate(mut child)
+    }
+}
+
+priv fn parse_descendant_steps(target: str) -> Vec<str> fails { Error } {
+    let raw: [u8] = target
+    if raw.is_empty() {
+        fail .InvalidPath { reason: "empty descendant target path" }
+    }
+    if raw[0] == '/' {
+        fail .InvalidPath { reason: "descendant target '${target}' must not start with '/'" }
+    }
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == '/' {
+            if i == start {
+                fail .InvalidPath { reason: "empty segment in descendant target '${target}'" }
+            }
+            let seg: str = std.text.from_utf8_slice(raw[start..i]) catch {
+                std.Malformed { .. } => fail .InvalidPath { reason: "invalid UTF-8 in target" }
+            }
+            let (_, local): (Option<str>, str) = split_qname_loose(seg)
+            out.push(local)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn apply_refine_fields(
+    mut node: SchemaNode,
+    parent_config: ConfigState,
+    rf: Refine,
+) fails { Error } {
+    if rf.description is .Some(d) { node.description = .Some(d.clone()) }
+    if rf.reference is .Some(r) { node.reference = .Some(r.clone()) }
+    if rf.presence is .Some(p) { node.presence = .Some(p.clone()) }
+    if rf.mandatory is .Some(m) { node.mandatory = m }
+    if rf.min_elements is .Some(mn) { node.min_elements = .Some(mn) }
+    if rf.max_elements is .Some(mx) { node.max_elements = .Some(mx) }
+    if !rf.defaults.is_empty() {
+        node.default_value = .Some(rf.defaults[0].clone())
+        node.defaults = rf.defaults.clone()
+    }
+    if rf.config is .Some(c) {
+        if !c {
+            node.explicit_config = .Some(false)
+            set_config_false_recursive(mut node)
+        } else {
+            if parent_config == .False {
+                fail .InvalidModule {
+                    line: rf.line,
+                    reason: "cannot refine '${node.name}' to 'config true' under 'config false' parent",
+                }
+            }
+            if node.kind is .Rpc | .Action | .Notification | .Input | .Output {
+                fail .InvalidModule {
+                    line: rf.line,
+                    reason: "cannot refine operational node '${node.name}' to 'config true'",
+                }
+            }
+            node.explicit_config = .Some(true)
+            set_config_true_propagate(mut node)
+        }
+    }
+    for i in 0..rf.musts.len() {
+        node.musts.push(rf.musts[i].clone())
+    }
+    for i in 0..rf.if_features.len() {
+        node.if_features.push(rf.if_features[i].clone())
+    }
+    for i in 0..rf.extensions.len() {
+        node.extensions.push(rf.extensions[i].clone())
+    }
+}
+
+priv fn apply_refine_at(
+    mut nodes: Vec<SchemaNode>,
+    steps: [str],
+    step_idx: u64,
+    parent_config: ConfigState,
+    rf: Refine,
+) -> bool fails { Error } {
+    if step_idx >= steps.len() { return false }
+    let want: str = steps[step_idx].clone()
+    let is_last: bool = step_idx + 1u64 == steps.len()
+
+    for node in mut nodes {
+        let child_cfg: ConfigState = if node.config { .True } else { .False }
+        if node.name == want {
+            if is_last {
+                apply_refine_fields(mut node, parent_config, rf)?
+                return true
+            }
+            if apply_refine_at(mut node.children, steps, step_idx + 1u64, child_cfg, rf)? {
+                return true
+            }
+        }
+        if node.kind == .Choice || node.kind == .Case {
+            if apply_refine_at(mut node.children, steps, step_idx, child_cfg, rf)? {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn append_augmented_children(
+    mut target: SchemaNode,
+    move added: Vec<SchemaNode>,
+    aug: Augment,
+    mut expanded_count: u64,
+) fails { Error } {
+    for ch in mut added {
+        ch.when_cond = merge_when_cond(aug.when_cond, ch.when_cond)
+        for f in aug.if_features {
+            ch.if_features.push(f.clone())
+        }
+    }
+    for ch in move added {
+        // RFC 7950 §7.9.2: augmenting a `choice` with a shorthand case node creates an implicit `case`.
+        if target.kind == .Choice && is_shorthand_case_kind(ch.kind) {
+            expanded_count += 1u64
+            if expanded_count > MAX_EXPANDED_NODES {
+                fail .DepthExceeded { line: aug.line, max_depth: MAX_EXPANDED_NODES }
+            }
+            let case_name: str = ch.name.clone()
+            let case_mod: str = ch.module.clone()
+            let case_ns: str = ch.namespace_uri.clone()
+            let case_pfx: str = ch.prefix.clone()
+            let case_status: Status = ch.status
+            target.children.push(SchemaNode {
+                kind: .Case,
+                name: case_name,
+                module: case_mod,
+                namespace_uri: case_ns,
+                prefix: case_pfx,
+                config: target.config,
+                status: case_status,
+                when_cond: aug.when_cond.clone(),
+                if_features: aug.if_features.clone(),
+                children: [ch],
+            })
+        } else {
+            target.children.push(ch)
+        }
+    }
+}
+
+priv fn apply_inline_augment_at(
+    mut nodes: Vec<SchemaNode>,
+    steps: [str],
+    step_idx: u64,
+    mods: [MergedModule],
+    owner_idx: u64,
+    scope_idx: u64,
+    mut scopes: Vec<LexicalScope>,
+    cur_scope: Option<u64>,
+    aug: Augment,
+    active: Vec<str>,
+    depth: u64,
+    mut expanded_count: u64,
+) -> bool fails { Error } {
+    if step_idx >= steps.len() { return false }
+    let want: str = steps[step_idx].clone()
+    let is_last: bool = step_idx + 1u64 == steps.len()
+
+    for node in mut nodes {
+        if node.name == want {
+            if is_last {
+                let pcfg: ConfigState = if node.config { .True } else { .False }
+                let aug_origin: ConfigOrigin = if node.kind is .Rpc | .Action | .Notification | .Input | .Output {
+                    .Operation
+                } else {
+                    .Direct
+                }
+                let added: Vec<SchemaNode> = expand_data_nodes(
+                    mods,
+                    owner_idx,
+                    scope_idx,
+                    mut scopes,
+                    cur_scope,
+                    aug.children.view_of(),
+                    pcfg,
+                    aug_origin,
+                    active,
+                    depth + 1u64,
+                    mut expanded_count,
+                )?
+                append_augmented_children(mut node, move added, aug, mut expanded_count)?
+                return true
+            }
+            if apply_inline_augment_at(
+                mut node.children,
+                steps,
+                step_idx + 1u64,
+                mods,
+                owner_idx,
+                scope_idx,
+                mut scopes,
+                cur_scope,
+                aug,
+                active,
+                depth,
+                mut expanded_count,
+            )? {
+                return true
+            }
+        }
+        if node.kind == .Choice || node.kind == .Case {
+            if apply_inline_augment_at(
+                mut node.children,
+                steps,
+                step_idx,
+                mods,
+                owner_idx,
+                scope_idx,
+                mut scopes,
+                cur_scope,
+                aug,
+                active,
+                depth,
+                mut expanded_count,
+            )? {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn expand_uses(
+    mods: [MergedModule],
+    owner_idx: u64,
+    scope_idx: u64,
+    mut scopes: Vec<LexicalScope>,
+    cur_scope: Option<u64>,
+    uses_node: DataNode,
+    parent_config: ConfigState,
+    config_origin: ConfigOrigin,
+    active: Vec<str>,
+    depth: u64,
+    mut expanded_count: u64,
+) -> Vec<SchemaNode> fails { Error } {
+    if depth > MAX_RESOLVE_DEPTH {
+        fail .DepthExceeded { line: uses_node.line, max_depth: MAX_RESOLVE_DEPTH }
+    }
+
+    // RFC 7950 §5.5: prefixed `uses pfx:name` resolves ONLY against module-level groupings;
+    // unprefixed `uses name` walks enclosing lexical scopes before module-level groupings.
+    let target_mod_idx: u64 = scope_idx
+    let def_scope: Option<u64> = .None
+    let grouping_opt: Option<Grouping> = match uses_node.prefix {
+        .None => match find_local_grouping(scopes.view_of(), cur_scope, uses_node.name) {
+            .Some((g, sid)) => {
+                def_scope = .Some(sid)
+                .Some(g)
+            },
+            .None => find_grouping_in_vec(mods[scope_idx].groupings.view_of(), uses_node.name),
+        },
+        .Some(_) => {
+            target_mod_idx = resolve_prefix_in_merged(mods, scope_idx, uses_node.prefix)?
+            find_grouping_in_vec(mods[target_mod_idx].groupings.view_of(), uses_node.name)
+        },
+    }
+
+    let .Some(g) = grouping_opt else {
+        fail .UnknownGrouping {
+            module: mods[target_mod_idx].name.clone(),
+            name: uses_node.name.clone(),
+        }
+    }
+
+    let gkey: str = match def_scope {
+        .Some(sid) => "${mods[target_mod_idx].name}@${sid}:${g.name}",
+        .None => "${mods[target_mod_idx].name}@top:${g.name}",
+    }
+    if active.contains(gkey) {
+        fail .CycleDetected { kind: "grouping", name: g.name.clone() }
+    }
+
+    let next_active: Vec<str> = active.clone()
+    next_active.push(gkey)
+
+    // Lexical scope for the grouping body: its defining scope `def_scope` plus its own local defs,
+    // never leaking the call site's inner scopes into top-level or outer groupings.
+    let g_scope: Option<u64> = if !g.groupings.is_empty() || !g.typedefs.is_empty() {
+        let gsid: u64 = scopes.len()
+        scopes.push(LexicalScope {
+            parent: def_scope,
+            groupings: g.groupings.clone(),
+            typedefs: g.typedefs.clone(),
+        })
+        validate_scope_typedefs(scopes.view_of(), gsid)?
+        .Some(gsid)
+    } else {
+        def_scope
+    }
+
+    let uses_origin: ConfigOrigin = match config_origin {
+        .Operation => .Operation,
+        _ => if parent_config == .False { .FromUses } else { .Direct },
+    }
+
+    let expanded: Vec<SchemaNode> = expand_data_nodes(
+        mods,
+        owner_idx,
+        target_mod_idx,
+        mut scopes,
+        g_scope,
+        g.children.view_of(),
+        parent_config,
+        uses_origin,
+        next_active,
+        depth + 1u64,
+        mut expanded_count,
+    )?
+
+    // Propagate `when` / `if-feature` on `uses` onto top-level expanded nodes.
+    for sn in mut expanded {
+        sn.when_cond = merge_when_cond(uses_node.when_cond, sn.when_cond)
+        for i in 0..uses_node.if_features.len() {
+            sn.if_features.push(uses_node.if_features[i].clone())
+        }
+    }
+
+    // Apply `refine` statements.
+    for i in 0..uses_node.refines.len() {
+        let rf: Refine = uses_node.refines[i].clone()
+        let steps: Vec<str> = parse_descendant_steps(rf.target)?
+        if !apply_refine_at(mut expanded, steps.view_of(), 0u64, parent_config, rf)? {
+            fail .UnknownTarget {
+                module: mods[owner_idx].name.clone(),
+                target: rf.target,
+            }
+        }
+    }
+
+    // Apply inline `augment` statements inside `uses` using caller's `active` set and lexical scope
+    // (so non-cyclic `uses g { augment "c" { uses g; } }` does not falsely trip `CycleDetected`).
+    for i in 0..uses_node.augments.len() {
+        let aug: Augment = uses_node.augments[i].clone()
+        let steps: Vec<str> = parse_descendant_steps(aug.target)?
+        let ok: bool = apply_inline_augment_at(
+            mut expanded,
+            steps.view_of(),
+            0u64,
+            mods,
+            owner_idx,
+            scope_idx,
+            mut scopes,
+            cur_scope,
+            aug,
+            active,
+            depth + 1u64,
+            mut expanded_count,
+        )?
+        if !ok {
+            fail .UnknownTarget {
+                module: mods[owner_idx].name.clone(),
+                target: aug.target,
+            }
+        }
+    }
+
+    expanded
+}
+
+priv fn expand_data_nodes(
+    mods: [MergedModule],
+    owner_idx: u64,
+    scope_idx: u64,
+    mut scopes: Vec<LexicalScope>,
+    cur_scope: Option<u64>,
+    nodes: [DataNode],
+    parent_config: ConfigState,
+    config_origin: ConfigOrigin,
+    active: Vec<str>,
+    depth: u64,
+    mut expanded_count: u64,
+) -> Vec<SchemaNode> fails { Error } {
+    if depth > MAX_RESOLVE_DEPTH {
+        fail .DepthExceeded { line: 1u64, max_depth: MAX_RESOLVE_DEPTH }
+    }
+    let out: Vec<SchemaNode> = []
+    for i in 0..nodes.len() {
+        let dn: DataNode = nodes[i].clone()
+        if dn.kind == .Uses {
+            let expanded: Vec<SchemaNode> = expand_uses(
+                mods,
+                owner_idx,
+                scope_idx,
+                mut scopes,
+                cur_scope,
+                dn,
+                parent_config,
+                config_origin,
+                active,
+                depth + 1u64,
+                mut expanded_count,
+            )?
+            for item in move expanded {
+                out.push(item)
+            }
+            continue
+        }
+
+        expanded_count += 1u64
+        if expanded_count > MAX_EXPANDED_NODES {
+            fail .DepthExceeded { line: dn.line, max_depth: MAX_EXPANDED_NODES }
+        }
+
+        let is_op: bool = dn.kind is .Rpc | .Action | .Notification | .Input | .Output
+        if !is_op && parent_config == .False && config_origin == .Direct && dn.config == .Some(true) {
+            fail .InvalidModule {
+                line: dn.line,
+                reason: "node '${dn.name}' cannot have 'config true' under a 'config false' parent",
+            }
+        }
+
+        let eff_config: ConfigState = if is_op || parent_config == .False {
+            .False
+        } else {
+            match dn.config {
+                .Some(false) => .False,
+                _ => .True,
+            }
+        }
+
+        let child_origin: ConfigOrigin = if is_op || config_origin == .Operation {
+            .Operation
+        } else if dn.config == .Some(false) {
+            .Direct
+        } else {
+            config_origin
+        }
+
+        let child_scope: Option<u64> = if !dn.groupings.is_empty() || !dn.typedefs.is_empty() {
+            let sid: u64 = scopes.len()
+            scopes.push(LexicalScope {
+                parent: cur_scope,
+                groupings: dn.groupings.clone(),
+                typedefs: dn.typedefs.clone(),
+            })
+            validate_scope_typedefs(scopes.view_of(), sid)?
+            .Some(sid)
+        } else {
+            cur_scope
+        }
+
+        let resolved_ts: Option<TypeSpec> = match dn.type_spec {
+            .Some(ts) => {
+                let ts_steps: u64 = 0u64
+                .Some(inline_local_typedef(scopes.view_of(), child_scope, ts, [], 0u64, mut ts_steps)?)
+            },
+            .None => .None,
+        }
+
+        let child_nodes: Vec<SchemaNode> = expand_data_nodes(
+            mods,
+            owner_idx,
+            scope_idx,
+            mut scopes,
+            child_scope,
+            dn.children.view_of(),
+            eff_config,
+            child_origin,
+            active,
+            depth + 1u64,
+            mut expanded_count,
+        )?
+
+        // RFC 7950 §7.8.2: list key leaves are implicitly mandatory.
+        if dn.kind == .List && !dn.keys.is_empty() {
+            for ch in mut child_nodes {
+                if ch.kind == .Leaf && dn.keys.contains(ch.name) {
+                    ch.mandatory = true
+                }
+            }
+        }
+
+        let owner: view MergedModule = mods[owner_idx]
+        let scope_mod: view MergedModule = mods[scope_idx]
+        out.push(SchemaNode {
+            kind: dn.kind,
+            name: dn.name,
+            module: owner.name.clone(),
+            namespace_uri: owner.namespace_uri.clone(),
+            prefix: owner.prefix.clone(),
+            type_module: scope_mod.name.clone(),
+            config: eff_config == .True,
+            explicit_config: dn.config,
+            mandatory: dn.mandatory ?? false,
+            status: dn.status,
+            description: dn.description,
+            reference: dn.reference,
+            presence: dn.presence,
+            when_cond: dn.when_cond,
+            if_features: dn.if_features,
+            musts: dn.musts,
+            keys: dn.keys,
+            ordered_by: dn.ordered_by,
+            min_elements: dn.min_elements,
+            max_elements: dn.max_elements,
+            uniques: dn.uniques,
+            type_spec: resolved_ts,
+            default_value: dn.default_value,
+            defaults: dn.defaults,
+            units: dn.units,
+            children: child_nodes,
+            extensions: dn.extensions,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Step 3: Top-level cross-module `augment` and `deviation` resolution
+// ---------------------------------------------------------------------------
+
+priv fn parse_abs_target(
+    mods: [MergedModule],
+    cur_idx: u64,
+    target: str,
+) -> Vec<TargetStep> fails { Error } {
+    let raw: [u8] = target
+    if raw.is_empty() || raw[0] != '/' {
+        fail .InvalidPath { reason: "absolute target '${target}' must start with '/'" }
+    }
+    let steps: Vec<TargetStep> = []
+    let pos: u64 = 1u64
+    let n: u64 = raw.len()
+    if pos >= n {
+        fail .InvalidPath { reason: "empty absolute target '/'" }
+    }
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && raw[pos] != '/' {
+            pos += 1u64
+        }
+        if pos == start {
+            fail .InvalidPath { reason: "empty segment in target '${target}'" }
+        }
+        let seg: str = std.text.from_utf8_slice(raw[start..pos]) catch {
+            std.Malformed { .. } => fail .InvalidPath { reason: "invalid UTF-8 in target" }
+        }
+        let (pfx, local): (Option<str>, str) = split_qname_loose(seg)
+        let mod_idx: u64 = resolve_prefix_in_merged(mods, cur_idx, pfx)?
+        steps.push(TargetStep { module: mods[mod_idx].name.clone(), name: local })
+        if pos < n && raw[pos] == '/' {
+            pos += 1u64
+            if pos >= n {
+                fail .InvalidPath { reason: "trailing '/' in target '${target}'" }
+            }
+        }
+    }
+    steps
+}
+
+priv fn apply_augment_in_nodes(
+    mut nodes: Vec<SchemaNode>,
+    steps: [TargetStep],
+    step_idx: u64,
+    mods: [MergedModule],
+    aug_mod_idx: u64,
+    aug: Augment,
+    mut expanded_count: u64,
+) -> bool fails { Error } {
+    if step_idx >= steps.len() { return false }
+    let step: view TargetStep = steps[step_idx]
+    let is_last: bool = step_idx + 1u64 == steps.len()
+
+    for node in mut nodes {
+        let matches: bool = node.name == step.name && node.module == step.module
+        if matches {
+            if is_last {
+                let pcfg: ConfigState = if node.config { .True } else { .False }
+                let aug_origin: ConfigOrigin = if node.kind is .Rpc | .Action | .Notification | .Input | .Output {
+                    .Operation
+                } else {
+                    .Direct
+                }
+                let scopes: Vec<LexicalScope> = []
+                let added: Vec<SchemaNode> = expand_data_nodes(
+                    mods,
+                    aug_mod_idx,
+                    aug_mod_idx,
+                    mut scopes,
+                    .None,
+                    aug.children.view_of(),
+                    pcfg,
+                    aug_origin,
+                    [],
+                    0u64,
+                    mut expanded_count,
+                )?
+                append_augmented_children(mut node, move added, aug, mut expanded_count)?
+                return true
+            }
+            if apply_augment_in_nodes(
+                mut node.children,
+                steps,
+                step_idx + 1u64,
+                mods,
+                aug_mod_idx,
+                aug,
+                mut expanded_count,
+            )? {
+                return true
+            }
+        }
+        // Step transparently through `choice`/`case` nodes when augmenting data children.
+        if node.kind == .Choice || node.kind == .Case {
+            if apply_augment_in_nodes(
+                mut node.children,
+                steps,
+                step_idx,
+                mods,
+                aug_mod_idx,
+                aug,
+                mut expanded_count,
+            )? {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn apply_deviate_to_node(
+    mut node: SchemaNode,
+    parent_config: ConfigState,
+    dev: Deviate,
+    dev_mod_name: str,
+) fails { Error } {
+    match dev.kind {
+        .Add | .Replace => {
+            if dev.type_spec is .Some(ts) {
+                node.type_spec = .Some(ts.clone())
+                node.type_module = dev_mod_name.clone()
+            }
+            if dev.units is .Some(u) { node.units = .Some(u.clone()) }
+            if dev.mandatory is .Some(m) { node.mandatory = m }
+            if dev.min_elements is .Some(mn) { node.min_elements = .Some(mn) }
+            if dev.max_elements is .Some(mx) { node.max_elements = .Some(mx) }
+            if !dev.defaults.is_empty() {
+                node.default_value = .Some(dev.defaults[0].clone())
+                node.defaults = dev.defaults.clone()
+            }
+            if dev.config is .Some(c) {
+                if !c {
+                    node.explicit_config = .Some(false)
+                    set_config_false_recursive(mut node)
+                } else {
+                    if parent_config == .False {
+                        fail .InvalidModule {
+                            line: dev.line,
+                            reason: "cannot deviate '${node.name}' to 'config true' under 'config false' parent",
+                        }
+                    }
+                    if node.kind is .Rpc | .Action | .Notification | .Input | .Output {
+                        fail .InvalidModule {
+                            line: dev.line,
+                            reason: "cannot deviate operational node '${node.name}' to 'config true'",
+                        }
+                    }
+                    node.explicit_config = .Some(true)
+                    set_config_true_propagate(mut node)
+                }
+            }
+            for m in dev.musts { node.musts.push(m.clone()) }
+            for u in dev.uniques { node.uniques.push(u.clone()) }
+        },
+        .Delete => {
+            if dev.units is .Some(_) { node.units = .None }
+            if !dev.defaults.is_empty() {
+                node.default_value = .None
+                node.defaults = []
+            }
+        },
+        .NotSupported => {},
+    }
+}
+
+priv fn apply_deviation_in_nodes(
+    mut nodes: Vec<SchemaNode>,
+    steps: [TargetStep],
+    step_idx: u64,
+    parent_config: ConfigState,
+    dev: Deviation,
+    dev_mod_name: str,
+) -> bool fails { Error } {
+    if step_idx >= steps.len() { return false }
+    let step: view TargetStep = steps[step_idx]
+    let is_last: bool = step_idx + 1u64 == steps.len()
+
+    let remove_idx: Option<u64> = .None
+    for i in 0..nodes.len() {
+        let matches: bool = nodes[i].name == step.name && nodes[i].module == step.module
+        if matches && is_last {
+            let not_supported: bool = false
+            for d in dev.deviates {
+                if d.kind == .NotSupported {
+                    not_supported = true
+                }
+            }
+            if not_supported {
+                remove_idx = .Some(i)
+                break
+            }
+        }
+    }
+    if remove_idx is .Some(idx) {
+        let _ = nodes.remove(idx) catch { NotFound => return false }
+        return true
+    }
+
+    for node in mut nodes {
+        let child_cfg: ConfigState = if node.config { .True } else { .False }
+        let matches: bool = node.name == step.name && node.module == step.module
+        if matches {
+            if is_last {
+                for d in dev.deviates {
+                    apply_deviate_to_node(mut node, parent_config, d, dev_mod_name)?
+                }
+                return true
+            }
+            if apply_deviation_in_nodes(
+                mut node.children,
+                steps,
+                step_idx + 1u64,
+                child_cfg,
+                dev,
+                dev_mod_name,
+            )? {
+                return true
+            }
+        }
+        if node.kind == .Choice || node.kind == .Case {
+            if apply_deviation_in_nodes(
+                mut node.children,
+                steps,
+                step_idx,
+                child_cfg,
+                dev,
+                dev_mod_name,
+            )? {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn validate_type_spec_in_resolved(
+    mods: [ResolvedModule],
+    cur_module: str,
+    spec: TypeSpec,
+    active_typedefs: [str],
+    active_leafrefs: [str],
+    depth: u64,
+    mut steps: u64,
+) fails { Error } {
+    if depth > MAX_RESOLVE_DEPTH {
+        fail .DepthExceeded { line: spec.line, max_depth: MAX_RESOLVE_DEPTH }
+    }
+    steps += 1u64
+    if steps > MAX_VALIDATE_STEPS {
+        fail .DepthExceeded { line: spec.line, max_depth: MAX_VALIDATE_STEPS }
+    }
+
+    let next_td: Vec<str> = active_typedefs.to_vec()
+    let resolved: ResolvedBaseType = resolve_type_chain_in_resolved(
+        mods,
+        cur_module,
+        spec,
+        mut next_td,
+        depth,
+    )?
+
+    if resolved.base_name == "union" {
+        for arm in resolved.union_types {
+            validate_type_spec_in_resolved(
+                mods,
+                resolved.union_module,
+                arm,
+                next_td.view_of(),
+                active_leafrefs,
+                depth + 1u64,
+                mut steps,
+            )?
+        }
+        return
+    }
+
+    if resolved.base_name == "leafref" {
+        if resolved.path is .Some(p) && p.starts_with("/") {
+            if resolve_leafref_abs_path(mods, resolved.origin_module, p) is .Some((target_node, canon_key)) {
+                if slice_contains_str(active_leafrefs, canon_key) {
+                    fail .CycleDetected { kind: "leafref", name: p }
+                }
+                if target_node.type_spec is .Some(target_ts) {
+                    let next_lr: Vec<str> = active_leafrefs.to_vec()
+                    next_lr.push(canon_key)
+                    let tmod: str = if !target_node.type_module.is_empty() {
+                        target_node.type_module
+                    } else {
+                        target_node.module
+                    }
+                    validate_type_spec_in_resolved(
+                        mods,
+                        tmod,
+                        target_ts,
+                        next_td.view_of(),
+                        next_lr.view_of(),
+                        depth + 1u64,
+                        mut steps,
+                    )?
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_schema_nodes_types(
+    mods: [ResolvedModule],
+    nodes: [SchemaNode],
+    parent_canon: str,
+    depth: u64,
+) fails { Error } {
+    if depth > MAX_RESOLVE_DEPTH {
+        fail .DepthExceeded { line: 1u64, max_depth: MAX_RESOLVE_DEPTH }
+    }
+    for i in 0..nodes.len() {
+        let n: view SchemaNode = nodes[i]
+        let canon: str = "${parent_canon}/${n.module}:${n.name}"
+        if n.type_spec is .Some(ts) {
+            let tmod: str = if !n.type_module.is_empty() {
+                n.type_module.clone()
+            } else {
+                n.module.clone()
+            }
+            let active_lr: Vec<str> = [canon.clone()]
+            let steps: u64 = 0u64
+            validate_type_spec_in_resolved(
+                mods,
+                tmod,
+                ts,
+                [],
+                active_lr.view_of(),
+                0u64,
+                mut steps,
+            )?
+        }
+        validate_schema_nodes_types(mods, n.children.view_of(), canon, depth + 1u64)?
+    }
+}
+
+priv fn build_resolved(ctx: SchemaContext) -> Vec<ResolvedModule> fails { Error } {
+    let merged: Vec<MergedModule> = merge_all_modules(ctx)?
+    let expanded_count: u64 = 0u64
+
+    // 1. Expand each module's own data nodes (resolving `uses` -> `grouping`, `refine`, inline `augment`).
+    let resolved: Vec<ResolvedModule> = []
+    for i in 0..merged.len() {
+        let g_scopes: Vec<LexicalScope> = []
+        for g_idx in 0..merged[i].groupings.len() {
+            validate_grouping_local_typedefs(
+                mut g_scopes,
+                .None,
+                merged[i].groupings[g_idx].clone(),
+                0u64,
+            )?
+        }
+        let scopes: Vec<LexicalScope> = []
+        let roots: Vec<SchemaNode> = expand_data_nodes(
+            merged.view_of(),
+            i,
+            i,
+            mut scopes,
+            .None,
+            merged[i].data_nodes.view_of(),
+            .True,
+            .Direct,
+            [],
+            0u64,
+            mut expanded_count,
+        )?
+        resolved.push(ResolvedModule {
+            name: merged[i].name.clone(),
+            version: merged[i].version,
+            namespace_uri: merged[i].namespace_uri.clone(),
+            prefix: merged[i].prefix.clone(),
+            own_prefixes: merged[i].own_prefixes.clone(),
+            imports: merged[i].imports.clone(),
+            features: merged[i].features.clone(),
+            identities: merged[i].identities.clone(),
+            typedefs: merged[i].typedefs.clone(),
+            roots,
+        })
+    }
+
+    // 2. Apply top-level cross-module `augment` statements in a fixed-point loop to support
+    //    arbitrary registration order and chained augments.
+    let pending_mod: Vec<u64> = []
+    let pending_aug: Vec<u64> = []
+    let applied: Vec<bool> = []
+    for m_idx in 0..merged.len() {
+        for a_idx in 0..merged[m_idx].augments.len() {
+            pending_mod.push(m_idx)
+            pending_aug.push(a_idx)
+            applied.push(false)
+        }
+    }
+
+    let total_augs: u64 = pending_mod.len()
+    let remaining: u64 = total_augs
+    while remaining > 0u64 {
+        let progress: bool = false
+        for k in 0..total_augs {
+            if applied[k] { continue }
+            let m_idx: u64 = pending_mod[k]
+            let a_idx: u64 = pending_aug[k]
+            let aug: Augment = merged[m_idx].augments[a_idx].clone()
+            let steps: Vec<TargetStep> = parse_abs_target(merged.view_of(), m_idx, aug.target)?
+            let .Some(root_mod_idx) = find_merged_idx(merged.view_of(), steps[0].module) else {
+                fail .UnknownModule { name: steps[0].module.clone() }
+            }
+            let ok: bool = apply_augment_in_nodes(
+                mut resolved[root_mod_idx].roots,
+                steps.view_of(),
+                0u64,
+                merged.view_of(),
+                m_idx,
+                aug,
+                mut expanded_count,
+            )?
+            if ok {
+                applied[k] = true
+                remaining -= 1u64
+                progress = true
+            }
+        }
+        if !progress {
+            for k in 0..total_augs {
+                if !applied[k] {
+                    let m_idx: u64 = pending_mod[k]
+                    let a_idx: u64 = pending_aug[k]
+                    fail .UnknownTarget {
+                        module: merged[m_idx].name.clone(),
+                        target: merged[m_idx].augments[a_idx].target.clone(),
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Apply module-level `deviation` statements.
+    for m_idx in 0..merged.len() {
+        for d_idx in 0..merged[m_idx].deviations.len() {
+            let dev: Deviation = merged[m_idx].deviations[d_idx].clone()
+            let steps: Vec<TargetStep> = parse_abs_target(merged.view_of(), m_idx, dev.target)?
+            let .Some(root_mod_idx) = find_merged_idx(merged.view_of(), steps[0].module) else {
+                fail .UnknownModule { name: steps[0].module.clone() }
+            }
+            let ok: bool = apply_deviation_in_nodes(
+                mut resolved[root_mod_idx].roots,
+                steps.view_of(),
+                0u64,
+                .True,
+                dev,
+                merged[m_idx].name,
+            )?
+            if !ok {
+                fail .UnknownTarget {
+                    module: merged[m_idx].name.clone(),
+                    target: dev.target,
+                }
+            }
+        }
+    }
+
+    // 4. Validate all typedef chains (recursively through `union` and `leafref`) AND all
+    //    leaf / leaf-list `type_spec`s against cycles.
+    for i in 0..resolved.len() {
+        let mname: str = resolved[i].name.clone()
+        for j in 0..resolved[i].typedefs.len() {
+            let td: Typedef = resolved[i].typedefs[j].clone()
+            let start_visited: Vec<str> = ["${mname}:${td.name}"]
+            let steps: u64 = 0u64
+            validate_type_spec_in_resolved(
+                resolved.view_of(),
+                mname,
+                td.type_spec,
+                start_visited.view_of(),
+                [],
+                0u64,
+                mut steps,
+            )?
+        }
+    }
+    for i in 0..resolved.len() {
+        validate_schema_nodes_types(resolved.view_of(), resolved[i].roots.view_of(), "", 0u64)?
+    }
+
+    resolved
+}
+
+/// Resolves all registered modules and submodules in `ctx`: merges `include`d submodules,
+/// expands `uses` -> `grouping` (with `refine` and inline `augment`), applies cross-module
+/// `augment` and `deviation` statements, and validates `typedef` chains against cycles.
+pub fn SchemaContext.resolve(mut ctx: SchemaContext) fails { Error } {
+    ctx.resolved = build_resolved(ctx)?
+    ctx.dirty = false
+}
+
+// ---------------------------------------------------------------------------
+// Typedef Resolution (with cycle detection)
+// ---------------------------------------------------------------------------
+
+priv fn find_resolved_mod_idx(mods: [ResolvedModule], name: str) -> Option<u64> {
+    for i in 0..mods.len() {
+        if mods[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn resolve_prefix_in_resolved(
+    mods: [ResolvedModule],
+    cur_idx: u64,
+    prefix: Option<str>,
+) -> u64 fails { Error } {
+    let .Some(pfx) = prefix else {
+        return cur_idx
+    }
+    let cur: view ResolvedModule = mods[cur_idx]
+    if cur.prefix == pfx || cur.own_prefixes.contains(pfx) {
+        return cur_idx
+    }
+    for i in 0..cur.imports.len() {
+        if cur.imports[i].prefix == pfx {
+            let target_name: str = cur.imports[i].module.clone()
+            let .Some(tidx) = find_resolved_mod_idx(mods, target_name) else {
+                fail .UnknownModule { name: target_name }
+            }
+            return tidx
+        }
+    }
+    fail .UnknownPrefix { module: cur.name.clone(), prefix: pfx.clone() }
+}
+
+priv fn find_typedef_in_resolved(m: ResolvedModule, name: str) -> Option<Typedef> {
+    for i in 0..m.typedefs.len() {
+        if m.typedefs[i].name == name {
+            return .Some(m.typedefs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_type_chain_in_resolved(
+    mods: [ResolvedModule],
+    start_module: str,
+    start_spec: TypeSpec,
+    mut visited: Vec<str>,
+    depth: u64,
+) -> ResolvedBaseType fails { Error } {
+    let cur_mod_name: str = start_module.clone()
+    let cur: TypeSpec = start_spec.clone()
+    let ranges: Vec<str> = []
+    let lengths: Vec<str> = []
+    let fraction_digits: Option<u8> = .None
+    let path: Option<str> = .None
+    let bases: Vec<str> = []
+    let bases_module: str = cur_mod_name.clone()
+    let enums: Vec<EnumItem> = []
+    let bits: Vec<BitItem> = []
+    let union_types: Vec<TypeSpec> = []
+    let union_module: str = cur_mod_name.clone()
+    let step_depth: u64 = depth
+
+    loop {
+        if step_depth > MAX_RESOLVE_DEPTH {
+            fail .DepthExceeded { line: cur.line, max_depth: MAX_RESOLVE_DEPTH }
+        }
+        if cur.range is .Some(r) { ranges.push(r.clone()) }
+        for r in cur.extra_ranges { ranges.push(r.clone()) }
+        if cur.length is .Some(l) { lengths.push(l.clone()) }
+        for l in cur.extra_lengths { lengths.push(l.clone()) }
+        if fraction_digits is .None && cur.fraction_digits is .Some(fd) {
+            fraction_digits = .Some(fd)
+        }
+        if path is .None && cur.path is .Some(p) {
+            path = .Some(p.clone())
+        }
+        if bases.is_empty() && !cur.bases.is_empty() {
+            bases = cur.bases.clone()
+            bases_module = cur_mod_name.clone()
+        }
+        if enums.is_empty() && !cur.enums.is_empty() {
+            enums = cur.enums.clone()
+        }
+        if bits.is_empty() && !cur.bits.is_empty() {
+            bits = cur.bits.clone()
+        }
+        if union_types.is_empty() && !cur.union_types.is_empty() {
+            union_types = cur.union_types.clone()
+            union_module = cur_mod_name.clone()
+        }
+
+        if cur.prefix is .None && is_builtin_type(cur.name) {
+            return ResolvedBaseType {
+                base_name: cur.name,
+                origin_module: cur_mod_name,
+                ranges,
+                lengths,
+                fraction_digits,
+                path,
+                bases,
+                bases_module,
+                enums,
+                bits,
+                union_types,
+                union_module,
+            }
+        }
+
+        let .Some(cur_idx) = find_resolved_mod_idx(mods, cur_mod_name) else {
+            fail .UnknownModule { name: cur_mod_name }
+        }
+        let target_idx: u64 = resolve_prefix_in_resolved(mods, cur_idx, cur.prefix)?
+        let target_mod: ResolvedModule = mods[target_idx].clone()
+        let .Some(td) = find_typedef_in_resolved(target_mod, cur.name) else {
+            fail .UnknownTypedef { module: target_mod.name, name: cur.name }
+        }
+
+        let key: str = "${target_mod.name}:${td.name}"
+        if visited.contains(key) {
+            fail .CycleDetected { kind: "typedef", name: td.name }
+        }
+        visited.push(key)
+        cur_mod_name = target_mod.name
+        cur = td.type_spec
+        step_depth += 1u64
+    }
+}
+
+priv fn resolve_spec_in_resolved(
+    mods: [ResolvedModule],
+    module: str,
+    type_spec: TypeSpec,
+    active: [str],
+    depth: u64,
+    mut steps: u64,
+) -> TypeSpec fails { Error } {
+    if depth > MAX_RESOLVE_DEPTH {
+        fail .DepthExceeded { line: type_spec.line, max_depth: MAX_RESOLVE_DEPTH }
+    }
+    steps += 1u64
+    if steps > MAX_VALIDATE_STEPS {
+        fail .DepthExceeded { line: type_spec.line, max_depth: MAX_VALIDATE_STEPS }
+    }
+
+    let cur_mod_name: str = module.clone()
+    let cur: TypeSpec = type_spec.clone()
+    let all_ranges: Vec<str> = []
+    let all_lengths: Vec<str> = []
+    let out_patterns: Vec<PatternSpec> = []
+    let out_fd: Option<u8> = .None
+    let out_path: Option<str> = .None
+    let out_req_inst: Option<bool> = .None
+    let out_bases: Vec<str> = []
+    let out_enums: Vec<EnumItem> = []
+    let out_bits: Vec<BitItem> = []
+    let out_union: Vec<TypeSpec> = []
+    let out_union_mod: str = cur_mod_name.clone()
+    let visited: Vec<str> = active.to_vec()
+    let step_depth: u64 = depth
+
+    loop {
+        if step_depth > MAX_RESOLVE_DEPTH {
+            fail .DepthExceeded { line: cur.line, max_depth: MAX_RESOLVE_DEPTH }
+        }
+        if cur.range is .Some(r) { all_ranges.push(r.clone()) }
+        for r in cur.extra_ranges { all_ranges.push(r.clone()) }
+        if cur.length is .Some(l) { all_lengths.push(l.clone()) }
+        for l in cur.extra_lengths { all_lengths.push(l.clone()) }
+        for p in cur.patterns { out_patterns.push(p.clone()) }
+        if out_fd is .None && cur.fraction_digits is .Some(fd) { out_fd = .Some(fd) }
+        if out_path is .None && cur.path is .Some(p) { out_path = .Some(p.clone()) }
+        if out_req_inst is .None && cur.require_instance is .Some(ri) { out_req_inst = .Some(ri) }
+        if out_bases.is_empty() && !cur.bases.is_empty() { out_bases = cur.bases.clone() }
+        if out_enums.is_empty() && !cur.enums.is_empty() { out_enums = cur.enums.clone() }
+        if out_bits.is_empty() && !cur.bits.is_empty() { out_bits = cur.bits.clone() }
+        if out_union.is_empty() && !cur.union_types.is_empty() {
+            out_union = cur.union_types.clone()
+            out_union_mod = cur_mod_name.clone()
+        }
+
+        if cur.prefix is .None && is_builtin_type(cur.name) {
+            let resolved_arms: Vec<TypeSpec> = []
+            for arm in out_union {
+                resolved_arms.push(resolve_spec_in_resolved(
+                    mods,
+                    out_union_mod,
+                    arm,
+                    visited.view_of(),
+                    step_depth + 1u64,
+                    mut steps,
+                )?)
+            }
+            let out_range: Option<str> = if all_ranges.is_empty() { .None } else { .Some(all_ranges[0].clone()) }
+            let out_extra_ranges: Vec<str> = []
+            for i in 1..all_ranges.len() {
+                out_extra_ranges.push(all_ranges[i].clone())
+            }
+            let out_length: Option<str> = if all_lengths.is_empty() { .None } else { .Some(all_lengths[0].clone()) }
+            let out_extra_lengths: Vec<str> = []
+            for i in 1..all_lengths.len() {
+                out_extra_lengths.push(all_lengths[i].clone())
+            }
+            return TypeSpec {
+                name: cur.name,
+                prefix: .None,
+                range: out_range,
+                length: out_length,
+                extra_ranges: out_extra_ranges,
+                extra_lengths: out_extra_lengths,
+                patterns: out_patterns,
+                fraction_digits: out_fd,
+                path: out_path,
+                require_instance: out_req_inst,
+                bases: out_bases,
+                enums: out_enums,
+                bits: out_bits,
+                union_types: resolved_arms,
+                extensions: type_spec.extensions.clone(),
+                line: type_spec.line,
+            }
+        }
+
+        let .Some(cur_idx) = find_resolved_mod_idx(mods, cur_mod_name) else {
+            fail .UnknownModule { name: cur_mod_name }
+        }
+        let target_idx: u64 = resolve_prefix_in_resolved(mods, cur_idx, cur.prefix)?
+        let target_mod: ResolvedModule = mods[target_idx].clone()
+        let .Some(td) = find_typedef_in_resolved(target_mod, cur.name) else {
+            fail .UnknownTypedef { module: target_mod.name, name: cur.name }
+        }
+        let key: str = "${target_mod.name}:${td.name}"
+        if visited.contains(key) {
+            fail .CycleDetected { kind: "typedef", name: td.name }
+        }
+        visited.push(key)
+        cur_mod_name = target_mod.name
+        cur = td.type_spec
+        step_depth += 1u64
+        steps += 1u64
+        if steps > MAX_VALIDATE_STEPS {
+            fail .DepthExceeded { line: cur.line, max_depth: MAX_VALIDATE_STEPS }
+        }
+    }
+}
+
+priv fn snapshot_resolved(ctx: SchemaContext) -> Vec<ResolvedModule> fails { Error } {
+    if !ctx.dirty {
+        return ctx.resolved.clone()
+    }
+    build_resolved(ctx)?
+}
+
+/// Resolves a `typedef` reference chain starting from `type_spec` in `module` down to its
+/// built-in YANG base [[TypeSpec]], detecting cycles and merging inherited restrictions.
+pub fn resolve_typedef(ctx: SchemaContext, module: str, type_spec: TypeSpec) -> TypeSpec fails { Error } {
+    let mods: Vec<ResolvedModule> = snapshot_resolved(ctx)?
+    let steps: u64 = 0u64
+    resolve_spec_in_resolved(mods.view_of(), module, type_spec, [], 0u64, mut steps)?
+}
+
+// ---------------------------------------------------------------------------
+// Identity Inheritance (`is_identity_derived_from`, YANG 1.1 multiple bases)
+// ---------------------------------------------------------------------------
+
+priv fn find_identity_in_resolved(m: ResolvedModule, name: str) -> Option<Identity> {
+    for i in 0..m.identities.len() {
+        if m.identities[i].name == name {
+            return .Some(m.identities[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_identity_qname_in_resolved(
+    mods: [ResolvedModule],
+    cur_mod_idx: u64,
+    qname: str,
+) -> Option<(u64, str)> {
+    let (pfx_opt, local): (Option<str>, str) = split_qname_loose(qname)
+    match pfx_opt {
+        .None => .Some((cur_mod_idx, local)),
+        .Some(pfx) => {
+            if mods[cur_mod_idx].prefix == pfx
+                || mods[cur_mod_idx].own_prefixes.contains(pfx)
+                || mods[cur_mod_idx].name == pfx
+            {
+                return .Some((cur_mod_idx, local))
+            }
+            for i in 0..mods[cur_mod_idx].imports.len() {
+                if mods[cur_mod_idx].imports[i].prefix == pfx {
+                    let target: str = mods[cur_mod_idx].imports[i].module.clone()
+                    if find_resolved_mod_idx(mods, target) is .Some(tidx) {
+                        return .Some((tidx, local))
+                    }
+                    return .None
+                }
+            }
+            // Also accept RFC 7951 module-name qualification (`module-name:identity`).
+            if find_resolved_mod_idx(mods, pfx) is .Some(midx) {
+                return .Some((midx, local))
+            }
+            .None
+        },
+    }
+}
+
+priv fn is_identity_derived_in_resolved(
+    mods: [ResolvedModule],
+    identity: IdentityRef,
+    base: IdentityRef,
+) -> bool {
+    let .Some(start_idx) = find_resolved_mod_idx(mods, identity.module) else {
+        return false
+    }
+    let .Some(start_id) = find_identity_in_resolved(mods[start_idx].clone(), identity.name) else {
+        return false
+    }
+
+    let queue_mod: Vec<u64> = []
+    let queue_name: Vec<str> = []
+    let visited: Vec<str> = ["${identity.module}:${identity.name}"]
+
+    for b in start_id.bases {
+        if resolve_identity_qname_in_resolved(mods, start_idx, b) is .Some((bmod_idx, bname)) {
+            queue_mod.push(bmod_idx)
+            queue_name.push(bname)
+        }
+    }
+
+    let head: u64 = 0u64
+    let steps: u64 = 0u64
+    while head < queue_mod.len() && steps < 4096u64 {
+        let cur_idx: u64 = queue_mod[head]
+        let cur_name: str = queue_name[head].clone()
+        head += 1u64
+        steps += 1u64
+
+        let cur_mod_name: str = mods[cur_idx].name.clone()
+        let key: str = "${cur_mod_name}:${cur_name}"
+        if visited.contains(key) {
+            continue
+        }
+        visited.push(key)
+        if cur_mod_name == base.module && cur_name == base.name {
+            return true
+        }
+
+        if find_identity_in_resolved(mods[cur_idx].clone(), cur_name) is .Some(cur_id) {
+            for b in cur_id.bases {
+                if resolve_identity_qname_in_resolved(mods, cur_idx, b) is .Some((next_idx, next_name)) {
+                    queue_mod.push(next_idx)
+                    queue_name.push(next_name)
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Evaluates whether `identity` is strictly derived from `base`
+/// (RFC 7950 §7.18.2 / §10.4.1 `derived-from`). Supports YANG 1.1 multiple inheritance with cycle protection.
+pub fn is_identity_derived_from(
+    ctx: SchemaContext,
+    identity: IdentityRef,
+    base: IdentityRef,
+) -> bool {
+    let mods: Vec<ResolvedModule> = match (try snapshot_resolved(ctx)) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    is_identity_derived_in_resolved(mods.view_of(), identity, base)
+}
+
+// ---------------------------------------------------------------------------
+// Path Parser, Schema Lookup (`lookup_path`), and Path Validation (`validate_path`)
+// ---------------------------------------------------------------------------
+
+priv fn split_qualified_path_ident(raw_name: str, path: str) -> (Option<str>, str) fails { Error } {
+    let rbytes: [u8] = raw_name
+    let colon: Option<u64> = .None
+    for i in 0..rbytes.len() {
+        if rbytes[i] == ':' {
+            if colon is .Some(_) {
+                fail .InvalidPath { reason: "multiple ':' in path segment '${raw_name}'" }
+            }
+            colon = .Some(i)
+        }
+    }
+    match colon {
+        .None => {
+            if !is_valid_identifier(raw_name) {
+                fail .InvalidPath { reason: "invalid YANG identifier '${raw_name}' in path '${path}'" }
+            }
+            (.None, raw_name.clone())
+        },
+        .Some(cidx) => {
+            if cidx == 0u64 || cidx + 1u64 >= rbytes.len() {
+                fail .InvalidPath { reason: "malformed qualified segment '${raw_name}'" }
+            }
+            let q: str = std.text.from_utf8_slice(rbytes[0..cidx]) catch {
+                std.Malformed { .. } => fail .InvalidPath { reason: "invalid UTF-8 in path qualifier" }
+            }
+            let l: str = std.text.from_utf8_slice(rbytes[(cidx + 1u64)..rbytes.len()]) catch {
+                std.Malformed { .. } => fail .InvalidPath { reason: "invalid UTF-8 in path name" }
+            }
+            if !is_valid_identifier(q) || !is_valid_identifier(l) {
+                fail .InvalidPath { reason: "invalid qualified YANG identifier '${raw_name}' in path '${path}'" }
+            }
+            (.Some(q), l)
+        },
+    }
+}
+
+/// Parses an absolute YANG / RESTCONF / OpenConfig data or schema path with optional
+/// `module:` / `prefix:` qualifiers and `[key=value]` list key predicates.
+pub fn parse_path(path: str) -> Vec<PathSegment> fails { Error } {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    if n == 0u64 || raw[0] != '/' {
+        fail .InvalidPath { reason: "path '${path}' must start with '/'" }
+    }
+    let pos: u64 = 1u64
+    if pos >= n {
+        fail .InvalidPath { reason: "empty path '/'" }
+    }
+
+    let segs: Vec<PathSegment> = []
+    while pos < n {
+        let name_start: u64 = pos
+        while pos < n && raw[pos] != '/' && raw[pos] != '[' {
+            pos += 1u64
+        }
+        if pos == name_start {
+            fail .InvalidPath { reason: "empty path segment in '${path}'" }
+        }
+        let raw_name: str = std.text.from_utf8_slice(raw[name_start..pos]) catch {
+            std.Malformed { .. } => fail .InvalidPath { reason: "invalid UTF-8 in path segment" }
+        }
+
+        let (qualifier, local_name): (Option<str>, str) = split_qualified_path_ident(raw_name, path)?
+
+        let predicates: Vec<PathPredicate> = []
+        while pos < n && raw[pos] == '[' {
+            pos += 1u64
+            while pos < n && (raw[pos] == ' ' || raw[pos] == '\t') { pos += 1u64 }
+            let kstart: u64 = pos
+            while pos < n && raw[pos] != '=' && raw[pos] != ']' && raw[pos] != ' ' && raw[pos] != '\t' {
+                pos += 1u64
+            }
+            if pos == kstart {
+                fail .InvalidPath { reason: "empty key name in predicate of '${path}'" }
+            }
+            let key_raw: str = std.text.from_utf8_slice(raw[kstart..pos]) catch {
+                std.Malformed { .. } => fail .InvalidPath { reason: "invalid UTF-8 in predicate key" }
+            }
+            let (_, key): (Option<str>, str) = split_qualified_path_ident(key_raw, path)?
+            while pos < n && (raw[pos] == ' ' || raw[pos] == '\t') { pos += 1u64 }
+            if pos >= n || raw[pos] != '=' {
+                fail .InvalidPath { reason: "expected '=' in predicate of '${path}'" }
+            }
+            pos += 1u64
+            while pos < n && (raw[pos] == ' ' || raw[pos] == '\t') { pos += 1u64 }
+
+            let val_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            if pos < n && (raw[pos] == '\'' || raw[pos] == '"') {
+                let quote: u8 = raw[pos]
+                pos += 1u64
+                let qclosed: bool = false
+                while pos < n {
+                    let b: u8 = raw[pos]
+                    if b == '\\' && quote == '"' && pos + 1u64 < n {
+                        val_buf.push_byte(raw[pos + 1u64])
+                        pos += 2u64
+                        continue
+                    }
+                    if b == quote {
+                        pos += 1u64
+                        qclosed = true
+                        break
+                    }
+                    val_buf.push_byte(b)
+                    pos += 1u64
+                }
+                if !qclosed {
+                    fail .InvalidPath { reason: "unterminated quoted predicate value in '${path}'" }
+                }
+                while pos < n && (raw[pos] == ' ' || raw[pos] == '\t') { pos += 1u64 }
+                if pos < n && raw[pos] == ']' {
+                    pos += 1u64
+                    closed = true
+                }
+            } else {
+                while pos < n {
+                    let b: u8 = raw[pos]
+                    if b == '\\' {
+                        if pos + 1u64 >= n {
+                            fail .InvalidPath { reason: "dangling escape in predicate of '${path}'" }
+                        }
+                        val_buf.push_byte(raw[pos + 1u64])
+                        pos += 2u64
+                    } else if b == ']' {
+                        pos += 1u64
+                        closed = true
+                        break
+                    } else {
+                        val_buf.push_byte(b)
+                        pos += 1u64
+                    }
+                }
+            }
+            if !closed {
+                fail .InvalidPath { reason: "unterminated '[' predicate in '${path}'" }
+            }
+            let val: str = val_buf.into_str() catch {
+                std.Malformed { .. } => fail .InvalidPath { reason: "invalid UTF-8 in predicate value" }
+            }
+            predicates.push(PathPredicate { key, value: val })
+        }
+
+        segs.push(PathSegment { qualifier, name: local_name, predicates })
+        if pos < n {
+            if raw[pos] != '/' {
+                fail .InvalidPath { reason: "expected '/' after segment in '${path}'" }
+            }
+            pos += 1u64
+            if pos >= n {
+                fail .InvalidPath { reason: "trailing '/' in path '${path}'" }
+            }
+        }
+    }
+
+    segs
+}
+
+priv fn node_matches_qualifier(node: SchemaNode, qualifier: Option<str>) -> bool {
+    match qualifier {
+        .None => true,
+        .Some(q) => node.module == q || node.prefix == q,
+    }
+}
+
+priv fn find_node_in_slice_policy(
+    nodes: [SchemaNode],
+    seg: PathSegment,
+    prefer_module: Option<str>,
+    policy: MatchPolicy,
+    filter: ChoiceFilter,
+    depth: u64,
+) -> Option<SchemaNode> {
+    if depth > MAX_RESOLVE_DEPTH { return .None }
+    for i in 0..nodes.len() {
+        let n: view SchemaNode = nodes[i]
+        let is_choice_or_case: bool = n.kind == .Choice || n.kind == .Case
+        let can_match_self: bool = filter == .AllowChoiceCase || !is_choice_or_case
+        if can_match_self {
+            let matches: bool = match policy {
+                .PreferModule => match prefer_module {
+                    .Some(pref) => n.name == seg.name && n.module == pref,
+                    .None => false,
+                },
+                .AnyModule => n.name == seg.name && node_matches_qualifier(n.to_owned(), seg.qualifier),
+            }
+            if matches {
+                return .Some(n.to_owned())
+            }
+        }
+        if is_choice_or_case {
+            if find_node_in_slice_policy(
+                n.children.view_of(),
+                seg,
+                prefer_module,
+                policy,
+                filter,
+                depth + 1u64,
+            ) is .Some(hit) {
+                return .Some(hit)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_node_in_slice(
+    nodes: [SchemaNode],
+    seg: PathSegment,
+    prefer_module: Option<str>,
+) -> Option<SchemaNode> {
+    if seg.qualifier is .None && prefer_module is .Some(_) {
+        if find_node_in_slice_policy(nodes, seg, prefer_module, .PreferModule, .DataOnly, 0u64) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    if find_node_in_slice_policy(nodes, seg, .None, .AnyModule, .DataOnly, 0u64) is .Some(hit) {
+        return .Some(hit)
+    }
+    if seg.qualifier is .None && prefer_module is .Some(_) {
+        if find_node_in_slice_policy(nodes, seg, prefer_module, .PreferModule, .AllowChoiceCase, 0u64) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    find_node_in_slice_policy(nodes, seg, .None, .AnyModule, .AllowChoiceCase, 0u64)
+}
+
+priv fn find_direct_choice_or_case(
+    nodes: [SchemaNode],
+    seg: PathSegment,
+    prefer_module: Option<str>,
+) -> Option<SchemaNode> {
+    if seg.qualifier is .None {
+        if prefer_module is .Some(pref) {
+            for i in 0..nodes.len() {
+                let n: view SchemaNode = nodes[i]
+                if (n.kind == .Choice || n.kind == .Case) && n.name == seg.name && n.module == pref {
+                    return .Some(n.to_owned())
+                }
+            }
+        }
+    }
+    for i in 0..nodes.len() {
+        let n: view SchemaNode = nodes[i]
+        if (n.kind == .Choice || n.kind == .Case)
+            && n.name == seg.name
+            && node_matches_qualifier(n.to_owned(), seg.qualifier)
+        {
+            return .Some(n.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn find_node_for_segment(
+    nodes: [SchemaNode],
+    seg: PathSegment,
+    prefer_module: Option<str>,
+    seg_pos: SegmentPosition,
+) -> Option<SchemaNode> {
+    if seg_pos == .Intermediate {
+        if find_direct_choice_or_case(nodes, seg, prefer_module) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    find_node_in_slice(nodes, seg, prefer_module)
+}
+
+priv fn find_direct_choice_or_case_canon(
+    nodes: [SchemaNode],
+    name: str,
+    target_mod: str,
+    prefix_path: str,
+) -> Option<(SchemaNode, str)> {
+    for i in 0..nodes.len() {
+        let n: view SchemaNode = nodes[i]
+        if (n.kind == .Choice || n.kind == .Case) && n.name == name && n.module == target_mod {
+            return .Some((n.to_owned(), "${prefix_path}/${n.module}:${n.name}"))
+        }
+    }
+    .None
+}
+
+priv fn find_node_canon_policy(
+    nodes: [SchemaNode],
+    name: str,
+    target_mod: str,
+    prefix_path: str,
+    filter: ChoiceFilter,
+    depth: u64,
+) -> Option<(SchemaNode, str)> {
+    if depth > MAX_RESOLVE_DEPTH { return .None }
+    for i in 0..nodes.len() {
+        let n: view SchemaNode = nodes[i]
+        let is_cc: bool = n.kind == .Choice || n.kind == .Case
+        let node_canon: str = "${prefix_path}/${n.module}:${n.name}"
+        let can_match: bool = filter == .AllowChoiceCase || !is_cc
+        if can_match && n.name == name && n.module == target_mod {
+            return .Some((n.to_owned(), node_canon))
+        }
+        if is_cc {
+            if find_node_canon_policy(
+                n.children.view_of(),
+                name,
+                target_mod,
+                node_canon,
+                filter,
+                depth + 1u64,
+            ) is .Some(hit) {
+                return .Some(hit)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_node_canon_for_step(
+    nodes: [SchemaNode],
+    name: str,
+    target_mod: str,
+    prefix_path: str,
+    seg_pos: SegmentPosition,
+) -> Option<(SchemaNode, str)> {
+    if seg_pos == .Intermediate {
+        if find_direct_choice_or_case_canon(nodes, name, target_mod, prefix_path) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    if find_node_canon_policy(nodes, name, target_mod, prefix_path, .DataOnly, 0u64) is .Some(hit) {
+        return .Some(hit)
+    }
+    find_node_canon_policy(nodes, name, target_mod, prefix_path, .AllowChoiceCase, 0u64)
+}
+
+/// Resolves an absolute `leafref` path directly against `mods` using `origin_module`'s
+/// `own_prefixes` and `imports`, returning the target [[SchemaNode]] and its canonical schema key.
+priv fn resolve_leafref_abs_path(
+    mods: [ResolvedModule],
+    origin_module: str,
+    path: str,
+) -> Option<(SchemaNode, str)> {
+    let .Some(segs) = (try parse_path(path)).ok() else {
+        return .None
+    }
+    if segs.is_empty() { return .None }
+    let .Some(origin_idx) = find_resolved_mod_idx(mods, origin_module) else {
+        return .None
+    }
+
+    let .Some(root_mod_idx) = (try resolve_prefix_in_resolved(mods, origin_idx, segs[0].qualifier)).ok() else {
+        return .None
+    }
+    let first_pos: SegmentPosition = if segs.len() > 1u64 { .Intermediate } else { .Final }
+    let .Some((cur, cur_canon)) = find_node_canon_for_step(
+        mods[root_mod_idx].roots.view_of(),
+        segs[0].name,
+        mods[root_mod_idx].name,
+        "",
+        first_pos,
+    ) else {
+        return .None
+    }
+
+    for s_idx in 1..segs.len() {
+        let .Some(step_mod_idx) = (try resolve_prefix_in_resolved(mods, origin_idx, segs[s_idx].qualifier)).ok() else {
+            return .None
+        }
+        let seg_pos: SegmentPosition = if s_idx + 1u64 < segs.len() { .Intermediate } else { .Final }
+        let .Some((next_node, next_canon)) = find_node_canon_for_step(
+            cur.children.view_of(),
+            segs[s_idx].name,
+            mods[step_mod_idx].name,
+            cur_canon,
+            seg_pos,
+        ) else {
+            return .None
+        }
+        cur = next_node
+        cur_canon = next_canon
+    }
+
+    .Some((cur, cur_canon))
+}
+
+priv fn resolve_path_internal(ctx: SchemaContext, path: str, mode: PathMode) -> SchemaNode fails { Error } {
+    let segs: Vec<PathSegment> = parse_path(path)?
+    let mods: Vec<ResolvedModule> = snapshot_resolved(ctx)?
+
+    // Locate root node across all resolved modules.
+    let first: PathSegment = segs[0].clone()
+    let first_pos: SegmentPosition = if segs.len() > 1u64 { .Intermediate } else { .Final }
+    let cur_opt: Option<SchemaNode> = .None
+    for i in 0..mods.len() {
+        if find_node_for_segment(mods[i].roots.view_of(), first, .None, first_pos) is .Some(hit) {
+            cur_opt = .Some(hit)
+            break
+        }
+    }
+    let .Some(cur) = cur_opt else {
+        fail .UnknownTarget { module: "", target: path.clone() }
+    }
+
+    if mode == .Validate {
+        validate_segment_predicates(cur, first)?
+    }
+
+    for s_idx in 1..segs.len() {
+        let seg: PathSegment = segs[s_idx].clone()
+        let seg_pos: SegmentPosition = if s_idx + 1u64 < segs.len() { .Intermediate } else { .Final }
+        let next_opt: Option<SchemaNode> = find_node_for_segment(
+            cur.children.view_of(),
+            seg,
+            .Some(cur.module.clone()),
+            seg_pos,
+        )
+        let .Some(next_node) = next_opt else {
+            fail .UnknownTarget { module: cur.module, target: path.clone() }
+        }
+        if mode == .Validate {
+            validate_segment_predicates(next_node, seg)?
+        }
+        cur = next_node
+    }
+
+    cur
+}
+
+priv fn validate_segment_predicates(node: SchemaNode, seg: PathSegment) fails { Error } {
+    if seg.predicates.is_empty() {
+        return
+    }
+    if node.kind != .List {
+        fail .InvalidPath {
+            reason: "list key predicate on non-list schema node '${node.name}'",
+        }
+    }
+    if node.keys.is_empty() {
+        fail .InvalidPath {
+            reason: "list key predicate on keyless list '${node.name}'",
+        }
+    }
+    let seen: Vec<str> = []
+    for i in 0..seg.predicates.len() {
+        let k: str = seg.predicates[i].key.clone()
+        if !node.keys.contains(k) {
+            fail .InvalidPath {
+                reason: "unknown key '${k}' for list '${node.name}'",
+            }
+        }
+        if seen.contains(k) {
+            fail .InvalidPath {
+                reason: "duplicate key predicate '${k}' for list '${node.name}'",
+            }
+        }
+        seen.push(k)
+    }
+}
+
+/// Resolves an absolute YANG/RESTCONF/OpenConfig path (stripping list key predicates such as
+/// `/interfaces/interface[name=eth0]/config/mtu`) to its resolved [[SchemaNode]], or `.None`.
+pub fn lookup_path(ctx: SchemaContext, path: str) -> Option<SchemaNode> {
+    (try resolve_path_internal(ctx, path, .Lookup)).ok()
+}
+
+/// Validates path syntax, list key predicate names, and schema resolution for `path`,
+/// returning the resolved [[SchemaNode]] or a detailed [[Error]].
+pub fn validate_path(ctx: SchemaContext, path: str) -> SchemaNode fails { Error } {
+    resolve_path_internal(ctx, path, .Validate)?
+}
+
+// ---------------------------------------------------------------------------
+// Leaf Value Validation (`validate_leaf_value`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_strict_i64(s: str) -> Option<i64> {
+    let raw: [u8] = s
+    if raw.is_empty() { return .None }
+    let start: u64 = 0u64
+    let is_plus: bool = false
+    if raw[0] == '+' {
+        start = 1u64
+        is_plus = true
+    } else if raw[0] == '-' {
+        start = 1u64
+    }
+    if start >= raw.len() { return .None }
+    for i in start..raw.len() {
+        if raw[i] < '0' || raw[i] > '9' { return .None }
+    }
+    let slice_str: str = if is_plus {
+        std.text.from_utf8_slice(raw[1..raw.len()]) catch { std.Malformed { .. } => return .None }
+    } else {
+        s.clone()
+    }
+    (try std.num.parse_i64(slice_str)).ok()
+}
+
+priv fn parse_strict_u64(s: str) -> Option<u64> {
+    let raw: [u8] = s
+    if raw.is_empty() { return .None }
+    for i in 0..raw.len() {
+        if raw[i] < '0' || raw[i] > '9' { return .None }
+    }
+    (try std.num.parse_u64(s)).ok()
+}
+
+priv fn split_range_parts(expr: str) -> Vec<str> {
+    let parts: Vec<str> = expr.split("|")
+    let out: Vec<str> = []
+    for p in move parts {
+        out.push(p.trim())
+    }
+    out
+}
+
+priv fn split_dots(part: str) -> Option<(str, str)> {
+    let raw: [u8] = part
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if raw[i] == '.' && raw[i + 1u64] == '.' {
+            let lo: str = std.text.from_utf8_slice(raw[0..i]) catch { std.Malformed { .. } => return .None }
+            let hi: str = std.text.from_utf8_slice(raw[(i + 2u64)..n]) catch { std.Malformed { .. } => return .None }
+            return .Some((lo.trim(), hi.trim()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_i64_bound(s: str, min_v: i64, max_v: i64) -> Option<i64> {
+    if s == "min" { return .Some(min_v) }
+    if s == "max" { return .Some(max_v) }
+    parse_strict_i64(s)
+}
+
+priv fn parse_u64_bound(s: str, min_v: u64, max_v: u64) -> Option<u64> {
+    if s == "min" { return .Some(min_v) }
+    if s == "max" { return .Some(max_v) }
+    parse_strict_u64(s)
+}
+
+priv fn eval_i64_range_layer(v: i64, expr: str, min_v: i64, max_v: i64) -> RangeLayerResultI64 {
+    let parts: Vec<str> = split_range_parts(expr)
+    let matched: bool = false
+    let has_bounds: bool = false
+    let layer_min: i64 = max_v
+    let layer_max: i64 = min_v
+    for part in parts {
+        if part.is_empty() { continue }
+        match split_dots(part) {
+            .Some((lo_s, hi_s)) => {
+                if parse_i64_bound(lo_s, min_v, max_v) is .Some(lo) {
+                    if parse_i64_bound(hi_s, min_v, max_v) is .Some(hi) {
+                        if lo <= hi {
+                            if !has_bounds || lo < layer_min { layer_min = lo }
+                            if !has_bounds || hi > layer_max { layer_max = hi }
+                            has_bounds = true
+                            if v >= lo && v <= hi { matched = true }
+                        }
+                    }
+                }
+            },
+            .None => {
+                if parse_i64_bound(part, min_v, max_v) is .Some(exact) {
+                    if !has_bounds || exact < layer_min { layer_min = exact }
+                    if !has_bounds || exact > layer_max { layer_max = exact }
+                    has_bounds = true
+                    if v == exact { matched = true }
+                }
+            },
+        }
+    }
+    RangeLayerResultI64 { matched, has_bounds, min_v: layer_min, max_v: layer_max }
+}
+
+priv fn check_i64_ranges_bottom_up(v: i64, ranges: [str], init_min: i64, init_max: i64) -> bool {
+    let cur_min: i64 = init_min
+    let cur_max: i64 = init_max
+    let i: u64 = ranges.len()
+    while i > 0u64 {
+        i -= 1u64
+        let res: RangeLayerResultI64 = eval_i64_range_layer(v, ranges[i], cur_min, cur_max)
+        if !res.matched || !res.has_bounds { return false }
+        if res.min_v > cur_min { cur_min = res.min_v }
+        if res.max_v < cur_max { cur_max = res.max_v }
+    }
+    true
+}
+
+priv fn eval_u64_range_layer(v: u64, expr: str, min_v: u64, max_v: u64) -> RangeLayerResultU64 {
+    let parts: Vec<str> = split_range_parts(expr)
+    let matched: bool = false
+    let has_bounds: bool = false
+    let layer_min: u64 = max_v
+    let layer_max: u64 = min_v
+    for part in parts {
+        if part.is_empty() { continue }
+        match split_dots(part) {
+            .Some((lo_s, hi_s)) => {
+                if parse_u64_bound(lo_s, min_v, max_v) is .Some(lo) {
+                    if parse_u64_bound(hi_s, min_v, max_v) is .Some(hi) {
+                        if lo <= hi {
+                            if !has_bounds || lo < layer_min { layer_min = lo }
+                            if !has_bounds || hi > layer_max { layer_max = hi }
+                            has_bounds = true
+                            if v >= lo && v <= hi { matched = true }
+                        }
+                    }
+                }
+            },
+            .None => {
+                if parse_u64_bound(part, min_v, max_v) is .Some(exact) {
+                    if !has_bounds || exact < layer_min { layer_min = exact }
+                    if !has_bounds || exact > layer_max { layer_max = exact }
+                    has_bounds = true
+                    if v == exact { matched = true }
+                }
+            },
+        }
+    }
+    RangeLayerResultU64 { matched, has_bounds, min_v: layer_min, max_v: layer_max }
+}
+
+priv fn check_u64_ranges_bottom_up(v: u64, ranges: [str], init_min: u64, init_max: u64) -> bool {
+    let cur_min: u64 = init_min
+    let cur_max: u64 = init_max
+    let i: u64 = ranges.len()
+    while i > 0u64 {
+        i -= 1u64
+        let res: RangeLayerResultU64 = eval_u64_range_layer(v, ranges[i], cur_min, cur_max)
+        if !res.matched || !res.has_bounds { return false }
+        if res.min_v > cur_min { cur_min = res.min_v }
+        if res.max_v < cur_max { cur_max = res.max_v }
+    }
+    true
+}
+
+/// Parses an RFC 7950 §9.3 `decimal64` lexical string into its scaled `i64` representation
+/// (`value * 10^fraction_digits`), allowing insignificant trailing `'0'` digits beyond
+/// `fraction_digits` per RFC 7950 §9.3.1 while checking exact `i64` overflow safety.
+priv fn parse_decimal64_scaled(s: str, fraction_digits: u8) -> Option<i64> {
+    if fraction_digits < 1u8 || fraction_digits > 18u8 { return .None }
+    let raw: [u8] = s
+    if raw.is_empty() { return .None }
+    let pos: u64 = 0u64
+    let neg: bool = false
+    if raw[pos] == '-' {
+        neg = true
+        pos += 1u64
+    } else if raw[pos] == '+' {
+        pos += 1u64
+    }
+    if pos >= raw.len() { return .None }
+
+    let int_digits: u64 = 0u64
+    let frac_digits: u64 = 0u64
+    let scaled_frac_digits: u64 = 0u64
+    let seen_dot: bool = false
+    let mag: u64 = 0u64
+    let limit: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+
+    while pos < raw.len() {
+        let b: u8 = raw[pos]
+        if b == '.' {
+            if seen_dot { return .None }
+            seen_dot = true
+            pos += 1u64
+            continue
+        }
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if seen_dot {
+            frac_digits += 1u64
+            if scaled_frac_digits < fraction_digits.to_u64() {
+                if mag > (limit - d) / 10u64 { return .None }
+                mag = mag * 10u64 + d
+                scaled_frac_digits += 1u64
+            } else if d != 0u64 {
+                return .None
+            }
+        } else {
+            int_digits += 1u64
+            if mag > (limit - d) / 10u64 { return .None }
+            mag = mag * 10u64 + d
+        }
+        pos += 1u64
+    }
+    if int_digits == 0u64 || (seen_dot && frac_digits == 0u64) { return .None }
+
+    let pad: u64 = fraction_digits.to_u64() - scaled_frac_digits
+    for _ in 0..pad {
+        if mag > limit / 10u64 { return .None }
+        mag = mag * 10u64
+    }
+
+    if neg {
+        if mag == 9_223_372_036_854_775_808u64 {
+            .Some(std.i64.MIN)
+        } else {
+            .Some(-(mag.to_i64()))
+        }
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+priv fn parse_decimal64_bound(s: str, fd: u8, min_v: i64, max_v: i64) -> Option<i64> {
+    if s == "min" { return .Some(min_v) }
+    if s == "max" { return .Some(max_v) }
+    parse_decimal64_scaled(s, fd)
+}
+
+priv fn eval_decimal64_range_layer(
+    v: i64,
+    expr: str,
+    fd: u8,
+    min_v: i64,
+    max_v: i64,
+) -> RangeLayerResultI64 {
+    let parts: Vec<str> = split_range_parts(expr)
+    let matched: bool = false
+    let has_bounds: bool = false
+    let layer_min: i64 = max_v
+    let layer_max: i64 = min_v
+    for part in parts {
+        if part.is_empty() { continue }
+        match split_dots(part) {
+            .Some((lo_s, hi_s)) => {
+                if parse_decimal64_bound(lo_s, fd, min_v, max_v) is .Some(lo) {
+                    if parse_decimal64_bound(hi_s, fd, min_v, max_v) is .Some(hi) {
+                        if lo <= hi {
+                            if !has_bounds || lo < layer_min { layer_min = lo }
+                            if !has_bounds || hi > layer_max { layer_max = hi }
+                            has_bounds = true
+                            if v >= lo && v <= hi { matched = true }
+                        }
+                    }
+                }
+            },
+            .None => {
+                if parse_decimal64_bound(part, fd, min_v, max_v) is .Some(exact) {
+                    if !has_bounds || exact < layer_min { layer_min = exact }
+                    if !has_bounds || exact > layer_max { layer_max = exact }
+                    has_bounds = true
+                    if v == exact { matched = true }
+                }
+            },
+        }
+    }
+    RangeLayerResultI64 { matched, has_bounds, min_v: layer_min, max_v: layer_max }
+}
+
+priv fn check_decimal64_ranges_bottom_up(v: i64, ranges: [str], fd: u8) -> bool {
+    let cur_min: i64 = std.i64.MIN
+    let cur_max: i64 = std.i64.MAX
+    let i: u64 = ranges.len()
+    while i > 0u64 {
+        i -= 1u64
+        let res: RangeLayerResultI64 = eval_decimal64_range_layer(v, ranges[i], fd, cur_min, cur_max)
+        if !res.matched || !res.has_bounds { return false }
+        if res.min_v > cur_min { cur_min = res.min_v }
+        if res.max_v < cur_max { cur_max = res.max_v }
+    }
+    true
+}
+
+priv fn is_base64_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '+'
+        || b == '/'
+}
+
+priv fn validate_base64_decoded_len(s: str) -> Option<u64> {
+    let raw: [u8] = s
+    let count: u64 = 0u64
+    let pad: u64 = 0u64
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { continue }
+        if b == '=' {
+            pad += 1u64
+            if pad > 2u64 { return .None }
+            count += 1u64
+        } else if is_base64_char(b) {
+            if pad > 0u64 { return .None }
+            count += 1u64
+        } else {
+            return .None
+        }
+    }
+    if count % 4u64 != 0u64 { return .None }
+    if count == 0u64 { return .Some(0u64) }
+    let decoded: u64 = (count / 4u64) * 3u64
+    if pad > decoded { return .None }
+    .Some(decoded - pad)
+}
+
+priv fn resolve_identityref_value_module(
+    mods: [ResolvedModule],
+    node_module: str,
+    bases_module: str,
+    value: str,
+) -> Option<(str, str)> {
+    let (qual_opt, local): (Option<str>, str) = split_qname_loose(value)
+    if local.is_empty() { return .None }
+    match qual_opt {
+        .Some(q) => {
+            // 1. RFC 7951 module-name qualification (`iana-if-type:ethernetCsmacd`).
+            if find_resolved_mod_idx(mods, q) is .Some(midx) {
+                return .Some((mods[midx].name.clone(), local))
+            }
+            // 2. Prefix in leaf's owning module (`ianaift:ethernetCsmacd`).
+            if find_resolved_mod_idx(mods, node_module) is .Some(nidx) {
+                if resolve_identity_qname_in_resolved(mods, nidx, value) is .Some((tidx, lname)) {
+                    return .Some((mods[tidx].name.clone(), lname))
+                }
+            }
+            // 3. Prefix in type's defining module.
+            if find_resolved_mod_idx(mods, bases_module) is .Some(bidx) {
+                if resolve_identity_qname_in_resolved(mods, bidx, value) is .Some((tidx, lname)) {
+                    return .Some((mods[tidx].name.clone(), lname))
+                }
+            }
+            // 4. Registered module whose own prefix matches `q` and actually defines `local`.
+            for i in 0..mods.len() {
+                if mods[i].prefix == q || mods[i].own_prefixes.contains(q) {
+                    if find_identity_in_resolved(mods[i].clone(), local) is .Some(_) {
+                        return .Some((mods[i].name.clone(), local))
+                    }
+                }
+            }
+            .None
+        },
+        .None => {
+            // Unqualified identity defaults to leaf's module, falling back to type's module.
+            if find_resolved_mod_idx(mods, node_module) is .Some(nidx) {
+                if find_identity_in_resolved(mods[nidx].clone(), local) is .Some(_) {
+                    return .Some((mods[nidx].name.clone(), local))
+                }
+            }
+            if find_resolved_mod_idx(mods, bases_module) is .Some(bidx) {
+                if find_identity_in_resolved(mods[bidx].clone(), local) is .Some(_) {
+                    return .Some((mods[bidx].name.clone(), local))
+                }
+            }
+            .None
+        },
+    }
+}
+
+priv fn validate_value_against_spec(
+    mods: [ResolvedModule],
+    node_module: str,
+    type_module: str,
+    type_spec: TypeSpec,
+    value: str,
+    active_typedefs: [str],
+    active_leafrefs: [str],
+    depth: u64,
+    mut steps: u64,
+) -> bool {
+    if depth > MAX_RESOLVE_DEPTH { return false }
+    if steps >= MAX_VALIDATE_STEPS { return false }
+    steps += 1u64
+
+    let next_td: Vec<str> = active_typedefs.to_vec()
+    let resolved: ResolvedBaseType = match (try resolve_type_chain_in_resolved(
+        mods,
+        type_module,
+        type_spec,
+        mut next_td,
+        depth,
+    )) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+
+    let bname: str = resolved.base_name
+    if bname == "int8" || bname == "int16" || bname == "int32" || bname == "int64" {
+        let .Some(v) = parse_strict_i64(value) else { return false }
+        let (min_v, max_v): (i64, i64) = if bname == "int8" {
+            (-128i64, 127i64)
+        } else if bname == "int16" {
+            (-32768i64, 32767i64)
+        } else if bname == "int32" {
+            (-2147483648i64, 2147483647i64)
+        } else {
+            (std.i64.MIN, std.i64.MAX)
+        }
+        if v < min_v || v > max_v { return false }
+        return check_i64_ranges_bottom_up(v, resolved.ranges.view_of(), min_v, max_v)
+    }
+
+    if bname == "uint8" || bname == "uint16" || bname == "uint32" || bname == "uint64" {
+        let .Some(v) = parse_strict_u64(value) else { return false }
+        let max_v: u64 = if bname == "uint8" {
+            255u64
+        } else if bname == "uint16" {
+            65535u64
+        } else if bname == "uint32" {
+            4294967295u64
+        } else {
+            std.u64.MAX
+        }
+        if v > max_v { return false }
+        return check_u64_ranges_bottom_up(v, resolved.ranges.view_of(), 0u64, max_v)
+    }
+
+    if bname == "decimal64" {
+        let .Some(fd) = resolved.fraction_digits else { return false }
+        let .Some(scaled) = parse_decimal64_scaled(value, fd) else { return false }
+        return check_decimal64_ranges_bottom_up(scaled, resolved.ranges.view_of(), fd)
+    }
+
+    if bname == "boolean" {
+        return value == "true" || value == "false"
+    }
+
+    if bname == "empty" {
+        return value.is_empty()
+    }
+
+    if bname == "enumeration" {
+        for e in resolved.enums {
+            if e.name == value { return true }
+        }
+        return false
+    }
+
+    if bname == "bits" {
+        let tokens: Vec<str> = std.text.split_whitespace(value)
+        let seen: Vec<str> = []
+        for tok in tokens {
+            if seen.contains(tok) { return false }
+            let matched: bool = for b in resolved.bits {
+                if b.name == tok { break true }
+            } else {
+                false
+            }
+            if !matched { return false }
+            seen.push(tok.clone())
+        }
+        return true
+    }
+
+    if bname == "string" {
+        let clen: u64 = std.text.char_count(value)
+        return check_u64_ranges_bottom_up(clen, resolved.lengths.view_of(), 0u64, std.u64.MAX)
+    }
+
+    if bname == "binary" {
+        let .Some(dlen) = validate_base64_decoded_len(value) else { return false }
+        return check_u64_ranges_bottom_up(dlen, resolved.lengths.view_of(), 0u64, std.u64.MAX)
+    }
+
+    if bname == "union" {
+        for arm in resolved.union_types {
+            if steps >= MAX_VALIDATE_STEPS { return false }
+            if validate_value_against_spec(
+                mods,
+                node_module,
+                resolved.union_module,
+                arm.clone(),
+                value,
+                next_td.view_of(),
+                active_leafrefs,
+                depth + 1u64,
+                mut steps,
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    if bname == "identityref" {
+        if resolved.bases.is_empty() { return false }
+        let .Some((val_mod, val_id)) = resolve_identityref_value_module(
+            mods,
+            node_module,
+            resolved.bases_module,
+            value,
+        ) else {
+            return false
+        }
+        let .Some(bmod_idx) = find_resolved_mod_idx(mods, resolved.bases_module) else {
+            return false
+        }
+        // RFC 7950 §9.10.2: identityref value MUST be derived from ALL declared `base` identities.
+        for base_ref in resolved.bases {
+            let .Some((target_base_idx, target_base_name)) = resolve_identity_qname_in_resolved(
+                mods,
+                bmod_idx,
+                base_ref,
+            ) else {
+                return false
+            }
+            if !is_identity_derived_in_resolved(
+                mods,
+                IdentityRef { module: val_mod.clone(), name: val_id.clone() },
+                IdentityRef { module: mods[target_base_idx].name.clone(), name: target_base_name },
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    if bname == "leafref" {
+        let .Some(p) = resolved.path else { return false }
+        if p.starts_with("/") {
+            let .Some((target_node, canon_key)) = resolve_leafref_abs_path(
+                mods,
+                resolved.origin_module,
+                p,
+            ) else {
+                return false
+            }
+            if slice_contains_str(active_leafrefs, canon_key) { return false }
+            let .Some(target_ts) = target_node.type_spec else { return false }
+            let next_lr: Vec<str> = active_leafrefs.to_vec()
+            next_lr.push(canon_key)
+            let tmod: str = if !target_node.type_module.is_empty() {
+                target_node.type_module
+            } else {
+                target_node.module
+            }
+            return validate_value_against_spec(
+                mods,
+                target_node.module,
+                tmod,
+                target_ts,
+                value,
+                next_td.view_of(),
+                next_lr.view_of(),
+                depth + 1u64,
+                mut steps,
+            )
+        }
+        return !value.is_empty()
+    }
+
+    if bname == "instance-identifier" {
+        return (try parse_path(value)).is_ok()
+    }
+
+    false
+}
+
+/// Validates a textual leaf / leaf-list value against the resolved [[SchemaNode]]'s YANG type
+/// constraints (int8..64 / uint8..64 ranges, decimal64, boolean, empty, enumeration, bits,
+/// string/binary length, union arms, identityref base hierarchy, leafref, instance-identifier).
+pub fn validate_leaf_value(ctx: SchemaContext, node: SchemaNode, value: str) -> bool {
+    let .Some(ts) = node.type_spec else {
+        return false
+    }
+    let mods: Vec<ResolvedModule> = match (try snapshot_resolved(ctx)) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    let tmod: str = if !node.type_module.is_empty() {
+        node.type_module.clone()
+    } else {
+        node.module.clone()
+    }
+    let steps: u64 = 0u64
+    validate_value_against_spec(
+        mods.view_of(),
+        node.module,
+        tmod,
+        ts,
+        value,
+        [],
+        [],
+        0u64,
+        mut steps,
+    )
+}
