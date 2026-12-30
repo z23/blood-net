@@ -1,0 +1,977 @@
+/// Reusable RADIUS UDP server & CoA/DM listener ([[UdpServer]]), RFC 6613 RADIUS-over-TCP server
+/// ([[TcpServer]]), RFC 6614 RadSec TLS 1.3 server ([[RadSecServer]]), client IP -> secret table
+/// ([[NasTable]]), and application callback [[Handler]] (`namespace net.radius`).
+///
+/// Zero FFI. RadSec requires an explicit `tls.Tls` capability so callers choose `tls.awslc.Live`
+/// or `tls.Unaudited`. UDP servers integrate [[DedupCache]] (seeded from `std.sys.Random`) for
+/// RFC 5080 §2.2.2 duplicate suppression and reply caching.
+namespace net.radius
+
+/// Underlying transport on which a server received a RADIUS request.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum TransportKind {
+    Udp,
+    CoaUdp,
+    Tcp,
+    RadSec,
+}
+
+/// Per-request metadata passed to [[Handler.handle]].
+@derive(std.Eq, std.Show)
+pub struct RequestContext {
+    /// Source socket address when known (`Some` for UDP/CoA; `None` for accepted TCP/RadSec
+    /// connections unless supplied to `serve_connection`).
+    pub peer: Option<std.sys.SocketAddr> = .None,
+    /// Optional friendly client/NAS name resolved from [[NasTable]].
+    pub client_name: str = "",
+    /// Transport on which this request arrived.
+    pub transport: TransportKind,
+    /// Negotiated TLS ALPN protocol on RadSec connections, if any.
+    pub alpn: Option<str> = .None,
+}
+
+/// Application callback trait for handling authenticated RADIUS / CoA / Disconnect requests.
+///
+/// Returning `Some(reply)` encodes and transmits the response (and caches it in [[DedupCache]]
+/// on UDP); returning `None` silently discards the request without sending a reply (RFC 2865 §3).
+pub trait Handler {
+    fn handle(mut h: Self, ctx: RequestContext, req: Packet) -> Option<Packet> fails { Error }
+}
+
+/// One client/NAS entry inside a [[NasTable]].
+@derive(std.Eq)
+pub struct NasEntry {
+    pub ip: std.sys.IpAddr,
+    pub name: str = "",
+    priv secret_bytes: Vec<u8>,
+}
+
+/// Borrows the raw shared-secret bytes for `e`.
+pub fn NasEntry.secret(e: NasEntry) -> [u8] from { e } {
+    e.secret_bytes.view_of()
+}
+
+pub impl std.Show for NasEntry {
+    fn show(e: NasEntry, mut out: str) {
+        out.push("NasEntry { ip: ")
+        std.Show.show(e.ip, mut out)
+        out.push(", name: \"")
+        out.push(e.name)
+        out.push("\", secret: <redacted> }")
+    }
+}
+
+/// Client IP -> shared-secret lookup table for RADIUS and CoA/DM servers.
+///
+/// Secrets are indexed in O(1) by `std.sys.IpAddr`, redacted in [[std.Show]], and overwritten
+/// in place with `std.crypto.Wipe.wipe_in_place` when updated, removed, or cleared.
+pub struct NasTable {
+    priv entries: Vec<NasEntry> = [],
+    priv by_ip: std.Map<std.sys.IpAddr, u64> = std.Map.new<std.sys.IpAddr, u64>(),
+    priv default_secret_bytes: Option<Vec<u8>> = .None,
+}
+
+pub impl std.Show for NasTable {
+    fn show(t: NasTable, mut out: str) {
+        out.push("NasTable { clients: ")
+        std.Show.show(t.entries.len(), mut out)
+        out.push(", has_default_secret: ")
+        std.Show.show(t.default_secret_bytes is .Some(_), mut out)
+        out.push(", secrets: <redacted> }")
+    }
+}
+
+/// Creates an empty [[NasTable]].
+pub fn NasTable.new() -> NasTable {
+    NasTable {}
+}
+
+/// Returns the number of configured per-IP NAS entries.
+pub fn NasTable.len(t: NasTable) -> u64 {
+    t.entries.len()
+}
+
+/// Inserts or replaces the shared secret for client IP `ip`. Wipes any previous secret in place.
+pub fn NasTable.insert(
+    mut t: NasTable,
+    ip: std.sys.IpAddr,
+    secret: [u8],
+    name: str,
+) fails { Error } {
+    if secret.len() == 0 { fail .InvalidSecret }
+    let copy: Vec<u8> = Vec.with_capacity(secret.len())
+    for i in 0..secret.len() { copy.push(secret[i]) }
+    match try t.by_ip.get(ip) {
+        .Ok(idx) => {
+            std.crypto.Wipe.wipe_in_place(mut t.entries[idx].secret_bytes)
+            t.entries[idx].secret_bytes = move copy
+            t.entries[idx].name = name.clone()
+        },
+        .Err(_) => {
+            let idx: u64 = t.entries.len()
+            t.entries.push(NasEntry { ip, name: name.clone(), secret_bytes: move copy })
+            t.by_ip.insert(ip, idx)
+        },
+    }
+}
+
+/// Convenience wrapper inserting a UTF-8 string shared secret for `ip`.
+pub fn NasTable.insert_str(
+    mut t: NasTable,
+    ip: std.sys.IpAddr,
+    secret: str,
+    name: str,
+) fails { Error } {
+    t.insert(ip, secret, name)?
+}
+
+/// Configures an optional fallback shared secret used when a client IP is not listed individually.
+pub fn NasTable.set_default_secret(mut t: NasTable, secret: [u8]) fails { Error } {
+    if secret.len() == 0 { fail .InvalidSecret }
+    let copy: Vec<u8> = Vec.with_capacity(secret.len())
+    for i in 0..secret.len() { copy.push(secret[i]) }
+    let prev = std.mem.replace<Option<Vec<u8>>>(mut t.default_secret_bytes, .Some(move copy))
+    if move prev is .Some(sec) {
+        std.crypto.Wipe.wipe_in_place(mut sec)
+    }
+}
+
+/// Looks up the [[NasEntry]] for `ip` in O(1).
+pub fn NasTable.lookup(t: NasTable, ip: std.sys.IpAddr) -> Option<view NasEntry> {
+    match try t.by_ip.get(ip) {
+        .Ok(idx) => t.entries.get_view(idx),
+        .Err(_) => .None,
+    }
+}
+
+/// Looks up the shared secret bytes for `ip`, falling back to the default secret if configured.
+pub fn NasTable.secret_for(t: NasTable, ip: std.sys.IpAddr) -> Option<[u8]> from { t } {
+    match try t.by_ip.get(ip) {
+        .Ok(idx) => .Some(t.entries[idx].secret_bytes.view_of()),
+        .Err(_) => match t.default_secret_bytes {
+            .Some(def) => .Some(def.view_of()),
+            .None => .None,
+        },
+    }
+}
+
+/// Removes the NAS entry for `ip`, wiping its secret bytes in place. Returns `true` if removed.
+pub fn NasTable.remove(mut t: NasTable, ip: std.sys.IpAddr) -> bool {
+    let idx: u64 = match try t.by_ip.get(ip) {
+        .Ok(i) => i,
+        .Err(_) => return false,
+    }
+    std.crypto.Wipe.wipe_in_place(mut t.entries[idx].secret_bytes)
+    let last_idx: u64 = t.entries.len() - 1
+    let _ = t.by_ip.remove(ip)
+    if idx != last_idx {
+        let moved: NasEntry = t.entries.pop() catch { std.NotFound {} => return true }
+        let moved_ip: std.sys.IpAddr = moved.ip
+        t.entries[idx] = move moved
+        t.by_ip.insert(moved_ip, idx)
+    } else {
+        t.entries.truncate(last_idx)
+    }
+    true
+}
+
+/// Wipes every stored secret (including any default secret) in place and empties `t`.
+pub fn NasTable.clear_and_wipe(mut t: NasTable) {
+    for i in 0..t.entries.len() {
+        std.crypto.Wipe.wipe_in_place(mut t.entries[i].secret_bytes)
+    }
+    t.entries.clear()
+    t.by_ip.clear()
+    let prev = std.mem.replace<Option<Vec<u8>>>(mut t.default_secret_bytes, .None)
+    if move prev is .Some(sec) {
+        std.crypto.Wipe.wipe_in_place(mut sec)
+    }
+}
+
+/// Operating mode for [[UdpServer]].
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum UdpServerMode {
+    /// Standard RADIUS Auth/Acct listener (Access-Request, Accounting-Request, Status-Server).
+    Radius,
+    /// RFC 5176 Dynamic Authorization (CoA/DM) listener (CoA-Request, Disconnect-Request, Status-Server).
+    CoaDm,
+    /// Accepts any RADIUS request code.
+    Any,
+}
+
+/// Configuration for [[UdpServer]].
+@derive(std.Eq, std.Show, Copy)
+pub struct UdpServerConfig {
+    pub mode: UdpServerMode = .Radius,
+    pub policy: DecodePolicy = DecodePolicy {},
+    pub dedup: DedupConfig = DedupConfig {},
+    /// Include `Message-Authenticator` on non-Accounting responses (recommended against Blast-RADIUS).
+    pub include_response_ma: bool = true,
+    /// Accept RFC 2866 `Accounting-Request` without `Message-Authenticator` (per RFC 2869 §5.19).
+    pub allow_accounting_without_ma: bool = true,
+}
+
+priv fn mode_accepts_code(mode: UdpServerMode, code: Code) -> bool {
+    match mode {
+        .Radius => code is .AccessRequest | .AccountingRequest | .StatusServer,
+        .CoaDm => code is .CoaRequest | .DisconnectRequest | .StatusServer,
+        .Any => true,
+    }
+}
+
+priv fn effective_request_policy(
+    raw: [u8],
+    base: DecodePolicy,
+    allow_acct_no_ma: bool,
+) -> DecodePolicy {
+    if allow_acct_no_ma && raw.len() >= 1 && Code.from_u8(raw[0]) is .AccountingRequest {
+        DecodePolicy {
+            require_message_authenticator: false,
+            require_ma_first: false,
+            reject_proxy_state_without_ma: base.reject_proxy_state_without_ma,
+            require_ma_for_eap: base.require_ma_for_eap,
+            require_ma_for_status_server: base.require_ma_for_status_server,
+            max_packet_len: base.max_packet_len,
+        }
+    } else {
+        base
+    }
+}
+
+priv fn encode_server_reply(
+    reply_in: Packet,
+    req: Packet,
+    secret: [u8],
+    include_ma_cfg: bool,
+    max_len: u64,
+) -> Vec<u8> fails { Error } {
+    let reply: Packet = Packet {
+        code: reply_in.code,
+        id: req.id,
+        authenticator: [0u8; 16],
+        attrs: clone_attrs(reply_in.attrs),
+    }
+    let include_ma: bool = if reply.code is .AccountingResponse {
+        false
+    } else {
+        include_ma_cfg
+    }
+    encode_response_max(reply, req.authenticator, secret, include_ma, max_len)?
+}
+
+/// Reusable linear RADIUS UDP server and RFC 5176 CoA/DM listener with integrated [[NasTable]]
+/// and HashDoS-resistant [[DedupCache]] (RFC 5080 §2.2.2).
+///
+/// Must be explicitly released via [[UdpServer.close]].
+pub linear struct UdpServer {
+    pub config: UdpServerConfig,
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv clients: NasTable,
+    priv dedup: DedupCache,
+    priv port: u16,
+}
+
+/// Binds a [[UdpServer]] on `addr` with `clients` and `config`, seeding [[DedupCache]] from
+/// `std.sys.Random`.
+pub fn UdpServer.bind(
+    addr: std.sys.SocketAddr,
+    move clients: NasTable,
+    config: UdpServerConfig,
+) -> UdpServer needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let seed: [u8; 16] = random_authenticator()?
+    let fd: std.os.Fd = std.sys.bind_udp(addr) catch { e => fail .Io(e) }
+    let nb_res = try std.sys.Net.set_nonblocking(fd, true)
+    if nb_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let port: u16 = match try std.sys.Net.local_port(fd) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io(e)
+        },
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    UdpServer {
+        config,
+        fd,
+        poller,
+        clients,
+        dedup: DedupCache.with_seed(config.dedup, seed),
+        port,
+    }
+}
+
+/// Convenience constructor binding an RFC 5176 CoA/Disconnect UDP listener (`mode: .CoaDm`).
+pub fn UdpServer.bind_coa(
+    addr: std.sys.SocketAddr,
+    move clients: NasTable,
+) -> UdpServer needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    UdpServer.bind(addr, move clients, UdpServerConfig { mode: .CoaDm })?
+}
+
+/// Returns the local UDP port bound by `s`.
+pub fn UdpServer.local_port(s: UdpServer) -> u16 { s.port }
+
+/// Borrows `s`'s underlying UDP socket descriptor.
+pub fn UdpServer.borrow_fd(s: UdpServer) -> std.os.BorrowedFd from { s } { s.fd.borrow() }
+
+/// Returns the current number of entries stored in `s`'s [[DedupCache]].
+pub fn UdpServer.dedup_len(s: UdpServer) -> u64 { s.dedup.len() }
+
+/// Adds or replaces a NAS client secret on a running [[UdpServer]].
+pub fn UdpServer.add_client(
+    mut s: UdpServer,
+    ip: std.sys.IpAddr,
+    secret: [u8],
+    name: str,
+) fails { Error } {
+    s.clients.insert(ip, secret, name)?
+}
+
+/// Removes and wipes a NAS client secret on a running [[UdpServer]].
+pub fn UdpServer.remove_client(mut s: UdpServer, ip: std.sys.IpAddr) -> bool {
+    s.clients.remove(ip)
+}
+
+priv fn udp_handle_datagram<H: Handler>(
+    mut s: UdpServer,
+    mut handler: H,
+    peer: std.sys.SocketAddr,
+    raw: [u8],
+) needs { std.sys.Net } fails { Error } {
+    let peer_ip: std.sys.IpAddr = peer.ip()
+    let client_name: str = match s.clients.lookup(peer_ip) {
+        .Some(entry) => entry.name.clone(),
+        .None => "",
+    }
+    let secret: Vec<u8> = match s.clients.secret_for(peer_ip) {
+        .Some(sec) => {
+            let copy: Vec<u8> = Vec.with_capacity(sec.len())
+            for i in 0..sec.len() { copy.push(sec[i]) }
+            copy
+        },
+        .None => return,
+    }
+
+    let eff_policy: DecodePolicy = effective_request_policy(
+        raw,
+        s.config.policy,
+        s.config.allow_accounting_without_ma,
+    )
+    let req: Packet = match try decode_request_with(raw, secret.view_of(), eff_policy) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.crypto.Wipe.wipe_in_place(mut secret)
+            return
+        },
+    }
+    if !mode_accepts_code(s.config.mode, req.code) {
+        std.crypto.Wipe.wipe_in_place(mut secret)
+        return
+    }
+
+    let now_ms: u64 = std.perf.now_ns() / 1_000_000u64
+    let key: DedupKey = DedupKey.from_packet(peer, req)
+    match s.dedup.check_or_insert(key, now_ms) {
+        .InFlight => {
+            std.crypto.Wipe.wipe_in_place(mut secret)
+            return
+        },
+        .CachedReply(cached_wire) => {
+            std.crypto.Wipe.wipe_in_place(mut secret)
+            let _ = std.sys.Net.send_to(s.fd, peer, cached_wire.view_of()) catch { e => fail .Io(e) }
+            return
+        },
+        .New => (),
+    }
+
+    let transport: TransportKind = if s.config.mode is .CoaDm { .CoaUdp } else { .Udp }
+    let ctx: RequestContext = RequestContext {
+        peer: .Some(peer),
+        client_name,
+        transport,
+        alpn: .None,
+    }
+    let reply_res = try handler.handle(ctx, req)
+    let reply_opt: Option<Packet> = match reply_res {
+        .Ok(opt) => opt,
+        .Err(e) => {
+            s.dedup.abandon(key)
+            std.crypto.Wipe.wipe_in_place(mut secret)
+            fail e
+        },
+    }
+    let .Some(reply) = reply_opt else {
+        s.dedup.abandon(key)
+        std.crypto.Wipe.wipe_in_place(mut secret)
+        return
+    }
+
+    let wire_res = try encode_server_reply(
+        reply,
+        req,
+        secret.view_of(),
+        s.config.include_response_ma,
+        s.config.policy.max_packet_len,
+    )
+    std.crypto.Wipe.wipe_in_place(mut secret)
+    let wire: Vec<u8> = match wire_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            s.dedup.abandon(key)
+            fail e
+        },
+    }
+    let done_ms: u64 = std.perf.now_ns() / 1_000_000u64
+    s.dedup.complete(key, wire.clone(), done_ms)
+    let _ = std.sys.Net.send_to(s.fd, peer, wire.view_of()) catch { e => fail .Io(e) }
+}
+
+/// Waits up to `timeout_ms` for one incoming UDP datagram and processes it through [[NasTable]],
+/// [[DedupCache]], and `handler`. Returns `true` if a datagram was received, `false` on timeout.
+pub fn UdpServer.serve_once<H: Handler>(
+    mut s: UdpServer,
+    mut handler: H,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.config.policy.max_packet_len)
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return false }
+        rx.clear()
+        match try std.sys.Net.recv_from(s.fd, mut rx, s.config.policy.max_packet_len) {
+            .Ok(info) => {
+                udp_handle_datagram(mut s, mut handler, info.addr, rx.view_of())?
+                return true
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_on_poller(mut s.poller, deadline_ns)? { return false }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+/// Processes up to `max_datagrams` incoming UDP datagrams within a single cumulative `timeout_ms`
+/// budget, returning the number of datagrams received.
+pub fn UdpServer.serve_n<H: Handler>(
+    mut s: UdpServer,
+    mut handler: H,
+    max_datagrams: u64,
+    timeout_ms: u32,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.config.policy.max_packet_len)
+    let count: u64 = 0u64
+    while count < max_datagrams {
+        if std.perf.now_ns() >= deadline_ns { break }
+        rx.clear()
+        match try std.sys.Net.recv_from(s.fd, mut rx, s.config.policy.max_packet_len) {
+            .Ok(info) => {
+                udp_handle_datagram(mut s, mut handler, info.addr, rx.view_of())?
+                count += 1u64
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_on_poller(mut s.poller, deadline_ns)? { break }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+    count
+}
+
+/// Wipes all NAS secrets and closes `s`'s poller and UDP socket.
+pub fn UdpServer.close(move s: UdpServer) needs { std.sys.Net, std.sys.Poll } {
+    let UdpServer { config: _, fd, poller, clients, dedup: _, port: _ } = move s
+    clients.clear_and_wipe()
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Configuration for [[TcpServer]] (RFC 6613 RADIUS-over-TCP).
+@derive(std.Eq, std.Show, Copy)
+pub struct TcpServerConfig {
+    pub policy: DecodePolicy = DecodePolicy {},
+    pub include_response_ma: bool = true,
+    pub allow_accounting_without_ma: bool = true,
+    /// Maximum unread stream buffer size per connection (bytes).
+    pub max_buffer_len: u64 = 131072,
+    /// Cumulative per-connection read/write timeout in milliseconds.
+    pub connection_timeout_ms: u32 = 10_000,
+}
+
+/// Reusable linear RFC 6613 RADIUS-over-TCP listener.
+///
+/// Must be explicitly released via [[TcpServer.close]].
+pub linear struct TcpServer {
+    pub config: TcpServerConfig,
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv secret_bytes: Vec<u8>,
+    priv port: u16,
+}
+
+/// Binds a non-blocking RFC 6613 [[TcpServer]] listener on `addr`.
+pub fn TcpServer.bind(
+    addr: std.sys.SocketAddr,
+    secret: str,
+    config: TcpServerConfig,
+) -> TcpServer needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if secret.len() == 0 { fail .InvalidSecret }
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { e => fail .Io(e) }
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        fail .Io(e)
+    }
+    let port: u16 = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail .Io(e)
+        },
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(listener.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    TcpServer {
+        config,
+        listener,
+        poller,
+        secret_bytes: std.bytes.of_str(secret),
+        port,
+    }
+}
+
+/// Returns the local TCP port bound by `s`.
+pub fn TcpServer.local_port(s: TcpServer) -> u16 { s.port }
+
+/// Borrows `s`'s underlying TCP listener descriptor.
+pub fn TcpServer.borrow_fd(s: TcpServer) -> std.os.BorrowedFd from { s } { s.listener.borrow() }
+
+/// Serves framed RFC 6613 requests on an already-accepted non-blocking TCP connection `conn` until
+/// clean EOF, framing error, or timeout, closing `conn` before returning.
+pub fn TcpServer.serve_connection<H: Handler>(
+    s: TcpServer,
+    move conn: std.os.Fd,
+    peer: Option<std.sys.SocketAddr>,
+    mut handler: H,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let conn_poller: std.sys.Poller = match try open_fd_poller(conn.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let cur_interest: std.sys.Interest = init_interest
+    let framer: TcpStream = TcpStream.with_limits(s.config.policy.max_packet_len, s.config.max_buffer_len)
+    let deadline_ns: u64 = deadline_from_ms(s.config.connection_timeout_ms)
+
+    loop {
+        let frame_res = try recv_frame_plain(conn, mut conn_poller, mut cur_interest, mut framer, deadline_ns)
+        let frame: Vec<u8> = match frame_res {
+            .Ok(f) => f,
+            .Err(.ConnectionClosed) | .Err(.Timeout) => break,
+            .Err(e) => {
+                close_poller_quiet(mut conn_poller)
+                std.sys.Net.close_quiet(move conn)
+                fail e
+            },
+        }
+        let eff_policy: DecodePolicy = effective_request_policy(
+            frame.view_of(),
+            s.config.policy,
+            s.config.allow_accounting_without_ma,
+        )
+        let req: Packet = match try decode_request_with(frame.view_of(), s.secret_bytes.view_of(), eff_policy) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let ctx: RequestContext = RequestContext {
+            peer,
+            client_name: "",
+            transport: .Tcp,
+            alpn: .None,
+        }
+        let reply_res = try handler.handle(ctx, req)
+        let reply_opt: Option<Packet> = match reply_res {
+            .Ok(opt) => opt,
+            .Err(e) => {
+                close_poller_quiet(mut conn_poller)
+                std.sys.Net.close_quiet(move conn)
+                fail e
+            },
+        }
+        if reply_opt is .Some(reply) {
+            let wire_res = try encode_server_reply(
+                reply,
+                req,
+                s.secret_bytes.view_of(),
+                s.config.include_response_ma,
+                s.config.policy.max_packet_len,
+            )
+            let wire: Vec<u8> = match wire_res {
+                .Ok(w) => w,
+                .Err(e) => {
+                    close_poller_quiet(mut conn_poller)
+                    std.sys.Net.close_quiet(move conn)
+                    fail e
+                },
+            }
+            if (try send_all_plain(conn, mut conn_poller, mut cur_interest, wire.view_of(), deadline_ns)) is .Err(_) {
+                break
+            }
+        }
+    }
+
+    close_poller_quiet(mut conn_poller)
+    std.sys.Net.close_quiet(move conn)
+}
+
+/// Accepts one incoming RFC 6613 TCP connection (waiting up to `accept_timeout_ms`) and serves
+/// all RADIUS frames on it via `handler`. Returns `true` if a connection was accepted.
+pub fn TcpServer.accept_and_serve_one<H: Handler>(
+    mut s: TcpServer,
+    mut handler: H,
+    accept_timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(accept_timeout_ms)
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return false }
+        match try std.sys.Net.accept_nonblocking(s.listener) {
+            .Ok(conn) => {
+                s.serve_connection(move conn, .None, mut handler)?
+                return true
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_on_poller(mut s.poller, deadline_ns)? { return false }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+/// Wipes the shared secret buffer and closes `s`'s poller and TCP listener.
+pub fn TcpServer.close(move s: TcpServer) needs { std.sys.Net, std.sys.Poll } {
+    let TcpServer { config: _, listener, poller, secret_bytes, port: _ } = move s
+    std.crypto.Wipe.wipe_in_place(mut secret_bytes)
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Configuration for [[RadSecServer]] (RFC 6614 RADIUS over TLS 1.3).
+@derive(std.Eq)
+pub struct RadSecServerConfig {
+    /// Shared secret; RFC 6614 §3.4 mandates `"radsec"` by default over TLS.
+    pub secret: str = RADSEC_DEFAULT_SECRET,
+    pub policy: DecodePolicy = DecodePolicy {},
+    pub include_response_ma: bool = true,
+    pub allow_accounting_without_ma: bool = true,
+    /// Maximum unread stream buffer size per TLS connection (bytes).
+    pub max_buffer_len: u64 = 131072,
+    /// Cumulative TLS 1.3 handshake timeout per accepted connection (ms).
+    pub handshake_timeout_ms: u32 = 5000,
+    /// Cumulative per-connection read/write timeout in milliseconds.
+    pub connection_timeout_ms: u32 = 10_000,
+}
+
+pub impl std.Show for RadSecServerConfig {
+    fn show(c: RadSecServerConfig, mut out: str) {
+        out.push("RadSecServerConfig { secret: <redacted>, handshake_timeout_ms: ")
+        std.Show.show(c.handshake_timeout_ms, mut out)
+        out.push(", connection_timeout_ms: ")
+        std.Show.show(c.connection_timeout_ms, mut out)
+        out.push(" }")
+    }
+}
+
+/// Reusable linear RFC 6614 RadSec (RADIUS over TLS 1.3) server using `tls.io.Handshake.server`
+/// with explicit `tls.Tls` capability.
+///
+/// Must be explicitly released via [[RadSecServer.close]].
+pub linear struct RadSecServer {
+    pub config: RadSecServerConfig,
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv tls_server: tls.Server,
+    priv secret_bytes: Vec<u8>,
+    priv port: u16,
+}
+
+/// Binds a non-blocking RFC 6614 [[RadSecServer]] on `addr` using `tls_config` and `config`.
+pub fn RadSecServer.bind(
+    addr: std.sys.SocketAddr,
+    move tls_config: tls.ServerConfig,
+    config: RadSecServerConfig,
+) -> RadSecServer needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let tls_server: tls.Server = tls.Tls.open_server(move tls_config) catch {
+        _ => fail .TlsError { detail: "open_server failed" }
+    }
+    if config.secret.len() == 0 {
+        tls.Tls.close_server(move tls_server)
+        fail .InvalidSecret
+    }
+    let listener: std.os.Fd = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
+        .Ok(fd) => move fd,
+        .Err(e) => {
+            tls.Tls.close_server(move tls_server)
+            fail .Io(e)
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        tls.Tls.close_server(move tls_server)
+        fail .Io(e)
+    }
+    let port: u16 = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            tls.Tls.close_server(move tls_server)
+            fail .Io(e)
+        },
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(listener.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            tls.Tls.close_server(move tls_server)
+            fail e
+        },
+    }
+    RadSecServer {
+        config: config.clone(),
+        listener,
+        poller,
+        tls_server,
+        secret_bytes: std.bytes.of_str(config.secret),
+        port,
+    }
+}
+
+/// Returns the local TCP port bound by `s`.
+pub fn RadSecServer.local_port(s: RadSecServer) -> u16 { s.port }
+
+/// Borrows `s`'s underlying TCP listener descriptor.
+pub fn RadSecServer.borrow_fd(s: RadSecServer) -> std.os.BorrowedFd from { s } { s.listener.borrow() }
+
+priv fn drive_radsec_server_handshake(
+    tls_server: tls.Server,
+    move conn: std.os.Fd,
+    timeout_ms: u32,
+) -> (tls.io.Stream, std.sys.Poller, std.sys.Interest) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    let seed: [u8; 32] = match try random_seed_32() {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let conn_poller: std.sys.Poller = match try open_fd_poller(conn.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let cur_interest: std.sys.Interest = init_interest
+    let now_ms: u64 = std.perf.now_ns() / 1_000_000u64
+    let eff_timeout_ms: u64 = if timeout_ms == 0u32 { 1u64 } else { timeout_ms.to_u64() }
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.server(
+        tls_server,
+        move conn,
+        seed,
+        now_ms,
+        eff_timeout_ms,
+    ) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(mut conn_poller)
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    loop (hs: tls.io.Handshake = move init_hs) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => break (move stream, move conn_poller, cur_interest),
+            .Ok(.Waiting { hs: waiting }) => {
+                if (try remaining_ns(deadline_ns)) is .Err(e) {
+                    waiting.close()
+                    close_poller_quiet(mut conn_poller)
+                    fail e.clone()
+                }
+                let want: std.sys.Interest = if waiting.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let wres = try wait_fd_interest(
+                    mut conn_poller,
+                    waiting.borrow_fd(),
+                    mut cur_interest,
+                    want,
+                    deadline_ns,
+                )
+                match wres {
+                    .Ok(true) => continue(waiting),
+                    .Ok(false) => {
+                        waiting.close()
+                        close_poller_quiet(mut conn_poller)
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        waiting.close()
+                        close_poller_quiet(mut conn_poller)
+                        fail e.clone()
+                    },
+                }
+            },
+            .Err(e) => {
+                close_poller_quiet(mut conn_poller)
+                fail .TlsError { detail: std.text.show(e) }
+            },
+        }
+    }
+}
+
+/// Runs the TLS 1.3 server handshake and serves framed RFC 6614 RadSec requests on `conn` until
+/// clean TLS closure, framing error, or timeout.
+pub fn RadSecServer.serve_connection<H: Handler>(
+    s: RadSecServer,
+    move conn: std.os.Fd,
+    peer: Option<std.sys.SocketAddr>,
+    mut handler: H,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    let (stream, conn_poller, cur_interest) = drive_radsec_server_handshake(
+        s.tls_server,
+        move conn,
+        s.config.handshake_timeout_ms,
+    )?
+    let cur: tls.io.Stream = move stream
+    let negotiated_alpn: Option<str> = cur.alpn()
+    let framer: TcpStream = TcpStream.with_limits(s.config.policy.max_packet_len, s.config.max_buffer_len)
+    let deadline_ns: u64 = deadline_from_ms(s.config.connection_timeout_ms)
+
+    loop {
+        let (next_s, frame_res): (tls.io.Stream, Result<Vec<u8>, Error>) = recv_frame_tls(
+            move cur,
+            mut conn_poller,
+            mut cur_interest,
+            mut framer,
+            deadline_ns,
+        )
+        cur = move next_s
+        let frame: Vec<u8> = match frame_res {
+            .Ok(f) => f,
+            .Err(.ConnectionClosed) | .Err(.Timeout) => break,
+            .Err(e) => {
+                close_poller_quiet(mut conn_poller)
+                let _ = cur.shutdown_write().close()
+                fail e
+            },
+        }
+        let eff_policy: DecodePolicy = effective_request_policy(
+            frame.view_of(),
+            s.config.policy,
+            s.config.allow_accounting_without_ma,
+        )
+        let req: Packet = match try decode_request_with(frame.view_of(), s.secret_bytes.view_of(), eff_policy) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let ctx: RequestContext = RequestContext {
+            peer,
+            client_name: "",
+            transport: .RadSec,
+            alpn: negotiated_alpn.clone(),
+        }
+        let reply_res = try handler.handle(ctx, req)
+        let reply_opt: Option<Packet> = match reply_res {
+            .Ok(opt) => opt,
+            .Err(e) => {
+                close_poller_quiet(mut conn_poller)
+                let _ = cur.shutdown_write().close()
+                fail e
+            },
+        }
+        if reply_opt is .Some(reply) {
+            let wire_res = try encode_server_reply(
+                reply,
+                req,
+                s.secret_bytes.view_of(),
+                s.config.include_response_ma,
+                s.config.policy.max_packet_len,
+            )
+            let wire: Vec<u8> = match wire_res {
+                .Ok(w) => w,
+                .Err(e) => {
+                    close_poller_quiet(mut conn_poller)
+                    let _ = cur.shutdown_write().close()
+                    fail e
+                },
+            }
+            let (s_after, send_err): (tls.io.Stream, Option<Error>) = send_all_tls(
+                move cur,
+                mut conn_poller,
+                mut cur_interest,
+                wire.view_of(),
+                deadline_ns,
+            )
+            cur = move s_after
+            if send_err is .Some(_) { break }
+        }
+    }
+
+    close_poller_quiet(mut conn_poller)
+    let _ = cur.shutdown_write().close()
+}
+
+/// Accepts one incoming RFC 6614 RadSec connection (waiting up to `accept_timeout_ms`), completes
+/// the TLS 1.3 handshake via `tls.io.Handshake.server`, and serves RADIUS frames via `handler`.
+/// Returns `true` if a connection was accepted.
+pub fn RadSecServer.accept_and_serve_one<H: Handler>(
+    mut s: RadSecServer,
+    mut handler: H,
+    accept_timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(accept_timeout_ms)
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return false }
+        match try std.sys.Net.accept_nonblocking(s.listener) {
+            .Ok(conn) => {
+                s.serve_connection(move conn, .None, mut handler)?
+                return true
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_on_poller(mut s.poller, deadline_ns)? { return false }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+/// Wipes the shared secret buffer, closes `tls.Server`, and releases `s`'s poller and listener.
+pub fn RadSecServer.close(move s: RadSecServer) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let RadSecServer { config: _, listener, poller, tls_server, secret_bytes, port: _ } = move s
+    std.crypto.Wipe.wipe_in_place(mut secret_bytes)
+    tls.Tls.close_server(move tls_server)
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}

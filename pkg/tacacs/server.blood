@@ -1,0 +1,603 @@
+/// Reusable RFC 8907 TCP TACACS+ server listener, per-client secret table with redacted `Show`
+/// and explicit secret wiping, and `SINGLE_CONNECT` multi-session `seq_no` tracker (`namespace net.tacacs`).
+///
+/// Pure Blood, zero FFI. Shares [[ServerHandler]] and [[ServerSessionTracker]] with [[TlsServer]].
+namespace net.tacacs
+
+// --- Per-client secret table (redacted `Show`, explicit `Wipe`) ---
+
+/// Single per-client TACACS+ shared secret entry with redacted `Show` and explicit zeroization.
+pub struct ClientSecret {
+    pub client_id: str,
+    priv secret_bytes: Vec<u8>,
+}
+
+/// Creates a [[ClientSecret]] for `client_id` (e.g. peer IP string or NAS name).
+pub fn ClientSecret.new(client_id: str, secret: str) -> ClientSecret {
+    ClientSecret { client_id: client_id.clone(), secret_bytes: std.bytes.of_str(secret) }
+}
+
+/// Returns a read-only byte view of the shared secret.
+pub fn ClientSecret.bytes(entry: ClientSecret) -> [u8] from { entry } {
+    entry.secret_bytes.view_of()
+}
+
+/// Zeroizes and clears the secret buffer in place.
+pub fn ClientSecret.wipe(mut entry: ClientSecret) {
+    std.crypto.Wipe.wipe_in_place(mut entry.secret_bytes)
+    entry.secret_bytes.clear()
+}
+
+pub impl std.Show for ClientSecret {
+    fn show(entry: ClientSecret, mut out: str) {
+        out.push("ClientSecret { client_id: \"")
+        out.push(entry.client_id)
+        out.push("\", secret: <redacted> }")
+    }
+}
+
+/// Per-client TACACS+ shared-secret table with optional default secret fallback, redacted `Show`,
+/// and explicit secret wiping.
+pub struct SecretTable {
+    priv entries: Vec<ClientSecret>,
+    priv default_secret: Option<Vec<u8>>,
+    pub allow_unencrypted: bool,
+}
+
+/// Creates an empty [[SecretTable]].
+pub fn SecretTable.new(allow_unencrypted: bool) -> SecretTable {
+    SecretTable { entries: [], default_secret: .None, allow_unencrypted }
+}
+
+/// Creates a [[SecretTable]] with a fallback default shared secret.
+pub fn SecretTable.with_default(secret: str, allow_unencrypted: bool) -> SecretTable {
+    let def: Option<Vec<u8>> = if secret.is_empty() { .None } else { .Some(std.bytes.of_str(secret)) }
+    SecretTable { entries: [], default_secret: def, allow_unencrypted }
+}
+
+/// Inserts or replaces the shared secret for `client_id` (wiping any previous secret for that key).
+pub fn SecretTable.insert(mut t: SecretTable, client_id: str, secret: str) {
+    for i in 0..t.entries.len() {
+        if t.entries[i].client_id == client_id {
+            t.entries[i].wipe()
+            t.entries[i] = ClientSecret.new(client_id, secret)
+            return
+        }
+    }
+    t.entries.push(ClientSecret.new(client_id, secret))
+}
+
+/// Removes and wipes the shared secret for `client_id`. Returns `true` if present.
+pub fn SecretTable.remove(mut t: SecretTable, client_id: str) -> bool {
+    for i in 0..t.entries.len() {
+        if t.entries[i].client_id == client_id {
+            t.entries[i].wipe()
+            match try t.entries.remove(i) {
+                .Ok(_) => return true,
+                .Err(std.NotFound {}) => return false,
+            }
+        }
+    }
+    false
+}
+
+/// Sets (or clears if empty) the fallback default shared secret, wiping any previous default.
+pub fn SecretTable.set_default(mut t: SecretTable, secret: str) {
+    let prev_opt: Option<Vec<u8>> = std.mem.replace(mut t.default_secret, .None)
+    if prev_opt is .Some(prev) {
+        let tmp: Vec<u8> = prev
+        std.crypto.Wipe.wipe_in_place(mut tmp)
+    }
+    t.default_secret = if secret.is_empty() { .None } else { .Some(std.bytes.of_str(secret)) }
+}
+
+/// Returns the number of explicit per-client entries in `t`.
+pub fn SecretTable.len(t: SecretTable) -> u64 { t.entries.len() }
+
+/// Looks up the shared secret bytes for `client_id`, falling back to the default secret if set.
+pub fn SecretTable.lookup(t: SecretTable, client_id: str) -> Option<Vec<u8>> {
+    for i in 0..t.entries.len() {
+        if t.entries[i].client_id == client_id {
+            return .Some(t.entries[i].secret_bytes.clone())
+        }
+    }
+    match t.default_secret {
+        .Some(ref_sec) => .Some(ref_sec.clone()),
+        .None => .None,
+    }
+}
+
+/// Zeroizes every per-client secret and the default secret in `t` and clears the table.
+pub fn SecretTable.wipe(mut t: SecretTable) {
+    for i in 0..t.entries.len() {
+        t.entries[i].wipe()
+    }
+    t.entries.clear()
+    let old_def: Option<Vec<u8>> = std.mem.replace(mut t.default_secret, .None)
+    if old_def is .Some(buf) {
+        let tmp: Vec<u8> = buf
+        std.crypto.Wipe.wipe_in_place(mut tmp)
+    }
+}
+
+pub impl std.Show for SecretTable {
+    fn show(t: SecretTable, mut out: str) {
+        out.push("SecretTable { entries: ")
+        std.Show.show(t.entries.len(), mut out)
+        out.push(", has_default: ")
+        std.Show.show(t.default_secret is .Some(_), mut out)
+        out.push(", allow_unencrypted: ")
+        std.Show.show(t.allow_unencrypted, mut out)
+        out.push(", secrets: <redacted> }")
+    }
+}
+
+// --- RFC 8907 §4.1/§4.3 Server-Side Multi-Session `seq_no` Tracker ---
+
+@derive(Copy)
+priv struct ServerSessionEntry {
+    pub session_id: u32,
+    pub kind: PacketType,
+    /// Next expected odd client `seq_no` (`3, 5, 7, ...`).
+    pub expect_client_seq: u8,
+}
+
+/// Bounded per-connection RFC 8907 §4.3 `SINGLE_CONNECT` multi-session `seq_no` validator.
+/// Shared by both [[TcpServer]] / [[TcpSession]] and [[TlsServer]] / [[TlsSession]].
+pub struct ServerSessionTracker {
+    priv active: Vec<ServerSessionEntry>,
+    priv max_sessions: u64,
+}
+
+/// Creates a [[ServerSessionTracker]] with default cap [[MAX_MUX_SESSIONS]].
+pub fn ServerSessionTracker.new() -> ServerSessionTracker {
+    ServerSessionTracker { active: [], max_sessions: MAX_MUX_SESSIONS }
+}
+
+/// Creates a [[ServerSessionTracker]] with an explicit active-session cap.
+pub fn ServerSessionTracker.with_max_sessions(max_sessions: u64) -> ServerSessionTracker {
+    ServerSessionTracker { active: [], max_sessions }
+}
+
+/// Returns the number of currently active multi-round sessions on this connection.
+pub fn ServerSessionTracker.active_count(t: ServerSessionTracker) -> u64 { t.active.len() }
+
+priv fn ServerSessionTracker.find_index(t: ServerSessionTracker, session_id: u32) -> Option<u64> {
+    for i in 0..t.active.len() {
+        if t.active[i].session_id == session_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Validates an inbound client packet header against active multi-session state:
+/// - Odd `seq_no` is required (RFC 8907 §4.1).
+/// - `seq_no == 1` starts a new session (rejecting duplicate active `session_id` and enforcing `max_sessions`).
+/// - Odd `seq_no >= 3` must match an active `.Authen` session at its exact expected `seq_no`.
+pub fn ServerSessionTracker.validate_inbound(
+    mut t: ServerSessionTracker,
+    hdr: Header,
+) fails { Error } {
+    if (hdr.seq_no & 1u8) == 0u8 {
+        fail .BadSeq { expected: 1u8, got: hdr.seq_no }
+    }
+    if hdr.seq_no == 255u8 { fail .SeqExhausted }
+    match t.find_index(hdr.session_id) {
+        .None => {
+            if hdr.seq_no != 1u8 {
+                fail .BadSeq { expected: 1u8, got: hdr.seq_no }
+            }
+            if t.active.len() >= t.max_sessions {
+                fail .SessionLimitReached
+            }
+            t.active.push(ServerSessionEntry {
+                session_id: hdr.session_id,
+                kind: hdr.kind,
+                expect_client_seq: 3u8,
+            })
+        },
+        .Some(idx) => {
+            let entry: ServerSessionEntry = t.active[idx]
+            if hdr.kind != entry.kind {
+                fail .BadPacketType { expected: entry.kind, got: hdr.kind }
+            }
+            if hdr.seq_no != entry.expect_client_seq {
+                fail .BadSeq { expected: entry.expect_client_seq, got: hdr.seq_no }
+            }
+            if hdr.seq_no >= 253u8 {
+                // Next client sequence after reply (seq + 1 = 254) would overflow.
+                t.active[idx].expect_client_seq = 255u8
+            } else {
+                t.active[idx].expect_client_seq = hdr.seq_no + 2u8
+            }
+        },
+    }
+}
+
+/// Completes a server turn for `session_id`. Keeps the session active only when `keep_open` is
+/// `true` (e.g. `AuthenReply` with `GetUser`/`GetPass`/`GetData` and not aborted); otherwise
+/// removes it from the tracker.
+pub fn ServerSessionTracker.finish_turn(
+    mut t: ServerSessionTracker,
+    session_id: u32,
+    keep_open: bool,
+) {
+    if keep_open { return }
+    if t.find_index(session_id) is .Some(idx) {
+        match try t.active.remove(idx) {
+            .Ok(_) => (),
+            .Err(std.NotFound {}) => (),
+        }
+    }
+}
+
+/// Clears all tracked sessions.
+pub fn ServerSessionTracker.clear(mut t: ServerSessionTracker) {
+    t.active.clear()
+}
+
+/// Shared packet dispatch core used by both [[TcpSession.serve]] and [[TlsSession.serve]].
+/// Validates `seq_no` via `tracker`, decodes `ClientMessage`, invokes `handler`, updates `tracker`,
+/// and returns the encoded plaintext reply body bytes.
+priv fn dispatch_client_packet<H: ServerHandler>(
+    hdr: Header,
+    body: [u8],
+    is_tls: bool,
+    single_connect: bool,
+    peer_label: str,
+    mut tracker: ServerSessionTracker,
+    mut handler: H,
+) -> Vec<u8> fails { Error } {
+    tracker.validate_inbound(hdr)?
+    let msg: ClientMessage = match try decode_client_message(hdr, body) {
+        .Ok(m) => m,
+        .Err(e) => {
+            tracker.finish_turn(hdr.session_id, false)
+            fail e
+        },
+    }
+    let ctx: SessionContext = SessionContext {
+        session_id: hdr.session_id,
+        seq_no: hdr.seq_no,
+        version: hdr.version,
+        is_tls,
+        single_connect,
+        peer_label: peer_label.clone(),
+    }
+    match msg {
+        .AuthenStart(start) => {
+            let rep: AuthenReply = handler.on_authen_start(ctx, start)
+            let keep: bool = rep.status is .GetUser | .GetPass | .GetData
+            tracker.finish_turn(hdr.session_id, keep)
+            encode_authen_reply(rep)?
+        },
+        .AuthenContinue(cont) => {
+            let was_abort: bool = cont.abort
+            let rep: AuthenReply = handler.on_authen_continue(ctx, cont)
+            let keep: bool = (!was_abort) && (rep.status is .GetUser | .GetPass | .GetData)
+            tracker.finish_turn(hdr.session_id, keep)
+            encode_authen_reply(rep)?
+        },
+        .AuthorRequest(req) => {
+            let resp: AuthorResponse = handler.on_author_request(ctx, req)
+            tracker.finish_turn(hdr.session_id, false)
+            encode_author_response(resp)?
+        },
+        .AcctRequest(req) => {
+            let rep: AcctReply = handler.on_acct_request(ctx, req)
+            tracker.finish_turn(hdr.session_id, false)
+            encode_acct_reply(rep)?
+        },
+    }
+}
+
+// --- RFC 8907 TCP Server & Accepted Session ---
+
+/// Configuration for [[TcpServer]].
+@derive(std.Eq, std.Show, Copy)
+pub struct TcpServerOptions {
+    pub bind: std.sys.SocketAddr,
+    /// Permit RFC 8907 §4.3 `FLAG_SINGLE_CONNECT` persistent multi-session reuse.
+    pub single_connect: bool = true,
+    /// Permit `FLAG_UNENCRYPTED` plaintext packets (RFC 8907 §4.5; default `false`).
+    pub allow_unencrypted: bool = false,
+    /// Per-packet I/O deadline in milliseconds.
+    pub timeout_ms: u32 = 5000,
+    /// Bounded inbound stream buffer cap per accepted connection.
+    pub max_buf: u64 = DEFAULT_STREAM_MAX_BUF,
+}
+
+/// One accepted RFC 8907 TCP TACACS+ client connection with persistent poller, bounded stream
+/// framer, `SINGLE_CONNECT` session tracker, and secret wiping on close.
+pub linear struct TcpSession {
+    priv fd: std.os.Fd,
+    priv fp: FdPoller,
+    priv framer: TcpStream,
+    priv secret_bytes: Vec<u8>,
+    priv allow_unencrypted: bool,
+    priv allow_single_connect: bool,
+    priv single_connect_active: bool,
+    priv first_packet: bool,
+    priv timeout_ms: u32,
+    priv peer_label: str,
+    priv tracker: ServerSessionTracker,
+}
+
+/// Wraps an already-accepted TCP socket `fd` into a reusable [[TcpSession]] (sets non-blocking
+/// mode and opens a persistent poller) using `options` and `secret`. Useful when a caller shares
+/// a `std.os.Fd` listener across concurrent worker tasks.
+pub fn TcpSession.from_accepted(
+    move fd: std.os.Fd,
+    options: TcpServerOptions,
+    secret: [u8],
+    peer_label: str,
+) -> TcpSession needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if !options.allow_unencrypted && secret.len() == 0u64 {
+        std.sys.Net.close_quiet(move fd)
+        fail .InvalidSecret
+    }
+    let nb_res = try std.sys.Net.set_nonblocking(fd, true)
+    if nb_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let fp: FdPoller = match try fp_open() {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let secret_bytes: Vec<u8> = std.slice.to_vec(secret)
+    TcpSession {
+        fd,
+        fp,
+        framer: TcpStream.with_max_buffer(options.max_buf),
+        secret_bytes,
+        allow_unencrypted: options.allow_unencrypted,
+        allow_single_connect: options.single_connect,
+        single_connect_active: false,
+        first_packet: true,
+        timeout_ms: options.timeout_ms,
+        peer_label: peer_label.clone(),
+        tracker: ServerSessionTracker.new(),
+    }
+}
+
+/// Returns `true` if `FLAG_SINGLE_CONNECT` is active on this accepted TCP session.
+pub fn TcpSession.is_single_connect(s: TcpSession) -> bool { s.single_connect_active }
+
+/// Borrows the accepted client socket descriptor.
+pub fn TcpSession.borrow_fd(s: TcpSession) -> std.os.BorrowedFd from { s } { s.fd.borrow() }
+
+/// Returns the number of active multi-round sessions tracked on this connection.
+pub fn TcpSession.active_sessions(s: TcpSession) -> u64 { s.tracker.active_count() }
+
+/// Reads and decodes the next TACACS+ packet from `s` within cumulative `timeout_ms`.
+pub fn TcpSession.recv_packet(
+    mut s: TcpSession,
+    timeout_ms: u32,
+) -> (Header, Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if s.framer.next_packet(s.secret_bytes.view_of(), s.allow_unencrypted)? is .Some(pkt) {
+        return pkt
+    }
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let avail: u64 = s.framer.remaining_capacity()
+        if avail == 0u64 { fail .BufferOverflow }
+        let want: u64 = if avail < 4096u64 { avail } else { 4096u64 }
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+        tmp.clear()
+        match try std.sys.Net.recv_upto(s.fd, mut tmp, want) {
+            .Ok(0u64) => fail .ConnectionClosed,
+            .Ok(_) => {
+                let push_res = try s.framer.push(tmp.view_of())
+                std.crypto.Wipe.wipe_in_place(mut tmp)
+                push_res?
+                if s.framer.next_packet(s.secret_bytes.view_of(), s.allow_unencrypted)? is .Some(pkt) {
+                    return pkt
+                }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !fp_wait_deadline(mut s.fp, s.fd.borrow(), true, false, deadline_ns)? {
+                    fail .Timeout
+                }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+/// Encodes and sends a server reply for `req_hdr` within cumulative `timeout_ms`.
+pub fn TcpSession.send_reply(
+    mut s: TcpSession,
+    req_hdr: Header,
+    reply_body: [u8],
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let echo_sc: bool = s.first_packet && s.allow_single_connect
+    let wire: Vec<u8> = encode_server_reply(req_hdr, reply_body, s.secret_bytes.view_of(), echo_sc)?
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let wrote_any: bool = false
+    let send_res = try send_all_deadline(s.fd, mut s.fp, wire.view_of(), deadline_ns, mut wrote_any)
+    std.crypto.Wipe.wipe_in_place(mut wire)
+    send_res?
+    if s.first_packet {
+        s.single_connect_active = s.allow_single_connect && ((req_hdr.flags & FLAG_SINGLE_CONNECT) != 0u8)
+        s.first_packet = false
+    }
+}
+
+/// Runs the RFC 8907 server loop for this TCP connection, dispatching decoded requests to `handler`
+/// and enforcing multi-session `seq_no` rules. Returns the number of packets handled.
+pub fn TcpSession.serve<H: ServerHandler>(
+    mut s: TcpSession,
+    mut handler: H,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let handled: u64 = 0u64
+    loop {
+        let (hdr, body): (Header, Vec<u8>) = s.recv_packet(s.timeout_ms) catch {
+            Error.ConnectionClosed => {
+                if s.tracker.active_count() == 0u64 && s.framer.buffered_len() == 0u64 {
+                    return handled
+                }
+                fail .ConnectionClosed
+            },
+            e => fail e,
+        }
+        let sc_effective: bool = if s.first_packet {
+            s.allow_single_connect && ((hdr.flags & FLAG_SINGLE_CONNECT) != 0u8)
+        } else {
+            s.single_connect_active
+        }
+        let rbody_res = try dispatch_client_packet(
+            hdr,
+            body.view_of(),
+            false,
+            sc_effective,
+            s.peer_label,
+            mut s.tracker,
+            mut handler,
+        )
+        std.crypto.Wipe.wipe_in_place(mut body)
+        let rbody: Vec<u8> = rbody_res?
+        let send_res = try s.send_reply(hdr, rbody.view_of(), s.timeout_ms)
+        std.crypto.Wipe.wipe_in_place(mut rbody)
+        send_res?
+        handled += 1u64
+        if !s.single_connect_active && s.tracker.active_count() == 0u64 {
+            return handled
+        }
+    }
+}
+
+/// Closes the accepted socket, closes the persistent poller, and wipes secrets and framer buffers.
+pub fn TcpSession.close(move s: TcpSession) needs { std.sys.Net, std.sys.Poll } {
+    let TcpSession { fd, fp, framer, secret_bytes, .. } = move s
+    fp_deregister(mut fp, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+    fp_close_quiet(mut fp)
+    framer.zeroize()
+    std.crypto.Wipe.wipe_in_place(mut secret_bytes)
+}
+
+/// Reusable RFC 8907 TCP TACACS+ server listener with per-client secret table.
+pub linear struct TcpServer {
+    priv listener: std.os.Fd,
+    priv secrets: SecretTable,
+    priv options: TcpServerOptions,
+}
+
+/// Binds a TCP TACACS+ server on `options.bind` using `secrets`.
+pub fn TcpServer.bind(
+    options: TcpServerOptions,
+    move secrets: SecretTable,
+) -> TcpServer needs { std.sys.Net } fails { Error } {
+    let listener: std.os.Fd = std.sys.Net.listen(options.bind, std.sys.ListenOptions {}) catch {
+        e => {
+            secrets.wipe()
+            fail .Io(e)
+        }
+    }
+    TcpServer { listener, secrets, options }
+}
+
+/// Convenience constructor binding a TCP TACACS+ server with a single default shared secret.
+pub fn TcpServer.bind_with_secret(
+    options: TcpServerOptions,
+    secret: str,
+) -> TcpServer needs { std.sys.Net } fails { Error } {
+    let table: SecretTable = SecretTable.with_default(secret, options.allow_unencrypted)
+    TcpServer.bind(options, move table)?
+}
+
+/// Returns the bound local TCP port (useful when binding to port `0` in tests).
+pub fn TcpServer.local_port(srv: TcpServer) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(srv.listener) catch { e => fail .Io(e) }
+}
+
+/// Borrows the underlying listener descriptor.
+pub fn TcpServer.borrow_fd(srv: TcpServer) -> std.os.BorrowedFd from { srv } {
+    srv.listener.borrow()
+}
+
+/// Inserts or updates a per-client shared secret in `srv`'s secret table.
+pub fn TcpServer.set_client_secret(mut srv: TcpServer, client_id: str, secret: str) {
+    srv.secrets.insert(client_id, secret)
+}
+
+/// Accepts one client connection using the secret registered for `client_id` (or the default secret).
+pub fn TcpServer.accept_for(
+    srv: TcpServer,
+    client_id: str,
+) -> TcpSession needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let secret_bytes: Vec<u8> = match srv.secrets.lookup(client_id) {
+        .Some(sec) => sec,
+        .None => {
+            if !srv.options.allow_unencrypted && !srv.secrets.allow_unencrypted {
+                fail .InvalidSecret
+            }
+            []
+        },
+    }
+    let fd: std.os.Fd = std.sys.Net.accept_nonblocking(srv.listener) catch {
+        e => {
+            std.crypto.Wipe.wipe_in_place(mut secret_bytes)
+            fail .Io(e)
+        }
+    }
+    let fp: FdPoller = match try fp_open() {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            std.crypto.Wipe.wipe_in_place(mut secret_bytes)
+            fail e
+        },
+    }
+    TcpSession {
+        fd,
+        fp,
+        framer: TcpStream.with_max_buffer(srv.options.max_buf),
+        secret_bytes,
+        allow_unencrypted: srv.options.allow_unencrypted || srv.secrets.allow_unencrypted,
+        allow_single_connect: srv.options.single_connect,
+        single_connect_active: false,
+        first_packet: true,
+        timeout_ms: srv.options.timeout_ms,
+        peer_label: client_id.clone(),
+        tracker: ServerSessionTracker.new(),
+    }
+}
+
+/// Accepts one client connection using the default shared secret.
+pub fn TcpServer.accept(
+    srv: TcpServer,
+) -> TcpSession needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    srv.accept_for("")?
+}
+
+/// Accepts one connection for `client_id`, serves it to completion with `handler`, and closes it cleanly.
+pub fn TcpServer.serve_one_for<H: ServerHandler>(
+    srv: TcpServer,
+    client_id: str,
+    mut handler: H,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let sess: TcpSession = srv.accept_for(client_id)?
+    defer TcpSession.close(move sess)
+    sess.serve(mut handler)?
+}
+
+/// Accepts one connection using the default secret, serves it to completion, and closes it cleanly.
+pub fn TcpServer.serve_one<H: ServerHandler>(
+    srv: TcpServer,
+    mut handler: H,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    srv.serve_one_for("", mut handler)?
+}
+
+/// Closes the TCP listener and wipes every shared secret in its table.
+pub fn TcpServer.close(move srv: TcpServer) needs { std.sys.Net } {
+    let TcpServer { listener, secrets, .. } = move srv
+    std.sys.Net.close_quiet(move listener)
+    secrets.wipe()
+}

@@ -252,7 +252,7 @@ pub fn eap_gtc(code: EapCode, id: u8, text: str) -> EapPacket {
 
 // --- EAP-MSCHAPv2 (draft-kamath-pppext-eap-mschapv2) ---
 
-/// EAP-MSCHAPv2 inner payload message.
+/// EAP-MSCHAPv2 inner payload message (`draft-kamath-pppext-eap-mschapv2` / RFC 2759).
 @derive(std.Eq, std.Show)
 pub enum EapMschap2 {
     Challenge { ms_id: u8, challenge: [u8; 16], name: Vec<u8> },
@@ -261,7 +261,23 @@ pub enum EapMschap2 {
     SuccessResponse,
     FailureRequest { ms_id: u8, message: str },
     FailureResponse,
+    /// Opcode 7: MS-CHAPv2 Change-Password (RFC 2759 §7 / draft-kamath-pppext-eap-mschapv2 §2.3).
+    /// `encrypted_password` must be 516 bytes (512B UTF-16LE password block + 4B LE length, RC4-encrypted).
+    ChangePassword {
+        ms_id: u8,
+        encrypted_password: Vec<u8>,
+        encrypted_hash: [u8; 16],
+        peer_challenge: [u8; 16],
+        nt_response: [u8; 24],
+        flags: u16 = 0u16,
+    },
 }
+
+/// Wire byte length of the `Encrypted-Password` block in EAP-MSCHAPv2 Change-Password (opcode 7).
+pub const MSCHAP2_ENCRYPTED_PASSWORD_LEN: u64 = 516
+
+/// Total `MS-Length` of an EAP-MSCHAPv2 Change-Password (opcode 7) message (`4 + 516 + 16 + 16 + 8 + 24 + 2`).
+pub const MSCHAP2_CHANGE_PASSWORD_LEN: u64 = 586
 
 /// Encodes an [[EapMschap2]] message into the `data` field of an `EapType.MsChapV2` packet.
 pub fn EapMschap2.encode(msg: EapMschap2) -> Vec<u8> fails { Error } {
@@ -319,6 +335,22 @@ pub fn EapMschap2.encode(msg: EapMschap2) -> Vec<u8> fails { Error } {
             out
         },
         .FailureResponse => [4u8],
+        .ChangePassword { ms_id, encrypted_password, encrypted_hash, peer_challenge, nt_response, flags } => {
+            if encrypted_password.len() != MSCHAP2_ENCRYPTED_PASSWORD_LEN { fail .BadEap }
+            let out: Vec<u8> = Vec.with_capacity(MSCHAP2_CHANGE_PASSWORD_LEN)
+            out.push(7u8)
+            out.push(ms_id)
+            out.push(((MSCHAP2_CHANGE_PASSWORD_LEN >> 8u64) & 0xffu64).to_u8())
+            out.push((MSCHAP2_CHANGE_PASSWORD_LEN & 0xffu64).to_u8())
+            for i in 0..MSCHAP2_ENCRYPTED_PASSWORD_LEN { out.push(encrypted_password[i]) }
+            for i in 0..16u64 { out.push(encrypted_hash[i]) }
+            for i in 0..16u64 { out.push(peer_challenge[i]) }
+            for _ in 0..8u64 { out.push(0u8) }
+            for i in 0..24u64 { out.push(nt_response[i]) }
+            out.push(((flags >> 8u16) & 0xffu16).to_u8())
+            out.push((flags & 0xffu16).to_u8())
+            out
+        },
     }
 }
 
@@ -359,6 +391,26 @@ pub fn EapMschap2.decode(data: [u8]) -> EapMschap2 fails { Error } {
     if op == 4u8 {
         let message: str = std.text.from_utf8_slice(data[4..ms_len]) catch { _ => fail .BadEap }
         return .FailureRequest { ms_id, message }
+    }
+    if op == 7u8 {
+        if ms_len != MSCHAP2_CHANGE_PASSWORD_LEN { fail .BadEap }
+        let enc_pw: Vec<u8> = Vec.with_capacity(MSCHAP2_ENCRYPTED_PASSWORD_LEN)
+        for i in 0..MSCHAP2_ENCRYPTED_PASSWORD_LEN { enc_pw.push(data[4 + i]) }
+        let enc_hash: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { enc_hash[i] = data[520 + i] }
+        let peer: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { peer[i] = data[536 + i] }
+        let nt: [u8; 24] = [0u8; 24]
+        for i in 0..24u64 { nt[i] = data[560 + i] }
+        let flags: u16 = std.bytes.load_u16_be(data, 584)
+        return .ChangePassword {
+            ms_id,
+            encrypted_password: move enc_pw,
+            encrypted_hash: enc_hash,
+            peer_challenge: peer,
+            nt_response: nt,
+            flags,
+        }
     }
     fail .BadEap
 }
@@ -569,4 +621,329 @@ pub fn EapTlsFramer.receive_fragment(mut f: EapTlsFramer, data: [u8]) -> EapTlsR
         fail .BadEap
     }
     .Complete(move assembled)
+}
+
+// --- RFC 5281 EAP-TTLS AVP Wire Codec ---
+//
+// Note on MSK/EMSK key derivation: deriving EAP-TLS / EAP-TTLS / PEAP MSK and EMSK
+// (RFC 5216 §2.3, RFC 9190 §2.3, RFC 5281 §8) and PEAP Crypto-Binding IPMK/CMK keys requires
+// TLS Exported Keying Material (EKM, RFC 5705 / RFC 8446 §7.5), which Blood's upstream `tls`
+// package does not yet expose. The wire codecs below cover the full inner-tunnel framing so
+// callers can run EAP-TTLS and PEAP inner payloads as soon as TLS exporter support lands.
+
+/// RFC 5281 §10 EAP-TTLS AVP flags (`V` = Vendor-Specific, `M` = Mandatory).
+pub const TTLS_AVP_FLAG_VENDOR: u8 = 0x80
+pub const TTLS_AVP_FLAG_MANDATORY: u8 = 0x40
+
+/// Maximum AVP payload size accepted by [[encode_ttls_avps]] / [[decode_ttls_avps]].
+pub const MAX_TTLS_AVP_BUF: u64 = 65536
+
+/// RFC 5281 §10 Diameter-style EAP-TTLS Attribute-Value Pair (AVP).
+@derive(std.Eq, std.Show)
+pub struct TtlsAvp {
+    /// 32-bit AVP Code (standard RADIUS attribute code `1..=255`, or vendor attribute code).
+    pub code: u32,
+    /// `M` flag: recipient MUST understand this AVP or abort authentication.
+    pub mandatory: bool = false,
+    /// Optional 32-bit Private Enterprise Number (sets `V` flag when `Some`).
+    pub vendor_id: Option<u32> = .None,
+    /// Unpadded AVP value octets.
+    pub data: Vec<u8> = [],
+}
+
+/// Builds a [[TtlsAvp]] carrying a standard RADIUS [[Attribute]] (Code `1..=255`).
+pub fn TtlsAvp.from_attribute(attr: Attribute, mandatory: bool) -> TtlsAvp {
+    TtlsAvp {
+        code: attr.kind.to_u32(),
+        mandatory,
+        vendor_id: .None,
+        data: attr.value.clone(),
+    }
+}
+
+/// Builds a vendor-specific [[TtlsAvp]] (`V` flag set).
+pub fn TtlsAvp.vsa(vendor_id: u32, code: u32, mandatory: bool, data: [u8]) -> TtlsAvp {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() { out.push(data[i]) }
+    TtlsAvp { code, mandatory, vendor_id: .Some(vendor_id), data: out }
+}
+
+/// Builds a mandatory RFC 5281 `EAP-Message` (AVP Code 79) inner tunnel AVP.
+pub fn TtlsAvp.eap_message(eap_bytes: [u8]) -> TtlsAvp {
+    let out: Vec<u8> = Vec.with_capacity(eap_bytes.len())
+    for i in 0..eap_bytes.len() { out.push(eap_bytes[i]) }
+    TtlsAvp { code: ATTR_EAP_MESSAGE.to_u32(), mandatory: true, vendor_id: .None, data: out }
+}
+
+/// Encodes RFC 5281 §10 EAP-TTLS AVPs into inner TLS tunnel plaintext with 4-byte boundary padding.
+pub fn encode_ttls_avps(avps: [TtlsAvp]) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for i in 0..avps.len() {
+        let avp: view TtlsAvp = avps[i]
+        let has_vendor: bool = avp.vendor_id is .Some(_)
+        let hdr_len: u64 = if has_vendor { 12 } else { 8 }
+        let avp_len: u64 = hdr_len + avp.data.len()
+        // 24-bit AVP Length field and overall tunnel buffer cap.
+        if avp_len > 0x00ff_ffffu64 || avp_len > MAX_TTLS_AVP_BUF { fail .BadEap }
+        let pad: u64 = (4 - (avp_len % 4)) % 4
+        if out.len() + avp_len + pad > MAX_TTLS_AVP_BUF { fail .BufferOverflow }
+
+        out.push_u32_be(avp.code)
+        let flags: u8 = (if has_vendor { TTLS_AVP_FLAG_VENDOR } else { 0u8 })
+            | (if avp.mandatory { TTLS_AVP_FLAG_MANDATORY } else { 0u8 })
+        out.push_byte(flags)
+        out.push_byte(((avp_len >> 16u64) & 0xffu64).to_u8())
+        out.push_byte(((avp_len >> 8u64) & 0xffu64).to_u8())
+        out.push_byte((avp_len & 0xffu64).to_u8())
+        if avp.vendor_id is .Some(vid) {
+            out.push_u32_be(vid)
+        }
+        out.push_bytes(avp.data.view_of())
+        for _ in 0..pad { out.push_byte(0u8) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes RFC 5281 §10 EAP-TTLS AVPs from inner TLS tunnel plaintext.
+///
+/// Validates header lengths, reserved flag bits, and 4-byte alignment padding (allowing omitted
+/// trailing padding on the final AVP per RFC 5281 §10).
+pub fn decode_ttls_avps(bytes: [u8]) -> Vec<TtlsAvp> fails { Error } {
+    if bytes.len() > MAX_TTLS_AVP_BUF { fail .BufferOverflow }
+    let out: Vec<TtlsAvp> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        if at + 8 > bytes.len() { fail .BadEap }
+        let code: u32 = std.bytes.load_u32_be(bytes, at)
+        let flags: u8 = bytes[at + 4]
+        // RFC 5281 §10: reserved flag bits (0x3f) MUST be zero.
+        if (flags & 0x3fu8) != 0u8 { fail .BadEap }
+        let has_vendor: bool = (flags & TTLS_AVP_FLAG_VENDOR) != 0u8
+        let mandatory: bool = (flags & TTLS_AVP_FLAG_MANDATORY) != 0u8
+        let avp_len: u64 = (bytes[at + 5].to_u64() << 16u64)
+            | (bytes[at + 6].to_u64() << 8u64)
+            | bytes[at + 7].to_u64()
+        let hdr_len: u64 = if has_vendor { 12 } else { 8 }
+        if avp_len < hdr_len || at + avp_len > bytes.len() { fail .BadEap }
+
+        let vendor_id: Option<u32> = if has_vendor {
+            .Some(std.bytes.load_u32_be(bytes, at + 8))
+        } else {
+            .None
+        }
+        let dlen: u64 = avp_len - hdr_len
+        if dlen > bytes.len() - (at + hdr_len) { fail .BadEap }
+        let data: Vec<u8> = Vec.with_capacity(dlen)
+        for j in 0..dlen { data.push(bytes[at + hdr_len + j]) }
+        out.push(TtlsAvp { code, mandatory, vendor_id, data: move data })
+
+        let pad: u64 = (4 - (avp_len % 4)) % 4
+        let next_unpadded: u64 = at + avp_len
+        if next_unpadded == bytes.len() {
+            // Final AVP may omit trailing padding per RFC 5281 §10.
+            break
+        }
+        if next_unpadded + pad > bytes.len() { fail .BadEap }
+        at = next_unpadded + pad
+    }
+    out
+}
+
+// --- PEAPv0 / PEAPv1 Inner-EAP & EAP-Extensions TLV Codec ---
+
+/// EAP Type 33: Microsoft PEAP EAP-Extensions TLV carrier (`[MS-PEAP]` §2.2.2).
+pub const EAP_TYPE_PEAP_EXTENSIONS: u8 = 33
+
+/// Standard PEAP TLV types (`[MS-PEAP]` / `draft-josefsson-pppext-eap-tls-eap`).
+pub const PEAP_TLV_RESULT: u16 = 3
+pub const PEAP_TLV_NAK: u16 = 4
+pub const PEAP_TLV_CRYPTO_BINDING: u16 = 12
+
+/// PEAP Result TLV status values (`[MS-PEAP]` §2.2.3).
+pub const PEAP_RESULT_SUCCESS: u16 = 1
+pub const PEAP_RESULT_FAILURE: u16 = 2
+
+/// PEAP Crypto-Binding TLV sub-types (`[MS-PEAP]` §2.2.4).
+pub const PEAP_CRYPTO_BINDING_REQUEST: u8 = 0
+pub const PEAP_CRYPTO_BINDING_RESPONSE: u8 = 1
+
+/// PEAP protocol version governing inner-EAP framing.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum PeapVersion {
+    /// PEAPv0 (`[MS-PEAP]`): non-extension inner Request/Response omits the 4-byte EAP header.
+    V0,
+    /// PEAPv1 (`draft-josefsson-pppext-eap-tls-eap`): full RFC 3748 EAP header inside the tunnel.
+    V1,
+}
+
+/// Decoded or to-be-encoded PEAP EAP-Extensions TLV (carried inside EAP Type 33).
+///
+/// Note: verifying or computing `compound_mac` inside `CryptoBinding` requires TLS Exported
+/// Keying Material (RFC 5705 / RFC 8446 §7.5), which is not yet exposed by Blood's upstream
+/// `tls` package.
+@derive(std.Eq, std.Show)
+pub enum PeapTlv {
+    /// PEAP Result TLV (Type 3, Length 2: `PEAP_RESULT_SUCCESS` = 1, `PEAP_RESULT_FAILURE` = 2).
+    Result { mandatory: bool, status: u16 },
+    /// PEAP Crypto-Binding TLV (Type 12, Length 56: Version/Sub-Type/32B Nonce/20B Compound-MAC).
+    CryptoBinding {
+        mandatory: bool,
+        version: u8,
+        received_version: u8,
+        sub_type: u8,
+        nonce: [u8; 32],
+        compound_mac: [u8; 20],
+    },
+    /// Any other PEAP TLV (e.g. NAK TLV Type 4, Vendor-Specific Type 11, SoH Type 15).
+    Raw { mandatory: bool, tlv_type: u16, value: Vec<u8> },
+}
+
+priv fn push_peap_tlv_header(mut out: std.bytes.Bytes, mandatory: bool, tlv_type: u16, val_len: u64) fails { Error } {
+    if tlv_type > 0x3fffu16 || val_len > 65535 { fail .BadEap }
+    let header_word: u16 = tlv_type | (if mandatory { 0x8000u16 } else { 0u16 })
+    out.push_u16_be(header_word)
+    out.push_u16_be(val_len.to_u16())
+}
+
+/// Encodes one or more PEAP EAP-Extensions TLVs (`[MS-PEAP]` §2.2.2).
+pub fn encode_peap_tlvs(tlvs: [PeapTlv]) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for i in 0..tlvs.len() {
+        match tlvs[i] {
+            .Result { mandatory, status } => {
+                push_peap_tlv_header(mut out, mandatory, PEAP_TLV_RESULT, 2)?
+                out.push_u16_be(status)
+            },
+            .CryptoBinding { mandatory, version, received_version, sub_type, nonce, compound_mac } => {
+                push_peap_tlv_header(mut out, mandatory, PEAP_TLV_CRYPTO_BINDING, 56)?
+                out.push_byte(0u8)
+                out.push_byte(version)
+                out.push_byte(received_version)
+                out.push_byte(sub_type)
+                out.push_bytes(nonce)
+                out.push_bytes(compound_mac)
+            },
+            .Raw { mandatory, tlv_type, value } => {
+                if out.len() + 4 + value.len() > MAX_TTLS_AVP_BUF { fail .BufferOverflow }
+                push_peap_tlv_header(mut out, mandatory, tlv_type, value.len())?
+                out.push_bytes(value.view_of())
+            },
+        }
+        if out.len() > MAX_TTLS_AVP_BUF { fail .BufferOverflow }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes PEAP EAP-Extensions TLVs (`[MS-PEAP]` §2.2.2) from an EAP Type 33 payload.
+pub fn decode_peap_tlvs(bytes: [u8]) -> Vec<PeapTlv> fails { Error } {
+    if bytes.len() > MAX_TTLS_AVP_BUF { fail .BufferOverflow }
+    let out: Vec<PeapTlv> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        if at + 4 > bytes.len() { fail .BadEap }
+        let type_word: u16 = std.bytes.load_u16_be(bytes, at)
+        // Bit 14 (0x4000) is Reserved and must be 0.
+        if (type_word & 0x4000u16) != 0u16 { fail .BadEap }
+        let mandatory: bool = (type_word & 0x8000u16) != 0u16
+        let tlv_type: u16 = type_word & 0x3fffu16
+        let vlen: u64 = std.bytes.load_u16_be(bytes, at + 2).to_u64()
+        if at + 4 + vlen > bytes.len() { fail .BadEap }
+        let vstart: u64 = at + 4
+
+        if tlv_type == PEAP_TLV_RESULT {
+            if vlen != 2 { fail .BadEap }
+            let status: u16 = std.bytes.load_u16_be(bytes, vstart)
+            out.push(.Result { mandatory, status })
+        } else if tlv_type == PEAP_TLV_CRYPTO_BINDING {
+            if vlen != 56 { fail .BadEap }
+            let version: u8 = bytes[vstart + 1]
+            let received_version: u8 = bytes[vstart + 2]
+            let sub_type: u8 = bytes[vstart + 3]
+            let nonce: [u8; 32] = [0u8; 32]
+            for j in 0..32u64 { nonce[j] = bytes[vstart + 4 + j] }
+            let mac: [u8; 20] = [0u8; 20]
+            for j in 0..20u64 { mac[j] = bytes[vstart + 36 + j] }
+            out.push(.CryptoBinding {
+                mandatory,
+                version,
+                received_version,
+                sub_type,
+                nonce,
+                compound_mac: mac,
+            })
+        } else {
+            let val: Vec<u8> = Vec.with_capacity(vlen)
+            for j in 0..vlen { val.push(bytes[vstart + j]) }
+            out.push(.Raw { mandatory, tlv_type, value: move val })
+        }
+        at = vstart + vlen
+    }
+    out
+}
+
+/// Wraps encoded PEAP TLVs in an EAP-Extensions (Type 33) [[EapPacket]].
+pub fn peap_extensions_packet(code: EapCode, id: u8, tlvs: [PeapTlv]) -> EapPacket fails { Error } {
+    if !(code is .Request | .Response) { fail .BadEap }
+    let data: Vec<u8> = encode_peap_tlvs(tlvs)?
+    EapPacket { code, id, method: .Some(.Unknown(EAP_TYPE_PEAP_EXTENSIONS)), data }
+}
+
+/// Encodes an inner EAP packet for transmission inside a PEAPv0 or PEAPv1 TLS tunnel.
+///
+/// Under PEAPv0 (`[MS-PEAP]` §2.2.1), non-extension inner Request/Response frames omit the 4-byte
+/// EAP header (`[Type, Data...]`), while EAP-Extensions (Type 33) and PEAPv1 retain full RFC 3748
+/// EAP framing.
+pub fn encode_peap_inner_eap(version: PeapVersion, pkt: EapPacket) -> Vec<u8> fails { Error } {
+    match version {
+        .V1 => encode_eap(pkt)?,
+        .V0 => {
+            if pkt.method is .Some(.Unknown(m)) && m == EAP_TYPE_PEAP_EXTENSIONS {
+                return encode_eap(pkt)?
+            }
+            match pkt.code {
+                .Request | .Response => {
+                    let .Some(m) = pkt.method else { fail .BadEap }
+                    let out: Vec<u8> = Vec.with_capacity(1 + pkt.data.len())
+                    out.push(m.to_u8())
+                    for i in 0..pkt.data.len() { out.push(pkt.data[i]) }
+                    out
+                },
+                .Success | .Failure | .Unknown(_) => encode_eap(pkt)?,
+            }
+        },
+    }
+}
+
+/// Decodes an inner EAP packet received inside a PEAPv0 or PEAPv1 TLS tunnel.
+///
+/// Under PEAPv0, full-header EAP-Extensions (Type 33) frames are detected and decoded directly;
+/// headerless `[Type, Data...]` frames inherit `default_code` and `default_id` from the outer EAP
+/// packet.
+pub fn decode_peap_inner_eap(
+    version: PeapVersion,
+    bytes: [u8],
+    default_code: EapCode,
+    default_id: u8,
+) -> EapPacket fails { Error } {
+    if bytes.len() == 0 { fail .BadEap }
+    match version {
+        .V1 => decode_eap(bytes)?,
+        .V0 => {
+            // Detect full RFC 3748 header for EAP-Extensions (Type 33) or Success/Failure.
+            if bytes.len() >= 5 && (bytes[0] == 1u8 || bytes[0] == 2u8) {
+                let declared: u64 = std.bytes.load_u16_be(bytes, 2).to_u64()
+                if declared == bytes.len() && bytes[4] == EAP_TYPE_PEAP_EXTENSIONS {
+                    return decode_eap(bytes)?
+                }
+            }
+            if bytes.len() == 4 && (bytes[0] == 3u8 || bytes[0] == 4u8) && bytes[2] == 0u8 && bytes[3] == 4u8 {
+                return decode_eap(bytes)?
+            }
+            if !(default_code is .Request | .Response) { fail .BadEap }
+            let method: EapType = EapType.from_u8(bytes[0])
+            let data: Vec<u8> = Vec.with_capacity(bytes.len() - 1)
+            for i in 1..bytes.len() { data.push(bytes[i]) }
+            EapPacket { code: default_code, id: default_id, method: .Some(method), data }
+        },
+    }
 }

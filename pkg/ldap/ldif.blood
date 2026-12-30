@@ -1,0 +1,515 @@
+/// Clean-room RFC 2849 LDIF (LDAP Data Interchange Format) reader and writer (`namespace net.ldap`).
+///
+/// Supports line unfolding/folding, `#` comments, `version: 1`, `::` base64-encoded binary and
+/// non-ASCII values, `control:` lines, content records (`SearchEntry`), and change records
+/// (`add`, `delete`, `modify`, `modrdn`/`moddn`). Pure Blood, zero FFI, zero host capabilities.
+namespace net.ldap
+
+/// Default RFC 2849 line-wrapping column width for [[format_ldif_wrapped]].
+pub const DEFAULT_LDIF_LINE_WIDTH: u64 = 76u64
+
+/// One parsed RFC 2849 LDIF record (content entry or directory change record).
+@derive(std.Eq, std.Show)
+pub enum LdifRecord {
+    Entry(SearchEntry),
+    Add { req: AddRequest, controls: Vec<Control> = [] },
+    Delete { dn: str, controls: Vec<Control> = [] },
+    Modify { req: ModifyRequest, controls: Vec<Control> = [] },
+    ModifyDn { req: ModifyDnRequest, controls: Vec<Control> = [] },
+}
+
+priv struct UnfoldedLine {
+    line_no: u64,
+    bytes: Vec<u8>,
+}
+
+priv fn ldif_unfold_lines(raw: [u8]) -> Vec<UnfoldedLine> {
+    let out: Vec<UnfoldedLine> = []
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let line_no: u64 = 1u64
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && raw[pos] != '\n' { pos += 1u64 }
+        let end: u64 = if pos > start && raw[pos - 1u64] == '\r' { pos - 1u64 } else { pos }
+        if pos < n && raw[pos] == '\n' { pos += 1u64 }
+
+        // RFC 2849 §2: a line beginning with a single SPACE folds onto the previous line.
+        if end > start && raw[start] == ' ' && !out.is_empty() {
+            let last_idx: u64 = out.len() - 1u64
+            if !out[last_idx].bytes.is_empty() {
+                for i in (start + 1u64)..end {
+                    out[last_idx].bytes.push(raw[i])
+                }
+                line_no += 1u64
+                continue
+            }
+        }
+        let line_bytes: Vec<u8> = std.slice.to_vec(raw[start..end])
+        out.push(UnfoldedLine { line_no, bytes: move line_bytes })
+        line_no += 1u64
+    }
+    out
+}
+
+priv fn ldif_decode_b64(bytes: [u8], line: u64) -> Vec<u8> fails { Error } {
+    std.enc.base64_decode_vec(bytes, .Standard) catch {
+        _ => fail .BadLdif { line, reason: "invalid base64 value in LDIF" }
+    }
+}
+
+/// Parses an LDIF `attr: value` or `attr:: base64` line into `(name, raw_value_bytes)`.
+priv fn ldif_parse_attr_line(line_bytes: [u8], line_no: u64) -> (str, Vec<u8>) fails { Error } {
+    let n: u64 = line_bytes.len()
+    let colon_opt: Option<u64> = .None
+    for i in 0..n {
+        if line_bytes[i] == ':' {
+            colon_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(colon) = colon_opt else {
+        fail .BadLdif { line: line_no, reason: "expected ':' in LDIF attribute line" }
+    }
+    if colon == 0u64 {
+        fail .BadLdif { line: line_no, reason: "empty attribute name in LDIF" }
+    }
+    let name: str = ber_decode_str(line_bytes[0..colon]) catch {
+        _ => fail .BadLdif { line: line_no, reason: "invalid UTF-8 in LDIF attribute name" }
+    }
+    let pos: u64 = colon + 1u64
+    let is_b64: bool = false
+    if pos < n && line_bytes[pos] == ':' {
+        is_b64 = true
+        pos += 1u64
+    } else if pos < n && line_bytes[pos] == '<' {
+        fail .BadLdif { line: line_no, reason: "external URL values (:<) are not loaded automatically" }
+    }
+    while pos < n && line_bytes[pos] == ' ' { pos += 1u64 }
+    let val: Vec<u8> = if is_b64 {
+        ldif_decode_b64(line_bytes[pos..n], line_no)?
+    } else {
+        std.slice.to_vec(line_bytes[pos..n])
+    }
+    (name, val)
+}
+
+priv fn ldif_bytes_to_str(bytes: [u8], line_no: u64) -> str fails { Error } {
+    ber_decode_str(bytes) catch {
+        _ => fail .BadLdif { line: line_no, reason: "expected valid UTF-8 in LDIF string field" }
+    }
+}
+
+priv fn ldif_push_attr(mut attrs: Vec<Attribute>, name: str, move val: Vec<u8>) {
+    for i in 0..attrs.len() {
+        if attrs[i].name.eq_ignore_ascii_case(name) {
+            attrs[i].values.push(move val)
+            return
+        }
+    }
+    attrs.push(Attribute { name: name.clone(), values: [move val] })
+}
+
+priv fn ldif_parse_control_val(val_bytes: [u8], line_no: u64) -> Control fails { Error } {
+    let n: u64 = val_bytes.len()
+    let pos: u64 = 0u64
+    while pos < n && val_bytes[pos] == ' ' { pos += 1u64 }
+    let oid_start: u64 = pos
+    while pos < n && val_bytes[pos] != ' ' && val_bytes[pos] != ':' { pos += 1u64 }
+    if pos == oid_start { fail .BadLdif { line: line_no, reason: "missing control OID in LDIF" } }
+    let oid: str = ldif_bytes_to_str(val_bytes[oid_start..pos], line_no)?
+    while pos < n && val_bytes[pos] == ' ' { pos += 1u64 }
+
+    let critical: bool = false
+    if pos < n && val_bytes[pos] != ':' {
+        let crit_start: u64 = pos
+        while pos < n && val_bytes[pos] != ' ' && val_bytes[pos] != ':' { pos += 1u64 }
+        let crit_s: str = ldif_bytes_to_str(val_bytes[crit_start..pos], line_no)?
+        if crit_s.eq_ignore_ascii_case("true") {
+            critical = true
+        } else if crit_s.eq_ignore_ascii_case("false") {
+            critical = false
+        } else {
+            fail .BadLdif { line: line_no, reason: "invalid control criticality in LDIF" }
+        }
+        while pos < n && val_bytes[pos] == ' ' { pos += 1u64 }
+    }
+
+    let value: Option<Vec<u8>> = if pos < n {
+        if val_bytes[pos] != ':' {
+            fail .BadLdif { line: line_no, reason: "expected ':' before LDIF control value" }
+        }
+        pos += 1u64
+        let is_b64: bool = false
+        if pos < n && val_bytes[pos] == ':' {
+            is_b64 = true
+            pos += 1u64
+        } else if pos < n && val_bytes[pos] == '<' {
+            fail .BadLdif { line: line_no, reason: "external URL control values (:<) are not supported" }
+        }
+        while pos < n && val_bytes[pos] == ' ' { pos += 1u64 }
+        if is_b64 {
+            .Some(ldif_decode_b64(val_bytes[pos..n], line_no)?)
+        } else {
+            .Some(std.slice.to_vec(val_bytes[pos..n]))
+        }
+    } else {
+        .None
+    }
+    Control { oid, critical, value }
+}
+
+priv fn ldif_parse_record(rec_lines: [UnfoldedLine]) -> LdifRecord fails { Error } {
+    let first_no: u64 = rec_lines[0].line_no
+    let (dn_key, dn_val): (str, Vec<u8>) = ldif_parse_attr_line(rec_lines[0].bytes.view_of(), first_no)?
+    if !dn_key.eq_ignore_ascii_case("dn") {
+        fail .BadLdif { line: first_no, reason: "LDIF record must begin with 'dn:'" }
+    }
+    let dn: str = ldif_bytes_to_str(dn_val.view_of(), first_no)?
+
+    let idx: u64 = 1u64
+    let controls: Vec<Control> = []
+    while idx < rec_lines.len() {
+        let lno: u64 = rec_lines[idx].line_no
+        let (k, v): (str, Vec<u8>) = ldif_parse_attr_line(rec_lines[idx].bytes.view_of(), lno)?
+        if k.eq_ignore_ascii_case("control") {
+            controls.push(ldif_parse_control_val(v.view_of(), lno)?)
+            idx += 1u64
+        } else {
+            break
+        }
+    }
+
+    // Check for `changetype:`.
+    if idx < rec_lines.len() {
+        let lno: u64 = rec_lines[idx].line_no
+        let (k, v): (str, Vec<u8>) = ldif_parse_attr_line(rec_lines[idx].bytes.view_of(), lno)?
+        if k.eq_ignore_ascii_case("changetype") {
+            let ct: str = ldif_bytes_to_str(v.view_of(), lno)?
+            idx += 1u64
+            if ct.eq_ignore_ascii_case("add") {
+                let attrs: Vec<Attribute> = []
+                while idx < rec_lines.len() {
+                    let alno: u64 = rec_lines[idx].line_no
+                    let (ak, av): (str, Vec<u8>) = ldif_parse_attr_line(rec_lines[idx].bytes.view_of(), alno)?
+                    ldif_push_attr(mut attrs, ak, move av)
+                    idx += 1u64
+                }
+                return .Add { req: AddRequest { dn, attrs }, controls }
+            }
+            if ct.eq_ignore_ascii_case("delete") {
+                if idx < rec_lines.len() {
+                    fail .BadLdif { line: rec_lines[idx].line_no, reason: "unexpected lines in delete record" }
+                }
+                return .Delete { dn, controls }
+            }
+            if ct.eq_ignore_ascii_case("modify") {
+                let changes: Vec<ModifyChange> = []
+                while idx < rec_lines.len() {
+                    let mlno: u64 = rec_lines[idx].line_no
+                    if std.bytes.eq(rec_lines[idx].bytes.view_of(), b"-") {
+                        idx += 1u64
+                        continue
+                    }
+                    let (op_k, op_v): (str, Vec<u8>) = ldif_parse_attr_line(rec_lines[idx].bytes.view_of(), mlno)?
+                    let mod_op: ModifyOp = if op_k.eq_ignore_ascii_case("add") {
+                        .Add
+                    } else if op_k.eq_ignore_ascii_case("delete") {
+                        .Delete
+                    } else if op_k.eq_ignore_ascii_case("replace") {
+                        .Replace
+                    } else {
+                        fail .BadLdif { line: mlno, reason: "expected add/delete/replace in modify record" }
+                    }
+                    let target_attr: str = ldif_bytes_to_str(op_v.view_of(), mlno)?
+                    if target_attr.is_empty() {
+                        fail .BadLdif { line: mlno, reason: "empty target attribute in modify record" }
+                    }
+                    idx += 1u64
+                    let values: Vec<Vec<u8>> = []
+                    while idx < rec_lines.len() {
+                        if std.bytes.eq(rec_lines[idx].bytes.view_of(), b"-") {
+                            idx += 1u64
+                            break
+                        }
+                        let vlno: u64 = rec_lines[idx].line_no
+                        let (vk, vv): (str, Vec<u8>) = ldif_parse_attr_line(rec_lines[idx].bytes.view_of(), vlno)?
+                        if !vk.eq_ignore_ascii_case(target_attr) {
+                            fail .BadLdif { line: vlno, reason: "modify value attribute does not match modify spec" }
+                        }
+                        values.push(move vv)
+                        idx += 1u64
+                    }
+                    changes.push(ModifyChange { op: mod_op, attr: target_attr, values })
+                }
+                return .Modify { req: ModifyRequest { dn, changes }, controls }
+            }
+            if ct.eq_ignore_ascii_case("modrdn") || ct.eq_ignore_ascii_case("moddn") {
+                let new_rdn: Option<str> = .None
+                let delete_old_rdn: Option<bool> = .None
+                let new_superior: Option<str> = .None
+                while idx < rec_lines.len() {
+                    let rlno: u64 = rec_lines[idx].line_no
+                    let (rk, rv): (str, Vec<u8>) = ldif_parse_attr_line(rec_lines[idx].bytes.view_of(), rlno)?
+                    let rvs: str = ldif_bytes_to_str(rv.view_of(), rlno)?
+                    if rk.eq_ignore_ascii_case("newrdn") {
+                        new_rdn = .Some(rvs)
+                    } else if rk.eq_ignore_ascii_case("deleteoldrdn") {
+                        if rvs == "1" {
+                            delete_old_rdn = .Some(true)
+                        } else if rvs == "0" {
+                            delete_old_rdn = .Some(false)
+                        } else {
+                            fail .BadLdif { line: rlno, reason: "deleteoldrdn must be '0' or '1'" }
+                        }
+                    } else if rk.eq_ignore_ascii_case("newsuperior") {
+                        new_superior = .Some(rvs)
+                    } else {
+                        fail .BadLdif { line: rlno, reason: "unexpected directive in modrdn record" }
+                    }
+                    idx += 1u64
+                }
+                let .Some(rdn_val) = new_rdn else {
+                    fail .BadLdif { line: lno, reason: "modrdn record missing newrdn" }
+                }
+                let .Some(del_old) = delete_old_rdn else {
+                    fail .BadLdif { line: lno, reason: "modrdn record missing deleteoldrdn" }
+                }
+                return .ModifyDn {
+                    req: ModifyDnRequest { dn, new_rdn: rdn_val, delete_old_rdn: del_old, new_superior },
+                    controls,
+                }
+            }
+            fail .BadLdif { line: lno, reason: "unknown changetype in LDIF record" }
+        }
+    }
+
+    if !controls.is_empty() {
+        fail .BadLdif { line: first_no, reason: "controls are only valid on LDIF change records" }
+    }
+    let attrs: Vec<Attribute> = []
+    while idx < rec_lines.len() {
+        let lno: u64 = rec_lines[idx].line_no
+        let (k, v): (str, Vec<u8>) = ldif_parse_attr_line(rec_lines[idx].bytes.view_of(), lno)?
+        ldif_push_attr(mut attrs, k, move v)
+        idx += 1u64
+    }
+    .Entry(SearchEntry { dn, attrs })
+}
+
+/// Parses an RFC 2849 LDIF document into a list of [[LdifRecord]]s (content entries and/or
+/// change records).
+pub fn parse_ldif(input: str) -> Vec<LdifRecord> fails { Error } {
+    let raw: [u8] = input
+    let lines: Vec<UnfoldedLine> = ldif_unfold_lines(raw)
+    let records: Vec<LdifRecord> = []
+    let cur: Vec<UnfoldedLine> = []
+    let seen_version: bool = false
+
+    for i in 0..lines.len() {
+        let lb: [u8] = lines[i].bytes.view_of()
+        // Comment lines start with '#' and are ignored without breaking a record.
+        if !lb.is_empty() && lb[0] == '#' {
+            continue
+        }
+        if lb.is_empty() {
+            if !cur.is_empty() {
+                records.push(ldif_parse_record(cur.view_of())?)
+                cur.clear()
+            }
+            continue
+        }
+        // Optional `version: 1` header before the first record.
+        if records.is_empty() && cur.is_empty() && !seen_version {
+            if (try ldif_parse_attr_line(lb, lines[i].line_no)) is .Ok((k, v)) {
+                if k.eq_ignore_ascii_case("version") {
+                    let vs: str = ldif_bytes_to_str(v.view_of(), lines[i].line_no)?
+                    if vs.trim() != "1" {
+                        fail .BadLdif { line: lines[i].line_no, reason: "unsupported LDIF version" }
+                    }
+                    seen_version = true
+                    continue
+                }
+            }
+        }
+        cur.push(UnfoldedLine { line_no: lines[i].line_no, bytes: std.slice.to_vec(lb) })
+    }
+    if !cur.is_empty() {
+        records.push(ldif_parse_record(cur.view_of())?)
+    }
+    records
+}
+
+// ---------------------------------------------------------------------------
+// RFC 2849 LDIF Writer
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `bytes` can be emitted verbatim as an RFC 2849 SAFE-STRING without base64.
+pub fn is_ldif_safe_bytes(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n == 0u64 { return true }
+    let first: u8 = bytes[0]
+    if first < 0x21u8 || first > 0x7eu8 || first == ':' || first == '<' {
+        return false
+    }
+    if bytes[n - 1u64] == ' ' {
+        return false
+    }
+    for i in 1..n {
+        let b: u8 = bytes[i]
+        if b < 0x20u8 || b > 0x7eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ldif_encode_b64(bytes: [u8]) -> str {
+    let out_len: u64 = std.enc.base64_encoded_len(bytes.len(), .Standard)
+    let buf: Vec<u8> = Vec.filled(out_len, 0u8)
+    let written: u64 = std.enc.base64_encode_into(bytes, .Standard, mut buf.slice_mut(0u64, out_len))
+    let out: str = ""
+    for i in 0..written {
+        out.push_byte(buf[i] & 0x7fu8)
+    }
+    out
+}
+
+priv fn ldif_write_folded_line(line: str, width: u64, mut out: str) {
+    let raw: [u8] = line
+    if width == 0u64 || raw.len() <= width {
+        out.push(line)
+        out.push_byte('\n')
+        return
+    }
+    let pos: u64 = 0u64
+    let first: bool = true
+    while pos < raw.len() {
+        let chunk_max: u64 = if first { width } else if width > 1u64 { width - 1u64 } else { 1u64 }
+        let rem: u64 = raw.len() - pos
+        let take: u64 = if rem < chunk_max { rem } else { chunk_max }
+        if !first { out.push_byte(' ') }
+        for i in 0..take {
+            out.push_byte(raw[pos + i] & 0x7fu8)
+        }
+        out.push_byte('\n')
+        pos += take
+        first = false
+    }
+}
+
+priv fn ldif_emit_kv(name: str, val: [u8], width: u64, mut out: str) {
+    let line: str = ""
+    line.push(name)
+    if is_ldif_safe_bytes(val) {
+        line.push(": ")
+        for i in 0..val.len() {
+            line.push_byte(val[i] & 0x7fu8)
+        }
+    } else {
+        line.push(":: ")
+        line.push(ldif_encode_b64(val))
+    }
+    ldif_write_folded_line(line, width, mut out)
+}
+
+priv fn ldif_emit_controls(controls: [Control], width: u64, mut out: str) {
+    for i in 0..controls.len() {
+        let line: str = "control: "
+        line.push(controls[i].oid)
+        line.push(if controls[i].critical { " true" } else { " false" })
+        if controls[i].value is .Some(v) {
+            let vbytes: [u8] = v.view_of()
+            if is_ldif_safe_bytes(vbytes) {
+                line.push(": ")
+                for j in 0..vbytes.len() {
+                    line.push_byte(vbytes[j] & 0x7fu8)
+                }
+            } else {
+                line.push(":: ")
+                line.push(ldif_encode_b64(vbytes))
+            }
+        }
+        ldif_write_folded_line(line, width, mut out)
+    }
+}
+
+/// Formats a single [[LdifRecord]] into RFC 2849 LDIF text with optional column wrapping (`width == 0` disables folding).
+pub fn format_ldif_record(rec: LdifRecord, width: u64) -> str {
+    let out: str = ""
+    match rec {
+        .Entry(e) => {
+            ldif_emit_kv("dn", std.bytes.of_str(e.dn).view_of(), width, mut out)
+            for i in 0..e.attrs.len() {
+                for j in 0..e.attrs[i].values.len() {
+                    ldif_emit_kv(e.attrs[i].name, e.attrs[i].values[j].view_of(), width, mut out)
+                }
+            }
+        },
+        .Add { req, controls } => {
+            ldif_emit_kv("dn", std.bytes.of_str(req.dn).view_of(), width, mut out)
+            ldif_emit_controls(controls.view_of(), width, mut out)
+            ldif_write_folded_line("changetype: add", width, mut out)
+            for i in 0..req.attrs.len() {
+                for j in 0..req.attrs[i].values.len() {
+                    ldif_emit_kv(req.attrs[i].name, req.attrs[i].values[j].view_of(), width, mut out)
+                }
+            }
+        },
+        .Delete { dn, controls } => {
+            ldif_emit_kv("dn", std.bytes.of_str(dn).view_of(), width, mut out)
+            ldif_emit_controls(controls.view_of(), width, mut out)
+            ldif_write_folded_line("changetype: delete", width, mut out)
+        },
+        .Modify { req, controls } => {
+            ldif_emit_kv("dn", std.bytes.of_str(req.dn).view_of(), width, mut out)
+            ldif_emit_controls(controls.view_of(), width, mut out)
+            ldif_write_folded_line("changetype: modify", width, mut out)
+            for i in 0..req.changes.len() {
+                let ch: ModifyChange = req.changes[i]
+                let op_name: str = match ch.op {
+                    .Add => "add",
+                    .Delete => "delete",
+                    .Replace => "replace",
+                }
+                ldif_emit_kv(op_name, std.bytes.of_str(ch.attr).view_of(), width, mut out)
+                for j in 0..ch.values.len() {
+                    ldif_emit_kv(ch.attr, ch.values[j].view_of(), width, mut out)
+                }
+                out.push("-\n")
+            }
+        },
+        .ModifyDn { req, controls } => {
+            ldif_emit_kv("dn", std.bytes.of_str(req.dn).view_of(), width, mut out)
+            ldif_emit_controls(controls.view_of(), width, mut out)
+            ldif_write_folded_line("changetype: modrdn", width, mut out)
+            ldif_emit_kv("newrdn", std.bytes.of_str(req.new_rdn).view_of(), width, mut out)
+            ldif_write_folded_line(if req.delete_old_rdn { "deleteoldrdn: 1" } else { "deleteoldrdn: 0" }, width, mut out)
+            if req.new_superior is .Some(sup) {
+                ldif_emit_kv("newsuperior", std.bytes.of_str(sup).view_of(), width, mut out)
+            }
+        },
+    }
+    out
+}
+
+/// Formats a list of [[LdifRecord]]s into a complete RFC 2849 LDIF document with `version: 1`
+/// and line folding at `width` columns (`width == 0` disables folding).
+pub fn format_ldif_wrapped(records: [LdifRecord], width: u64) -> str {
+    let out: str = "version: 1\n"
+    for i in 0..records.len() {
+        out.push_byte('\n')
+        out.push(format_ldif_record(records[i], width))
+    }
+    out
+}
+
+/// Formats a list of [[LdifRecord]]s into RFC 2849 LDIF text wrapped at [[DEFAULT_LDIF_LINE_WIDTH]] (76 columns).
+pub fn format_ldif(records: [LdifRecord]) -> str {
+    format_ldif_wrapped(records, DEFAULT_LDIF_LINE_WIDTH)
+}
+
+/// Convenience helper formatting a single [[SearchEntry]] as an LDIF content record.
+pub fn format_ldif_entry(entry: SearchEntry) -> str {
+    format_ldif_record(.Entry(entry.clone()), DEFAULT_LDIF_LINE_WIDTH)
+}

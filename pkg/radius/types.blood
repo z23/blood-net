@@ -7,6 +7,18 @@ pub const PORT_ACCT: u16 = 1813
 pub const PORT_COA: u16 = 3799
 pub const PORT_RADSEC: u16 = 2083
 
+/// Default shared secret mandated by RFC 6614 §3.4 for RadSec (RADIUS over TLS).
+pub const RADSEC_DEFAULT_SECRET: str = "radsec"
+
+/// IANA ALPN protocol identifier for RadSec / RADIUS over TLS (RFC 6614 / RFC 7301).
+pub const RADSEC_ALPN: str = "radius/tls"
+
+/// Maximum nested TLV recursion depth permitted by [[encode_tlvs]] and [[decode_tlvs]] (RFC 6929 §2.3).
+pub const MAX_TLV_DEPTH: u64 = 8
+
+/// Default maximum TLV elements decoded per level to prevent amplification DoS.
+pub const MAX_TLV_COUNT: u64 = 256
+
 /// Header and packet bounds (RFC 2865 §3, RFC 6613).
 pub const HEADER_LEN: u64 = 20
 pub const MAX_PACKET_LEN: u64 = 4096
@@ -130,6 +142,7 @@ pub enum Error {
     BadPassword,
     BadEncryptedAttr,
     BadExtendedAttr,
+    BadTlv { offset: u64 },
     BadEap,
     BadDictionary { line: u64 },
     ProxyStateMismatch,
@@ -137,6 +150,12 @@ pub enum Error {
     BufferOverflow,
     InvalidSecret,
     UnexpectedId { expected: u8, got: u8 },
+    UnexpectedCode { expected_for: Code, got: Code },
+    ConnectionClosed,
+    TlsError { detail: str },
+    NoServers,
+    UnknownClient,
+    MaxChallengeRounds,
     Timeout,
     Io(std.sys.IoError),
     RandomFailed(std.os.Errno),
@@ -213,6 +232,19 @@ pub fn Code.uses_md5_request_auth(code: Code) -> bool {
 /// Returns `true` for Access-Request / Access-Accept / Access-Reject / Access-Challenge codes.
 pub fn Code.is_access(code: Code) -> bool {
     code is .AccessRequest | .AccessAccept | .AccessReject | .AccessChallenge
+}
+
+/// Returns `true` when `resp` is a valid RFC RADIUS response packet code for request `req`
+/// (RFC 2865, RFC 2866, RFC 5176, RFC 5997).
+pub fn Code.is_valid_response_for(resp: Code, req: Code) -> bool {
+    match req {
+        .AccessRequest => resp is .AccessAccept | .AccessReject | .AccessChallenge,
+        .AccountingRequest => resp is .AccountingResponse,
+        .StatusServer => resp is .AccessAccept | .AccountingResponse,
+        .CoaRequest => resp is .CoaAck | .CoaNak,
+        .DisconnectRequest => resp is .DisconnectAck | .DisconnectNak,
+        _ => false,
+    }
 }
 
 /// Decoded RFC 2865 §5.26 Vendor-Specific Attribute sub-TLV (standard 1-byte type, 1-byte length).
@@ -315,6 +347,18 @@ pub fn Attribute.text(kind: u8, s: str) -> Attribute {
 pub fn Attribute.u32(kind: u8, v: u32) -> Attribute {
     let out: Vec<u8> = Vec.filled(4, 0u8)
     std.bytes.store_u32_be_slice(mut out.slice_mut(0, 4), 0, v)
+    Attribute { kind, value: out }
+}
+
+/// Builds a 1-byte unsigned integer (`byte` / RFC 8044) attribute.
+pub fn Attribute.u8(kind: u8, v: u8) -> Attribute {
+    Attribute { kind, value: [v] }
+}
+
+/// Builds a 16-bit unsigned big-endian integer (`short` / RFC 8044) attribute.
+pub fn Attribute.u16(kind: u8, v: u16) -> Attribute {
+    let out: Vec<u8> = Vec.filled(2, 0u8)
+    std.bytes.store_u16_be_slice(mut out.slice_mut(0, 2), 0, v)
     Attribute { kind, value: out }
 }
 
@@ -533,6 +577,18 @@ pub fn Attribute.as_str(attr: Attribute) -> str fails { std.Malformed } {
 pub fn Attribute.as_u32(attr: Attribute) -> u32 fails { Error } {
     if attr.value.len() != 4 { fail .BadAttribute { offset: 0 } }
     std.bytes.load_u32_be(attr.value.view_of(), 0)
+}
+
+/// Decodes `attr`'s 1-byte value as a `u8` (`byte` / RFC 8044).
+pub fn Attribute.as_u8(attr: Attribute) -> u8 fails { Error } {
+    if attr.value.len() != 1 { fail .BadAttribute { offset: 0 } }
+    attr.value[0]
+}
+
+/// Decodes `attr`'s 2-byte value as a big-endian `u16` (`short` / RFC 8044).
+pub fn Attribute.as_u16(attr: Attribute) -> u16 fails { Error } {
+    if attr.value.len() != 2 { fail .BadAttribute { offset: 0 } }
+    std.bytes.load_u16_be(attr.value.view_of(), 0)
 }
 
 /// Decodes `attr`'s 4-byte value as a big-endian signed `i32`.
@@ -791,6 +847,136 @@ pub fn ExtendedAttr.to_attributes(ext: ExtendedAttr) -> Vec<Attribute> fails { E
     }
 
     fail .BadExtendedAttr
+}
+
+/// Decoded or to-be-encoded RFC 6929 §2.3 TLV attribute (may contain nested child TLVs).
+///
+/// When `children` is non-empty, [[encode_tlvs]] recursively encodes `children` as the TLV's
+/// value payload (and requires `value` to be empty to avoid ambiguity).
+@derive(std.Eq, std.Show)
+pub struct TlvAttr {
+    /// TLV-Type (`1..=255`; `0` is reserved per RFC 6929 §2.3).
+    pub kind: u8,
+    /// Raw leaf value octets (`1..=253` bytes when encoded as a leaf TLV).
+    pub value: Vec<u8> = [],
+    /// Nested child TLVs (for container TLVs per RFC 6929 §2.3).
+    pub children: Vec<TlvAttr> = [],
+}
+
+/// Builds a leaf [[TlvAttr]] from raw bytes.
+pub fn TlvAttr.bytes(kind: u8, data: [u8]) -> TlvAttr {
+    let value: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0..data.len() { value.push(data[i]) }
+    TlvAttr { kind, value }
+}
+
+/// Builds a leaf [[TlvAttr]] from UTF-8 text.
+pub fn TlvAttr.text(kind: u8, s: str) -> TlvAttr {
+    TlvAttr { kind, value: std.bytes.of_str(s) }
+}
+
+/// Builds a leaf 32-bit big-endian integer [[TlvAttr]].
+pub fn TlvAttr.u32(kind: u8, v: u32) -> TlvAttr {
+    let out: Vec<u8> = Vec.filled(4, 0u8)
+    std.bytes.store_u32_be_slice(mut out.slice_mut(0, 4), 0, v)
+    TlvAttr { kind, value: out }
+}
+
+/// Builds a container [[TlvAttr]] holding nested child TLVs.
+pub fn TlvAttr.container(kind: u8, move children: Vec<TlvAttr>) -> TlvAttr {
+    TlvAttr { kind, value: [], children }
+}
+
+/// Decodes one level of nested child TLVs from a leaf [[TlvAttr]]'s `value` payload.
+pub fn TlvAttr.decode_children(tlv: TlvAttr) -> Vec<TlvAttr> fails { Error } {
+    decode_tlvs(tlv.value.view_of())?
+}
+
+priv fn encode_tlvs_inner(tlvs: [TlvAttr], depth: u64, max_depth: u64) -> Vec<u8> fails { Error } {
+    if depth > max_depth { fail .BadTlv { offset: 0 } }
+    if tlvs.len() == 0 { fail .BadTlv { offset: 0 } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    for i in 0..tlvs.len() {
+        let t: view TlvAttr = tlvs[i]
+        if t.kind == 0u8 { fail .BadTlv { offset: out.len() } }
+        let has_children: bool = t.children.len() > 0
+        if has_children && t.value.len() > 0 { fail .BadTlv { offset: out.len() } }
+        let payload: Vec<u8> = if has_children {
+            encode_tlvs_inner(t.children.view_of(), depth + 1, max_depth)?
+        } else {
+            t.value.clone()
+        }
+        // RFC 6929 §2.3: TLV-Length is 1 octet in 3..=255, so TLV-Value is 1..=253 octets.
+        if payload.len() == 0 || payload.len() > 253 { fail .BadTlv { offset: out.len() } }
+        if out.len() + 2 + payload.len() > MAX_TCP_PACKET_LEN { fail .PacketTooLarge }
+        out.push_byte(t.kind)
+        out.push_byte((payload.len() + 2).to_u8())
+        out.push_bytes(payload.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes one or more RFC 6929 §2.3 TLVs (including nested `children`) with a custom maximum
+/// nesting depth (clamped to [[MAX_TLV_DEPTH]]).
+pub fn encode_tlvs_with_max_depth(tlvs: [TlvAttr], max_depth: u64) -> Vec<u8> fails { Error } {
+    let eff_depth: u64 = if max_depth > MAX_TLV_DEPTH { MAX_TLV_DEPTH } else { max_depth }
+    encode_tlvs_inner(tlvs, 0, eff_depth)?
+}
+
+/// Encodes one or more RFC 6929 §2.3 TLVs (including nested `children`, up to [[MAX_TLV_DEPTH]]
+/// levels deep) into wire bytes suitable for an [[ExtendedAttr]] value.
+pub fn encode_tlvs(tlvs: [TlvAttr]) -> Vec<u8> fails { Error } {
+    encode_tlvs_with_max_depth(tlvs, MAX_TLV_DEPTH)?
+}
+
+/// Decodes one level of RFC 6929 §2.3 TLVs from `bytes`, enforcing a maximum element count
+/// `max_tlvs` and RFC 6929 §2.3 type (`1..=255`) and length (`3..=255`) bounds.
+pub fn decode_tlvs_bounded(bytes: [u8], max_tlvs: u64) -> Vec<TlvAttr> fails { Error } {
+    if bytes.len() == 0 { fail .BadTlv { offset: 0 } }
+    if bytes.len() > MAX_TCP_PACKET_LEN { fail .PacketTooLarge }
+    let limit: u64 = if max_tlvs == 0 { 1 } else { max_tlvs }
+    let out: Vec<TlvAttr> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        if out.len() >= limit { fail .BufferOverflow }
+        if at + 2 > bytes.len() { fail .BadTlv { offset: at } }
+        let kind: u8 = bytes[at]
+        let tlen: u64 = bytes[at + 1].to_u64()
+        // RFC 6929 §2.3: TLV-Type 0 is reserved; minimum TLV-Length is 3 (at least 1 value octet).
+        if kind == 0u8 || tlen < 3 || at + tlen > bytes.len() {
+            fail .BadTlv { offset: at }
+        }
+        let vlen: u64 = tlen - 2
+        let val: Vec<u8> = Vec.with_capacity(vlen)
+        for j in 0..vlen { val.push(bytes[at + 2 + j]) }
+        out.push(TlvAttr { kind, value: move val })
+        at += tlen
+    }
+    out
+}
+
+/// Decodes one level of RFC 6929 §2.3 TLVs from `bytes` (up to [[MAX_TLV_COUNT]] TLVs).
+///
+/// For nested container TLVs, call [[TlvAttr.decode_children]] or [[Dictionary.decode_tlvs]].
+pub fn decode_tlvs(bytes: [u8]) -> Vec<TlvAttr> fails { Error } {
+    decode_tlvs_bounded(bytes, MAX_TLV_COUNT)?
+}
+
+/// Builds an [[ExtendedAttr]] whose payload is the RFC 6929 §2.3 encoding of `tlvs`.
+pub fn ExtendedAttr.with_tlvs(
+    space: u8,
+    ext_type: u8,
+    evs_vendor_id: Option<u32>,
+    evs_type: Option<u8>,
+    tlvs: [TlvAttr],
+) -> ExtendedAttr fails { Error } {
+    let encoded: Vec<u8> = encode_tlvs(tlvs)?
+    ExtendedAttr { space, ext_type, evs_vendor_id, evs_type, value: encoded }
+}
+
+/// Decodes `ext.value` as one level of RFC 6929 §2.3 TLVs.
+pub fn ExtendedAttr.as_tlvs(ext: ExtendedAttr) -> Vec<TlvAttr> fails { Error } {
+    decode_tlvs(ext.value.view_of())?
 }
 
 /// A decoded or to-be-encoded RADIUS packet.

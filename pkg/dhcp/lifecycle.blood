@@ -1,7 +1,12 @@
-/// Pure sans-I/O DHCPv4 Lease Lifecycle FSM (RFC 2131 §4.4: T1/T2 Renew/Rebind/Release/Decline)
+/// Pure sans-I/O DHCPv4 Lease Lifecycle FSM (RFC 2131 §4.4: Selecting/Requesting/InitReboot/Rebooting/
+/// Bound/T1 Renew/T2 Rebind/Release/Decline with `net.pool.Backoff` retransmits),
+/// full RFC 8415 DHCPv6 Lease Lifecycle FSM (`LeaseFsmV6`: IA_NA + IA_PD, T1/T2, preferred/valid
+/// lifetimes, RapidCommit, Confirm, Release, Decline, Reconfigure, RFC 8415 §15 retransmission backoff),
 /// and DHCPv4/DHCPv6 lifecycle & Leasequery message builders (`namespace net.dhcp`).
 /// Pure `needs {}`, zero FFI.
 namespace net.dhcp
+
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
 
 // --- Additional DHCPv4 Builders ---
 
@@ -27,6 +32,10 @@ pub fn build_v4_decline(
 
 priv fn next_xid(x: u32) -> u32 {
     if x == 0xffff_ffffu32 { 0u32 } else { x + 1u32 }
+}
+
+priv fn next_v6_txid(x: u32) -> u32 {
+    (x + 1u32) & 0x00ff_ffffu32
 }
 
 /// Builds a unicast DHCPv4 `REQUEST` for RFC 2131 §4.3.2 RENEWING state (`ciaddr = leased_ip`,
@@ -80,6 +89,8 @@ pub fn build_v4_rebind(
 @derive(std.Eq, std.Hash, std.Show, Copy)
 pub enum LeaseStateV4 {
     Init,
+    InitReboot,
+    Rebooting,
     Selecting,
     Requesting,
     Bound,
@@ -98,7 +109,41 @@ pub enum LeaseActionV4 {
     StateChanged { from: LeaseStateV4, to: LeaseStateV4 },
 }
 
-/// Deterministic sans-I/O RFC 2131 §4.4 DHCPv4 client lease state machine (T1/T2 timers).
+priv fn v4_selecting_backoff() -> net.pool.Backoff {
+    net.pool.Backoff.new(net.pool.BackoffConfig {
+        initial_ns: 4u64 * NS_PER_SEC,
+        max_ns: 64u64 * NS_PER_SEC,
+        max_attempts: 0u32,
+        jitter: .None,
+    })
+}
+
+priv fn v4_requesting_backoff() -> net.pool.Backoff {
+    net.pool.Backoff.new(net.pool.BackoffConfig {
+        initial_ns: 4u64 * NS_PER_SEC,
+        max_ns: 64u64 * NS_PER_SEC,
+        max_attempts: 4u32,
+        jitter: .None,
+    })
+}
+
+priv fn v4_renew_backoff() -> net.pool.Backoff {
+    net.pool.Backoff.new(net.pool.BackoffConfig {
+        initial_ns: 4u64 * NS_PER_SEC,
+        max_ns: 60u64 * NS_PER_SEC,
+        max_attempts: 0u32,
+        jitter: .None,
+    })
+}
+
+priv fn delay_ns_to_secs(ns: u64) -> u64 {
+    let s: u64 = ns / NS_PER_SEC
+    if s == 0u64 { 1u64 } else { s }
+}
+
+/// Deterministic sans-I/O RFC 2131 §4.4 DHCPv4 client lease state machine (T1/T2 timers,
+/// `InitReboot`/`Rebooting`, `Decline`, `chaddr`/`ServerId` validation, and capped exponential
+/// retransmission backoff via `net.pool.Backoff`).
 pub struct LeaseFsmV4 {
     pub state: LeaseStateV4,
     pub mac: [u8; 6],
@@ -110,6 +155,11 @@ pub struct LeaseFsmV4 {
     pub t1_at_secs: u64,
     pub t2_at_secs: u64,
     pub expires_at_secs: u64,
+    priv pending_server_id: Option<std.sys.Ipv4Addr>,
+    priv pending_ip: Option<std.sys.Ipv4Addr>,
+    priv backoff: net.pool.Backoff,
+    priv next_retransmit_at_secs: u64,
+    priv started_at_secs: u64,
 }
 
 pub fn LeaseFsmV4.new(
@@ -129,6 +179,11 @@ pub fn LeaseFsmV4.new(
         t1_at_secs: 0,
         t2_at_secs: 0,
         expires_at_secs: 0,
+        pending_server_id: .None,
+        pending_ip: .None,
+        backoff: v4_selecting_backoff(),
+        next_retransmit_at_secs: 0,
+        started_at_secs: 0,
     }
 }
 
@@ -140,24 +195,82 @@ priv fn LeaseFsmV4.transition(mut fsm: LeaseFsmV4, to: LeaseStateV4, mut out: Ve
     }
 }
 
-/// Starts lease acquisition (`Init -> Selecting`), emitting `DHCPDISCOVER`.
-pub fn LeaseFsmV4.start(mut fsm: LeaseFsmV4) -> Vec<LeaseActionV4> {
-    let out: Vec<LeaseActionV4> = []
+priv fn LeaseFsmV4.schedule_next_retransmit(mut fsm: LeaseFsmV4, now_secs: u64) -> bool {
+    let .Some(delay_ns) = fsm.backoff.next_delay_ns(0u64) else {
+        return false
+    }
+    fsm.next_retransmit_at_secs = std.u64.saturating_add(now_secs, delay_ns_to_secs(delay_ns))
+    true
+}
+
+priv fn LeaseFsmV4.begin_selecting(mut fsm: LeaseFsmV4, now_secs: u64, mut out: Vec<LeaseActionV4>) {
+    fsm.pending_server_id = .None
+    fsm.pending_ip = .None
+    fsm.started_at_secs = now_secs
+    fsm.backoff = v4_selecting_backoff()
+    let _ = fsm.schedule_next_retransmit(now_secs)
     let disc: V4Packet = build_v4_discover(fsm.current_xid, fsm.mac, fsm.giaddr, fsm.relay_suboptions)
     fsm.transition(.Selecting, mut out)
     out.push(.SendBroadcast(disc))
+}
+
+/// Starts lease acquisition (`Init -> Selecting`) at timestamp `now_secs`, emitting `DHCPDISCOVER`.
+pub fn LeaseFsmV4.start_at(mut fsm: LeaseFsmV4, now_secs: u64) -> Vec<LeaseActionV4> {
+    let out: Vec<LeaseActionV4> = []
+    fsm.begin_selecting(now_secs, mut out)
     out
 }
 
-/// Processes an inbound DHCPv4 server packet at timestamp `now_secs`.
+/// Starts lease acquisition (`Init -> Selecting`) at timestamp `0`, emitting `DHCPDISCOVER`.
+pub fn LeaseFsmV4.start(mut fsm: LeaseFsmV4) -> Vec<LeaseActionV4> {
+    fsm.start_at(0u64)
+}
+
+/// Starts RFC 2131 §4.3.2 `INIT-REBOOT -> REBOOTING` verification of a previously held IPv4
+/// address (`requested_ip`), emitting a broadcast `DHCPREQUEST` with Option 50 and no Option 54.
+pub fn LeaseFsmV4.start_reboot(
+    mut fsm: LeaseFsmV4,
+    requested_ip: std.sys.Ipv4Addr,
+    now_secs: u64,
+) -> Vec<LeaseActionV4> {
+    let out: Vec<LeaseActionV4> = []
+    fsm.lease = .None
+    fsm.pending_server_id = .None
+    fsm.pending_ip = .Some(requested_ip)
+    fsm.started_at_secs = now_secs
+    fsm.backoff = v4_requesting_backoff()
+    let _ = fsm.schedule_next_retransmit(now_secs)
+    fsm.transition(.InitReboot, mut out)
+    let req: V4Packet = build_v4_reboot_request(
+        fsm.current_xid, fsm.mac, requested_ip, fsm.giaddr, fsm.relay_suboptions,
+    )
+    fsm.transition(.Rebooting, mut out)
+    out.push(.SendBroadcast(req))
+    out
+}
+
+priv fn elapsed_v4_secs(now_secs: u64, started_at_secs: u64) -> u16 {
+    if now_secs <= started_at_secs { return 0u16 }
+    let d: u64 = now_secs - started_at_secs
+    if d > 65535u64 { 65535u16 } else { d.to_u16() }
+}
+
+/// Processes an inbound DHCPv4 server packet at timestamp `now_secs`, validating `op`, `xid`,
+/// `chaddr == fsm.mac`, and bound `ServerId` (in `Requesting` and `Renewing`).
 pub fn LeaseFsmV4.on_packet(mut fsm: LeaseFsmV4, pkt: V4Packet, now_secs: u64) -> Vec<LeaseActionV4> {
     let out: Vec<LeaseActionV4> = []
     if pkt.op != .BootReply || pkt.xid != fsm.current_xid { return out }
+    if pkt.mac() != .Some(fsm.mac) { return out }
     let .Some(mtype) = pkt.message_type() else { return out }
 
     match (fsm.state, mtype) {
         (.Selecting, .Offer) => {
             if pkt.server_id() is .Some(sid) {
+                fsm.pending_server_id = .Some(sid)
+                fsm.pending_ip = .Some(pkt.yiaddr)
+                fsm.started_at_secs = now_secs
+                fsm.backoff = v4_requesting_backoff()
+                let _ = fsm.schedule_next_retransmit(now_secs)
                 let req: V4Packet = build_v4_request(
                     fsm.current_xid, fsm.mac, pkt.yiaddr, sid, fsm.giaddr, fsm.relay_suboptions,
                 )
@@ -165,7 +278,19 @@ pub fn LeaseFsmV4.on_packet(mut fsm: LeaseFsmV4, pkt: V4Packet, now_secs: u64) -
                 out.push(.SendBroadcast(req))
             }
         },
-        (.Requesting | .Renewing | .Rebinding, .Ack) => {
+        (.Requesting | .Rebooting | .Renewing | .Rebinding, .Ack) => {
+            // Verify ServerId matches bound/selected server in Requesting and Renewing states.
+            if fsm.state == .Requesting {
+                if fsm.pending_server_id is .Some(expected_sid) && pkt.server_id() != .Some(expected_sid) {
+                    return out
+                }
+            } else if fsm.state == .Renewing {
+                if fsm.lease is .Some(cur) {
+                    if cur.server_id is .Some(expected_sid) && pkt.server_id() != .Some(expected_sid) {
+                        return out
+                    }
+                }
+            }
             let was_renew: bool = fsm.state is .Renewing | .Rebinding
             let lease: LeaseV4 = extract_lease_v4(pkt)
             // RFC 2131 requires Option 51 (IP Address Lease Time) in DHCPACK; ignore malformed ACK.
@@ -181,6 +306,8 @@ pub fn LeaseFsmV4.on_packet(mut fsm: LeaseFsmV4, pkt: V4Packet, now_secs: u64) -
             fsm.t1_at_secs = std.u64.saturating_add(now_secs, t1_dur)
             fsm.t2_at_secs = std.u64.saturating_add(now_secs, t2_dur)
             fsm.expires_at_secs = std.u64.saturating_add(now_secs, dur)
+            fsm.pending_server_id = .None
+            fsm.pending_ip = .None
             fsm.lease = .Some(lease.clone())
             fsm.transition(.Bound, mut out)
             if was_renew {
@@ -189,41 +316,98 @@ pub fn LeaseFsmV4.on_packet(mut fsm: LeaseFsmV4, pkt: V4Packet, now_secs: u64) -
                 out.push(.LeaseAcquired(lease))
             }
         },
-        (.Requesting | .Renewing | .Rebinding, .Nak) => {
-            fsm.lease = .None
-            fsm.current_xid = next_xid(fsm.current_xid)
-            fsm.transition(.Init, mut out)
-            out.push(.LeaseExpired)
-            let disc: V4Packet = build_v4_discover(fsm.current_xid, fsm.mac, fsm.giaddr, fsm.relay_suboptions)
-            fsm.transition(.Selecting, mut out)
-            out.push(.SendBroadcast(disc))
+        (.Requesting | .Rebooting | .Renewing | .Rebinding, .Nak) => {
+            if fsm.state == .Requesting {
+                if fsm.pending_server_id is .Some(expected_sid) {
+                    if pkt.server_id() is .Some(got_sid) && got_sid != expected_sid {
+                        return out
+                    }
+                }
+            } else if fsm.state == .Renewing {
+                if fsm.lease is .Some(cur) {
+                    if cur.server_id is .Some(expected_sid) {
+                        if pkt.server_id() is .Some(got_sid) && got_sid != expected_sid {
+                            return out
+                        }
+                    }
+                }
+            }
+            fsm.expire_and_restart(now_secs, mut out)
         },
         _ => (),
     }
     out
 }
 
-priv fn LeaseFsmV4.expire_and_restart(mut fsm: LeaseFsmV4, mut out: Vec<LeaseActionV4>) {
+priv fn LeaseFsmV4.expire_and_restart(mut fsm: LeaseFsmV4, now_secs: u64, mut out: Vec<LeaseActionV4>) {
     fsm.lease = .None
+    fsm.pending_server_id = .None
+    fsm.pending_ip = .None
     fsm.current_xid = next_xid(fsm.current_xid)
     fsm.transition(.Init, mut out)
     out.push(.LeaseExpired)
-    let disc: V4Packet = build_v4_discover(fsm.current_xid, fsm.mac, fsm.giaddr, fsm.relay_suboptions)
-    fsm.transition(.Selecting, mut out)
-    out.push(.SendBroadcast(disc))
+    fsm.begin_selecting(now_secs, mut out)
 }
 
-/// Advances T1 (Renew), T2 (Rebind), and lease-expiry timers at timestamp `now_secs`.
+/// Advances T1 (Renew), T2 (Rebind), lease-expiry, and capped exponential retransmission timers
+/// across `Selecting`, `Requesting`, `Rebooting`, `Bound`, `Renewing`, and `Rebinding`.
 pub fn LeaseFsmV4.on_tick(mut fsm: LeaseFsmV4, now_secs: u64) -> Vec<LeaseActionV4> {
     let out: Vec<LeaseActionV4> = []
     match fsm.state {
+        .Selecting => {
+            if now_secs >= fsm.next_retransmit_at_secs {
+                let _ = fsm.schedule_next_retransmit(now_secs)
+                let disc: V4Packet = build_v4_discover(fsm.current_xid, fsm.mac, fsm.giaddr, fsm.relay_suboptions)
+                disc.secs = elapsed_v4_secs(now_secs, fsm.started_at_secs)
+                out.push(.SendBroadcast(disc))
+            }
+        },
+        .Requesting => {
+            if now_secs >= fsm.next_retransmit_at_secs {
+                if fsm.schedule_next_retransmit(now_secs) {
+                    if fsm.pending_ip is .Some(ip) && fsm.pending_server_id is .Some(sid) {
+                        let req: V4Packet = build_v4_request(
+                            fsm.current_xid, fsm.mac, ip, sid, fsm.giaddr, fsm.relay_suboptions,
+                        )
+                        req.secs = elapsed_v4_secs(now_secs, fsm.started_at_secs)
+                        out.push(.SendBroadcast(req))
+                    }
+                } else {
+                    // RFC 2131 §4.1: Requesting retries exhausted -> restart discovery with a fresh XID.
+                    fsm.current_xid = next_xid(fsm.current_xid)
+                    fsm.transition(.Init, mut out)
+                    fsm.begin_selecting(now_secs, mut out)
+                }
+            }
+        },
+        .Rebooting => {
+            if now_secs >= fsm.next_retransmit_at_secs {
+                if fsm.schedule_next_retransmit(now_secs) {
+                    if fsm.pending_ip is .Some(ip) {
+                        let req: V4Packet = build_v4_reboot_request(
+                            fsm.current_xid, fsm.mac, ip, fsm.giaddr, fsm.relay_suboptions,
+                        )
+                        req.secs = elapsed_v4_secs(now_secs, fsm.started_at_secs)
+                        out.push(.SendBroadcast(req))
+                    }
+                } else {
+                    // RFC 2131 §4.4: no response in REBOOTING -> fall back to INIT/SELECTING.
+                    fsm.current_xid = next_xid(fsm.current_xid)
+                    fsm.transition(.Init, mut out)
+                    fsm.begin_selecting(now_secs, mut out)
+                }
+            }
+        },
         .Bound => {
             if now_secs >= fsm.expires_at_secs {
-                fsm.expire_and_restart(mut out)
+                fsm.expire_and_restart(now_secs, mut out)
             } else if now_secs >= fsm.t2_at_secs {
                 if fsm.lease is .Some(l) {
                     let ip: std.sys.Ipv4Addr = l.ip
                     fsm.current_xid = next_xid(fsm.current_xid)
+                    fsm.started_at_secs = now_secs
+                    fsm.backoff = v4_renew_backoff()
+                    let _ = fsm.schedule_next_retransmit(now_secs)
                     let req: V4Packet = build_v4_rebind(fsm.current_xid, fsm.mac, ip, fsm.giaddr, fsm.relay_suboptions)
                     fsm.transition(.Rebinding, mut out)
                     out.push(.SendBroadcast(req))
@@ -233,6 +417,9 @@ pub fn LeaseFsmV4.on_tick(mut fsm: LeaseFsmV4, now_secs: u64) -> Vec<LeaseAction
                     let ip: std.sys.Ipv4Addr = l.ip
                     let sid_opt: Option<std.sys.Ipv4Addr> = l.server_id
                     fsm.current_xid = next_xid(fsm.current_xid)
+                    fsm.started_at_secs = now_secs
+                    fsm.backoff = v4_renew_backoff()
+                    let _ = fsm.schedule_next_retransmit(now_secs)
                     let req: V4Packet = build_v4_renew(fsm.current_xid, fsm.mac, ip, fsm.giaddr, fsm.relay_suboptions)
                     fsm.transition(.Renewing, mut out)
                     match sid_opt {
@@ -244,20 +431,43 @@ pub fn LeaseFsmV4.on_tick(mut fsm: LeaseFsmV4, now_secs: u64) -> Vec<LeaseAction
         },
         .Renewing => {
             if now_secs >= fsm.expires_at_secs {
-                fsm.expire_and_restart(mut out)
+                fsm.expire_and_restart(now_secs, mut out)
             } else if now_secs >= fsm.t2_at_secs {
                 if fsm.lease is .Some(l) {
                     let ip: std.sys.Ipv4Addr = l.ip
                     fsm.current_xid = next_xid(fsm.current_xid)
+                    fsm.started_at_secs = now_secs
+                    fsm.backoff = v4_renew_backoff()
+                    let _ = fsm.schedule_next_retransmit(now_secs)
                     let req: V4Packet = build_v4_rebind(fsm.current_xid, fsm.mac, ip, fsm.giaddr, fsm.relay_suboptions)
                     fsm.transition(.Rebinding, mut out)
                     out.push(.SendBroadcast(req))
+                }
+            } else if now_secs >= fsm.next_retransmit_at_secs {
+                if fsm.lease is .Some(l) {
+                    let ip: std.sys.Ipv4Addr = l.ip
+                    let sid_opt: Option<std.sys.Ipv4Addr> = l.server_id
+                    let _ = fsm.schedule_next_retransmit(now_secs)
+                    let req: V4Packet = build_v4_renew(fsm.current_xid, fsm.mac, ip, fsm.giaddr, fsm.relay_suboptions)
+                    req.secs = elapsed_v4_secs(now_secs, fsm.started_at_secs)
+                    match sid_opt {
+                        .Some(sid) => out.push(.SendUnicast { server_id: sid, packet: req }),
+                        .None => out.push(.SendBroadcast(req)),
+                    }
                 }
             }
         },
         .Rebinding => {
             if now_secs >= fsm.expires_at_secs {
-                fsm.expire_and_restart(mut out)
+                fsm.expire_and_restart(now_secs, mut out)
+            } else if now_secs >= fsm.next_retransmit_at_secs {
+                if fsm.lease is .Some(l) {
+                    let ip: std.sys.Ipv4Addr = l.ip
+                    let _ = fsm.schedule_next_retransmit(now_secs)
+                    let req: V4Packet = build_v4_rebind(fsm.current_xid, fsm.mac, ip, fsm.giaddr, fsm.relay_suboptions)
+                    req.secs = elapsed_v4_secs(now_secs, fsm.started_at_secs)
+                    out.push(.SendBroadcast(req))
+                }
             }
         },
         _ => (),
@@ -272,11 +482,33 @@ pub fn LeaseFsmV4.release(mut fsm: LeaseFsmV4) -> Vec<LeaseActionV4> {
         let ip: std.sys.Ipv4Addr = l.ip
         let sid_opt: Option<std.sys.Ipv4Addr> = l.server_id
         fsm.lease = .None
+        fsm.pending_server_id = .None
+        fsm.pending_ip = .None
         fsm.transition(.Init, mut out)
         if sid_opt is .Some(sid) {
             fsm.current_xid = next_xid(fsm.current_xid)
             let rel: V4Packet = build_v4_release(fsm.current_xid, fsm.mac, ip, sid)
             out.push(.SendUnicast { server_id: sid, packet: rel })
+        }
+    }
+    out
+}
+
+/// Declines the active lease after ARP/DAD conflict (`Bound/Renewing/Rebinding -> Init`),
+/// emitting a broadcast `DHCPDECLINE` per RFC 2131 §4.4.1.
+pub fn LeaseFsmV4.decline(mut fsm: LeaseFsmV4) -> Vec<LeaseActionV4> {
+    let out: Vec<LeaseActionV4> = []
+    if fsm.lease is .Some(l) {
+        let ip: std.sys.Ipv4Addr = l.ip
+        let sid_opt: Option<std.sys.Ipv4Addr> = l.server_id
+        fsm.lease = .None
+        fsm.pending_server_id = .None
+        fsm.pending_ip = .None
+        fsm.transition(.Init, mut out)
+        if sid_opt is .Some(sid) {
+            fsm.current_xid = next_xid(fsm.current_xid)
+            let dec: V4Packet = build_v4_decline(fsm.current_xid, fsm.mac, ip, sid)
+            out.push(.SendBroadcast(dec))
         }
     }
     out
@@ -377,21 +609,21 @@ pub fn build_v6_leasequery_by_addr(
     link_addr: std.sys.Ipv6Addr,
     query_addr: std.sys.Ipv6Addr,
 ) -> V6Message {
-    // OPTION_LQ_QUERY (44): 1B query_type (1) + 16B link_addr + IA_ADDR sub-option (code 5, len 24)
-    let q: std.bytes.Bytes = std.bytes.Bytes.with_capacity(45)
-    q.push_byte(1u8)
-    q.push_bytes(link_addr.octets())
-    q.push_u16_be(OPT6_IA_ADDR)
-    q.push_u16_be(24u16)
-    q.push_bytes(query_addr.octets())
-    q.push_u32_be(0u32)
-    q.push_u32_be(0u32)
     .ClientServer {
         msg_type: .LeaseQuery,
         transaction_id: transaction_id & 0x00ff_ffffu32,
         options: [
             .ClientId(client_id.clone()),
-            .Raw { code: OPT6_LQ_QUERY, data: q.into_vec() },
+            .LqQuery {
+                query_type: LQ6_QUERY_BY_ADDRESS,
+                link_address: link_addr,
+                options: [.IaAddr(IaAddr {
+                    addr: query_addr,
+                    preferred_lifetime: 0,
+                    valid_lifetime: 0,
+                    options: [],
+                })],
+            },
         ],
     }
 }
@@ -405,18 +637,662 @@ pub fn build_v6_leasequery_by_duid(
 ) -> V6Message fails { Error } {
     let cid_wire: Vec<u8> = encode_duid(target_client_id)
     if cid_wire.len() > 65535u64 { fail .PacketTooLarge }
-    let q: std.bytes.Bytes = std.bytes.Bytes.with_capacity(21 + cid_wire.len())
-    q.push_byte(2u8)
-    q.push_bytes(link_addr.octets())
-    q.push_u16_be(OPT6_CLIENT_ID)
-    q.push_u16_be(cid_wire.len().to_u16())
-    q.push_bytes(cid_wire.view_of())
     .ClientServer {
         msg_type: .LeaseQuery,
         transaction_id: transaction_id & 0x00ff_ffffu32,
         options: [
             .ClientId(requestor_id.clone()),
-            .Raw { code: OPT6_LQ_QUERY, data: q.into_vec() },
+            .LqQuery {
+                query_type: LQ6_QUERY_BY_CLIENTID,
+                link_address: link_addr,
+                options: [.ClientId(target_client_id.clone())],
+            },
         ],
     }
+}
+
+// --- RFC 8415 Sans-I/O DHCPv6 Lease Lifecycle FSM ---
+
+/// RFC 8415 DHCPv6 client lease states.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum LeaseStateV6 {
+    Init,
+    Soliciting,
+    Requesting,
+    Bound,
+    Renewing,
+    Rebinding,
+    Confirming,
+    Expired,
+}
+
+/// Output action emitted by [[LeaseFsmV6]].
+@derive(std.Eq, std.Show)
+pub enum LeaseActionV6 {
+    SendMulticast(V6Message),
+    SendUnicast { server_id: Duid, message: V6Message },
+    LeaseAcquired(LeaseV6),
+    LeaseRenewed(LeaseV6),
+    LeaseDeprecated,
+    LeaseExpired,
+    StateChanged { from: LeaseStateV6, to: LeaseStateV6 },
+}
+
+priv fn v6_sol_backoff() -> net.pool.Backoff {
+    // RFC 8415 §7.6: SOL_TIMEOUT = 1s, SOL_MAX_RT = 3600s, unlimited retries.
+    net.pool.Backoff.new(net.pool.BackoffConfig {
+        initial_ns: 1u64 * NS_PER_SEC,
+        max_ns: 3600u64 * NS_PER_SEC,
+        max_attempts: 0u32,
+        jitter: .None,
+    })
+}
+
+priv fn v6_req_backoff() -> net.pool.Backoff {
+    // RFC 8415 §7.6: REQ_TIMEOUT = 1s, REQ_MAX_RT = 30s, REQ_MAX_RC = 10.
+    net.pool.Backoff.new(net.pool.BackoffConfig {
+        initial_ns: 1u64 * NS_PER_SEC,
+        max_ns: 30u64 * NS_PER_SEC,
+        max_attempts: 10u32,
+        jitter: .None,
+    })
+}
+
+priv fn v6_cnf_backoff() -> net.pool.Backoff {
+    // RFC 8415 §7.6: CNF_TIMEOUT = 1s, CNF_MAX_RT = 4s (bounded by CNF_MAX_RD = 10s).
+    net.pool.Backoff.new(net.pool.BackoffConfig {
+        initial_ns: 1u64 * NS_PER_SEC,
+        max_ns: 4u64 * NS_PER_SEC,
+        max_attempts: 0u32,
+        jitter: .None,
+    })
+}
+
+priv fn v6_ren_reb_backoff() -> net.pool.Backoff {
+    // RFC 8415 §7.6: REN_TIMEOUT / REB_TIMEOUT = 10s, MAX_RT = 600s.
+    net.pool.Backoff.new(net.pool.BackoffConfig {
+        initial_ns: 10u64 * NS_PER_SEC,
+        max_ns: 600u64 * NS_PER_SEC,
+        max_attempts: 0u32,
+        jitter: .None,
+    })
+}
+
+priv fn elapsed_v6_centisecs(now_secs: u64, started_at_secs: u64) -> u16 {
+    if now_secs <= started_at_secs { return 0u16 }
+    let ds: u64 = now_secs - started_at_secs
+    if ds >= 656u64 { 65535u16 } else { (ds * 100u64).to_u16() }
+}
+
+priv fn with_v6_elapsed_time(msg: V6Message, centisecs: u16) -> V6Message {
+    match msg {
+        .ClientServer { msg_type, transaction_id, options } => {
+            let out_opts: Vec<V6Option> = Vec.with_capacity(options.len())
+            let replaced: bool = false
+            for i in 0..options.len() {
+                if options[i] is .ElapsedTime(_) {
+                    out_opts.push(.ElapsedTime(centisecs))
+                    replaced = true
+                } else {
+                    out_opts.push(options[i].clone())
+                }
+            }
+            if !replaced { out_opts.push(.ElapsedTime(centisecs)) }
+            .ClientServer { msg_type, transaction_id, options: out_opts }
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn v6_opts_has_rapid_commit(opts: [V6Option]) -> bool {
+    for i in 0..opts.len() {
+        if opts[i] is .RapidCommit { return true }
+    }
+    false
+}
+
+priv fn v6_opts_client_id(opts: [V6Option]) -> Option<Duid> {
+    for i in 0..opts.len() {
+        if opts[i] is .ClientId(d) { return .Some(d.clone()) }
+    }
+    .None
+}
+
+priv fn v6_opts_server_id(opts: [V6Option]) -> Option<Duid> {
+    for i in 0..opts.len() {
+        if opts[i] is .ServerId(d) { return .Some(d.clone()) }
+    }
+    .None
+}
+
+priv fn v6_build_ia_options_from_lease(lease: LeaseV6, include_pd: bool) -> Vec<V6Option> {
+    let out: Vec<V6Option> = []
+    if !lease.addresses.is_empty() {
+        let iaid: u32 = lease.addresses[0].iaid
+        let sub: Vec<V6Option> = []
+        for i in 0..lease.addresses.len() {
+            let a: AssignedAddrV6 = lease.addresses[i]
+            sub.push(.IaAddr(IaAddr {
+                addr: a.addr,
+                preferred_lifetime: a.preferred_lifetime,
+                valid_lifetime: a.valid_lifetime,
+                options: [],
+            }))
+        }
+        out.push(.IaNa { iaid, t1: 0, t2: 0, options: sub })
+    }
+    if include_pd && !lease.prefixes.is_empty() {
+        let iaid: u32 = lease.prefixes[0].iaid
+        let sub: Vec<V6Option> = []
+        for i in 0..lease.prefixes.len() {
+            let p: DelegatedPrefix = lease.prefixes[i]
+            sub.push(.IaPrefix(IaPrefix {
+                preferred_lifetime: p.preferred_lifetime,
+                valid_lifetime: p.valid_lifetime,
+                prefix_len: p.prefix_len,
+                prefix: p.prefix,
+                options: [],
+            }))
+        }
+        out.push(.IaPd { iaid, t1: 0, t2: 0, options: sub })
+    }
+    out
+}
+
+/// Deterministic sans-I/O RFC 8415 DHCPv6 client lease state machine supporting `IA_NA` & `IA_PD`,
+/// preferred/valid lifetimes, `RapidCommit`, `Preference` Advertise selection, `Confirm`, `Release`,
+/// `Decline`, `Reconfigure`, and RFC 8415 §15 `net.pool.Backoff` retransmissions.
+pub struct LeaseFsmV6 {
+    pub state: LeaseStateV6,
+    pub config: SolicitConfig,
+    pub current_txid: u32,
+    pub server_id: Option<Duid>,
+    pub lease: Option<LeaseV6>,
+    pub bound_at_secs: u64,
+    pub t1_at_secs: u64,
+    pub t2_at_secs: u64,
+    pub preferred_until_secs: u64,
+    pub valid_until_secs: u64,
+    pub deprecated_emitted: bool,
+    priv backoff: net.pool.Backoff,
+    priv next_retransmit_at_secs: u64,
+    priv started_at_secs: u64,
+    priv confirm_deadline_secs: u64,
+    priv last_sent: Option<V6Message>,
+    priv best_advertise: Option<V6Message>,
+    priv best_preference: u8,
+}
+
+/// Creates a new RFC 8415 DHCPv6 client FSM in `.Init` state.
+pub fn LeaseFsmV6.new(config: SolicitConfig) -> LeaseFsmV6 {
+    let txid: u32 = config.transaction_id & 0x00ff_ffffu32
+    LeaseFsmV6 {
+        state: .Init,
+        config: config.clone(),
+        current_txid: txid,
+        server_id: .None,
+        lease: .None,
+        bound_at_secs: 0,
+        t1_at_secs: 0,
+        t2_at_secs: 0,
+        preferred_until_secs: 0,
+        valid_until_secs: 0,
+        deprecated_emitted: false,
+        backoff: v6_sol_backoff(),
+        next_retransmit_at_secs: 0,
+        started_at_secs: 0,
+        confirm_deadline_secs: 0,
+        last_sent: .None,
+        best_advertise: .None,
+        best_preference: 0u8,
+    }
+}
+
+priv fn LeaseFsmV6.transition(mut fsm: LeaseFsmV6, to: LeaseStateV6, mut out: Vec<LeaseActionV6>) {
+    if fsm.state != to {
+        let from: LeaseStateV6 = fsm.state
+        fsm.state = to
+        out.push(.StateChanged { from, to })
+    }
+}
+
+priv fn LeaseFsmV6.schedule_next_retransmit(mut fsm: LeaseFsmV6, now_secs: u64) -> bool {
+    let .Some(delay_ns) = fsm.backoff.next_delay_ns(0u64) else {
+        return false
+    }
+    fsm.next_retransmit_at_secs = std.u64.saturating_add(now_secs, delay_ns_to_secs(delay_ns))
+    true
+}
+
+priv fn LeaseFsmV6.begin_soliciting(mut fsm: LeaseFsmV6, now_secs: u64, mut out: Vec<LeaseActionV6>) {
+    fsm.best_advertise = .None
+    fsm.best_preference = 0u8
+    fsm.started_at_secs = now_secs
+    fsm.backoff = v6_sol_backoff()
+    let _ = fsm.schedule_next_retransmit(now_secs)
+    let cfg: SolicitConfig = fsm.config.clone()
+    cfg.transaction_id = fsm.current_txid
+    let sol: V6Message = build_v6_solicit(cfg)
+    fsm.last_sent = .Some(sol.clone())
+    fsm.transition(.Soliciting, mut out)
+    out.push(.SendMulticast(sol))
+}
+
+priv fn LeaseFsmV6.promote_advertise(
+    mut fsm: LeaseFsmV6,
+    adv: V6Message,
+    now_secs: u64,
+    mut out: Vec<LeaseActionV6>,
+) -> bool {
+    let req_txid: u32 = next_v6_txid(fsm.current_txid)
+    let req_res = try build_v6_request_from_advertise(req_txid, fsm.config.client_id, adv, fsm.config.oro)
+    let .Ok(req) = req_res else { return false }
+    let inner_res = try unwrap_v6_inner(adv)
+    if inner_res is .Ok(.ClientServer { options, .. }) {
+        fsm.server_id = v6_opts_server_id(options.view_of())
+    }
+    fsm.current_txid = req_txid
+    fsm.best_advertise = .None
+    fsm.best_preference = 0u8
+    fsm.started_at_secs = now_secs
+    fsm.backoff = v6_req_backoff()
+    let _ = fsm.schedule_next_retransmit(now_secs)
+    fsm.last_sent = .Some(req.clone())
+    fsm.transition(.Requesting, mut out)
+    out.push(.SendMulticast(req))
+    true
+}
+
+priv fn LeaseFsmV6.install_reply(
+    mut fsm: LeaseFsmV6,
+    reply: V6Message,
+    was_renew: bool,
+    now_secs: u64,
+    mut out: Vec<LeaseActionV6>,
+) -> bool {
+    let lease_res = try extract_lease_v6(reply)
+    let .Ok(lease) = lease_res else { return false }
+    if lease.addresses.is_empty() && lease.prefixes.is_empty() { return false }
+
+    // Compute min non-zero preferred lifetime, max valid lifetime, and explicit T1/T2 from IA_NA/IA_PD.
+    let min_pref: Option<u64> = .None
+    let max_valid: u64 = 0u64
+    for i in 0..lease.addresses.len() {
+        let p: u64 = lease.addresses[i].preferred_lifetime.to_u64()
+        let v: u64 = lease.addresses[i].valid_lifetime.to_u64()
+        if p > 0u64 {
+            min_pref = match min_pref { .None => .Some(p), .Some(cur) => .Some(if p < cur { p } else { cur }) }
+        }
+        if v > max_valid { max_valid = v }
+    }
+    for i in 0..lease.prefixes.len() {
+        let p: u64 = lease.prefixes[i].preferred_lifetime.to_u64()
+        let v: u64 = lease.prefixes[i].valid_lifetime.to_u64()
+        if p > 0u64 {
+            min_pref = match min_pref { .None => .Some(p), .Some(cur) => .Some(if p < cur { p } else { cur }) }
+        }
+        if v > max_valid { max_valid = v }
+    }
+    if max_valid == 0u64 { return false }
+
+    let min_t1: Option<u64> = .None
+    let min_t2: Option<u64> = .None
+    let inner_res = try unwrap_v6_inner(reply)
+    if inner_res is .Ok(.ClientServer { options, .. }) {
+        for i in 0..options.len() {
+            match options[i] {
+                .IaNa { t1, t2, .. } | .IaPd { t1, t2, .. } => {
+                    if t1 > 0u32 {
+                        let t1u: u64 = t1.to_u64()
+                        min_t1 = match min_t1 { .None => .Some(t1u), .Some(c) => .Some(if t1u < c { t1u } else { c }) }
+                    }
+                    if t2 > 0u32 {
+                        let t2u: u64 = t2.to_u64()
+                        min_t2 = match min_t2 { .None => .Some(t2u), .Some(c) => .Some(if t2u < c { t2u } else { c }) }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    let pref_dur: u64 = match min_pref { .Some(p) => p, .None => max_valid }
+    let raw_t2: u64 = match min_t2 { .Some(t) => t, .None => (pref_dur * 4u64) / 5u64 }
+    let t2_dur: u64 = if raw_t2 > max_valid { max_valid } else { raw_t2 }
+    let raw_t1: u64 = match min_t1 { .Some(t) => t, .None => pref_dur / 2u64 }
+    let t1_dur: u64 = if raw_t1 > t2_dur { t2_dur } else { raw_t1 }
+
+    fsm.bound_at_secs = now_secs
+    fsm.t1_at_secs = std.u64.saturating_add(now_secs, t1_dur)
+    fsm.t2_at_secs = std.u64.saturating_add(now_secs, t2_dur)
+    fsm.preferred_until_secs = std.u64.saturating_add(now_secs, pref_dur)
+    fsm.valid_until_secs = std.u64.saturating_add(now_secs, max_valid)
+    fsm.deprecated_emitted = false
+    fsm.server_id = lease.server_id.clone()
+    fsm.lease = .Some(lease.clone())
+    fsm.last_sent = .None
+    fsm.transition(.Bound, mut out)
+    if was_renew {
+        out.push(.LeaseRenewed(lease))
+    } else {
+        out.push(.LeaseAcquired(lease))
+    }
+    true
+}
+
+priv fn LeaseFsmV6.begin_renew(mut fsm: LeaseFsmV6, now_secs: u64, mut out: Vec<LeaseActionV6>) {
+    let .Some(lease) = fsm.lease else { return }
+    let .Some(sid) = fsm.server_id else {
+        fsm.begin_rebind(now_secs, mut out)
+        return
+    }
+    fsm.current_txid = next_v6_txid(fsm.current_txid)
+    fsm.started_at_secs = now_secs
+    fsm.backoff = v6_ren_reb_backoff()
+    let _ = fsm.schedule_next_retransmit(now_secs)
+    let ias: Vec<V6Option> = v6_build_ia_options_from_lease(lease, true)
+    let msg: V6Message = build_v6_renew(fsm.current_txid, fsm.config.client_id, sid, ias, fsm.config.oro)
+    fsm.last_sent = .Some(msg.clone())
+    fsm.transition(.Renewing, mut out)
+    out.push(.SendMulticast(msg))
+}
+
+priv fn LeaseFsmV6.begin_rebind(mut fsm: LeaseFsmV6, now_secs: u64, mut out: Vec<LeaseActionV6>) {
+    let .Some(lease) = fsm.lease else { return }
+    fsm.current_txid = next_v6_txid(fsm.current_txid)
+    fsm.started_at_secs = now_secs
+    fsm.backoff = v6_ren_reb_backoff()
+    let _ = fsm.schedule_next_retransmit(now_secs)
+    let ias: Vec<V6Option> = v6_build_ia_options_from_lease(lease, true)
+    let msg: V6Message = build_v6_rebind(fsm.current_txid, fsm.config.client_id, ias, fsm.config.oro)
+    fsm.last_sent = .Some(msg.clone())
+    fsm.transition(.Rebinding, mut out)
+    out.push(.SendMulticast(msg))
+}
+
+priv fn LeaseFsmV6.expire_and_restart(mut fsm: LeaseFsmV6, now_secs: u64, mut out: Vec<LeaseActionV6>) {
+    fsm.lease = .None
+    fsm.server_id = .None
+    fsm.last_sent = .None
+    fsm.current_txid = next_v6_txid(fsm.current_txid)
+    fsm.transition(.Expired, mut out)
+    out.push(.LeaseExpired)
+    fsm.begin_soliciting(now_secs, mut out)
+}
+
+/// Starts DHCPv6 acquisition (`Init -> Soliciting`) at timestamp `now_secs`, emitting `Solicit`.
+pub fn LeaseFsmV6.start(mut fsm: LeaseFsmV6, now_secs: u64) -> Vec<LeaseActionV6> {
+    let out: Vec<LeaseActionV6> = []
+    fsm.begin_soliciting(now_secs, mut out)
+    out
+}
+
+/// Processes an inbound DHCPv6 message (direct or `RelayRepl`) at timestamp `now_secs`.
+pub fn LeaseFsmV6.on_message(mut fsm: LeaseFsmV6, msg: V6Message, now_secs: u64) -> Vec<LeaseActionV6> {
+    let out: Vec<LeaseActionV6> = []
+    let inner_res = try unwrap_v6_inner(msg)
+    let .Ok(.ClientServer { msg_type, transaction_id, options }) = inner_res else { return out }
+
+    // RFC 8415: verify ClientId matches our DUID.
+    if v6_opts_client_id(options.view_of()) != .Some(fsm.config.client_id.clone()) {
+        return out
+    }
+
+    // RFC 8415 §18.2.11: server-initiated Reconfigure (new txid from server, matching bound ServerId).
+    if msg_type == .Reconfigure {
+        if !(fsm.state is .Bound | .Renewing | .Rebinding) { return out }
+        if fsm.server_id is .Some(expected_sid) && v6_opts_server_id(options.view_of()) != .Some(expected_sid.clone()) {
+            return out
+        }
+        let reconf_type: u8 = V6MessageType.Renew.to_u8()
+        for i in 0..options.len() {
+            if options[i] is .ReconfMsg(mt) { reconf_type = mt; break }
+        }
+        if reconf_type == V6MessageType.InformationRequest.to_u8() {
+            fsm.current_txid = next_v6_txid(fsm.current_txid)
+            let info_req: V6Message = build_v6_info_request(
+                fsm.current_txid, .Some(fsm.config.client_id.clone()), fsm.config.oro,
+            )
+            out.push(.SendMulticast(info_req))
+        } else {
+            fsm.begin_renew(now_secs, mut out)
+        }
+        return out
+    }
+
+    if transaction_id != fsm.current_txid { return out }
+
+    match (fsm.state, msg_type) {
+        (.Soliciting, .Reply) => {
+            // RFC 8415 §18.2.1: accept Reply to Solicit ONLY when RapidCommit was requested AND echoed.
+            if fsm.config.rapid_commit && v6_opts_has_rapid_commit(options.view_of()) {
+                let _ = fsm.install_reply(msg, false, now_secs, mut out)
+            }
+        },
+        (.Soliciting, .Advertise) => {
+            // Validate Advertise (rejects error StatusCodes such as NoAddrsAvail / NoPrefixAvail).
+            let check = try build_v6_request_from_advertise(
+                next_v6_txid(fsm.current_txid), fsm.config.client_id, msg, fsm.config.oro,
+            )
+            if check is .Err(_) { return out }
+            let pref: u8 = v6_advertise_preference(msg)
+            if pref == 255u8 {
+                let _ = fsm.promote_advertise(msg, now_secs, mut out)
+            } else if fsm.best_advertise is .None || pref > fsm.best_preference {
+                fsm.best_advertise = .Some(msg.clone())
+                fsm.best_preference = pref
+            }
+        },
+        (.Requesting | .Renewing | .Rebinding, .Reply) => {
+            if fsm.state == .Requesting || fsm.state == .Renewing {
+                if fsm.server_id is .Some(expected_sid) && v6_opts_server_id(options.view_of()) != .Some(expected_sid.clone()) {
+                    return out
+                }
+            }
+            // If server replies NoBinding during Renew/Rebind, fall back to Soliciting.
+            let was_renew: bool = fsm.state is .Renewing | .Rebinding
+            let installed: bool = fsm.install_reply(msg, was_renew, now_secs, mut out)
+            if !installed && was_renew {
+                for i in 0..options.len() {
+                    if options[i] is .StatusCode { code: V6_STATUS_NO_BINDING, .. } {
+                        fsm.expire_and_restart(now_secs, mut out)
+                        break
+                    }
+                }
+            }
+        },
+        (.Confirming, .Reply) => {
+            let status: Option<u16> = .None
+            for i in 0..options.len() {
+                if options[i] is .StatusCode { code, .. } {
+                    status = .Some(code)
+                    break
+                }
+            }
+            if status == .Some(V6_STATUS_SUCCESS) {
+                fsm.last_sent = .None
+                fsm.transition(.Bound, mut out)
+            } else if status == .Some(V6_STATUS_NOT_ON_LINK) {
+                fsm.expire_and_restart(now_secs, mut out)
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Advances RFC 8415 T1 (Renew), T2 (Rebind), preferred/valid lifetime, Confirm, and §15
+/// retransmission timers at timestamp `now_secs`.
+pub fn LeaseFsmV6.on_tick(mut fsm: LeaseFsmV6, now_secs: u64) -> Vec<LeaseActionV6> {
+    let out: Vec<LeaseActionV6> = []
+    match fsm.state {
+        .Soliciting => {
+            if now_secs >= fsm.next_retransmit_at_secs {
+                let best_opt: Option<V6Message> = fsm.best_advertise.clone()
+                if best_opt is .Some(adv) {
+                    let _ = fsm.promote_advertise(adv, now_secs, mut out)
+                } else {
+                    let _ = fsm.schedule_next_retransmit(now_secs)
+                    if fsm.last_sent is .Some(prev) {
+                        let updated: V6Message = with_v6_elapsed_time(prev, elapsed_v6_centisecs(now_secs, fsm.started_at_secs))
+                        out.push(.SendMulticast(updated))
+                    }
+                }
+            }
+        },
+        .Requesting => {
+            if now_secs >= fsm.next_retransmit_at_secs {
+                if fsm.schedule_next_retransmit(now_secs) {
+                    if fsm.last_sent is .Some(prev) {
+                        let updated: V6Message = with_v6_elapsed_time(prev, elapsed_v6_centisecs(now_secs, fsm.started_at_secs))
+                        out.push(.SendMulticast(updated))
+                    }
+                } else {
+                    // REQ_MAX_RC exhausted -> return to Soliciting with fresh txid.
+                    fsm.current_txid = next_v6_txid(fsm.current_txid)
+                    fsm.begin_soliciting(now_secs, mut out)
+                }
+            }
+        },
+        .Confirming => {
+            if now_secs >= fsm.confirm_deadline_secs {
+                // RFC 8415 §18.2.3: no reply within CNF_MAX_RD (10s) -> retain bound addresses.
+                fsm.last_sent = .None
+                fsm.transition(.Bound, mut out)
+            } else if now_secs >= fsm.next_retransmit_at_secs {
+                let _ = fsm.schedule_next_retransmit(now_secs)
+                if fsm.last_sent is .Some(prev) {
+                    let updated: V6Message = with_v6_elapsed_time(prev, elapsed_v6_centisecs(now_secs, fsm.started_at_secs))
+                    out.push(.SendMulticast(updated))
+                }
+            }
+        },
+        .Bound => {
+            if now_secs >= fsm.valid_until_secs {
+                fsm.expire_and_restart(now_secs, mut out)
+                return out
+            }
+            if !fsm.deprecated_emitted && now_secs >= fsm.preferred_until_secs {
+                fsm.deprecated_emitted = true
+                out.push(.LeaseDeprecated)
+            }
+            if now_secs >= fsm.t2_at_secs {
+                fsm.begin_rebind(now_secs, mut out)
+            } else if now_secs >= fsm.t1_at_secs {
+                fsm.begin_renew(now_secs, mut out)
+            }
+        },
+        .Renewing => {
+            if now_secs >= fsm.valid_until_secs {
+                fsm.expire_and_restart(now_secs, mut out)
+                return out
+            }
+            if !fsm.deprecated_emitted && now_secs >= fsm.preferred_until_secs {
+                fsm.deprecated_emitted = true
+                out.push(.LeaseDeprecated)
+            }
+            if now_secs >= fsm.t2_at_secs {
+                fsm.begin_rebind(now_secs, mut out)
+            } else if now_secs >= fsm.next_retransmit_at_secs {
+                let _ = fsm.schedule_next_retransmit(now_secs)
+                if fsm.last_sent is .Some(prev) {
+                    let updated: V6Message = with_v6_elapsed_time(prev, elapsed_v6_centisecs(now_secs, fsm.started_at_secs))
+                    out.push(.SendMulticast(updated))
+                }
+            }
+        },
+        .Rebinding => {
+            if now_secs >= fsm.valid_until_secs {
+                fsm.expire_and_restart(now_secs, mut out)
+                return out
+            }
+            if !fsm.deprecated_emitted && now_secs >= fsm.preferred_until_secs {
+                fsm.deprecated_emitted = true
+                out.push(.LeaseDeprecated)
+            }
+            if now_secs >= fsm.next_retransmit_at_secs {
+                let _ = fsm.schedule_next_retransmit(now_secs)
+                if fsm.last_sent is .Some(prev) {
+                    let updated: V6Message = with_v6_elapsed_time(prev, elapsed_v6_centisecs(now_secs, fsm.started_at_secs))
+                    out.push(.SendMulticast(updated))
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Triggers an RFC 8415 §18.2.3 `Confirm` exchange (e.g. after link-up/roaming) to verify on-link
+/// `IA_NA` addresses (`Bound/Renewing/Rebinding -> Confirming`).
+pub fn LeaseFsmV6.confirm(mut fsm: LeaseFsmV6, now_secs: u64) -> Vec<LeaseActionV6> {
+    let out: Vec<LeaseActionV6> = []
+    if !(fsm.state is .Bound | .Renewing | .Rebinding) { return out }
+    let .Some(lease) = fsm.lease else { return out }
+    let ias: Vec<V6Option> = v6_build_ia_options_from_lease(lease, false)
+    if ias.is_empty() { return out }
+    fsm.current_txid = next_v6_txid(fsm.current_txid)
+    fsm.started_at_secs = now_secs
+    fsm.confirm_deadline_secs = std.u64.saturating_add(now_secs, 10u64)
+    fsm.backoff = v6_cnf_backoff()
+    let _ = fsm.schedule_next_retransmit(now_secs)
+    let msg: V6Message = build_v6_confirm(fsm.current_txid, fsm.config.client_id, ias)
+    fsm.last_sent = .Some(msg.clone())
+    fsm.transition(.Confirming, mut out)
+    out.push(.SendMulticast(msg))
+    out
+}
+
+/// Releases all bound `IA_NA`/`IA_PD` resources (`Bound/Renewing/Rebinding -> Init`), emitting `Release`.
+pub fn LeaseFsmV6.release(mut fsm: LeaseFsmV6) -> Vec<LeaseActionV6> {
+    let out: Vec<LeaseActionV6> = []
+    let .Some(lease) = fsm.lease else { return out }
+    let sid_opt: Option<Duid> = fsm.server_id.clone()
+    let ias: Vec<V6Option> = v6_build_ia_options_from_lease(lease, true)
+    fsm.lease = .None
+    fsm.server_id = .None
+    fsm.last_sent = .None
+    fsm.transition(.Init, mut out)
+    if sid_opt is .Some(sid) && !ias.is_empty() {
+        fsm.current_txid = next_v6_txid(fsm.current_txid)
+        let msg: V6Message = build_v6_release(fsm.current_txid, fsm.config.client_id, sid, ias)
+        out.push(.SendMulticast(msg))
+    }
+    out
+}
+
+/// Declines duplicate `IA_NA` IPv6 addresses detected by DAD (`-> Init`), emitting `Decline`.
+pub fn LeaseFsmV6.decline(mut fsm: LeaseFsmV6, duplicate_addrs: Vec<std.sys.Ipv6Addr>) -> Vec<LeaseActionV6> {
+    let out: Vec<LeaseActionV6> = []
+    let .Some(lease) = fsm.lease else { return out }
+    let sid_opt: Option<Duid> = fsm.server_id.clone()
+    let iaid: u32 = if !lease.addresses.is_empty() {
+        lease.addresses[0].iaid
+    } else {
+        match fsm.config.ia_na_id { .Some(id) => id, .None => 1u32 }
+    }
+    let sub: Vec<V6Option> = []
+    for i in 0..duplicate_addrs.len() {
+        sub.push(.IaAddr(IaAddr {
+            addr: duplicate_addrs[i],
+            preferred_lifetime: 0,
+            valid_lifetime: 0,
+            options: [],
+        }))
+    }
+    fsm.lease = .None
+    fsm.server_id = .None
+    fsm.last_sent = .None
+    fsm.transition(.Init, mut out)
+    if sid_opt is .Some(sid) && !sub.is_empty() {
+        fsm.current_txid = next_v6_txid(fsm.current_txid)
+        let msg: V6Message = build_v6_decline(
+            fsm.current_txid,
+            fsm.config.client_id,
+            sid,
+            [.IaNa { iaid, t1: 0, t2: 0, options: sub }],
+        )
+        out.push(.SendMulticast(msg))
+    }
+    out
 }

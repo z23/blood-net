@@ -1,0 +1,799 @@
+/// RFC 6613 RADIUS-over-TCP client ([[TcpClient]]) and RFC 6614 RadSec TLS 1.3 client
+/// ([[RadSecClient]]) (`namespace net.radius`).
+///
+/// Zero FFI. RadSec requires an explicit `tls.Tls` capability so callers select either
+/// `tls.awslc.Live` or `tls.Unaudited` explicitly. Persistent per-connection pollers retry on
+/// `EINTR` with cumulative deadlines and use write-only `Interest.of(.Writable)` for write waits.
+namespace net.radius
+
+/// Certificate verification roots for RadSec (RFC 6614 RADIUS over TLS 1.3).
+@derive(std.Eq, std.Show)
+pub enum TlsTrust {
+    /// Uses the host OS certificate store (`tls.TrustStore.system()`).
+    System,
+    /// Replaces the root store with the given PEM certificate bundle.
+    CaPem { pem: str },
+}
+
+/// Configuration for an RFC 6613 RADIUS-over-TCP client connection.
+@derive(std.Eq)
+pub struct TcpClientOptions {
+    pub server: std.sys.SocketAddr,
+    pub secret: str,
+    /// Cumulative connect / request-response timeout in milliseconds.
+    pub timeout_ms: u32 = 5000,
+    /// Send and require RFC 2869 `Message-Authenticator` (omitted on Accounting per RFC 2869 §5.19).
+    pub require_message_authenticator: bool = true,
+    /// Strict Blast-RADIUS check: require `Message-Authenticator` at offset 20 when present.
+    pub require_ma_first: bool = false,
+    /// Maximum accepted RADIUS-over-TCP packet length (`4096` default; up to `65535` per RFC 6613/7930).
+    pub max_packet_len: u64 = MAX_PACKET_LEN,
+}
+
+pub impl std.Show for TcpClientOptions {
+    fn show(o: TcpClientOptions, mut out: str) {
+        out.push("TcpClientOptions { server: ")
+        std.Show.show(o.server, mut out)
+        out.push(", secret: <redacted>, timeout_ms: ")
+        std.Show.show(o.timeout_ms, mut out)
+        out.push(", require_message_authenticator: ")
+        std.Show.show(o.require_message_authenticator, mut out)
+        out.push(", require_ma_first: ")
+        std.Show.show(o.require_ma_first, mut out)
+        out.push(", max_packet_len: ")
+        std.Show.show(o.max_packet_len, mut out)
+        out.push(" }")
+    }
+}
+
+/// Configuration for an RFC 6614 RadSec (RADIUS over TLS 1.3) client connection.
+@derive(std.Eq)
+pub struct RadSecClientOptions {
+    pub server: std.sys.SocketAddr,
+    /// Hostname (SNI and SAN verification) or IP literal; if empty, derived from `server`.
+    pub server_name: str = "",
+    /// Shared secret; RFC 6614 §3.4 mandates `"radsec"` by default over TLS.
+    pub secret: str = RADSEC_DEFAULT_SECRET,
+    /// Root CA trust configuration used by [[RadSecClient.connect]].
+    pub tls_trust: TlsTrust = .System,
+    /// ALPN protocols offered (RFC 7301); defaults to `["radius/tls"]` (empty omits ALPN).
+    pub alpn: Vec<str> = [RADSEC_ALPN],
+    /// Cumulative connect / handshake / exchange timeout in milliseconds.
+    pub timeout_ms: u32 = 5000,
+    /// Send and require RFC 2869 `Message-Authenticator` (omitted on Accounting per RFC 2869 §5.19).
+    pub require_message_authenticator: bool = true,
+    /// Strict Blast-RADIUS check: require `Message-Authenticator` at offset 20 when present.
+    pub require_ma_first: bool = false,
+    /// Maximum accepted RADIUS wire packet length (`4096` default; up to `65535`).
+    pub max_packet_len: u64 = MAX_PACKET_LEN,
+}
+
+pub impl std.Show for RadSecClientOptions {
+    fn show(o: RadSecClientOptions, mut out: str) {
+        out.push("RadSecClientOptions { server: ")
+        std.Show.show(o.server, mut out)
+        out.push(", server_name: \"")
+        out.push(o.server_name)
+        out.push("\", secret: <redacted>, alpn: ")
+        std.Show.show(o.alpn, mut out)
+        out.push(", timeout_ms: ")
+        std.Show.show(o.timeout_ms, mut out)
+        out.push(" }")
+    }
+}
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
+    let eff_ms: u64 = if timeout_ms == 0u32 { 1u64 } else { timeout_ms.to_u64() }
+    std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> u64 fails { Error } {
+    let now: u64 = std.perf.now_ns()
+    if now >= deadline_ns { fail .Timeout }
+    deadline_ns - now
+}
+
+priv fn random_seed_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch { e => fail .RandomFailed(e) }
+    if raw.len() != 32u64 { fail .TlsError { detail: "short CSPRNG read" } }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = raw[i] }
+    seed
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out: str = ""
+    let n: u64 = s.len()
+    let run_start: u64 = 0
+    for i in 0..n {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            if i > run_start { out.push(s[run_start..i]) }
+            out.push_byte((b + 32u8) & 0x7fu8)
+            run_start = i + 1u64
+        }
+    }
+    if run_start < n { out.push(s[run_start..n]) }
+    out
+}
+
+priv fn strip_trailing_dot_str(s: str) -> str {
+    if !s.is_empty() && s.byte(s.len() - 1u64) == '.' {
+        s[0..(s.len() - 1u64)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn build_server_name(server_name: str, addr: std.sys.SocketAddr) -> tls.ServerName {
+    let trimmed: view str = server_name.trim()
+    if !trimmed.is_empty() {
+        let owned: str = trimmed.to_owned()
+        match try std.sys.IpAddr.parse(owned) {
+            .Ok(.V4(ip)) => return tls.ServerName.Ip4 { addr: ip.addr },
+            .Ok(.V6(ip)) => return tls.ServerName.Ip6 { hi: ip.hi, lo: ip.lo },
+            .Err(_) => return tls.ServerName.Dns { name: strip_trailing_dot_str(ascii_lower_str(owned)) },
+        }
+    }
+    match addr {
+        .V4 { ip, .. } => tls.ServerName.Ip4 { addr: ip.addr },
+        .V6 { ip, .. } => tls.ServerName.Ip6 { hi: ip.hi, lo: ip.lo },
+    }
+}
+
+priv fn build_trust_store(trust: TlsTrust) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    match trust {
+        .System => tls.TrustStore.system() catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+        .CaPem { pem } => tls.TrustStore.from_pem(std.bytes.of_str(pem).view_of()) catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn open_fd_poller(
+    fd: std.os.BorrowedFd,
+    initial_interest: std.sys.Interest,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        initial_interest,
+    )
+    if reg_res is .Err(e) {
+        close_poller_quiet(mut poller)
+        fail .Io(e)
+    }
+    poller
+}
+
+priv fn wait_fd_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    mut cur_interest: std.sys.Interest,
+    want_interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    if cur_interest != want_interest {
+        std.sys.Poll.modify_fd(
+            mut poller,
+            fd,
+            std.sys.Token { raw: 1u64 },
+            want_interest,
+        ) catch { e => fail .Io(e) }
+        cur_interest = want_interest
+    }
+    wait_on_poller(mut poller, deadline_ns)?
+}
+
+priv fn connect_tcp_nonblocking(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let eff_ms: i64 = if timeout_ms == 0u32 { 1i64 } else { timeout_ms.to_i64() }
+    let secs: i64 = eff_ms / 1000i64
+    let nsec: i64 = (eff_ms % 1000i64) * 1_000_000i64
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        e => fail .Io(e)
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    fd
+}
+
+priv fn send_all_plain(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    data: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let off: u64 = 0
+    while off < data.len() {
+        let _rem: u64 = remaining_ns(deadline_ns)?
+        let res = try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")
+        match res {
+            .Ok(n) => {
+                if n == 0u64 { fail .ConnectionClosed }
+                off += n
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )?
+                if !ready { fail .Timeout }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+priv fn recv_frame_plain(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    mut framer: TcpStream,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if framer.next_frame()? is .Some(frame) { return frame }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let _rem: u64 = remaining_ns(deadline_ns)?
+        let avail: u64 = if framer.max_buffer_len > framer.buffered_len() {
+            framer.max_buffer_len - framer.buffered_len()
+        } else {
+            0u64
+        }
+        if avail == 0u64 { fail .BufferOverflow }
+        let want: u64 = if avail < 4096u64 { avail } else { 4096u64 }
+        tmp.clear()
+        let res = try std.sys.Net.recv_upto(fd, mut tmp, want)
+        match res {
+            .Ok(0u64) => fail .ConnectionClosed,
+            .Ok(_) => {
+                framer.push(tmp.view_of())?
+                if framer.next_frame()? is .Some(frame) { return frame }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Readable),
+                    deadline_ns,
+                )?
+                if !ready { fail .Timeout }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+priv fn send_all_tls(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    data: [u8],
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let off: u64 = 0
+    let cur: tls.io.Stream = move s
+    while off < data.len() {
+        if (try remaining_ns(deadline_ns)) is .Err(e) {
+            return (move cur, .Some(e.clone()))
+        }
+        let end: u64 = if data.len() - off > 16_384u64 { off + 16_384u64 } else { data.len() }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[off..end])
+        cur = move next
+        match flow {
+            .Moved { n } => off += n,
+            .Blocked => {
+                let wres = try wait_fd_interest(
+                    mut poller,
+                    cur.borrow_fd(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )
+                match wres {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Timeout)),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Ended => return (move cur, .Some(.ConnectionClosed)),
+            .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+    while cur.wants_write() {
+        if (try remaining_ns(deadline_ns)) is .Err(e) {
+            return (move cur, .Some(e.clone()))
+        }
+        match cur.flush() {
+            .Done => break,
+            .Pending => {
+                let wres = try wait_fd_interest(
+                    mut poller,
+                    cur.borrow_fd(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )
+                match wres {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Timeout)),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+    (move cur, .None)
+}
+
+priv fn recv_frame_tls(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    mut framer: TcpStream,
+    deadline_ns: u64,
+) -> (tls.io.Stream, Result<Vec<u8>, Error>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let cur: tls.io.Stream = move s
+    match try framer.next_frame() {
+        .Ok(.Some(frame)) => return (move cur, .Ok(move frame)),
+        .Ok(.None) => (),
+        .Err(e) => return (move cur, .Err(e.clone())),
+    }
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if (try remaining_ns(deadline_ns)) is .Err(e) {
+            return (move cur, .Err(e.clone()))
+        }
+        plain.clear()
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        cur = move next
+        match flow {
+            .Moved { n } => {
+                if n > 0u64 {
+                    if (try framer.push(plain.view_of())) is .Err(e) {
+                        return (move cur, .Err(e.clone()))
+                    }
+                    match try framer.next_frame() {
+                        .Ok(.Some(frame)) => return (move cur, .Ok(move frame)),
+                        .Ok(.None) => (),
+                        .Err(e) => return (move cur, .Err(e.clone())),
+                    }
+                }
+            },
+            .Blocked => {
+                let want: std.sys.Interest = if cur.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let wres = try wait_fd_interest(
+                    mut poller,
+                    cur.borrow_fd(),
+                    mut cur_interest,
+                    want,
+                    deadline_ns,
+                )
+                match wres {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Err(.Timeout)),
+                    .Err(e) => return (move cur, .Err(e.clone())),
+                }
+            },
+            .Ended => return (move cur, .Err(.ConnectionClosed)),
+            .Failed { error } => return (move cur, .Err(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+}
+
+priv fn make_stream_decode_policy(
+    is_acct: bool,
+    require_ma: bool,
+    require_ma_first: bool,
+    max_packet_len: u64,
+) -> DecodePolicy {
+    if is_acct {
+        DecodePolicy {
+            require_message_authenticator: false,
+            require_ma_first: false,
+            max_packet_len,
+        }
+    } else {
+        DecodePolicy {
+            require_message_authenticator: require_ma,
+            require_ma_first,
+            max_packet_len,
+        }
+    }
+}
+
+/// Reusable linear RFC 6613 RADIUS-over-TCP client holding a persistent non-blocking socket,
+/// persistent `Poller`, bounded [[TcpStream]] framer, and wrapping packet-ID allocator.
+///
+/// Must be explicitly released via [[TcpClient.close]].
+pub linear struct TcpClient {
+    pub options: TcpClientOptions,
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv poll_interest: std.sys.Interest,
+    priv framer: TcpStream,
+    priv secret_bytes: Vec<u8>,
+    priv next_pkt_id: u8,
+}
+
+/// Connects a persistent RFC 6613 [[TcpClient]] to `options.server`.
+pub fn TcpClient.connect(
+    options: TcpClientOptions,
+) -> TcpClient needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if options.secret.len() == 0 { fail .InvalidSecret }
+    let fd: std.os.Fd = connect_tcp_nonblocking(options.server, options.timeout_ms)?
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let max_pkt: u64 = if options.max_packet_len < HEADER_LEN {
+        HEADER_LEN
+    } else if options.max_packet_len > MAX_TCP_PACKET_LEN {
+        MAX_TCP_PACKET_LEN
+    } else {
+        options.max_packet_len
+    }
+    let max_buf: u64 = if max_pkt * 2 > 131072 { max_pkt * 2 } else { 131072 }
+    TcpClient {
+        options: options.clone(),
+        fd,
+        poller,
+        poll_interest: init_interest,
+        framer: TcpStream.with_limits(max_pkt, max_buf),
+        secret_bytes: std.bytes.of_str(options.secret),
+        next_pkt_id: 0u8,
+    }
+}
+
+/// Borrows `c`'s underlying TCP socket descriptor.
+pub fn TcpClient.borrow_fd(c: TcpClient) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+/// Allocates the next wrapping 8-bit RADIUS packet Identifier (`0..=255`).
+@overflow(wrap)
+pub fn TcpClient.next_id(mut c: TcpClient) -> u8 {
+    let id: u8 = c.next_pkt_id
+    c.next_pkt_id = c.next_pkt_id + 1u8
+    id
+}
+
+/// Sends `pkt` over `c`'s persistent RADIUS-over-TCP stream and returns the authenticated,
+/// code-paired response within a single cumulative deadline (`c.options.timeout_ms`).
+pub fn TcpClient.exchange(
+    mut c: TcpClient,
+    pkt: Packet,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.options.timeout_ms)
+    let req: Packet = Packet {
+        code: pkt.code,
+        id: pkt.id,
+        authenticator: pkt.authenticator,
+        attrs: clone_attrs(pkt.attrs),
+    }
+    ensure_request_authenticator(mut req)?
+
+    let is_acct: bool = req.code is .AccountingRequest
+    let send_ma: bool = should_send_request_ma(req, c.options.require_message_authenticator)
+    let max_pkt: u64 = c.framer.max_packet_len
+    let wire: Vec<u8> = encode_request_max(req, c.secret_bytes.view_of(), send_ma, max_pkt)?
+    let req_auth: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { req_auth[i] = wire[4 + i] }
+    let want_id: u8 = wire[1]
+    let req_code: Code = req.code
+
+    send_all_plain(c.fd, mut c.poller, mut c.poll_interest, wire.view_of(), deadline_ns)?
+    let frame: Vec<u8> = recv_frame_plain(c.fd, mut c.poller, mut c.poll_interest, mut c.framer, deadline_ns)?
+
+    let policy: DecodePolicy = make_stream_decode_policy(
+        is_acct,
+        c.options.require_message_authenticator,
+        c.options.require_ma_first,
+        max_pkt,
+    )
+    let resp: Packet = decode_response_with(frame.view_of(), req_auth, c.secret_bytes.view_of(), policy)?
+    if resp.id != want_id {
+        fail .UnexpectedId { expected: want_id, got: resp.id }
+    }
+    if !resp.code.is_valid_response_for(req_code) {
+        fail .UnexpectedCode { expected_for: req_code, got: resp.code }
+    }
+    resp
+}
+
+/// Sends an RFC 6613 §2.6.4 / RFC 5997 `Status-Server` keepalive over `c`.
+pub fn TcpClient.status_server(
+    mut c: TcpClient,
+    extra_attrs: Vec<Attribute>,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let id: u8 = c.next_id()
+    let req_auth: [u8; 16] = random_authenticator()?
+    let pkt: Packet = Packet {
+        code: .StatusServer,
+        id,
+        authenticator: req_auth,
+        attrs: clone_attrs(extra_attrs),
+    }
+    c.exchange(pkt)?
+}
+
+/// Wipes the shared secret buffer and closes `c`'s poller and TCP socket.
+pub fn TcpClient.close(move c: TcpClient) needs { std.sys.Net, std.sys.Poll } {
+    let TcpClient { options: _, fd, poller, poll_interest: _, framer: _, secret_bytes, next_pkt_id: _ } = move c
+    std.crypto.Wipe.wipe_in_place(mut secret_bytes)
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Reusable linear RFC 6614 RadSec (RADIUS over TLS 1.3) client holding a persistent TLS stream,
+/// persistent `Poller`, bounded [[TcpStream]] framer, and wrapping packet-ID allocator.
+///
+/// Requires explicit `tls.Tls` capability so callers select `tls.awslc.Live` or `tls.Unaudited`.
+/// Must be explicitly released via [[RadSecClient.close]].
+pub linear struct RadSecClient {
+    pub options: RadSecClientOptions,
+    priv stream_slot: Vec<tls.io.Stream>,
+    priv poller: std.sys.Poller,
+    priv poll_interest: std.sys.Interest,
+    priv framer: TcpStream,
+    priv secret_bytes: Vec<u8>,
+    priv next_pkt_id: u8,
+}
+
+priv fn drive_radsec_client_handshake(
+    move fd: std.os.Fd,
+    options: RadSecClientOptions,
+    move roots: tls.TrustStore,
+    deadline_ns: u64,
+) -> (tls.io.Stream, std.sys.Poller, std.sys.Interest) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let seed: [u8; 32] = match try random_seed_32() {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let cur_interest: std.sys.Interest = init_interest
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: build_server_name(options.server_name, options.server),
+        roots,
+        alpn: options.alpn.clone(),
+    }
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.client_manual(move cfg, move fd, seed, now) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    loop (hs: tls.io.Handshake = move init_hs) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => break (move stream, move poller, cur_interest),
+            .Ok(.Waiting { hs: waiting }) => {
+                if (try remaining_ns(deadline_ns)) is .Err(e) {
+                    waiting.close()
+                    close_poller_quiet(mut poller)
+                    fail e.clone()
+                }
+                let want: std.sys.Interest = if waiting.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let wres = try wait_fd_interest(
+                    mut poller,
+                    waiting.borrow_fd(),
+                    mut cur_interest,
+                    want,
+                    deadline_ns,
+                )
+                match wres {
+                    .Ok(true) => continue(waiting),
+                    .Ok(false) => {
+                        waiting.close()
+                        close_poller_quiet(mut poller)
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        waiting.close()
+                        close_poller_quiet(mut poller)
+                        fail e.clone()
+                    },
+                }
+            },
+            .Err(e) => {
+                close_poller_quiet(mut poller)
+                fail .TlsError { detail: std.text.show(e) }
+            },
+        }
+    }
+}
+
+/// Connects an RFC 6614 [[RadSecClient]] over TLS 1.3 using an explicit [[tls.TrustStore]]
+/// (avoids needing `std.sys.TlsRoots` when callers supply custom CA roots).
+pub fn RadSecClient.connect_with_roots(
+    options: RadSecClientOptions,
+    move roots: tls.TrustStore,
+) -> RadSecClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    if options.secret.len() == 0 { fail .InvalidSecret }
+    let deadline_ns: u64 = deadline_from_ms(options.timeout_ms)
+    let fd: std.os.Fd = connect_tcp_nonblocking(options.server, options.timeout_ms)?
+    let (stream, poller, poll_interest) = drive_radsec_client_handshake(
+        move fd,
+        options,
+        move roots,
+        deadline_ns,
+    )?
+    let max_pkt: u64 = if options.max_packet_len < HEADER_LEN {
+        HEADER_LEN
+    } else if options.max_packet_len > MAX_TCP_PACKET_LEN {
+        MAX_TCP_PACKET_LEN
+    } else {
+        options.max_packet_len
+    }
+    let max_buf: u64 = if max_pkt * 2 > 131072 { max_pkt * 2 } else { 131072 }
+    RadSecClient {
+        options: options.clone(),
+        stream_slot: [move stream],
+        poller,
+        poll_interest,
+        framer: TcpStream.with_limits(max_pkt, max_buf),
+        secret_bytes: std.bytes.of_str(options.secret),
+        next_pkt_id: 0u8,
+    }
+}
+
+/// Connects an RFC 6614 [[RadSecClient]] over TLS 1.3 using `options.tls_trust` (`System` or `CaPem`).
+pub fn RadSecClient.connect(
+    options: RadSecClientOptions,
+) -> RadSecClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let roots: tls.TrustStore = build_trust_store(options.tls_trust)?
+    RadSecClient.connect_with_roots(options, move roots)?
+}
+
+/// Borrows `c`'s underlying TCP/TLS socket descriptor.
+pub fn RadSecClient.borrow_fd(c: RadSecClient) -> std.os.BorrowedFd from { c } {
+    c.stream_slot[0].borrow_fd()
+}
+
+/// Returns the negotiated ALPN protocol (e.g. `.Some("radius/tls")`), if any.
+pub fn RadSecClient.alpn(c: RadSecClient) -> Option<str> {
+    if c.stream_slot.is_empty() { return .None }
+    c.stream_slot[0].alpn()
+}
+
+/// Allocates the next wrapping 8-bit RADIUS packet Identifier (`0..=255`).
+@overflow(wrap)
+pub fn RadSecClient.next_id(mut c: RadSecClient) -> u8 {
+    let id: u8 = c.next_pkt_id
+    c.next_pkt_id = c.next_pkt_id + 1u8
+    id
+}
+
+/// Sends `pkt` over `c`'s TLS 1.3 RadSec stream and returns the authenticated, code-paired
+/// response within a single cumulative deadline (`c.options.timeout_ms`).
+pub fn RadSecClient.exchange(
+    mut c: RadSecClient,
+    pkt: Packet,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.options.timeout_ms)
+    let req: Packet = Packet {
+        code: pkt.code,
+        id: pkt.id,
+        authenticator: pkt.authenticator,
+        attrs: clone_attrs(pkt.attrs),
+    }
+    ensure_request_authenticator(mut req)?
+
+    let is_acct: bool = req.code is .AccountingRequest
+    let send_ma: bool = should_send_request_ma(req, c.options.require_message_authenticator)
+    let max_pkt: u64 = c.framer.max_packet_len
+    let wire: Vec<u8> = encode_request_max(req, c.secret_bytes.view_of(), send_ma, max_pkt)?
+    let req_auth: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { req_auth[i] = wire[4 + i] }
+    let want_id: u8 = wire[1]
+    let req_code: Code = req.code
+
+    let s0: tls.io.Stream = c.stream_slot.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+    let (s1, send_err): (tls.io.Stream, Option<Error>) = send_all_tls(
+        move s0,
+        mut c.poller,
+        mut c.poll_interest,
+        wire.view_of(),
+        deadline_ns,
+    )
+    if send_err is .Some(e) {
+        c.stream_slot.push(move s1)
+        fail e
+    }
+    let (s2, frame_res): (tls.io.Stream, Result<Vec<u8>, Error>) = recv_frame_tls(
+        move s1,
+        mut c.poller,
+        mut c.poll_interest,
+        mut c.framer,
+        deadline_ns,
+    )
+    c.stream_slot.push(move s2)
+    let frame: Vec<u8> = frame_res?
+
+    let policy: DecodePolicy = make_stream_decode_policy(
+        is_acct,
+        c.options.require_message_authenticator,
+        c.options.require_ma_first,
+        max_pkt,
+    )
+    let resp: Packet = decode_response_with(frame.view_of(), req_auth, c.secret_bytes.view_of(), policy)?
+    if resp.id != want_id {
+        fail .UnexpectedId { expected: want_id, got: resp.id }
+    }
+    if !resp.code.is_valid_response_for(req_code) {
+        fail .UnexpectedCode { expected_for: req_code, got: resp.code }
+    }
+    resp
+}
+
+/// Sends an RFC 6614 / RFC 5997 `Status-Server` keepalive over `c`.
+pub fn RadSecClient.status_server(
+    mut c: RadSecClient,
+    extra_attrs: Vec<Attribute>,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    let id: u8 = c.next_id()
+    let req_auth: [u8; 16] = random_authenticator()?
+    let pkt: Packet = Packet {
+        code: .StatusServer,
+        id,
+        authenticator: req_auth,
+        attrs: clone_attrs(extra_attrs),
+    }
+    c.exchange(pkt)?
+}
+
+/// Sends TLS `close_notify`, wipes the shared secret buffer, and closes `c`'s poller and socket.
+pub fn RadSecClient.close(move c: RadSecClient) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let RadSecClient { options: _, stream_slot, poller, poll_interest: _, framer: _, secret_bytes, next_pkt_id: _ } = move c
+    std.crypto.Wipe.wipe_in_place(mut secret_bytes)
+    close_poller_quiet(mut poller)
+    for stream in move stream_slot {
+        let _ = stream.shutdown_write().close()
+    }
+}

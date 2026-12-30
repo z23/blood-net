@@ -1,0 +1,473 @@
+/// Multi-server RADIUS failover pool ([[PooledClient]]) with RFC 5080 §2.2.1 exponential
+/// retransmission backoff, dead-server circuit breakers (`net.pool.EndpointPool`), and
+/// RFC 2866 §5.2 `Acct-Delay-Time` + MD5 Request-Authenticator recomputation (`namespace net.radius`).
+namespace net.radius
+
+/// One remote RADIUS server endpoint in a [[PooledClient]] pool.
+@derive(std.Eq)
+pub struct ServerEndpoint {
+    pub server: std.sys.SocketAddr,
+    pub secret: str,
+}
+
+pub impl std.Show for ServerEndpoint {
+    fn show(e: ServerEndpoint, mut out: str) {
+        out.push("ServerEndpoint { server: ")
+        std.Show.show(e.server, mut out)
+        out.push(", secret: <redacted> }")
+    }
+}
+
+/// Builds an RFC 5080 §2.2.1 exponential retransmission backoff schedule with symmetric +/-10%
+/// jitter (`net.pool.JitterMode.RfcTenPercent`).
+pub fn rfc5080_backoff_config(
+    initial_ms: u64,
+    max_ms: u64,
+    max_attempts: u32,
+) -> net.pool.BackoffConfig {
+    let init_ms: u64 = if initial_ms == 0u64 { 1u64 } else { initial_ms }
+    let cap_ms: u64 = if max_ms < init_ms { init_ms } else { max_ms }
+    let tries: u32 = if max_attempts == 0u32 { 1u32 } else { max_attempts }
+    net.pool.BackoffConfig {
+        initial_ns: init_ms.saturating_mul(1_000_000u64),
+        max_ns: cap_ms.saturating_mul(1_000_000u64),
+        max_attempts: tries,
+        jitter: .RfcTenPercent,
+    }
+}
+
+/// Configuration for [[PooledClient]] failover, dead-server detection, and RFC 5080 backoff.
+@derive(std.Eq, Copy)
+pub struct PoolOptions {
+    /// Endpoint selection policy (`.Priority`, `.RoundRobin`, `.Random`).
+    pub strategy: net.pool.SelectionStrategy = .Priority,
+    /// Per-server dead-server circuit breaker settings.
+    pub circuit: net.pool.CircuitConfig = net.pool.CircuitConfig {
+        failure_threshold: 2u32,
+        open_duration_ns: 30_000_000_000u64,
+        half_open_successes: 1u32,
+    },
+    /// RFC 5080 §2.2.1 per-server retransmission backoff schedule.
+    pub backoff: net.pool.BackoffConfig = net.pool.BackoffConfig {
+        initial_ns: 2_000_000_000u64,
+        max_ns: 16_000_000_000u64,
+        max_attempts: 3u32,
+        jitter: .RfcTenPercent,
+    },
+    /// Send and require RFC 2869 `Message-Authenticator` (omitted on Accounting per RFC 2869 §5.19).
+    pub require_message_authenticator: bool = true,
+    /// Strict Blast-RADIUS check: require `Message-Authenticator` at offset 20 when present.
+    pub require_ma_first: bool = false,
+}
+
+/// Prepares an `Accounting-Request` packet for a retransmission after `elapsed_secs` seconds
+/// since initial event generation:
+///
+/// 1. Sets `Acct-Delay-Time` (Attr 41, RFC 2866 §5.2) to `base_delay_secs + elapsed_secs` (saturating).
+/// 2. Updates the packet Identifier to `new_id` (RFC 2866 §4.1 / RFC 5080 §2.2.1).
+/// 3. Recomputes the MD5 `Request-Authenticator` over the updated attributes and `secret`.
+///
+/// Returns `(updated_packet, encoded_wire_bytes)` where `updated_packet.authenticator` holds the
+/// freshly computed MD5 Request-Authenticator.
+pub fn encode_accounting_retry(
+    base_pkt: Packet,
+    base_delay_secs: u32,
+    elapsed_secs: u32,
+    new_id: u8,
+    secret: [u8],
+    max_len: u64,
+) -> (Packet, Vec<u8>) fails { Error } {
+    if !(base_pkt.code is .AccountingRequest) {
+        fail .UnexpectedCode { expected_for: .AccountingRequest, got: base_pkt.code }
+    }
+    let delay_secs: u32 = base_delay_secs.saturating_add(elapsed_secs)
+    let updated: Packet = Packet {
+        code: .AccountingRequest,
+        id: new_id,
+        authenticator: [0u8; 16],
+        attrs: clone_attrs(base_pkt.attrs),
+    }
+    updated.replace_attr(Attribute.u32(ATTR_ACCT_DELAY_TIME, delay_secs))
+    // RFC 2869 §5.19: Accounting-Request omits Message-Authenticator.
+    let wire: Vec<u8> = encode_request_max(updated, secret, false, max_len)?
+    let auth: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { auth[i] = wire[4 + i] }
+    updated.authenticator = auth
+    (updated, wire)
+}
+
+priv linear struct PoolSocket {
+    fd: std.os.Fd,
+    poller: std.sys.Poller,
+}
+
+priv fn PoolSocket.open(is_v6: bool) -> PoolSocket needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let bind_addr: std.sys.SocketAddr = if is_v6 {
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0u16)
+    } else {
+        std.sys.SocketAddr.unspecified(0u16)
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
+    let nb_res = try std.sys.Net.set_nonblocking(fd, true)
+    if nb_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    PoolSocket { fd, poller }
+}
+
+priv fn PoolSocket.close(move s: PoolSocket) needs { std.sys.Net, std.sys.Poll } {
+    let PoolSocket { fd, poller } = move s
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn random_u64() -> u64 needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(8u64) catch { e => fail .RandomFailed(e) }
+    if raw.len() != 8u64 { fail .BadAuthenticator }
+    std.bytes.load_u64_be(raw.view_of(), 0)
+}
+
+/// Reusable linear multi-server RADIUS UDP failover client built on `net.pool.EndpointPool` and
+/// `net.pool.Backoff`.
+///
+/// Automatically rotates or fails over across servers when circuit breakers trip open, applies
+/// RFC 5080 §2.2.1 exponential backoff with jitter per server, and updates `Acct-Delay-Time`
+/// (Attr 41) + recomputes the MD5 Request-Authenticator on every `Accounting-Request` retry.
+///
+/// Must be explicitly released via [[PooledClient.close]].
+pub linear struct PooledClient {
+    pub options: PoolOptions,
+    priv pool: net.pool.EndpointPool<std.sys.SocketAddr>,
+    priv secrets: Vec<Vec<u8>>,
+    priv v4_sock: Vec<PoolSocket>,
+    priv v6_sock: Vec<PoolSocket>,
+    priv next_pkt_id: u8,
+}
+
+/// Creates a [[PooledClient]] managing `servers` under `options`.
+pub fn PooledClient.open(
+    move servers: Vec<ServerEndpoint>,
+    options: PoolOptions,
+) -> PooledClient fails { Error } {
+    if servers.is_empty() { fail .NoServers }
+    let addrs: Vec<std.sys.SocketAddr> = Vec.with_capacity(servers.len())
+    let secrets: Vec<Vec<u8>> = Vec.with_capacity(servers.len())
+    for ep in move servers {
+        if ep.secret.len() == 0 {
+            for i in 0..secrets.len() { std.crypto.Wipe.wipe_in_place(mut secrets[i]) }
+            fail .InvalidSecret
+        }
+        addrs.push(ep.server)
+        secrets.push(std.bytes.of_str(ep.secret))
+    }
+    PooledClient {
+        options,
+        pool: net.pool.EndpointPool.new(move addrs, options.strategy, options.circuit),
+        secrets,
+        v4_sock: [],
+        v6_sock: [],
+        next_pkt_id: 0u8,
+    }
+}
+
+/// Returns the number of configured server endpoints in the pool.
+pub fn PooledClient.len(c: PooledClient) -> u64 { c.pool.len() }
+
+/// Returns the number of endpoints whose circuit breaker is not currently `Open`.
+pub fn PooledClient.healthy_count(c: PooledClient) -> u64 {
+    c.pool.healthy_count(std.perf.now_ns())
+}
+
+/// Returns the circuit breaker snapshot for endpoint `idx`.
+pub fn PooledClient.breaker(c: PooledClient, idx: u64) -> Option<net.pool.CircuitBreaker> {
+    c.pool.breaker(idx)
+}
+
+/// Allocates the next wrapping 8-bit RADIUS packet Identifier (`0..=255`).
+@overflow(wrap)
+pub fn PooledClient.next_id(mut c: PooledClient) -> u8 {
+    let id: u8 = c.next_pkt_id
+    c.next_pkt_id = c.next_pkt_id + 1u8
+    id
+}
+
+priv fn extract_initial_acct_delay(pkt: Packet) -> u32 {
+    match pkt.find_attr(ATTR_ACCT_DELAY_TIME) {
+        .Some(a) => (try a.as_u32()).ok() ?? 0u32,
+        .None => 0u32,
+    }
+}
+
+priv fn recv_matching_datagram(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    server: std.sys.SocketAddr,
+    req_code: Code,
+    want_id: u8,
+    req_auth: [u8; 16],
+    secret: [u8],
+    policy: DecodePolicy,
+    deadline_ns: u64,
+    mut rx: std.bytes.Bytes,
+) -> Option<Packet> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return .None }
+        let got_ready: bool = wait_on_poller(mut poller, deadline_ns)?
+        if !got_ready { return .None }
+
+        loop {
+            if std.perf.now_ns() >= deadline_ns { return .None }
+            rx.clear()
+            let recv_res = try std.sys.Net.recv_from(fd, mut rx, MAX_PACKET_LEN)
+            let info: std.sys.DatagramInfo = match recv_res {
+                .Ok(di) => di,
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                .Err(e) => fail .Io(e),
+            }
+            if info.addr != server { continue }
+            let dec_res = try decode_response_with(rx.view_of(), req_auth, secret, policy)
+            match dec_res {
+                .Ok(resp) => {
+                    if resp.id == want_id {
+                        if !resp.code.is_valid_response_for(req_code) {
+                            fail .UnexpectedCode { expected_for: req_code, got: resp.code }
+                        }
+                        return .Some(resp)
+                    }
+                },
+                .Err(_) => continue,
+            }
+        }
+    }
+}
+
+priv fn exchange_with_endpoint(
+    mut sock: PoolSocket,
+    server: std.sys.SocketAddr,
+    secret: [u8],
+    options: PoolOptions,
+    base_pkt: Packet,
+    base_delay_secs: u32,
+    origin_ns: u64,
+    is_failover: bool,
+    mut next_pkt_id: u8,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let is_acct: bool = base_pkt.code is .AccountingRequest
+    let send_ma: bool = should_send_request_ma(base_pkt, options.require_message_authenticator)
+    let policy: DecodePolicy = make_stream_decode_policy(
+        is_acct,
+        options.require_message_authenticator,
+        options.require_ma_first,
+        MAX_PACKET_LEN,
+    )
+
+    let non_acct_wire: Vec<u8> = []
+    let non_acct_auth: [u8; 16] = [0u8; 16]
+    let non_acct_id: u8 = base_pkt.id
+    if !is_acct {
+        let req: Packet = Packet {
+            code: base_pkt.code,
+            id: base_pkt.id,
+            authenticator: base_pkt.authenticator,
+            attrs: clone_attrs(base_pkt.attrs),
+        }
+        ensure_request_authenticator(mut req)?
+        non_acct_wire = encode_request(req, secret, send_ma)?
+        for i in 0..16u64 { non_acct_auth[i] = non_acct_wire[4 + i] }
+        non_acct_id = non_acct_wire[1]
+    }
+
+    let backoff: net.pool.Backoff = net.pool.Backoff.new(options.backoff)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_PACKET_LEN)
+    let attempt: u32 = 0u32
+
+    loop {
+        let r: u64 = random_u64()?
+        let .Some(wait_ns) = backoff.next_delay_ns(r) else { break }
+
+        let wire: Vec<u8> = []
+        let req_auth: [u8; 16] = [0u8; 16]
+        let want_id: u8 = 0u8
+
+        if is_acct {
+            if attempt == 0u32 && !is_failover {
+                let init_wire: Vec<u8> = encode_request(base_pkt, secret, false)?
+                for i in 0..16u64 { req_auth[i] = init_wire[4 + i] }
+                want_id = init_wire[1]
+                wire = move init_wire
+            } else {
+                let now_ns: u64 = std.perf.now_ns()
+                let elapsed_ns: u64 = if now_ns > origin_ns { now_ns - origin_ns } else { 0u64 }
+                let elapsed_secs_u64: u64 = elapsed_ns / 1_000_000_000u64
+                let elapsed_secs: u32 = if elapsed_secs_u64 > 0xffff_ffffu64 {
+                    0xffff_ffffu32
+                } else {
+                    elapsed_secs_u64.to_u32()
+                }
+                let retry_id: u8 = next_pkt_id
+                next_pkt_id = ((next_pkt_id.to_u16() + 1u16) & 0xffu16).to_u8()
+                let (updated, retry_wire) = encode_accounting_retry(
+                    base_pkt,
+                    base_delay_secs,
+                    elapsed_secs,
+                    retry_id,
+                    secret,
+                    MAX_PACKET_LEN,
+                )?
+                req_auth = updated.authenticator
+                want_id = updated.id
+                wire = move retry_wire
+            }
+        } else {
+            wire = non_acct_wire.clone()
+            req_auth = non_acct_auth
+            want_id = non_acct_id
+        }
+
+        let _ = std.sys.Net.send_to(sock.fd, server, wire.view_of()) catch { e => fail .Io(e) }
+        let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), wait_ns)
+        let got: Option<Packet> = recv_matching_datagram(
+            sock.fd,
+            mut sock.poller,
+            server,
+            base_pkt.code,
+            want_id,
+            req_auth,
+            secret,
+            policy,
+            deadline_ns,
+            mut rx,
+        )?
+        if got is .Some(resp) {
+            return resp
+        }
+        attempt = attempt.saturating_add(1u32)
+    }
+
+    fail .Timeout
+}
+
+/// Sends `pkt` across the pool using `net.pool.EndpointPool` failover and RFC 5080 §2.2.1
+/// exponential backoff with jitter.
+///
+/// For `Accounting-Request` packets, updates `Acct-Delay-Time` (Attr 41) and recomputes the MD5
+/// Request-Authenticator on every retry and failover attempt.
+pub fn PooledClient.exchange(
+    mut c: PooledClient,
+    pkt: Packet,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if c.pool.len() == 0 { fail .NoServers }
+    let origin_ns: u64 = std.perf.now_ns()
+    let base_delay_secs: u32 = if pkt.code is .AccountingRequest {
+        extract_initial_acct_delay(pkt)
+    } else {
+        0u32
+    }
+    let rand_pick: u64 = random_u64()?
+    let order: Vec<u64> = c.pool.candidate_indices(origin_ns, rand_pick)
+    let last_err: Error = .Timeout
+
+    for step in 0..order.len() {
+        let idx: u64 = order[step]
+        let server: std.sys.SocketAddr = c.pool.endpoints()[idx]
+        let secret: Vec<u8> = c.secrets[idx].clone()
+        let is_v6: bool = server is .V6 { .. }
+
+        let sock: PoolSocket = if is_v6 {
+            if c.v6_sock.is_empty() {
+                PoolSocket.open(true)?
+            } else {
+                c.v6_sock.pop() catch { std.NotFound {} => PoolSocket.open(true)? }
+            }
+        } else {
+            if c.v4_sock.is_empty() {
+                PoolSocket.open(false)?
+            } else {
+                c.v4_sock.pop() catch { std.NotFound {} => PoolSocket.open(false)? }
+            }
+        }
+
+        let res = try exchange_with_endpoint(
+            mut sock,
+            server,
+            secret.view_of(),
+            c.options,
+            pkt,
+            base_delay_secs,
+            origin_ns,
+            step > 0,
+            mut c.next_pkt_id,
+        )
+        std.crypto.Wipe.wipe_in_place(mut secret)
+
+        if is_v6 {
+            c.v6_sock.push(move sock)
+        } else {
+            c.v4_sock.push(move sock)
+        }
+
+        match res {
+            .Ok(resp) => {
+                c.pool.mark_success(idx, std.perf.now_ns())
+                return resp
+            },
+            .Err(e) => {
+                c.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+
+    fail last_err
+}
+
+/// Sends an RFC 2866 `Accounting-Request` with automatic RFC 5080 backoff, `Acct-Delay-Time`
+/// updates on retry, and multi-server failover.
+pub fn PooledClient.accounting_request(
+    mut c: PooledClient,
+    status_type: u32,
+    session_id: str,
+    extra_attrs: Vec<Attribute>,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let id: u8 = c.next_id()
+    let attrs: Vec<Attribute> = Vec.with_capacity(extra_attrs.len() + 2)
+    attrs.push(Attribute.u32(ATTR_ACCT_STATUS_TYPE, status_type))
+    attrs.push(Attribute.text(ATTR_ACCT_SESSION_ID, session_id))
+    for i in 0..extra_attrs.len() {
+        attrs.push(Attribute { kind: extra_attrs[i].kind, value: extra_attrs[i].value.clone() })
+    }
+    c.exchange(Packet { code: .AccountingRequest, id, authenticator: [0u8; 16], attrs })?
+}
+
+/// Sends an RFC 5997 `Status-Server` probe across the failover pool.
+pub fn PooledClient.status_server(
+    mut c: PooledClient,
+    extra_attrs: Vec<Attribute>,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let id: u8 = c.next_id()
+    let req_auth: [u8; 16] = random_authenticator()?
+    c.exchange(Packet {
+        code: .StatusServer,
+        id,
+        authenticator: req_auth,
+        attrs: clone_attrs(extra_attrs),
+    })?
+}
+
+/// Closes sockets/pollers and wipes all stored endpoint secrets.
+pub fn PooledClient.close(move c: PooledClient) needs { std.sys.Net, std.sys.Poll } {
+    let PooledClient { options: _, pool: _, secrets, v4_sock, v6_sock, next_pkt_id: _ } = move c
+    for i in 0..secrets.len() {
+        std.crypto.Wipe.wipe_in_place(mut secrets[i])
+    }
+    for s in move v4_sock { PoolSocket.close(move s) }
+    for s in move v6_sock { PoolSocket.close(move s) }
+}

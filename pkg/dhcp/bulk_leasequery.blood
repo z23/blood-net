@@ -1,6 +1,10 @@
-/// RFC 6926 (DHCPv4) and RFC 5460 (DHCPv6) Bulk Leasequery TCP framing codecs & bounded streams
-/// (`namespace net.dhcp`). Pure `needs {}`, zero FFI.
+/// RFC 6926 (DHCPv4) and RFC 5460 (DHCPv6) Bulk Leasequery TCP framing codecs, bounded sans-I/O
+/// streams, typed query builders, and non-blocking linear TCP clients (`BulkLeasequeryV4Client`,
+/// `BulkLeasequeryV6Client`) with persistent pollers, cumulative deadlines, write-only `.Writable`
+/// polling, `EINTR` retry, and `borrow_fd()` (`namespace net.dhcp`). Zero FFI.
 namespace net.dhcp
+
+priv const POLL_TOKEN_BULK_TCP: u64 = 2u64
 
 /// Frames a DHCPv4 packet with its RFC 6926 §5.1 2-byte big-endian TCP length prefix.
 pub fn frame_bulk_v4(pkt: V4Packet) -> Vec<u8> fails { Error } {
@@ -36,6 +40,10 @@ pub fn BulkLeasequeryV4Stream.with_max_buffer(max_buf: u64) -> BulkLeasequeryV4S
     BulkLeasequeryV4Stream { buf: std.bytes.Bytes.new(), max_buf }
 }
 
+pub fn BulkLeasequeryV4Stream.buffered_len(s: BulkLeasequeryV4Stream) -> u64 {
+    s.buf.len()
+}
+
 pub fn BulkLeasequeryV4Stream.push(mut s: BulkLeasequeryV4Stream, chunk: [u8]) fails { Error } {
     if chunk.len() > s.max_buf || s.buf.len() > s.max_buf - chunk.len() {
         fail .BufferOverflow
@@ -69,6 +77,10 @@ pub fn BulkLeasequeryV6Stream.with_max_buffer(max_buf: u64) -> BulkLeasequeryV6S
     BulkLeasequeryV6Stream { buf: std.bytes.Bytes.new(), max_buf }
 }
 
+pub fn BulkLeasequeryV6Stream.buffered_len(s: BulkLeasequeryV6Stream) -> u64 {
+    s.buf.len()
+}
+
 pub fn BulkLeasequeryV6Stream.push(mut s: BulkLeasequeryV6Stream, chunk: [u8]) fails { Error } {
     if chunk.len() > s.max_buf || s.buf.len() > s.max_buf - chunk.len() {
         fail .BufferOverflow
@@ -86,4 +98,588 @@ pub fn BulkLeasequeryV6Stream.next_message(mut s: BulkLeasequeryV6Stream) -> Opt
     let msg: V6Message = decode_v6(data[2..total])?
     s.buf.consume(total)
     .Some(move msg)
+}
+
+// --- Typed RFC 6926 (DHCPv4) & RFC 5460 (DHCPv6) Bulk Leasequery Builders ---
+
+priv fn default_v4_bulk_prl() -> Vec<u8> {
+    [OPT4_LEASE_TIME, OPT4_RELAY_AGENT_INFO, OPT4_CLIENT_LAST_TX_TIME, OPT4_ASSOCIATED_IP]
+}
+
+/// Builds an RFC 6926 `DHCPBULKLEASEQUERY` querying leases by IPv4 address (`ciaddr`).
+pub fn build_v4_bulk_leasequery_by_ip(xid: u32, query_ip: std.sys.Ipv4Addr) -> V4Packet {
+    V4Packet {
+        op: .BootRequest,
+        htype: 0,
+        hlen: 0,
+        xid,
+        ciaddr: query_ip,
+        options: [
+            .MessageType(.BulkLeaseQuery),
+            .ParameterRequestList(default_v4_bulk_prl()),
+        ],
+    }
+}
+
+/// Builds an RFC 6926 `DHCPBULKLEASEQUERY` querying leases by hardware MAC address (`chaddr`).
+pub fn build_v4_bulk_leasequery_by_mac(xid: u32, mac: [u8; 6]) -> V4Packet {
+    V4Packet {
+        op: .BootRequest,
+        xid,
+        chaddr: mac_to_chaddr(mac),
+        options: [
+            .MessageType(.BulkLeaseQuery),
+            .ParameterRequestList(default_v4_bulk_prl()),
+        ],
+    }
+}
+
+/// Builds an RFC 6926 `DHCPBULKLEASEQUERY` querying leases by DHCP Client Identifier (Option 61).
+pub fn build_v4_bulk_leasequery_by_client_id(xid: u32, client_id: Vec<u8>) -> V4Packet {
+    V4Packet {
+        op: .BootRequest,
+        htype: 0,
+        hlen: 0,
+        xid,
+        options: [
+            .MessageType(.BulkLeaseQuery),
+            .ClientId(client_id.clone()),
+            .ParameterRequestList(default_v4_bulk_prl()),
+        ],
+    }
+}
+
+/// Builds an RFC 6926 `DHCPBULKLEASEQUERY` querying all leases associated with an Option 82
+/// Relay Agent Identifier (Sub-option 12).
+pub fn build_v4_bulk_leasequery_by_relay_id(xid: u32, relay_id: Vec<u8>) -> V4Packet {
+    V4Packet {
+        op: .BootRequest,
+        htype: 0,
+        hlen: 0,
+        xid,
+        options: [
+            .MessageType(.BulkLeaseQuery),
+            .RelayAgentInfo([.RelayId(relay_id.clone())]),
+            .ParameterRequestList(default_v4_bulk_prl()),
+        ],
+    }
+}
+
+/// Builds an RFC 6926 `DHCPBULKLEASEQUERY` querying all leases associated with an Option 82
+/// Agent Remote ID (Sub-option 2).
+pub fn build_v4_bulk_leasequery_by_remote_id(xid: u32, remote_id: Vec<u8>) -> V4Packet {
+    V4Packet {
+        op: .BootRequest,
+        htype: 0,
+        hlen: 0,
+        xid,
+        options: [
+            .MessageType(.BulkLeaseQuery),
+            .RelayAgentInfo([.RemoteId(remote_id.clone())]),
+            .ParameterRequestList(default_v4_bulk_prl()),
+        ],
+    }
+}
+
+/// Builds an RFC 5460 DHCPv6 Bulk Leasequery (`QUERY_BY_ADDRESS = 1`).
+pub fn build_v6_bulk_lq_by_address(
+    txid: u32,
+    requestor_id: Duid,
+    link_addr: std.sys.Ipv6Addr,
+    query_addr: std.sys.Ipv6Addr,
+) -> V6Message {
+    build_v6_leasequery_by_addr(txid, requestor_id, link_addr, query_addr)
+}
+
+/// Builds an RFC 5460 DHCPv6 Bulk Leasequery (`QUERY_BY_CLIENTID = 2`).
+pub fn build_v6_bulk_lq_by_client_id(
+    txid: u32,
+    requestor_id: Duid,
+    link_addr: std.sys.Ipv6Addr,
+    target_client_id: Duid,
+) -> V6Message {
+    .ClientServer {
+        msg_type: .LeaseQuery,
+        transaction_id: txid & 0x00ff_ffffu32,
+        options: [
+            .ClientId(requestor_id.clone()),
+            .LqQuery {
+                query_type: LQ6_QUERY_BY_CLIENTID,
+                link_address: link_addr,
+                options: [.ClientId(target_client_id.clone())],
+            },
+        ],
+    }
+}
+
+/// Builds an RFC 5460 §5.2.2 DHCPv6 Bulk Leasequery (`QUERY_BY_RELAY_ID = 3`).
+pub fn build_v6_bulk_lq_by_relay_id(
+    txid: u32,
+    requestor_id: Duid,
+    link_addr: std.sys.Ipv6Addr,
+    relay_id: Duid,
+) -> V6Message {
+    .ClientServer {
+        msg_type: .LeaseQuery,
+        transaction_id: txid & 0x00ff_ffffu32,
+        options: [
+            .ClientId(requestor_id.clone()),
+            .LqQuery {
+                query_type: LQ6_QUERY_BY_RELAY_ID,
+                link_address: link_addr,
+                options: [.RelayId(relay_id.clone())],
+            },
+        ],
+    }
+}
+
+/// Builds an RFC 5460 §5.2.3 DHCPv6 Bulk Leasequery (`QUERY_BY_LINK_ADDRESS = 4`).
+pub fn build_v6_bulk_lq_by_link_address(
+    txid: u32,
+    requestor_id: Duid,
+    link_addr: std.sys.Ipv6Addr,
+) -> V6Message {
+    .ClientServer {
+        msg_type: .LeaseQuery,
+        transaction_id: txid & 0x00ff_ffffu32,
+        options: [
+            .ClientId(requestor_id.clone()),
+            .LqQuery {
+                query_type: LQ6_QUERY_BY_LINK_ADDRESS,
+                link_address: link_addr,
+                options: [],
+            },
+        ],
+    }
+}
+
+/// Builds an RFC 5460 §5.2.4 DHCPv6 Bulk Leasequery (`QUERY_BY_REMOTE_ID = 5`).
+pub fn build_v6_bulk_lq_by_remote_id(
+    txid: u32,
+    requestor_id: Duid,
+    link_addr: std.sys.Ipv6Addr,
+    enterprise_id: u32,
+    remote_id: Vec<u8>,
+) -> V6Message {
+    .ClientServer {
+        msg_type: .LeaseQuery,
+        transaction_id: txid & 0x00ff_ffffu32,
+        options: [
+            .ClientId(requestor_id.clone()),
+            .LqQuery {
+                query_type: LQ6_QUERY_BY_REMOTE_ID,
+                link_address: link_addr,
+                options: [.RemoteId { enterprise_id, data: remote_id.clone() }],
+            },
+        ],
+    }
+}
+
+// --- Non-Blocking TCP Helpers (Persistent Poller, Write-Only .Writable, EINTR Retry, Cumulative Deadlines) ---
+
+priv fn wait_tcp_poller_until(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+        if ready > 0u64 { return true }
+        if poller.was_interrupted() { continue }
+        return false
+    }
+}
+
+priv fn connect_bulk_tcp(
+    server: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let eff_ms: u64 = if timeout_ms == 0u32 { 1u64 } else { timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    let started: std.os.TcpConnectStart = std.sys.Net.connect_start(server) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let poller_res = try std.sys.Poll.open()
+    let (fd, in_progress): (std.os.Fd, bool) = match move started {
+        .Connected { fd } => (move fd, false),
+        .InProgress { fd } => (move fd, true),
+    }
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { kind }
+        },
+    }
+
+    let tok: std.sys.Token = std.sys.Token { raw: POLL_TOKEN_BULK_TCP }
+    if in_progress {
+        // Write-only `.Writable` poll while non-blocking TCP handshake completes.
+        let reg_res = try std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable))
+        if reg_res is .Err(std.sys.IoError { kind, .. }) {
+            match (try std.sys.Poll.close(mut poller)) { .Ok(_) => (), .Err(_) => () }
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { kind }
+        }
+        let ready_res = try wait_tcp_poller_until(mut poller, deadline_ns)
+        match ready_res {
+            .Ok(true) => (),
+            .Ok(false) => {
+                match (try std.sys.Poll.close(mut poller)) { .Ok(_) => (), .Err(_) => () }
+                std.sys.Net.close_quiet(move fd)
+                fail .Timeout
+            },
+            .Err(e) => {
+                match (try std.sys.Poll.close(mut poller)) { .Ok(_) => (), .Err(_) => () }
+                std.sys.Net.close_quiet(move fd)
+                fail e
+            },
+        }
+        let fin_res = try std.sys.Net.connect_finish(fd)
+        if fin_res is .Err(std.sys.IoError { kind, .. }) {
+            match (try std.sys.Poll.close(mut poller)) { .Ok(_) => (), .Err(_) => () }
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { kind }
+        }
+        let mod_res = try std.sys.Poll.modify_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))
+        if mod_res is .Err(std.sys.IoError { kind, .. }) {
+            match (try std.sys.Poll.close(mut poller)) { .Ok(_) => (), .Err(_) => () }
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { kind }
+        }
+    } else {
+        let reg_res = try std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))
+        if reg_res is .Err(std.sys.IoError { kind, .. }) {
+            match (try std.sys.Poll.close(mut poller)) { .Ok(_) => (), .Err(_) => () }
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { kind }
+        }
+    }
+
+    (move fd, poller)
+}
+
+priv fn restore_readable_quiet(fd: std.os.Fd, mut poller: std.sys.Poller, tok: std.sys.Token) needs { std.sys.Poll } {
+    match (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn tcp_send_all_until(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    wire: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wire.len())
+    tx.push_bytes(wire)
+    let sent: u64 = 0u64
+    let switched_writable: bool = false
+    let tok: std.sys.Token = std.sys.Token { raw: POLL_TOKEN_BULK_TCP }
+
+    while sent < tx.len() {
+        if std.perf.now_ns() >= deadline_ns {
+            if switched_writable { restore_readable_quiet(fd, mut poller, tok) }
+            fail .Timeout
+        }
+        let send_res = try std.sys.Net.send_from(fd, tx, sent)
+        match send_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    if switched_writable { restore_readable_quiet(fd, mut poller, tok) }
+                    fail .Io { kind: .BrokenPipe }
+                }
+                sent += n
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !switched_writable {
+                    std.sys.Poll.modify_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable)) catch {
+                        std.sys.IoError { kind, .. } => fail .Io { kind }
+                    }
+                    switched_writable = true
+                }
+                let ready: bool = wait_tcp_poller_until(mut poller, deadline_ns)?
+                if !ready {
+                    restore_readable_quiet(fd, mut poller, tok)
+                    fail .Timeout
+                }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if switched_writable { restore_readable_quiet(fd, mut poller, tok) }
+                fail .Io { kind }
+            },
+        }
+    }
+
+    if switched_writable {
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable)) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+    }
+}
+
+// --- Linear RFC 6926 DHCPv4 Bulk Leasequery TCP Client ---
+
+/// Result returned by [[BulkLeasequeryV4Client.query_all]].
+@derive(std.Eq, std.Show)
+pub struct BulkLeasequeryV4Result {
+    pub leases: Vec<V4Packet>,
+    pub done: V4Packet,
+}
+
+/// Linear non-blocking RFC 6926 DHCPv4 Bulk Leasequery TCP client with persistent poller,
+/// cumulative deadlines, write-only `.Writable` poll, `EINTR` retry, and `borrow_fd()`.
+pub linear struct BulkLeasequeryV4Client {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv stream: BulkLeasequeryV4Stream,
+    priv timeout_ms: u32,
+}
+
+/// Opens a non-blocking TCP connection to a DHCPv4 Bulk Leasequery server (typically port 67).
+pub fn BulkLeasequeryV4Client.connect(
+    server: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> BulkLeasequeryV4Client needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let (fd, poller): (std.os.Fd, std.sys.Poller) = connect_bulk_tcp(server, timeout_ms)?
+    BulkLeasequeryV4Client {
+        fd,
+        poller,
+        stream: BulkLeasequeryV4Stream.new(),
+        timeout_ms,
+    }
+}
+
+/// Borrows the underlying TCP socket descriptor for optional `net.sockopt` configuration.
+pub fn BulkLeasequeryV4Client.borrow_fd(c: view BulkLeasequeryV4Client) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+/// Updates the cumulative I/O timeout in milliseconds.
+pub fn BulkLeasequeryV4Client.set_timeout_ms(mut c: BulkLeasequeryV4Client, timeout_ms: u32) {
+    c.timeout_ms = timeout_ms
+}
+
+/// Sends one RFC 6926 length-framed DHCPv4 Bulk Leasequery request over TCP.
+pub fn BulkLeasequeryV4Client.send_query(
+    mut c: BulkLeasequeryV4Client,
+    pkt: V4Packet,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let frame: Vec<u8> = frame_bulk_v4(pkt)?
+    let eff_ms: u64 = if c.timeout_ms == 0u32 { 1u64 } else { c.timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    tcp_send_all_until(c.fd, mut c.poller, frame.view_of(), deadline_ns)?
+}
+
+priv fn BulkLeasequeryV4Client.recv_reply_until(
+    mut c: BulkLeasequeryV4Client,
+    deadline_ns: u64,
+) -> Option<V4Packet> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.stream.next_packet()? is .Some(p) { return .Some(move p) }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_upto(c.fd, mut rx, 8192)
+        match recv_res {
+            .Ok(0u64) => {
+                if c.stream.buffered_len() > 0u64 { fail .Truncated }
+                return .None
+            },
+            .Ok(_) => {
+                c.stream.push(rx.view_of())?
+                if c.stream.next_packet()? is .Some(p) { return .Some(move p) }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_tcp_poller_until(mut c.poller, deadline_ns)? { fail .Timeout }
+            },
+            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+        }
+    }
+}
+
+/// Receives the next length-framed DHCPv4 Bulk Leasequery reply (or `.None` on clean EOF).
+pub fn BulkLeasequeryV4Client.recv_reply(
+    mut c: BulkLeasequeryV4Client,
+) -> Option<V4Packet> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let eff_ms: u64 = if c.timeout_ms == 0u32 { 1u64 } else { c.timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    c.recv_reply_until(deadline_ns)?
+}
+
+/// Sends `query` and collects all matching lease packets until `DHCPLEASEQUERYDONE` under a single
+/// cumulative monotonic deadline.
+pub fn BulkLeasequeryV4Client.query_all(
+    mut c: BulkLeasequeryV4Client,
+    query: V4Packet,
+) -> BulkLeasequeryV4Result needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let frame: Vec<u8> = frame_bulk_v4(query)?
+    let eff_ms: u64 = if c.timeout_ms == 0u32 { 1u64 } else { c.timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    tcp_send_all_until(c.fd, mut c.poller, frame.view_of(), deadline_ns)?
+
+    let leases: Vec<V4Packet> = []
+    loop {
+        let .Some(pkt) = c.recv_reply_until(deadline_ns)? else { fail .Truncated }
+        if pkt.message_type() == .Some(.LeaseQueryDone) {
+            return BulkLeasequeryV4Result { leases, done: pkt }
+        }
+        leases.push(pkt)
+    }
+}
+
+/// Closes `c`'s persistent poller and TCP connection.
+pub fn BulkLeasequeryV4Client.close(move c: BulkLeasequeryV4Client) needs { std.sys.Net, std.sys.Poll } {
+    let BulkLeasequeryV4Client { fd, poller, .. } = move c
+    match (try std.sys.Poll.close(mut poller)) { .Ok(_) => (), .Err(_) => () }
+    std.sys.Net.close_quiet(move fd)
+}
+
+// --- Linear RFC 5460 DHCPv6 Bulk Leasequery TCP Client ---
+
+/// Result returned by [[BulkLeasequeryV6Client.query_all]].
+@derive(std.Eq, std.Show)
+pub struct BulkLeasequeryV6Result {
+    pub reply: V6Message,
+    pub data: Vec<V6Message>,
+    pub done: Option<V6Message>,
+}
+
+/// Linear non-blocking RFC 5460 DHCPv6 Bulk Leasequery TCP client with persistent poller,
+/// cumulative deadlines, write-only `.Writable` poll, `EINTR` retry, and `borrow_fd()`.
+pub linear struct BulkLeasequeryV6Client {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv stream: BulkLeasequeryV6Stream,
+    priv timeout_ms: u32,
+}
+
+/// Opens a non-blocking TCP connection to a DHCPv6 Bulk Leasequery server (typically port 547).
+pub fn BulkLeasequeryV6Client.connect(
+    server: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> BulkLeasequeryV6Client needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let (fd, poller): (std.os.Fd, std.sys.Poller) = connect_bulk_tcp(server, timeout_ms)?
+    BulkLeasequeryV6Client {
+        fd,
+        poller,
+        stream: BulkLeasequeryV6Stream.new(),
+        timeout_ms,
+    }
+}
+
+/// Borrows the underlying TCP socket descriptor for optional `net.sockopt` configuration.
+pub fn BulkLeasequeryV6Client.borrow_fd(c: view BulkLeasequeryV6Client) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+/// Updates the cumulative I/O timeout in milliseconds.
+pub fn BulkLeasequeryV6Client.set_timeout_ms(mut c: BulkLeasequeryV6Client, timeout_ms: u32) {
+    c.timeout_ms = timeout_ms
+}
+
+/// Sends one RFC 5460 length-framed DHCPv6 Bulk Leasequery message over TCP.
+pub fn BulkLeasequeryV6Client.send_query(
+    mut c: BulkLeasequeryV6Client,
+    msg: V6Message,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let frame: Vec<u8> = frame_bulk_v6(msg)?
+    let eff_ms: u64 = if c.timeout_ms == 0u32 { 1u64 } else { c.timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    tcp_send_all_until(c.fd, mut c.poller, frame.view_of(), deadline_ns)?
+}
+
+priv fn BulkLeasequeryV6Client.recv_reply_until(
+    mut c: BulkLeasequeryV6Client,
+    deadline_ns: u64,
+) -> Option<V6Message> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.stream.next_message()? is .Some(m) { return .Some(move m) }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_upto(c.fd, mut rx, 8192)
+        match recv_res {
+            .Ok(0u64) => {
+                if c.stream.buffered_len() > 0u64 { fail .Truncated }
+                return .None
+            },
+            .Ok(_) => {
+                c.stream.push(rx.view_of())?
+                if c.stream.next_message()? is .Some(m) { return .Some(move m) }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_tcp_poller_until(mut c.poller, deadline_ns)? { fail .Timeout }
+            },
+            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+        }
+    }
+}
+
+/// Receives the next length-framed DHCPv6 Bulk Leasequery message (or `.None` on clean EOF).
+pub fn BulkLeasequeryV6Client.recv_reply(
+    mut c: BulkLeasequeryV6Client,
+) -> Option<V6Message> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let eff_ms: u64 = if c.timeout_ms == 0u32 { 1u64 } else { c.timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    c.recv_reply_until(deadline_ns)?
+}
+
+priv fn v6_reply_has_client_data(msg: V6Message) -> bool {
+    let .ClientServer { options, .. } = msg else { return false }
+    for i in 0..options.len() {
+        if options[i] is .ClientData(_) { return true }
+    }
+    false
+}
+
+/// Sends `query` and collects the RFC 5460 §5.4 response stream (`LeaseQueryReply`, optional
+/// `LeaseQueryData` records, and terminating `LeaseQueryDone`) under a single cumulative deadline.
+pub fn BulkLeasequeryV6Client.query_all(
+    mut c: BulkLeasequeryV6Client,
+    query: V6Message,
+) -> BulkLeasequeryV6Result needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let frame: Vec<u8> = frame_bulk_v6(query)?
+    let eff_ms: u64 = if c.timeout_ms == 0u32 { 1u64 } else { c.timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    tcp_send_all_until(c.fd, mut c.poller, frame.view_of(), deadline_ns)?
+
+    let .Some(first) = c.recv_reply_until(deadline_ns)? else { fail .Truncated }
+    let .ClientServer { msg_type: .LeaseQueryReply, options: first_opts, .. } = first else {
+        fail .BadReply
+    }
+    for i in 0..first_opts.len() {
+        if first_opts[i] is .StatusCode { code, .. } && code != V6_STATUS_SUCCESS {
+            fail .V6StatusError { code }
+        }
+    }
+    if !v6_reply_has_client_data(first) {
+        return BulkLeasequeryV6Result { reply: first, data: [], done: .None }
+    }
+
+    let data: Vec<V6Message> = []
+    loop {
+        let .Some(msg) = c.recv_reply_until(deadline_ns)? else { fail .Truncated }
+        match msg {
+            .ClientServer { msg_type: .LeaseQueryDone, .. } => {
+                return BulkLeasequeryV6Result { reply: first, data, done: .Some(msg) }
+            },
+            .ClientServer { msg_type: .LeaseQueryData, .. } => data.push(msg),
+            _ => fail .BadReply,
+        }
+    }
+}
+
+/// Closes `c`'s persistent poller and TCP connection.
+pub fn BulkLeasequeryV6Client.close(move c: BulkLeasequeryV6Client) needs { std.sys.Net, std.sys.Poll } {
+    let BulkLeasequeryV6Client { fd, poller, .. } = move c
+    match (try std.sys.Poll.close(mut poller)) { .Ok(_) => (), .Err(_) => () }
+    std.sys.Net.close_quiet(move fd)
 }

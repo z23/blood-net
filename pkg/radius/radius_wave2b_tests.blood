@@ -1,0 +1,1061 @@
+/// Wave 2B unit and live loopback integration tests for `net.radius`:
+/// - RFC 6929 §2.3 nested TLVs & multi-segment dotted-OID Map-indexed Dictionary + formatting
+/// - EAP-MSCHAPv2 Change-Password (opcode 7), RFC 5281 EAP-TTLS AVPs, PEAPv0/v1 inner-EAP & TLVs
+/// - `access_request_mschap2`, multi-round `Access-Challenge`/`State` correlation, response-code pairing
+/// - Strict Blast-RADIUS `require_ma_first` on `ClientOptions`
+/// - RFC 5080 backoff, `Acct-Delay-Time` + MD5 Request-Authenticator retry, `PooledClient` failover
+/// - Live loopback `UdpServer` (Radius + CoA/DM + `DedupCache` + `NasTable` redaction)
+/// - Live loopback RFC 6613 `TcpClient` <-> `TcpServer`
+/// - Live loopback RFC 6614 `RadSecClient` <-> `RadSecServer` (TLS 1.3 via `tls.Unaudited`)
+namespace net.radius
+
+// --- 1. RFC 6929 §2.3 Nested TLV Wire Codec & Dictionary Upgrades ---
+
+test "rfc 6929 nested tlv wire codec round-trips multi-level containers inside extended and evs attrs" {
+    let nested: Vec<TlvAttr> = [
+        TlvAttr.u32(1u8, 42u32),
+        TlvAttr.container(2u8, [
+            TlvAttr.text(1u8, "inner-leaf"),
+            TlvAttr.container(3u8, [
+                TlvAttr.bytes(4u8, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]),
+            ]),
+        ]),
+    ]
+    let wire: Vec<u8> = encode_tlvs(nested.view_of())?
+    let top: Vec<TlvAttr> = decode_tlvs(wire.view_of())?
+    assert top.len() == 2
+    assert top[0].kind == 1u8 && std.bytes.load_u32_be(top[0].value.view_of(), 0) == 42u32
+    assert top[1].kind == 2u8
+
+    let lvl2: Vec<TlvAttr> = top[1].decode_children()?
+    assert lvl2.len() == 2
+    assert lvl2[0].kind == 1u8 && std.bytes.eq(lvl2[0].value.view_of(), b"inner-leaf")
+    assert lvl2[1].kind == 3u8
+
+    let lvl3: Vec<TlvAttr> = lvl2[1].decode_children()?
+    assert lvl3.len() == 1 && lvl3[0].kind == 4u8
+    assert std.bytes.eq(lvl3[0].value.view_of(), [0xdeu8, 0xadu8, 0xbeu8, 0xefu8])
+
+    // Carry nested TLVs inside Short Extended (241) and Long Extended EVS (245.26.9.10)
+    let ext_short: ExtendedAttr = ExtendedAttr.with_tlvs(
+        ATTR_EXTENDED_1,
+        5u8,
+        .None,
+        .None,
+        nested.view_of(),
+    )?
+    let ext_evs: ExtendedAttr = ExtendedAttr.with_tlvs(
+        ATTR_LONG_EXTENDED_1,
+        EXT_TYPE_EVS,
+        .Some(VENDOR_CISCO),
+        .Some(10u8),
+        nested.view_of(),
+    )?
+    let pkt: Packet = Packet { code: .AccessAccept, id: 7 }
+    pkt.add_extended_attr(ext_short)?
+    pkt.add_extended_attr(ext_evs)?
+    let decoded_exts: Vec<ExtendedAttr> = pkt.extended_attrs()?
+    assert decoded_exts.len() == 2
+    let short_tlvs: Vec<TlvAttr> = decoded_exts[0].as_tlvs()?
+    assert short_tlvs.len() == 2 && short_tlvs[0].kind == 1u8
+    let evs_tlvs: Vec<TlvAttr> = decoded_exts[1].as_tlvs()?
+    assert evs_tlvs.len() == 2 && evs_tlvs[1].kind == 2u8
+
+    // Bounds & malformed TLV checks
+    assert (try encode_tlvs([])) is .Err(.BadTlv { .. })
+    assert (try encode_tlvs([TlvAttr.bytes(0u8, [1u8])])) is .Err(.BadTlv { .. })
+    assert (try encode_tlvs([TlvAttr.bytes(1u8, [])])) is .Err(.BadTlv { .. })
+    assert (try encode_tlvs([TlvAttr { kind: 1u8, value: [1u8], children: [TlvAttr.bytes(2u8, [3u8])] }])) is .Err(.BadTlv { .. })
+    assert (try encode_tlvs_with_max_depth(nested.view_of(), 1u64)) is .Err(.BadTlv { .. })
+    assert (try decode_tlvs([])) is .Err(.BadTlv { .. })
+    assert (try decode_tlvs([0u8, 3u8, 1u8])) is .Err(.BadTlv { .. })
+    assert (try decode_tlvs([1u8, 2u8])) is .Err(.BadTlv { .. })
+    assert (try decode_tlvs([1u8, 5u8, 9u8])) is .Err(.BadTlv { .. })
+    assert (try decode_tlvs_bounded(wire.view_of(), 1u64)) is .Err(.BufferOverflow)
+}
+
+test "dictionary supports multi-segment dotted oids, tlv_path, find_tlv_attr, map lookups, and rich formatting" {
+    let d: Dictionary = Dictionary.iana_standard()
+    let text: str = "VENDOR Acme 65100\nBEGIN-VENDOR Acme\nATTRIBUTE Acme-Byte 1 byte\nATTRIBUTE Acme-Short 2 short\nATTRIBUTE Acme-Mac 3 ether\nATTRIBUTE Acme-Combo 4 combo-ip\nATTRIBUTE Acme-Ifid 5 ifid\nVALUE Acme-Byte Mode-Fast 7\nVALUE Acme-Short Tier-Pro 1000\nEND-VENDOR Acme\nATTRIBUTE Ext-Root-Tlv 241.1 tlv\nATTRIBUTE Ext-Child-Int 241.1.2 integer\nATTRIBUTE Ext-Child-Sub 241.1.3 tlv\nATTRIBUTE Ext-Grandchild-Str 241.1.3.4 string\nATTRIBUTE Evs-Root-Tlv 241.26.9.1 tlv\nATTRIBUTE Evs-Child-Ip 241.26.9.1.2 ipaddr\nATTRIBUTE Evs-Child-Sub 241.26.9.1.3 tlv\nATTRIBUTE Evs-Grandchild-Mac 241.26.9.1.3.5 ether\nATTRIBUTE Ext-Block-Root 242.4 tlv\nBEGIN-TLV Ext-Block-Root\nATTRIBUTE Ext-Block-Leaf 9 short\nEND-TLV Ext-Block-Root\n"
+    let _ = d.parse(text)?
+
+    // Verify 3-segment Extended TLV (241.1.2) & 4-segment nested Extended TLV (241.1.3.4)
+    let .Some(ext_child) = d.find_tlv_attr(.Some(ATTR_EXTENDED_1), .None, [1u32], 2u32) else {
+        assert false; return
+    }
+    assert ext_child.name == "Ext-Child-Int"
+    assert ext_child.tlv_parent == .Some(1u32)
+    assert ext_child.tlv_path == [1u32]
+
+    let .Some(ext_grand) = d.find_tlv_attr(.Some(ATTR_EXTENDED_1), .None, [1u32, 3u32], 4u32) else {
+        assert false; return
+    }
+    assert ext_grand.name == "Ext-Grandchild-Str"
+    assert ext_grand.tlv_parent == .Some(3u32)
+    assert ext_grand.tlv_path == [1u32, 3u32]
+
+    // Ensure TLV child 241.1.2 did not clobber top-level extended lookup for 241.2
+    assert d.find_extended_attr(ATTR_EXTENDED_1, 2u32, .None) is .None
+
+    // Verify 5-segment EVS-TLV (241.26.9.1.2) & 6-segment nested EVS-TLV (241.26.9.1.3.5)
+    let .Some(evs_child) = d.find_tlv_attr(.Some(ATTR_EXTENDED_1), .Some(VENDOR_CISCO), [1u32], 2u32) else {
+        assert false; return
+    }
+    assert evs_child.name == "Evs-Child-Ip"
+    assert evs_child.tlv_path == [1u32]
+
+    let .Some(evs_grand) = d.find_tlv_attr(.Some(ATTR_EXTENDED_1), .Some(VENDOR_CISCO), [1u32, 3u32], 5u32) else {
+        assert false; return
+    }
+    assert evs_grand.name == "Evs-Grandchild-Mac"
+    assert evs_grand.tlv_path == [1u32, 3u32]
+
+    // Verify BEGIN-TLV block on an RFC 6929 Extended attribute inherits ext_space & tlv_path
+    let .Some(block_leaf) = d.find_tlv_attr(.Some(ATTR_EXTENDED_2), .None, [4u32], 9u32) else {
+        assert false; return
+    }
+    assert block_leaf.name == "Ext-Block-Leaf"
+    assert block_leaf.tlv_path == [4u32] && block_leaf.tlv_parent == .Some(4u32)
+
+    // Dictionary-driven recursive TLV decode
+    let evs_payload: Vec<u8> = encode_tlvs([
+        TlvAttr.bytes(2u8, [10u8, 20u8, 30u8, 40u8]),
+        TlvAttr.container(3u8, [
+            TlvAttr.bytes(5u8, [0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8]),
+        ]),
+    ])?
+    let decoded_tree: Vec<TlvAttr> = d.decode_tlvs(
+        evs_payload.view_of(),
+        .Some(ATTR_EXTENDED_1),
+        .Some(VENDOR_CISCO),
+        [1u32],
+        MAX_TLV_DEPTH,
+    )?
+    assert decoded_tree.len() == 2
+    assert decoded_tree[1].children.len() == 1
+    assert decoded_tree[1].children[0].kind == 5u8
+
+    // Formatting VSAs + Byte/Short/Ether/ComboIp/Ifid
+    let vsa_multi: Attribute = Attribute.vsa_multi(65100u32, [
+        VsaSubAttr { vendor_type: 1u32, value: [7u8] },
+        VsaSubAttr { vendor_type: 2u32, value: [0x03u8, 0xe8u8] },
+        VsaSubAttr { vendor_type: 3u32, value: [0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8] },
+        VsaSubAttr { vendor_type: 4u32, value: [192u8, 0u8, 2u8, 9u8] },
+        VsaSubAttr { vendor_type: 5u32, value: [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8] },
+    ])?
+    assert d.format_attr_value(vsa_multi) == "Acme-Byte=Mode-Fast, Acme-Short=Tier-Pro, Acme-Mac=00:11:22:33:44:55, Acme-Combo=192.0.2.9, Acme-Ifid=0001:0203:0405:0607"
+
+    // ComboIp with 16-byte IPv6 address
+    let v6_ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8::42")?
+    let vsa_combo6: Attribute = Attribute.vsa(65100u32, 4u8, v6_ip.octets())?
+    assert d.format_attr_value(vsa_combo6) == "Acme-Combo=2001:db8::42"
+
+    // Standard Framed-Interface-Id formatting
+    assert d.format_attr_value(Attribute.ifid(ATTR_FRAMED_INTERFACE_ID, [0xfe, 0x80, 0, 0, 0, 0, 0, 1])) == "fe80:0000:0000:0001"
+
+    // Formatting Extended + nested TLV & EVS + nested TLV
+    let ext_tlv_wire: Vec<u8> = encode_tlvs([
+        TlvAttr.u32(2u8, 99u32),
+        TlvAttr.container(3u8, [TlvAttr.text(4u8, "gold")]),
+    ])?
+    let ext_attr: ExtendedAttr = ExtendedAttr {
+        space: ATTR_EXTENDED_1,
+        ext_type: 1u8,
+        value: move ext_tlv_wire,
+    }
+    let ext_frags: Vec<Attribute> = ext_attr.to_attributes()?
+    assert d.format_attr_value(ext_frags[0]) == "Ext-Root-Tlv={Ext-Child-Int=99, Ext-Child-Sub={Ext-Grandchild-Str=gold}}"
+
+    let evs_attr: ExtendedAttr = ExtendedAttr {
+        space: ATTR_EXTENDED_1,
+        ext_type: EXT_TYPE_EVS,
+        evs_vendor_id: .Some(VENDOR_CISCO),
+        evs_type: .Some(1u8),
+        value: move evs_payload,
+    }
+    assert d.format_extended_attr_value(evs_attr) == "Evs-Root-Tlv={Evs-Child-Ip=10.20.30.40, Evs-Child-Sub={Evs-Grandchild-Mac=aa:bb:cc:dd:ee:ff}}"
+
+    // Map rebuild_index preserves all lookups
+    d.rebuild_index()
+    assert d.find_tlv_attr(.Some(ATTR_EXTENDED_1), .Some(VENDOR_CISCO), [1u32, 3u32], 5u32) is .Some(a) && a.name == "Evs-Grandchild-Mac"
+}
+
+// --- 2. EAP-MSCHAPv2 Change-Password, EAP-TTLS AVPs, PEAP Inner-EAP & TLVs ---
+
+test "eap-mschapv2 change-password opcode 7 codec round-trips and validates length" {
+    let enc_pw: Vec<u8> = Vec.with_capacity(MSCHAP2_ENCRYPTED_PASSWORD_LEN)
+    for i in 0..MSCHAP2_ENCRYPTED_PASSWORD_LEN { enc_pw.push(((i * 13 + 5) & 0xffu64).to_u8()) }
+    let cp: EapMschap2 = .ChangePassword {
+        ms_id: 42u8,
+        encrypted_password: move enc_pw,
+        encrypted_hash: [0x11u8; 16],
+        peer_challenge: [0x22u8; 16],
+        nt_response: [0x33u8; 24],
+        flags: 0u16,
+    }
+    let wire: Vec<u8> = cp.encode()?
+    assert wire.len() == MSCHAP2_CHANGE_PASSWORD_LEN
+    assert wire[0] == 7u8 && wire[1] == 42u8
+    assert std.bytes.load_u16_be(wire.view_of(), 2) == 586u16
+    assert EapMschap2.decode(wire.view_of())? == cp
+
+    // Reject wrong encrypted_password length on encode and truncated wire on decode
+    let bad_cp: EapMschap2 = .ChangePassword {
+        ms_id: 1u8,
+        encrypted_password: Vec.filled(10, 0u8),
+        encrypted_hash: [0u8; 16],
+        peer_challenge: [0u8; 16],
+        nt_response: [0u8; 24],
+        flags: 0u16,
+    }
+    assert (try bad_cp.encode()) is .Err(.BadEap)
+    assert (try EapMschap2.decode([7u8, 1u8, 0u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) is .Err(.BadEap)
+}
+
+test "rfc 5281 eap-ttls avp codec handles flags, vendor ids, 4-byte padding, and validation" {
+    let eap_id: Vec<u8> = encode_eap(eap_identity_response(1u8, "alice"))?
+    let avps: Vec<TtlsAvp> = [
+        TtlsAvp.from_attribute(Attribute.text(ATTR_USER_NAME, "bob"), true),
+        TtlsAvp.vsa(VENDOR_MICROSOFT, MS_ATTR_CHAP_CHALLENGE.to_u32(), true, [0xaau8; 16]),
+        TtlsAvp.eap_message(eap_id.view_of()),
+        TtlsAvp { code: 99u32, mandatory: false, vendor_id: .None, data: [0x01u8] },
+    ]
+    let wire: Vec<u8> = encode_ttls_avps(avps.view_of())?
+    // Every encoded AVP is 4-byte aligned, so total length is a multiple of 4.
+    assert (wire.len() % 4) == 0
+    // First AVP ("bob", len=11 -> padded to 12): verify M flag set, V flag clear, 1 zero pad byte
+    assert wire[4] == TTLS_AVP_FLAG_MANDATORY
+    assert wire[7] == 11u8 && wire[11] == 0u8
+    // Second AVP (Microsoft VSA): V | M flags set
+    assert wire[16] == (TTLS_AVP_FLAG_VENDOR | TTLS_AVP_FLAG_MANDATORY)
+
+    let decoded: Vec<TtlsAvp> = decode_ttls_avps(wire.view_of())?
+    assert decoded == avps
+
+    // RFC 5281 §10: final AVP may omit trailing padding bytes
+    let unpadded_last: Vec<u8> = encode_ttls_avps([
+        TtlsAvp { code: 1u32, mandatory: true, vendor_id: .None, data: std.bytes.of_str("a") },
+    ])?
+    assert unpadded_last.len() == 12
+    let trimmed: Vec<TtlsAvp> = decode_ttls_avps(unpadded_last.view_of()[0..9])?
+    assert trimmed.len() == 1 && std.bytes.eq(trimmed[0].data.view_of(), b"a")
+
+    // Reserved flag bits rejected
+    let bad_flags: Vec<u8> = wire.clone()
+    bad_flags[4] = bad_flags[4] | 0x20u8
+    assert (try decode_ttls_avps(bad_flags.view_of())) is .Err(.BadEap)
+
+    // Header shorter than 12 when V flag set rejected
+    let bad_v_len: [u8; 8] = [0u8, 0u8, 0u8, 1u8, TTLS_AVP_FLAG_VENDOR, 0u8, 0u8, 8u8]
+    assert (try decode_ttls_avps(bad_v_len)) is .Err(.BadEap)
+}
+
+test "peap v0 and v1 inner-eap framing and result/crypto-binding tlv codecs round-trip" {
+    let inner_id: EapPacket = eap_identity_response(7u8, "carol@corp.example")
+
+    // PEAPv0 strips 4-byte EAP header on non-extension inner methods
+    let v0_wire: Vec<u8> = encode_peap_inner_eap(.V0, inner_id)?
+    assert v0_wire[0] == EapType.Identity.to_u8()
+    assert v0_wire.len() == 1 + "carol@corp.example".len()
+    let v0_dec: EapPacket = decode_peap_inner_eap(.V0, v0_wire.view_of(), .Response, 7u8)?
+    assert v0_dec == inner_id
+
+    // PEAPv1 keeps full RFC 3748 EAP header
+    let v1_wire: Vec<u8> = encode_peap_inner_eap(.V1, inner_id)?
+    assert v1_wire[0] == EapCode.Response.to_u8() && v1_wire[1] == 7u8
+    assert decode_peap_inner_eap(.V1, v1_wire.view_of(), .Request, 0u8)? == inner_id
+
+    // PEAP EAP-Extensions (Type 33): Result + Crypto-Binding + Raw TLV
+    let tlvs: Vec<PeapTlv> = [
+        .Result { mandatory: true, status: PEAP_RESULT_SUCCESS },
+        .CryptoBinding {
+            mandatory: true,
+            version: 0u8,
+            received_version: 0u8,
+            sub_type: PEAP_CRYPTO_BINDING_REQUEST,
+            nonce: [0x5au8; 32],
+            compound_mac: [0xa5u8; 20],
+        },
+        .Raw { mandatory: false, tlv_type: PEAP_TLV_NAK, value: [0u8, 0u8, 0u8, 3u8] },
+    ]
+    let ext_pkt: EapPacket = peap_extensions_packet(.Request, 9u8, tlvs.view_of())?
+    // Under PEAPv0, EAP-Extensions (Type 33) retains full RFC 3748 header
+    let ext_wire: Vec<u8> = encode_peap_inner_eap(.V0, ext_pkt)?
+    assert ext_wire[0] == EapCode.Request.to_u8() && ext_wire[4] == EAP_TYPE_PEAP_EXTENSIONS
+    let ext_dec: EapPacket = decode_peap_inner_eap(.V0, ext_wire.view_of(), .Response, 0u8)?
+    assert ext_dec == ext_pkt
+    let decoded_tlvs: Vec<PeapTlv> = decode_peap_tlvs(ext_dec.data.view_of())?
+    assert decoded_tlvs == tlvs
+
+    // Reject reserved bit 14 (0x4000) and invalid Result/CryptoBinding lengths
+    assert (try decode_peap_tlvs([0x40u8, 0x03u8, 0x00u8, 0x02u8, 0x00u8, 0x01u8])) is .Err(.BadEap)
+    assert (try decode_peap_tlvs([0x80u8, 0x03u8, 0x00u8, 0x01u8, 0x01u8])) is .Err(.BadEap)
+    assert (try decode_peap_tlvs([0x80u8, 0x0cu8, 0x00u8, 0x04u8, 0u8, 0u8, 0u8, 0u8])) is .Err(.BadEap)
+}
+
+// --- 3. RFC 5080 Backoff, Acct-Delay-Time Retry & NasTable Redaction ---
+
+test "rfc 5080 backoff and encode_accounting_retry update acct-delay-time and recompute authenticator" {
+    let cfg: net.pool.BackoffConfig = rfc5080_backoff_config(2000u64, 16000u64, 3u32)
+    assert cfg.jitter == .RfcTenPercent
+    let b: net.pool.Backoff = net.pool.Backoff.new(cfg)
+    let .Some(d0) = b.next_delay_ns(0u64) else { assert false; return }
+    let .Some(d1) = b.next_delay_ns(0u64) else { assert false; return }
+    let .Some(d2) = b.next_delay_ns(0u64) else { assert false; return }
+    assert b.next_delay_ns(0u64) is .None
+    // Attempt 0: ~2s (+/-10%), Attempt 1: ~4s (+/-10%), Attempt 2: ~8s (+/-10%)
+    assert d0 >= 1_800_000_000u64 && d0 <= 2_200_000_000u64
+    assert d1 >= 3_600_000_000u64 && d1 <= 4_400_000_000u64
+    assert d2 >= 7_200_000_000u64 && d2 <= 8_800_000_000u64
+
+    let secret: [u8] = b"acct-retry-secret"
+    let base: Packet = Packet {
+        code: .AccountingRequest,
+        id: 10u8,
+        attrs: [
+            Attribute.u32(ATTR_ACCT_STATUS_TYPE, ACCT_STATUS_STOP),
+            Attribute.text(ATTR_ACCT_SESSION_ID, "sess-retry-1"),
+        ],
+    }
+    let init_wire: Vec<u8> = encode_request(base, secret, false)?
+    let init_auth: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { init_auth[i] = init_wire[4 + i] }
+
+    let (r1_pkt, r1_wire) = encode_accounting_retry(base, 0u32, 2u32, 11u8, secret, MAX_PACKET_LEN)?
+    let (r2_pkt, r2_wire) = encode_accounting_retry(base, 10u32, 5u32, 12u8, secret, MAX_PACKET_LEN)?
+
+    // Authentic MD5 Request-Authenticator recomputed and distinct on every retry
+    assert !std.bytes.eq(r1_pkt.authenticator, init_auth)
+    assert !std.bytes.eq(r2_pkt.authenticator, r1_pkt.authenticator)
+    let dec1: Packet = decode_request(r1_wire.view_of(), secret, false)?
+    let dec2: Packet = decode_request(r2_wire.view_of(), secret, false)?
+    assert dec1.id == 11u8 && !dec1.has_message_authenticator()
+    assert dec1.find_attr(ATTR_ACCT_DELAY_TIME) is .Some(a1) && a1.as_u32()? == 2u32
+    assert dec2.id == 12u8
+    assert dec2.find_attr(ATTR_ACCT_DELAY_TIME) is .Some(a2) && a2.as_u32()? == 15u32
+}
+
+test "nas table indexes by ip, redacts secrets in Show, and wipes on remove and clear" {
+    let tbl: NasTable = NasTable.new()
+    let ip1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+    let ip2: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 2]))
+    tbl.insert_str(ip1, "super-secret-nas-1", "bng-01")?
+    tbl.insert_str(ip2, "super-secret-nas-2", "bng-02")?
+    tbl.set_default_secret(b"fallback-secret-99")?
+    assert tbl.len() == 2
+
+    // Show output NEVER exposes secret plaintext
+    let shown_tbl: str = std.text.show(tbl)
+    assert (try shown_tbl.find("super-secret")) is .Err(_)
+    assert (try shown_tbl.find("fallback-secret")) is .Err(_)
+    assert (try shown_tbl.find("<redacted>")) is .Ok(_)
+
+    let .Some(entry) = tbl.lookup(ip1) else { assert false; return }
+    assert entry.name == "bng-01"
+    assert std.bytes.eq(entry.secret(), b"super-secret-nas-1")
+    let shown_entry: str = std.text.show(entry)
+    assert (try shown_entry.find("super-secret")) is .Err(_)
+    assert (try shown_entry.find("<redacted>")) is .Ok(_)
+
+    // Replace existing entry secret
+    tbl.insert_str(ip1, "rotated-secret-1", "bng-01-new")?
+    assert tbl.secret_for(ip1) is .Some(s) && std.bytes.eq(s, b"rotated-secret-1")
+
+    // Remove entry and confirm fallback default secret applies
+    assert tbl.remove(ip1)
+    assert tbl.len() == 1
+    assert tbl.lookup(ip1) is .None
+    assert tbl.secret_for(ip1) is .Some(def) && std.bytes.eq(def, b"fallback-secret-99")
+
+    // Clear wipes all entries and default secret
+    tbl.clear_and_wipe()
+    assert tbl.len() == 0
+    assert tbl.secret_for(ip2) is .None
+}
+
+// --- 4. Reusable Test Handlers & Live Loopback Integration Tests ---
+
+priv struct AuthAndAcctHandler {
+    pub calls: u64 = 0,
+    pub last_alpn: Option<str> = .None,
+    pub last_client_name: str = "",
+    pub last_acct_delay: Option<u32> = .None,
+    pub drop_first_acct: bool = false,
+    pub acct_seen: u64 = 0,
+}
+
+impl Handler for AuthAndAcctHandler {
+    fn handle(mut h: AuthAndAcctHandler, ctx: RequestContext, req: Packet) -> Option<Packet> fails { Error } {
+        h.calls += 1u64
+        h.last_alpn = ctx.alpn.clone()
+        h.last_client_name = ctx.client_name.clone()
+
+        match req.code {
+            .StatusServer => .Some(Packet {
+                code: .AccessAccept,
+                id: req.id,
+                attrs: [Attribute.text(ATTR_REPLY_MESSAGE, "alive")],
+            }),
+            .AccountingRequest => {
+                h.acct_seen += 1u64
+                if h.drop_first_acct && h.acct_seen == 1u64 {
+                    return .None
+                }
+                h.last_acct_delay = match req.find_attr(ATTR_ACCT_DELAY_TIME) {
+                    .Some(a) => (try a.as_u32()).ok(),
+                    .None => .None,
+                }
+                .Some(Packet { code: .AccountingResponse, id: req.id })
+            },
+            .CoaRequest => .Some(Packet {
+                code: .CoaAck,
+                id: req.id,
+                attrs: [Attribute.text(ATTR_REPLY_MESSAGE, "coa-ok")],
+            }),
+            .DisconnectRequest => .Some(Packet {
+                code: .DisconnectAck,
+                id: req.id,
+                attrs: [Attribute.text(ATTR_REPLY_MESSAGE, "dm-ok")],
+            }),
+            .AccessRequest => {
+                // Handle MS-CHAPv2 if Microsoft VSAs are present
+                if req.find_vsa(VENDOR_MICROSOFT, MS_ATTR_CHAP2_RESPONSE) is .Some(v_resp) {
+                    let .Some(v_ch) = req.find_vsa(VENDOR_MICROSOFT, MS_ATTR_CHAP_CHALLENGE) else {
+                        return .Some(Packet { code: .AccessReject, id: req.id })
+                    }
+                    if v_ch.value.len() != 16 { return .Some(Packet { code: .AccessReject, id: req.id }) }
+                    let auth_ch: [u8; 16] = [0u8; 16]
+                    for i in 0..16u64 { auth_ch[i] = v_ch.value[i] }
+                    let parsed: Mschap2Response = Mschap2Response.from_bytes(v_resp.value.view_of())?
+                    let uname: str = match req.find_attr(ATTR_USER_NAME) {
+                        .Some(u) => (try u.as_str()).ok() ?? "",
+                        .None => "",
+                    }
+                    let nt_hash: [u8; 16] = nt_password_hash("mschap-pass-123")
+                    let verified: Option<[u8; 20]> = mschap2_verify(
+                        auth_ch,
+                        parsed.peer_challenge,
+                        uname,
+                        nt_hash,
+                        parsed.nt_response,
+                    )
+                    std.crypto.Wipe.wipe_in_place(mut nt_hash)
+                    return match verified {
+                        .Some(auth_resp) => {
+                            let succ_vsa: Attribute = mschap2_success_vsa(parsed.ident, auth_resp)?
+                            .Some(Packet {
+                                code: .AccessAccept,
+                                id: req.id,
+                                attrs: [move succ_vsa],
+                            })
+                        },
+                        .None => .Some(Packet { code: .AccessReject, id: req.id }),
+                    }
+                }
+                // Handle multi-round State challenge sequence for User-Name == "otp-user"
+                if req.find_attr(ATTR_USER_NAME) is .Some(u) && (try u.as_str()).ok() == .Some("otp-user") {
+                    match req.find_attr(ATTR_STATE) {
+                        .None => return .Some(Packet {
+                            code: .AccessChallenge,
+                            id: req.id,
+                            attrs: [
+                                Attribute.bytes(ATTR_STATE, b"round-1"),
+                                Attribute.text(ATTR_REPLY_MESSAGE, "Enter OTP #1"),
+                            ],
+                        }),
+                        .Some(st) if std.bytes.eq(st.value.view_of(), b"round-1") => return .Some(Packet {
+                            code: .AccessChallenge,
+                            id: req.id,
+                            attrs: [
+                                Attribute.bytes(ATTR_STATE, b"round-2"),
+                                Attribute.text(ATTR_REPLY_MESSAGE, "Enter OTP #2"),
+                            ],
+                        }),
+                        .Some(st) if std.bytes.eq(st.value.view_of(), b"round-2") => return .Some(Packet {
+                            code: .AccessAccept,
+                            id: req.id,
+                            attrs: [Attribute.text(ATTR_REPLY_MESSAGE, "otp-verified")],
+                        }),
+                        _ => return .Some(Packet { code: .AccessReject, id: req.id }),
+                    }
+                }
+                .Some(Packet {
+                    code: .AccessAccept,
+                    id: req.id,
+                    attrs: [Attribute.text(ATTR_REPLY_MESSAGE, "accepted")],
+                })
+            },
+            _ => .None,
+        }
+    }
+}
+
+priv struct OtpChallengeClient {
+    pub prompts: Vec<str> = [],
+}
+
+impl ChallengeHandler for OtpChallengeClient {
+    fn on_challenge(mut h: OtpChallengeClient, challenge: Packet) -> Vec<Attribute> fails { Error } {
+        if challenge.find_attr(ATTR_REPLY_MESSAGE) is .Some(m) {
+            if (try m.as_str()).ok() is .Some(s) { h.prompts.push(s) }
+        }
+        [Attribute.text(ATTR_USER_NAME, "otp-user")]
+    }
+}
+
+test "live udp loopback verifies access_request_mschap2 and multi-round Access-Challenge State loop" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, Radius.Live, std.tasks.PoolTasks } {
+        let secret: str = "mschap-chal-secret"
+        let nas: NasTable = NasTable.new()
+        nas.insert_str(.V4(std.sys.Ipv4Addr.LOCALHOST), secret, "test-nas")?
+        let srv: UdpServer = UdpServer.bind(std.sys.SocketAddr.localhost(0u16), move nas, UdpServerConfig {})?
+        defer UdpServer.close(move srv)
+        let port: u16 = srv.local_port()
+        let _srv_fd = srv.borrow_fd()
+
+        let (ms_ok, ms_bad, chal_resp, prompts, max_err) = scope {
+            let cli_task = fork {
+                let opts: ClientOptions = ClientOptions {
+                    server: std.sys.SocketAddr.localhost(port),
+                    secret: secret.clone(),
+                    timeout_ms: 2000u32,
+                    attempts: 2u8,
+                }
+                let auth_ch: [u8; 16] = [0x12u8; 16]
+                let peer_ch: [u8; 16] = [0x34u8; 16]
+                let r_ok: Packet = access_request_mschap2_with_challenges(
+                    opts,
+                    1u8,
+                    "alice",
+                    "mschap-pass-123",
+                    auth_ch,
+                    peer_ch,
+                    [],
+                )?
+                let verified_ok: bool = mschap2_verify_accept(r_ok, 1u8, "alice", "mschap-pass-123", auth_ch, peer_ch)
+                let verified_bad_pw: bool = mschap2_verify_accept(r_ok, 1u8, "alice", "wrong-pw", auth_ch, peer_ch)
+                let r_bad: Packet = access_request_mschap2(opts, 2u8, "alice", "wrong-pass", [])?
+
+                let cli: UdpClient = UdpClient.open(opts)?
+                defer UdpClient.close(move cli)
+                let _cli_fd = cli.borrow_fd()
+
+                let ch_handler: OtpChallengeClient = OtpChallengeClient {}
+                let final_resp: Packet = cli.exchange_challenge_loop(
+                    mut ch_handler,
+                    [Attribute.text(ATTR_USER_NAME, "otp-user")],
+                    5u32,
+                )?
+
+                // Exceeding max_rounds fails MaxChallengeRounds
+                let short_handler: OtpChallengeClient = OtpChallengeClient {}
+                let too_many = try cli.exchange_challenge_loop(
+                    mut short_handler,
+                    [Attribute.text(ATTR_USER_NAME, "otp-user")],
+                    1u32,
+                )
+                (verified_ok && !verified_bad_pw, r_bad.code is .AccessReject, final_resp, ch_handler.prompts, too_many)
+            }
+
+            let h: AuthAndAcctHandler = AuthAndAcctHandler {}
+            // 2 MS-CHAPv2 requests + 3 challenge rounds + 2 rounds for max_rounds=1 failure = 7
+            let srv_res = try srv.serve_n(mut h, 7u64, 5000u32)
+            let out = cli_task.join()?
+            let _ = srv_res?
+            out
+        }
+
+        assert ms_ok
+        assert ms_bad
+        assert chal_resp.code is .AccessAccept
+        assert chal_resp.find_attr(ATTR_REPLY_MESSAGE) is .Some(m) && m.as_str()? == "otp-verified"
+        assert prompts.len() == 2 && prompts[0] == "Enter OTP #1" && prompts[1] == "Enter OTP #2"
+        assert max_err is .Err(.MaxChallengeRounds)
+    }
+}
+
+priv fn serve_bad_code_and_late_ma(srv_fd: std.os.Fd, secret: str) -> u8 needs { std.sys.Net } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_PACKET_LEN)
+
+    // 1) Reply to Access-Request with Accounting-Response (mismatched response code!)
+    buf.clear()
+    let info1: std.sys.DatagramInfo = std.sys.Net.recv_from(srv_fd, mut buf, MAX_PACKET_LEN) catch {
+        e => fail .Io(e)
+    }
+    let req1: Packet = decode_request(buf.view_of(), secret, true)?
+    let bad_pair: Vec<u8> = encode_response(Packet { code: .AccountingResponse, id: req1.id }, req1.authenticator, secret, true)?
+    let _ = std.sys.Net.send_to(srv_fd, info1.addr, bad_pair.view_of()) catch { e => fail .Io(e) }
+
+    // 2) Reply to Access-Request with Message-Authenticator placed SECOND (after Reply-Message)
+    buf.clear()
+    let info2: std.sys.DatagramInfo = std.sys.Net.recv_from(srv_fd, mut buf, MAX_PACKET_LEN) catch {
+        e => fail .Io(e)
+    }
+    let req2: Packet = decode_request(buf.view_of(), secret, true)?
+    let late_ma_pkt: Packet = Packet {
+        code: .AccessAccept,
+        id: req2.id,
+        attrs: [
+            Attribute.text(ATTR_REPLY_MESSAGE, "not-first"),
+            Attribute.bytes(ATTR_MESSAGE_AUTHENTICATOR, [0u8; 16]),
+        ],
+    }
+    let late_wire: Vec<u8> = encode_response(late_ma_pkt, req2.authenticator, secret, false)?
+    let _ = std.sys.Net.send_to(srv_fd, info2.addr, late_wire.view_of()) catch { e => fail .Io(e) }
+
+    // 3) Same late-MA reply again for non-strict client (should succeed)
+    buf.clear()
+    let info3: std.sys.DatagramInfo = std.sys.Net.recv_from(srv_fd, mut buf, MAX_PACKET_LEN) catch {
+        e => fail .Io(e)
+    }
+    let req3: Packet = decode_request(buf.view_of(), secret, true)?
+    let late_wire3: Vec<u8> = encode_response(
+        Packet {
+            code: .AccessAccept,
+            id: req3.id,
+            attrs: [
+                Attribute.text(ATTR_REPLY_MESSAGE, "accepted-non-strict"),
+                Attribute.bytes(ATTR_MESSAGE_AUTHENTICATOR, [0u8; 16]),
+            ],
+        },
+        req3.authenticator,
+        secret,
+        false,
+    )?
+    let _ = std.sys.Net.send_to(srv_fd, info3.addr, late_wire3.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "live udp client rejects mismatched response-code pairing and enforces strict_blast_radius require_ma_first" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let secret: str = "pairing-and-ma-secret"
+        let srv_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move srv_fd)
+        let port: u16 = std.sys.Net.local_port(srv_fd)?
+
+        let opts: ClientOptions = ClientOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            secret: secret.clone(),
+            timeout_ms: 200u32,
+            attempts: 1u8,
+        }
+        let c: UdpClient = UdpClient.open(opts)?
+        defer UdpClient.close(move c)
+
+        let strict_opts: ClientOptions = ClientOptions.strict_blast_radius(
+            std.sys.SocketAddr.localhost(port),
+            secret,
+        )
+        strict_opts.timeout_ms = 120u32
+        strict_opts.attempts = 1u8
+        assert strict_opts.require_ma_first
+        assert DecodePolicy.strict_blast_radius().require_ma_first
+        let cs: UdpClient = UdpClient.open(strict_opts)?
+        defer UdpClient.close(move cs)
+
+        let (pair_res, strict_res, compat_res) = scope {
+            let srv_task = fork { serve_bad_code_and_late_ma(srv_fd, secret)? }
+            let r1 = try c.exchange(Packet { code: .AccessRequest, id: 1u8 })
+            let r2 = try cs.exchange(Packet { code: .AccessRequest, id: 2u8 })
+            let r3 = try c.exchange(Packet { code: .AccessRequest, id: 3u8 })
+            let _ = srv_task.join()?
+            (r1, r2, r3)
+        }
+
+        assert pair_res is .Err(.UnexpectedCode { expected_for: .AccessRequest, got: .AccountingResponse })
+        assert strict_res is .Err(.Timeout)
+        assert compat_res is .Ok(p) && p.code is .AccessAccept
+    }
+}
+
+test "live udp server integrates DedupCache and supports CoA/DM listener mode" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, Radius.Live, std.tasks.PoolTasks } {
+        let secret: str = "udp-server-secret"
+
+        // 1) Standard Radius UdpServer with DedupCache: duplicate raw packet invokes handler ONCE
+        let nas1: NasTable = NasTable.new()
+        nas1.insert_str(.V4(std.sys.Ipv4Addr.LOCALHOST), secret, "nas-dedup")?
+        let srv1: UdpServer = UdpServer.bind(std.sys.SocketAddr.localhost(0u16), move nas1, UdpServerConfig {})?
+        defer UdpServer.close(move srv1)
+        let port1: u16 = srv1.local_port()
+
+        let h1: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let (w1, w2) = scope {
+            let cli_task = fork {
+                let raw_cli: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch {
+                    e => fail Error.Io(e)
+                }
+                defer std.sys.Net.close_quiet(move raw_cli)
+                let req_pkt: Packet = Packet {
+                    code: .AccessRequest,
+                    id: 77u8,
+                    authenticator: [0x99u8; 16],
+                    attrs: [Attribute.text(ATTR_USER_NAME, "dedup-user")],
+                }
+                let req_wire: Vec<u8> = encode_request(req_pkt, secret, true)?
+                let rx1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_PACKET_LEN)
+                let rx2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_PACKET_LEN)
+
+                // Send identical datagram twice from the same socket
+                let _ = std.sys.Net.send_to(raw_cli, std.sys.SocketAddr.localhost(port1), req_wire.view_of()) catch {
+                    e => fail Error.Io(e)
+                }
+                let _ = std.sys.Net.recv_from(raw_cli, mut rx1, MAX_PACKET_LEN) catch {
+                    e => fail Error.Io(e)
+                }
+                let _ = std.sys.Net.send_to(raw_cli, std.sys.SocketAddr.localhost(port1), req_wire.view_of()) catch {
+                    e => fail Error.Io(e)
+                }
+                let _ = std.sys.Net.recv_from(raw_cli, mut rx2, MAX_PACKET_LEN) catch {
+                    e => fail Error.Io(e)
+                }
+                (rx1.into_vec(), rx2.into_vec())
+            }
+            let srv_res = try srv1.serve_n(mut h1, 2u64, 3000u32)
+            let pair = cli_task.join()?
+            let _ = srv_res?
+            pair
+        }
+        assert std.bytes.eq(w1.view_of(), w2.view_of())
+        let dec_dedup: Packet = decode_response(w1.view_of(), [0x99u8; 16], secret, true)?
+        assert dec_dedup.code is .AccessAccept && dec_dedup.id == 77u8
+        assert h1.calls == 1u64
+        assert srv1.dedup_len() == 1u64
+        assert h1.last_client_name == "nas-dedup"
+
+        // 2) CoA/DM UdpServer listener mode handles CoA + Disconnect and drops Access-Request
+        let nas2: NasTable = NasTable.new()
+        nas2.insert_str(.V4(std.sys.Ipv4Addr.LOCALHOST), secret, "coa-controller")?
+        let srv2: UdpServer = UdpServer.bind_coa(std.sys.SocketAddr.localhost(0u16), move nas2)?
+        defer UdpServer.close(move srv2)
+        let port2: u16 = srv2.local_port()
+
+        let h2: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let (coa_resp, dm_resp, access_drop) = scope {
+            let cli_task2 = fork {
+                let opts: ClientOptions = ClientOptions {
+                    server: std.sys.SocketAddr.localhost(port2),
+                    secret: secret.clone(),
+                    timeout_ms: 2000u32,
+                    attempts: 1u8,
+                }
+                let r_coa: Packet = coa_request(opts, 1u8, [Attribute.text(ATTR_ACCT_SESSION_ID, "s-coa")])?
+                let r_dm: Packet = disconnect_request(opts, 2u8, [Attribute.text(ATTR_ACCT_SESSION_ID, "s-dm")])?
+                let drop_opts: ClientOptions = ClientOptions {
+                    server: std.sys.SocketAddr.localhost(port2),
+                    secret: secret.clone(),
+                    timeout_ms: 100u32,
+                    attempts: 1u8,
+                }
+                let r_access = try Radius.exchange(drop_opts, Packet { code: .AccessRequest, id: 3u8 })
+                (r_coa, r_dm, r_access)
+            }
+            let srv_res2 = try srv2.serve_n(mut h2, 3u64, 3000u32)
+            let res2 = cli_task2.join()?
+            let _ = srv_res2?
+            res2
+        }
+        assert h2.calls == 2u64
+        assert coa_resp.code is .CoaAck
+        assert dm_resp.code is .DisconnectAck
+        assert access_drop is .Err(.Timeout)
+    }
+}
+
+test "live udp PooledClient fails over dead server and updates Acct-Delay-Time on accounting retry" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let secret0: str = "dead-server-secret"
+        let secret1: str = "live-server-secret"
+
+        // Server 0: silent blackhole socket (never replies)
+        let dead_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move dead_fd)
+        let dead_port: u16 = std.sys.Net.local_port(dead_fd)?
+
+        // Server 1: live UdpServer
+        let nas1: NasTable = NasTable.new()
+        nas1.insert_str(.V4(std.sys.Ipv4Addr.LOCALHOST), secret1, "pool-client")?
+        let live_srv: UdpServer = UdpServer.bind(std.sys.SocketAddr.localhost(0u16), move nas1, UdpServerConfig {})?
+        defer UdpServer.close(move live_srv)
+        let live_port: u16 = live_srv.local_port()
+
+        let h_live: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let (r1, r2, cb0_after, healthy_after) = scope {
+            let cli_task = fork {
+                let pool_opts: PoolOptions = PoolOptions {
+                    strategy: .Priority,
+                    circuit: net.pool.CircuitConfig {
+                        failure_threshold: 1u32,
+                        open_duration_ns: 60_000_000_000u64,
+                        half_open_successes: 1u32,
+                    },
+                    backoff: rfc5080_backoff_config(60u64, 120u64, 2u32),
+                }
+                let pool: PooledClient = PooledClient.open(
+                    [
+                        ServerEndpoint { server: std.sys.SocketAddr.localhost(dead_port), secret: secret0.clone() },
+                        ServerEndpoint { server: std.sys.SocketAddr.localhost(live_port), secret: secret1.clone() },
+                    ],
+                    pool_opts,
+                )?
+                defer PooledClient.close(move pool)
+                assert pool.len() == 2 && pool.healthy_count() == 2
+
+                // 1) Status-Server fails over from dead Server 0 to live Server 1 and trips Server 0's breaker
+                let resp1: Packet = pool.status_server([])?
+                let cb0: Option<net.pool.CircuitBreaker> = pool.breaker(0u64)
+                let healthy: u64 = pool.healthy_count()
+
+                // 2) Accounting-Request goes straight to healthy Server 1
+                let resp2: Packet = pool.accounting_request(ACCT_STATUS_START, "pool-sess-1", [])?
+                (resp1, resp2, cb0, healthy)
+            }
+            let srv_res = try live_srv.serve_n(mut h_live, 2u64, 4000u32)
+            let out = cli_task.join()?
+            let _ = srv_res?
+            out
+        }
+        assert r1.code is .AccessAccept
+        assert r2.code is .AccountingResponse
+        assert healthy_after == 1u64
+        assert cb0_after is .Some(b) && b.state is .Open
+
+        // 3) Live accounting retry: server drops attempt 0, accepts attempt 1 with updated Acct-Delay-Time & recomputed MD5 auth
+        let nas_r: NasTable = NasTable.new()
+        nas_r.insert_str(.V4(std.sys.Ipv4Addr.LOCALHOST), secret1, "retry-client")?
+        let retry_srv: UdpServer = UdpServer.bind(std.sys.SocketAddr.localhost(0u16), move nas_r, UdpServerConfig {})?
+        defer UdpServer.close(move retry_srv)
+        let retry_port: u16 = retry_srv.local_port()
+
+        let h_retry: AuthAndAcctHandler = AuthAndAcctHandler { drop_first_acct: true }
+        let retry_resp: Packet = scope {
+            let cli_task2 = fork {
+                let retry_pool: PooledClient = PooledClient.open(
+                    [ServerEndpoint { server: std.sys.SocketAddr.localhost(retry_port), secret: secret1.clone() }],
+                    PoolOptions {
+                        backoff: rfc5080_backoff_config(1100u64, 2200u64, 2u32),
+                    },
+                )?
+                defer PooledClient.close(move retry_pool)
+                retry_pool.accounting_request(ACCT_STATUS_STOP, "retry-sess-1", [])?
+            }
+            let srv_res = try retry_srv.serve_n(mut h_retry, 2u64, 5000u32)
+            let resp: Packet = cli_task2.join()?
+            let _ = srv_res?
+            resp
+        }
+        assert retry_resp.code is .AccountingResponse
+        assert h_retry.last_acct_delay is .Some(secs) && secs >= 1u32
+    }
+}
+
+// --- 5. Live Loopback RFC 6613 TCP Client <-> Server ---
+
+test "live rfc 6613 TcpClient <-> TcpServer loopback verifies persistent framing, keepalive, and accounting" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let secret: str = "rfc6613-tcp-secret"
+        let srv: TcpServer = TcpServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            secret,
+            TcpServerConfig { connection_timeout_ms: 5000u32 },
+        )?
+        defer TcpServer.close(move srv)
+        let port: u16 = srv.local_port()
+        let _srv_fd = srv.borrow_fd()
+
+        let h: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let (r_status, r_auth, r_acct) = scope {
+            let cli_task = fork {
+                let cli: TcpClient = TcpClient.connect(TcpClientOptions {
+                    server: std.sys.SocketAddr.localhost(port),
+                    secret: secret.clone(),
+                    timeout_ms: 4000u32,
+                    require_ma_first: true,
+                })?
+                defer TcpClient.close(move cli)
+                let _cli_fd = cli.borrow_fd()
+
+                let rs: Packet = cli.status_server([])?
+                let ra: Packet = cli.exchange(Packet {
+                    code: .AccessRequest,
+                    id: cli.next_id(),
+                    attrs: [Attribute.text(ATTR_USER_NAME, "tcp-user")],
+                })?
+                let r_ac: Packet = cli.exchange(Packet {
+                    code: .AccountingRequest,
+                    id: cli.next_id(),
+                    attrs: [
+                        Attribute.u32(ATTR_ACCT_STATUS_TYPE, ACCT_STATUS_START),
+                        Attribute.text(ATTR_ACCT_SESSION_ID, "tcp-sess-1"),
+                    ],
+                })?
+                (rs, ra, r_ac)
+            }
+
+            let accepted_res = try srv.accept_and_serve_one(mut h, 4000u32)
+            let out = cli_task.join()?
+            assert accepted_res?
+            out
+        }
+
+        assert r_status.code is .AccessAccept
+        assert r_status.find_attr(ATTR_REPLY_MESSAGE) is .Some(m) && m.as_str()? == "alive"
+        assert r_auth.code is .AccessAccept
+        assert r_acct.code is .AccountingResponse
+        assert h.calls == 3u64
+
+        // Verify TcpClientOptions and ServerEndpoint redact secrets in Show
+        let tcp_opts_shown: str = std.text.show(TcpClientOptions {
+            server: std.sys.SocketAddr.localhost(PORT_AUTH),
+            secret: "top-secret-tcp",
+        })
+        assert (try tcp_opts_shown.find("top-secret-tcp")) is .Err(_)
+        assert (try tcp_opts_shown.find("<redacted>")) is .Ok(_)
+
+        let ep_shown: str = std.text.show(ServerEndpoint {
+            server: std.sys.SocketAddr.localhost(PORT_AUTH),
+            secret: "top-secret-pool",
+        })
+        assert (try ep_shown.find("top-secret-pool")) is .Err(_)
+        assert (try ep_shown.find("<redacted>")) is .Ok(_)
+    }
+}
+
+// --- 6. Live Loopback RFC 6614 RadSec TLS 1.3 Client <-> Server ---
+
+priv fn make_radsec_test_certs() -> (Vec<u8>, Vec<u8>) needs { std.sys.Clock } fails { Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now.ns + 86_400_000_000_000i64 },
+    }
+    let ca_key: [u8; 32] = [0x31u8; 32]
+    let leaf_key: [u8; 32] = [0x42u8; 32]
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood-net radsec test ca",
+        key: ca_key,
+        serial: [0x11u8; 16],
+        validity,
+    }) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        "127.0.0.1",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0x22u8; 16],
+    ) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    (move leaf_der, move ca_der)
+}
+
+priv fn make_radsec_server_tls_config(leaf_der: [u8], ca_der: [u8]) -> tls.ServerConfig fails { Error } {
+    let leaf_key: [u8; 32] = [0x42u8; 32]
+    let skey: tls.ServerKey = tls.ServerKey.p256(leaf_key) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let id: tls.ServerIdentity = tls.ServerIdentity {
+        chain: [std.slice.to_vec(leaf_der), std.slice.to_vec(ca_der)],
+        key: move skey,
+        names: [],
+    }
+    tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+        alpn: [RADSEC_ALPN],
+    }
+}
+
+test "live rfc 6614 RadSecClient <-> RadSecServer loopback over tls 1.3 with radsec secret and ALPN" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (leaf_der, ca_der): (Vec<u8>, Vec<u8>) = make_radsec_test_certs()?
+        let tls_cfg: tls.ServerConfig = make_radsec_server_tls_config(leaf_der.view_of(), ca_der.view_of())?
+
+        // Verify RFC 6614 §3.4 default `"radsec"` secret & redacted Show
+        let srv_cfg: RadSecServerConfig = RadSecServerConfig {
+            handshake_timeout_ms: 5000u32,
+            connection_timeout_ms: 5000u32,
+        }
+        assert srv_cfg.secret == RADSEC_DEFAULT_SECRET
+        assert (try std.text.show(srv_cfg).find("radsec")) is .Err(_)
+
+        let srv: RadSecServer = RadSecServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            move tls_cfg,
+            srv_cfg,
+        )?
+        defer RadSecServer.close(move srv)
+        let port: u16 = srv.local_port()
+        let _srv_fd = srv.borrow_fd()
+
+        let h: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let (cli_alpn, r_status, r_auth, r_acct) = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+
+                let cli_opts: RadSecClientOptions = RadSecClientOptions {
+                    server: std.sys.SocketAddr.localhost(port),
+                    server_name: "127.0.0.1",
+                    timeout_ms: 5000u32,
+                    require_ma_first: true,
+                }
+                assert cli_opts.secret == RADSEC_DEFAULT_SECRET
+                assert (try std.text.show(cli_opts).find("radsec")) is .Err(_)
+
+                let cli: RadSecClient = RadSecClient.connect_with_roots(cli_opts, move roots)?
+                defer RadSecClient.close(move cli)
+                let _cli_fd = cli.borrow_fd()
+                let negotiated: Option<str> = cli.alpn()
+
+                let rs: Packet = cli.status_server([])?
+                let ra: Packet = cli.exchange(Packet {
+                    code: .AccessRequest,
+                    id: cli.next_id(),
+                    attrs: [Attribute.text(ATTR_USER_NAME, "radsec-user")],
+                })?
+                let r_ac: Packet = cli.exchange(Packet {
+                    code: .AccountingRequest,
+                    id: cli.next_id(),
+                    attrs: [
+                        Attribute.u32(ATTR_ACCT_STATUS_TYPE, ACCT_STATUS_INTERIM_UPDATE),
+                        Attribute.text(ATTR_ACCT_SESSION_ID, "radsec-sess-1"),
+                    ],
+                })?
+                (negotiated, rs, ra, r_ac)
+            }
+
+            let accepted_res = try srv.accept_and_serve_one(mut h, 5000u32)
+            let out = cli_task.join()?
+            assert accepted_res?
+            out
+        }
+
+        assert cli_alpn == .Some(RADSEC_ALPN)
+        assert h.last_alpn == .Some(RADSEC_ALPN)
+        assert r_status.code is .AccessAccept
+        assert r_status.find_attr(ATTR_REPLY_MESSAGE) is .Some(m) && m.as_str()? == "alive"
+        assert r_auth.code is .AccessAccept
+        assert r_acct.code is .AccountingResponse
+        assert h.calls == 3u64
+
+        // Verify TcpClientOptions and ServerEndpoint redact secrets in Show
+        let tcp_opts_shown: str = std.text.show(TcpClientOptions {
+            server: std.sys.SocketAddr.localhost(PORT_AUTH),
+            secret: "top-secret-tcp",
+        })
+        assert (try tcp_opts_shown.find("top-secret-tcp")) is .Err(_)
+        assert (try tcp_opts_shown.find("<redacted>")) is .Ok(_)
+
+        let ep_shown: str = std.text.show(ServerEndpoint {
+            server: std.sys.SocketAddr.localhost(PORT_AUTH),
+            secret: "top-secret-pool",
+        })
+        assert (try ep_shown.find("top-secret-pool")) is .Err(_)
+        assert (try ep_shown.find("<redacted>")) is .Ok(_)
+    }
+}

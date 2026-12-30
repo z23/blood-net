@@ -1,0 +1,355 @@
+/// Reusable DHCPv4 & DHCPv6 UDP servers (`UdpServerV4`, `UdpServerV6`, `V4Handler`, `V6Handler`)
+/// with persistent pollers, `EINTR` retry, `borrow_fd()`, and pure RFC 3046 / RFC 8415 relay agent
+/// forwarding/reply helpers (`namespace net.dhcp`). Zero FFI.
+namespace net.dhcp
+
+priv const POLL_TOKEN_SRV: u64 = 3u64
+
+/// RFC 1542 §4.1.1 maximum DHCPv4 relay hop count.
+pub const MAX_V4_RELAY_HOPS: u8 = 16
+/// RFC 8415 §19.1.1 `HOP_COUNT_LIMIT` for DHCPv6 relay agents.
+pub const MAX_V6_RELAY_HOPS: u8 = 8
+
+/// Handler trait for decoded DHCPv4 packets dispatched by [[UdpServerV4]].
+pub trait V4Handler {
+    /// Processes one decoded DHCPv4 packet from `peer`; return `.Some(reply)` to send a reply
+    /// back to `peer` or `.None` to ignore/drop silently.
+    fn handle_v4(mut h: Self, peer: std.sys.SocketAddr, packet: V4Packet) -> Option<V4Packet>
+}
+
+/// Handler trait for decoded DHCPv6 messages dispatched by [[UdpServerV6]].
+pub trait V6Handler {
+    /// Processes one decoded DHCPv6 message from `peer`; return `.Some(reply)` to send a reply
+    /// back to `peer` or `.None` to ignore/drop silently.
+    fn handle_v6(mut h: Self, peer: std.sys.SocketAddr, message: V6Message) -> Option<V6Message>
+}
+
+priv fn wait_server_readable_until(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+        if ready > 0u64 { return true }
+        if poller.was_interrupted() { continue }
+        return false
+    }
+}
+
+priv fn bind_server_udp(
+    addr: std.sys.SocketAddr,
+) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = std.sys.bind_udp(addr) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { kind }
+    }
+    let poller_res = try std.sys.Poll.open()
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io { kind }
+        },
+    }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: POLL_TOKEN_SRV },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg_res is .Err(std.sys.IoError { kind, .. }) {
+        match (try std.sys.Poll.close(mut poller)) { .Ok(_) => (), .Err(_) => () }
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { kind }
+    }
+    (move fd, poller)
+}
+
+/// Reusable linear non-blocking UDP DHCPv4 server with a persistent poller and `borrow_fd()`.
+pub linear struct UdpServerV4 {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+}
+
+/// Binds a non-blocking DHCPv4 UDP server on `addr` (pass port `0` for an ephemeral test port).
+pub fn UdpServerV4.bind(
+    addr: std.sys.SocketAddr,
+) -> UdpServerV4 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let (fd, poller): (std.os.Fd, std.sys.Poller) = bind_server_udp(addr)?
+    UdpServerV4 { fd, poller }
+}
+
+/// Returns the local UDP port bound by `s`.
+pub fn UdpServerV4.local_port(s: UdpServerV4) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(s.fd) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+}
+
+/// Borrows the underlying UDP socket descriptor for optional `net.sockopt` configuration
+/// (e.g. `SO_BINDTODEVICE`, `SO_REUSEADDR`, `SO_BROADCAST`).
+pub fn UdpServerV4.borrow_fd(s: view UdpServerV4) -> std.os.BorrowedFd from { s } {
+    s.fd.borrow()
+}
+
+/// Waits up to `timeout_ms` (cumulative deadline) for one valid DHCPv4 packet, dispatches it to
+/// `handler.handle_v4`, and sends any returned reply back to the sender. Returns `true` if a
+/// valid packet was handled or `false` if the timeout expired.
+pub fn UdpServerV4.serve_once<H: V4Handler>(
+    mut s: UdpServerV4,
+    mut handler: H,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let eff_ms: u64 = if timeout_ms == 0u32 { 1u64 } else { timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return false }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_from(s.fd, mut rx, 4096)
+        match recv_res {
+            .Ok(info) => {
+                let dec_res = try decode_v4(rx.view_of())
+                let pkt: V4Packet = match dec_res {
+                    .Ok(p) => p,
+                    .Err(_) => continue,
+                }
+                if handler.handle_v4(info.addr, pkt) is .Some(reply) {
+                    let wire: Vec<u8> = encode_v4(reply)?
+                    let _ = std.sys.Net.send_to(s.fd, info.addr, wire.view_of()) catch {
+                        std.sys.IoError { kind, .. } => fail .Io { kind }
+                    }
+                }
+                return true
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_server_readable_until(mut s.poller, deadline_ns)? { return false }
+            },
+            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+        }
+    }
+}
+
+/// Closes `s`'s persistent poller and UDP socket.
+pub fn UdpServerV4.close(move s: UdpServerV4) needs { std.sys.Net, std.sys.Poll } {
+    let UdpServerV4 { fd, poller } = move s
+    match (try std.sys.Poll.close(mut poller)) { .Ok(_) => (), .Err(_) => () }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Reusable linear non-blocking UDP DHCPv6 server with a persistent poller and `borrow_fd()`.
+pub linear struct UdpServerV6 {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+}
+
+/// Binds a non-blocking DHCPv6 UDP server on `addr` (pass port `0` for an ephemeral test port).
+pub fn UdpServerV6.bind(
+    addr: std.sys.SocketAddr,
+) -> UdpServerV6 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let (fd, poller): (std.os.Fd, std.sys.Poller) = bind_server_udp(addr)?
+    UdpServerV6 { fd, poller }
+}
+
+/// Returns the local UDP port bound by `s`.
+pub fn UdpServerV6.local_port(s: UdpServerV6) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(s.fd) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+}
+
+/// Borrows the underlying UDP socket descriptor for optional `net.sockopt` configuration.
+pub fn UdpServerV6.borrow_fd(s: view UdpServerV6) -> std.os.BorrowedFd from { s } {
+    s.fd.borrow()
+}
+
+/// Waits up to `timeout_ms` (cumulative deadline) for one valid DHCPv6 message, dispatches it to
+/// `handler.handle_v6`, and sends any returned reply back to the sender. Returns `true` if a
+/// valid message was handled or `false` if the timeout expired.
+pub fn UdpServerV6.serve_once<H: V6Handler>(
+    mut s: UdpServerV6,
+    mut handler: H,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let eff_ms: u64 = if timeout_ms == 0u32 { 1u64 } else { timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return false }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_from(s.fd, mut rx, 4096)
+        match recv_res {
+            .Ok(info) => {
+                let dec_res = try decode_v6(rx.view_of())
+                let msg: V6Message = match dec_res {
+                    .Ok(m) => m,
+                    .Err(_) => continue,
+                }
+                if handler.handle_v6(info.addr, msg) is .Some(reply) {
+                    let wire: Vec<u8> = encode_v6(reply)?
+                    let _ = std.sys.Net.send_to(s.fd, info.addr, wire.view_of()) catch {
+                        std.sys.IoError { kind, .. } => fail .Io { kind }
+                    }
+                }
+                return true
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_server_readable_until(mut s.poller, deadline_ns)? { return false }
+            },
+            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+        }
+    }
+}
+
+/// Closes `s`'s persistent poller and UDP socket.
+pub fn UdpServerV6.close(move s: UdpServerV6) needs { std.sys.Net, std.sys.Poll } {
+    let UdpServerV6 { fd, poller } = move s
+    match (try std.sys.Poll.close(mut poller)) { .Ok(_) => (), .Err(_) => () }
+    std.sys.Net.close_quiet(move fd)
+}
+
+// --- Pure RFC 1542 / RFC 3046 / RFC 8415 Relay Agent Helpers (needs {}) ---
+
+/// Transforms a client/upstream DHCPv4 `BootRequest` for relay forwarding (RFC 1542 §4.1.1 & RFC 3046 §2):
+/// - fails `.BadOp` for non-`BootRequest` packets and `.NestingTooDeep` when `hops >= MAX_V4_RELAY_HOPS`,
+/// - increments `hops`,
+/// - sets `giaddr` only if it was `0.0.0.0` (preserving upstream relay `giaddr` on multi-hop relays),
+/// - inserts Option 82 `relay_suboptions` on the first-hop relay (stripping untrusted client Option 82),
+///   while preserving existing upstream Option 82 when `giaddr` was already non-zero.
+pub fn relay_forward_v4(
+    pkt: V4Packet,
+    giaddr: std.sys.Ipv4Addr,
+    relay_suboptions: Vec<RelaySubOption>,
+) -> V4Packet fails { Error } {
+    if pkt.op != .BootRequest { fail .BadOp { got: pkt.op.to_u8() } }
+    if pkt.hops >= MAX_V4_RELAY_HOPS { fail .NestingTooDeep }
+
+    let out: V4Packet = pkt.clone()
+    out.hops = pkt.hops + 1u8
+    let zero_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
+    let is_first_hop: bool = out.giaddr == zero_ip
+    if is_first_hop {
+        out.giaddr = giaddr
+        // Strip any client-spoofed Option 82 before inserting this relay's Option 82.
+        let kept: Vec<V4Option> = []
+        for i in 0..out.options.len() {
+            if !(out.options[i] is .RelayAgentInfo(_)) {
+                kept.push(out.options[i].clone())
+            }
+        }
+        if !relay_suboptions.is_empty() {
+            kept.push(.RelayAgentInfo(relay_suboptions.clone()))
+        }
+        out.options = kept
+    } else if !relay_suboptions.is_empty() && out.relay_agent_info().is_empty() {
+        out.options.push(.RelayAgentInfo(relay_suboptions.clone()))
+    }
+    out
+}
+
+/// Processes a server DHCPv4 `BootReply` at the relay agent (RFC 3046 §2.2), extracting and
+/// stripping Option 82 `RelayAgentInfo` before forwarding the reply to the client.
+pub fn relay_reply_v4(pkt: V4Packet) -> (V4Packet, Vec<RelaySubOption>) fails { Error } {
+    if pkt.op != .BootReply { fail .BadOp { got: pkt.op.to_u8() } }
+    let extracted: Vec<RelaySubOption> = []
+    let kept: Vec<V4Option> = []
+    for i in 0..pkt.options.len() {
+        match pkt.options[i] {
+            .RelayAgentInfo(subs) => {
+                for j in 0..subs.len() { extracted.push(subs[j].clone()) }
+            },
+            other => kept.push(other.clone()),
+        }
+    }
+    let out: V4Packet = pkt.clone()
+    out.options = kept
+    (out, extracted)
+}
+
+/// Unwrapped layer returned by [[relay_reply_v6]].
+@derive(std.Eq, std.Show)
+pub struct RelayReplyUnwrapV6 {
+    pub hop_count: u8,
+    pub link_addr: std.sys.Ipv6Addr,
+    pub peer_addr: std.sys.Ipv6Addr,
+    pub interface_id: Option<Vec<u8>>,
+    pub remote_id: Option<(u32, Vec<u8>)>,
+    pub relay_options: Vec<V6Option>,
+    pub inner: V6Message,
+}
+
+/// Wraps a DHCPv6 `ClientServer` or upstream `RelayForw` message in a new RFC 8415 §19.1.1
+/// `RelayForw` envelope, enforcing `MAX_V6_RELAY_HOPS` (`8`) and attaching optional `InterfaceId`
+/// (Option 18), `RemoteId` (Option 37), and `extra_options`.
+pub fn relay_forward_v6(
+    msg: V6Message,
+    link_addr: std.sys.Ipv6Addr,
+    peer_addr: std.sys.Ipv6Addr,
+    interface_id: Option<Vec<u8>>,
+    remote_id: Option<(u32, Vec<u8>)>,
+    extra_options: Vec<V6Option>,
+) -> V6Message fails { Error } {
+    let new_hop: u8 = match msg {
+        .ClientServer { .. } => 0u8,
+        .Relay { msg_type: .RelayForw, hop_count, .. } => {
+            if hop_count + 1u8 >= MAX_V6_RELAY_HOPS { fail .NestingTooDeep }
+            hop_count + 1u8
+        },
+        .Relay { .. } => fail .BadReply,
+    }
+    let opts: Vec<V6Option> = []
+    if interface_id is .Some(iid) { opts.push(.InterfaceId(iid.clone())) }
+    if remote_id is .Some((enterprise_id, data)) {
+        opts.push(.RemoteId { enterprise_id, data: data.clone() })
+    }
+    for i in 0..extra_options.len() {
+        opts.push(extra_options[i].clone())
+    }
+    wrap_v6_relay_forw(new_hop, link_addr, peer_addr, msg, opts)?
+}
+
+/// Unwraps one outer RFC 8415 §19.1.2 `RelayRepl` envelope, returning its `peer_addr`,
+/// `link_addr`, `InterfaceId`/`RemoteId`, remaining relay options, and decoded `inner` message.
+pub fn relay_reply_v6(msg: V6Message) -> RelayReplyUnwrapV6 fails { Error } {
+    let .Relay { msg_type: .RelayRepl, hop_count, link_addr, peer_addr, options } = msg else {
+        fail .BadReply
+    }
+    let inner_raw: Option<Vec<u8>> = .None
+    let interface_id: Option<Vec<u8>> = .None
+    let remote_id: Option<(u32, Vec<u8>)> = .None
+    let relay_options: Vec<V6Option> = []
+    for i in 0..options.len() {
+        match options[i] {
+            .RelayMessage(raw) => {
+                if inner_raw is .None { inner_raw = .Some(raw.clone()) }
+            },
+            .InterfaceId(iid) => {
+                if interface_id is .None { interface_id = .Some(iid.clone()) }
+                relay_options.push(options[i].clone())
+            },
+            .RemoteId { enterprise_id, data } => {
+                if remote_id is .None { remote_id = .Some((enterprise_id, data.clone())) }
+                relay_options.push(options[i].clone())
+            },
+            other => relay_options.push(other.clone()),
+        }
+    }
+    let .Some(raw) = inner_raw else { fail .BadReply }
+    let inner: V6Message = decode_v6(raw.view_of())?
+    RelayReplyUnwrapV6 {
+        hop_count,
+        link_addr,
+        peer_addr,
+        interface_id,
+        remote_id,
+        relay_options,
+        inner,
+    }
+}
