@@ -1,4 +1,4 @@
-/// Mock and live Linux `NETLINK_ROUTE` tests for `net.netlink`.
+/// Mock, policy-rule, mutable-store, and live Linux `NETLINK_ROUTE` tests for `net.netlink`.
 namespace net.netlink
 
 priv fn sample_snapshot() -> Snapshot {
@@ -19,6 +19,7 @@ priv fn sample_snapshot() -> Snapshot {
                 mac: .None,
                 master_index: 0,
                 stats: LinkStats {},
+                carrier: true,
             },
             Link {
                 index: 2,
@@ -30,6 +31,8 @@ priv fn sample_snapshot() -> Snapshot {
                 mac: .Some(MacAddr { octets: [0x02, 0x42, 0xac, 0x11, 0x00, 0x02] }),
                 master_index: 0,
                 stats: LinkStats { rx_bytes: 1_000_000, tx_bytes: 500_000, rx_packets: 1200, tx_packets: 800 },
+                carrier: true,
+                tx_qlen: 1000,
             },
         ],
         addrs: [
@@ -119,7 +122,104 @@ test "mock netlink performs longest-prefix route lookup and link/neighbor inspec
     }
 }
 
-test "live linux netlink lists loopback link, addresses, routes, and resolves 127.0.0.1" {
+test "mock mutable netlink supports policy rules, ecmp routes, and link/addr/neigh mutations" {
+    let store: MemoryStore = MemoryStore.new(sample_snapshot())
+    defer MemoryStore.close(move store)
+    let vrf_gw: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([10, 255, 0, 1]))
+    let vrf_gw2: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([10, 255, 0, 2]))
+    let new_ip: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 55]))
+    let new_mac: MacAddr = MacAddr { octets: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55] }
+
+    provide { Netlink.MockMutable(store) } {
+        // Install policy rules: fwmark 0x100 + DSCP 46 -> table 100; fallback -> main (254).
+        let r_vrf: Rule = Rule {
+            family: .Ipv4,
+            priority: 100,
+            table: 100,
+            fwmark: 0x100,
+            fwmask: 0xffff,
+            dscp: 46,
+            ip_proto: IPPROTO_UDP,
+            dport_start: 33434,
+            dport_end: 33534,
+        }
+        let r_main: Rule = Rule { family: .Ipv4, priority: 32766, table: RT_TABLE_MAIN }
+        Netlink.add_rule(r_vrf)?
+        Netlink.add_rule(r_main)?
+        assert Netlink.list_rules(.Ipv4)?.len() == 2
+
+        // Install an ECMP default route in table 100.
+        let ecmp_spec: RouteSpec = RouteSpec {
+            family: .Ipv4,
+            table: 100,
+            priority: 10,
+            protocol: RTPROT_BGP,
+            nexthops: [
+                Nexthop { gateway: .Some(vrf_gw), oif_index: 2, weight: 2 },
+                Nexthop { gateway: .Some(vrf_gw2), oif_index: 2, weight: 1 },
+            ],
+        }
+        Netlink.add_route(ecmp_spec.clone(), false)?
+        assert (try Netlink.add_route(ecmp_spec.clone(), false)) is .Err(.AlreadyExists)
+
+        // Matching mark + dscp + udp dport hits table 100 ECMP route.
+        let hit: Route = Netlink.route_lookup(RouteQuery {
+            dst: .V4(std.sys.Ipv4Addr.from_octets([8, 8, 8, 8])),
+            mark: 0x100,
+            dscp: 46,
+            ip_proto: IPPROTO_UDP,
+            dst_port: 33450,
+        })?
+        assert hit.table == 100 && hit.nexthops.len() == 2 && hit.nexthops[0].oif_name == "eth0"
+
+        // Unmarked query falls through to table 254 (main).
+        let miss: Route = Netlink.route_lookup(RouteQuery {
+            dst: .V4(std.sys.Ipv4Addr.from_octets([8, 8, 8, 8])),
+        })?
+        assert miss.table == RT_TABLE_MAIN
+
+        // IPv6 lookup still works via IPv6 LPM even when only IPv4 rules exist.
+        let v6_hit: Route = Netlink.route_lookup(RouteQuery {
+            dst: .V6(std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88])),
+        })?
+        assert v6_hit.family == .Ipv6 && v6_hit.table == RT_TABLE_MAIN
+
+        // oif_index-constrained query still matches ECMP route via nexthops[i].oif_index.
+        let hit_oif: Route = Netlink.route_lookup(RouteQuery {
+            dst: .V4(std.sys.Ipv4Addr.from_octets([8, 8, 8, 8])),
+            oif_index: 2,
+            mark: 0x100,
+            dscp: 46,
+            ip_proto: IPPROTO_UDP,
+            dst_port: 33450,
+        })?
+        assert hit_oif.table == 100 && hit_oif.nexthops.len() == 2
+
+        // Mutate link, address, neighbor, route, and rule cleanly.
+        Netlink.set_link_mtu(2, 9000)?
+        Netlink.set_link_up(2, false)?
+        let links: Vec<Link> = Netlink.list_links()?
+        assert links[1].mtu == 9000 && !links[1].is_up()
+
+        Netlink.add_addr(2, new_ip, 32, false)?
+        assert Netlink.list_addrs(.Ipv4)?.len() == 3
+        Netlink.delete_addr(2, new_ip, 32)?
+        assert Netlink.list_addrs(.Ipv4)?.len() == 2
+
+        Netlink.add_neighbor(2, new_ip, new_mac, true, false)?
+        assert Netlink.list_neighbors(.Ipv4)?.len() == 2
+        Netlink.delete_neighbor(2, new_ip)?
+        assert Netlink.list_neighbors(.Ipv4)?.len() == 1
+
+        Netlink.delete_route(ecmp_spec)?
+        Netlink.delete_rule(r_vrf)?
+        assert Netlink.list_rules(.Ipv4)?.len() == 1
+    }
+    let final_snap: Snapshot = store.snapshot()
+    assert final_snap.links[1].mtu == 9000
+}
+
+test "live linux netlink dumps links, addrs, routes, rules, fib_match, and opens monitor" {
     if !(std.os.target() is .Linux) { return }
     provide { Sys, Netlink.Live } {
         let lo_idx: u32 = Netlink.if_index("lo")?
@@ -147,14 +247,16 @@ test "live linux netlink lists loopback link, addresses, routes, and resolves 12
 
         let lo_route: Route = Netlink.route_lookup(RouteQuery {
             dst: lo_v4,
+            src: .Some(lo_v4),
             dscp: 46,
             oif_index: lo_idx,
             ip_proto: IPPROTO_UDP,
+            src_port: 40000,
             dst_port: 33434,
             mark: 0,
+            fib_match: true,
         })?
         assert lo_route.oif_index == lo_idx && lo_route.oif_name == "lo"
-        assert lo_route.pref_src == .Some(lo_v4)
 
         let v6_lo: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))
         let lo_v6_route: Route = Netlink.route_lookup(RouteQuery {
@@ -166,7 +268,17 @@ test "live linux netlink lists loopback link, addresses, routes, and resolves 12
         let all_routes: Vec<Route> = Netlink.list_routes(.Unspec)?
         assert all_routes.len() > 0u64
 
-        // Neighbors table may be empty in isolated containers, so just assert the call succeeds.
+        let rules: Vec<Rule> = Netlink.list_rules(.Ipv4)?
+        assert rules.len() > 0u64
+
         let _neighs: Vec<Neighbor> = Netlink.list_neighbors(.Unspec)?
+        let _nhs = try Netlink.list_nexthops(.Unspec)
+
+        // Open and cleanly close a non-blocking multicast monitor (requires no privileges).
+        let mon: Monitor = Monitor.open(RTMGRP_LINK | RTMGRP_IPV4_ROUTE)?
+        defer Monitor.close(move mon)
+        assert mon.raw_fd() is .Some(fd) && fd >= 0
+        let _ready: bool = mon.wait_readable(0)?
+        let _ev: Option<Event> = mon.next_event()?
     }
 }

@@ -1,4 +1,4 @@
-/// Unit, mock-layer, and live loopback tests for `net.icmp`.
+/// Unit, mock-layer, engine, and live loopback tests for `net.icmp`.
 namespace net.icmp
 
 test "peer parsing and formatting supports ipv4, ipv6, and numeric zone ids" {
@@ -16,20 +16,17 @@ test "peer parsing and formatting supports ipv4, ipv6, and numeric zone ids" {
 }
 
 test "compute_rtt_ns prefers coherent kernel timestamp and falls back on clock step" {
-    // Coherent kernel wall timestamp (within 2 ms of monotonic elapsed)
     let rtt_k: u64 = compute_rtt_ns(1_000_000, 10_000_000, 1_500_000, 10_420_000, true, -1)
     assert rtt_k == 420_000
 
-    // Wall clock jumped backward -> fall back to monotonic delta
     let rtt_m: u64 = compute_rtt_ns(1_000_000, 10_000_000, 1_500_000, 9_000_000, true, -1)
     assert rtt_m == 500_000
 
-    // OS override (Windows IP Helper) always wins
     let rtt_w: u64 = compute_rtt_ns(1_000_000, 10_000_000, 1_500_000, 10_500_000, false, 3_000_000)
     assert rtt_w == 3_000_000
 }
 
-test "mock icmp layer drives deterministic multi-hop trace without sockets" {
+test "mock icmp layer drives deterministic multi-hop trace, ping stats, and pmtud" {
     let dst: Peer = Peer.v4(std.sys.Ipv4Addr.from_octets([1, 1, 1, 1]))
     let hop1: Peer = Peer.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
     let hop2: Peer = Peer.v4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]))
@@ -42,17 +39,11 @@ test "mock icmp layer drives deterministic multi-hop trace without sockets" {
             ttl: .Some(3),
             outcome: .Reply { responder: dst, rtt_ns: 8_100_000, ident: 7, seq: 3, payload: [1, 2, 3, 4] },
         },
-        MockRule {
-            ttl: .Some(4),
-            outcome: .Error {
-                responder: hop2,
-                rtt_ns: 4_600_000,
-                kind: 3,
-                code: 4,
-                class: .PacketTooBig,
-                mtu: 1420,
-            },
-        },
+        // Ping series (ttl == 0) with varying RTTs and one timeout on seq 3
+        MockRule { ttl: .Some(0), seq: .Some(1), outcome: .Reply { responder: dst, rtt_ns: 10_000_000, ident: 0, seq: 1, payload: [] } },
+        MockRule { ttl: .Some(0), seq: .Some(2), outcome: .Reply { responder: dst, rtt_ns: 14_000_000, ident: 0, seq: 2, payload: [] } },
+        MockRule { ttl: .Some(0), seq: .Some(3), outcome: .Timeout },
+        MockRule { ttl: .Some(0), seq: .Some(4), outcome: .Reply { responder: dst, rtt_ns: 12_000_000, ident: 0, seq: 4, payload: [] } },
     ]
     let routes: Vec<MockRoute> = [
         MockRoute { route: RouteInfo { source: src, interface_index: 2, interface_name: "eth0" } },
@@ -60,25 +51,91 @@ test "mock icmp layer drives deterministic multi-hop trace without sockets" {
 
     provide { Icmp.Mock(rules, routes) } {
         let rt: RouteInfo = Icmp.route_source(dst, "")?
-        assert rt.source == src
-        assert rt.interface_name == "eth0"
+        assert rt.source == src && rt.interface_name == "eth0"
 
-        assert probe_hop(dst, 1, 1, 1000)? == ProbeOutcome.Hop { responder: hop1, rtt_ns: 1_200_000, kind: 11, code: 0 }
-        assert probe_hop(dst, 2, 2, 1000)? == ProbeOutcome.Hop { responder: hop2, rtt_ns: 4_500_000, kind: 11, code: 0 }
-        let r3: ProbeOutcome = probe_hop(dst, 3, 3, 1000)?
-        assert r3 is .Reply { responder, .. } && responder == dst
-        let r4: ProbeOutcome = probe_hop(dst, 4, 4, 1000)?
-        assert r4 is .Error { class: .PacketTooBig, mtu: 1420, .. }
-        assert probe_hop(dst, 5, 5, 1000)? is .Timeout
+        let trace: TraceReport = traceroute(dst, TraceOptions { max_hops: 8, probes_per_hop: 2 })?
+        assert trace.reached && trace.hops.len() == 3
+        assert trace.hops[0].responder == .Some(hop1) && !trace.hops[0].reached
+        assert trace.hops[1].responder == .Some(hop2) && !trace.hops[1].reached
+        assert trace.hops[2].responder == .Some(dst) && trace.hops[2].reached
+
+        let stats: PingStats = ping_series(dst, 4, ProbeRequest { seq: 1, ttl: 0 })?
+        assert stats.sent == 4 && stats.received == 3 && stats.lost == 1 && stats.loss_bps == 2500u32
+        assert stats.min_rtt_ns == 10_000_000 && stats.max_rtt_ns == 14_000_000 && stats.avg_rtt_ns == 12_000_000
+        assert stats.jitter_ns == 3_000_000
+    }
+
+    // PMTUD binary search narrows directly onto an intermediate router's 1420-byte link MTU.
+    let pmtud_rules: Vec<MockRule> = [
+        // IPv4 payload len > 1420 - 28 (1392) triggers Packet Too Big with mtu=1420
+        MockRule {
+            min_payload_len: .Some(1393),
+            outcome: .Error {
+                responder: hop2,
+                rtt_ns: 2_000_000,
+                kind: 3,
+                code: 4,
+                class: .PacketTooBig,
+                mtu: 1420,
+            },
+        },
+        MockRule {
+            max_payload_len: .Some(1392),
+            outcome: .Reply { responder: dst, rtt_ns: 5_000_000, ident: 0, seq: 1, payload: [] },
+        },
+    ]
+    provide { Icmp.Mock(pmtud_rules, routes) } {
+        let pm: PmtudResult = discover_pmtu(dst, PmtudOptions { min_mtu: 576, max_mtu: 9000 })?
+        assert pm.mtu == 1420u32 && pm.reported_mtu == .Some(1420u32) && pm.probes_sent <= 16u32
+
+        // Extreme max_mtu (u32::MAX) must clamp cleanly without OOM and converge on 1420.
+        let pm_big: PmtudResult = discover_pmtu(dst, PmtudOptions { min_mtu: 576, max_mtu: std.u32.MAX, max_steps: 20 })?
+        assert pm_big.mtu == 1420u32
     }
 }
 
-test "live ipv4 loopback echo and route_source work unprivileged" {
+test "extract_extensions decodes rfc 4950 mpls labels from raw icmp error event buffer" {
+    let src4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([192, 0, 2, 10])
+    let dst4: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([1, 1, 1, 1])
+    let q_ip: Vec<u8> = net.wire.encode_ipv4_packet(
+        net.wire.Ipv4Header { ttl: 1, protocol: net.wire.IP_PROTO_ICMP, src: src4, dst: dst4 },
+        net.wire.encode_echo_v4(0x7777, 1, b"").view_of(),
+    )?
+    let objs: Vec<net.wire.IcmpExtensionObject> = [
+        .MplsLabelStack([net.wire.MplsLabelEntry { label: 100500, exp: 5, bottom_of_stack: true, ttl: 1 }]),
+    ]
+    let icmp_err: Vec<u8> = net.wire.encode_icmpv4_error_with_extensions(
+        net.wire.ICMP4_TIME_EXCEEDED, 0u8, 0u32, q_ip.view_of(), objs.view_of(),
+    )?
+    let ev: Event = .Error {
+        responder: Peer.v4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])),
+        origin: .Icmp4,
+        kind: 11,
+        code: 0,
+        class: .TimeExceeded,
+        mtu: 0,
+        os_errno: 0,
+        quoted_dst: .Some(.V4(dst4)),
+        quoted: .Some(.IcmpEcho { ident: 0x7777, seq: 1 }),
+        icmp_offset: 0,
+        icmp_len: icmp_err.len(),
+        rx_mono_ns: 0,
+        rx_wall_ns: 0,
+        has_kernel_ts: false,
+        rtt_ns_override: -1,
+    }
+    let ext_opt: Option<net.wire.IcmpExtensions> = extract_extensions(.V4, ev, icmp_err.view_of())
+    let .Some(ext) = ext_opt else { assert false }
+    assert ext.objects == objs
+}
+
+test "live ipv4 loopback echo, source bind, and route_source interface lookup work" {
     if !(std.os.target() is .Linux | .MacOs) { return }
     let target: Peer = Peer.v4(std.sys.Ipv4Addr.LOCALHOST)
     provide { Sys, Icmp.Live } {
         let rt: RouteInfo = Icmp.route_source(target, "")?
         assert rt.source == target
+        assert rt.interface_index > 0u32 && !rt.interface_name.is_empty()
 
         let outcome: ProbeOutcome = Icmp.probe(
             target,
@@ -87,6 +144,7 @@ test "live ipv4 loopback echo and route_source work unprivileged" {
                 ttl: 64,
                 timeout_ms: 1500,
                 payload: [0x68, 0x6f, 0x70, 0x76, 0x69, 0x65, 0x77, 0x01],
+                open: OpenOptions { source: .Some(target), mode: .DgramOrRaw },
             },
         ) catch {
             Error.Os { code, .. } if code == std.os.EACCES || code == std.os.EPERM => return,
@@ -138,19 +196,20 @@ test "live ipv6 loopback echo works unprivileged" {
     }
 }
 
-test "live socket low-level send/wait/recv supports reused socket and changing ttl" {
+test "live socket supports reused socket, changing ttl, and restoring default ttl" {
     if !(std.os.target() is .Linux | .MacOs) { return }
     let target: Peer = Peer.v4(std.sys.Ipv4Addr.LOCALHOST)
     provide { Sys } {
-        let sock: Socket = Socket.open(.V4, OpenOptions { dscp: 0, dont_fragment: true }) catch {
+        let sock: Socket = Socket.open(.V4, OpenOptions { dscp: 0, dont_fragment: true, mode: .DgramOrRaw }) catch {
             Error.Os { code, .. } if code == std.os.EACCES || code == std.os.EPERM => return,
             e => fail e,
         }
         assert sock.raw_fd() is .Some(fd) && fd >= 0
         let buf: [u8; 512] = [0u8; 512]
-        for step in 0..2u64 {
+        // Three steps: explicit TTL 64, explicit TTL 32, and TTL 0 (restoring OS default).
+        for step in 0..3u64 {
             let seq: u16 = (55u64 + step).to_u16()
-            let ttl: u8 = if step == 0 { 64u8 } else { 32u8 }
+            let ttl: u8 = if step == 0 { 64u8 } else if step == 1 { 32u8 } else { 0u8 }
             let info: SendInfo = try {
                 sock.send_echo(target, ttl, 0x1234, seq, b"blood-icmp-raw")?
             } catch {
@@ -160,12 +219,10 @@ test "live socket low-level send/wait/recv supports reused socket and changing t
                 }
             }
             assert info.bytes_sent == 22
-            if std.os.target() is .Linux {
+            if std.os.target() is .Linux && !sock.is_raw() {
                 assert sock.local_id() == info.local_id
             }
             let want_id: u16 = if info.local_id != 0 { info.local_id } else { 0x1234u16 }
-            // On macOS, SOCK_DGRAM IPPROTO_ICMP sockets receive copies of all host ICMP replies
-            // (including concurrent tests on 127.0.0.1), so drain until our (ident, seq) arrives.
             let deadline: i64 = info.sent_mono_ns + 1_500_000_000i64
             let got_match: bool = loop {
                 let rem_ns: i64 = deadline - now_mono_ns()

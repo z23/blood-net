@@ -1,11 +1,10 @@
-/* macOS (Darwin) unprivileged ICMP datagram socket shim for `net.icmp`.
+/* macOS (Darwin) ICMP datagram and raw socket shim for `net.icmp`.
  *
- * Uses `SOCK_DGRAM` with `IPPROTO_ICMP` / `IPPROTO_ICMPV6`, `FD_CLOEXEC`, `O_NONBLOCK`,
- * `IP_BOUND_IF` / `IPV6_BOUND_IF`, `IP_TOS` / `IPV6_TCLASS`, `IP_DONTFRAG` (IPv4), and
- * 1 MiB default socket buffers (Darwin defaults ICMP datagram queues to 8 KiB).
- * IPv4 replies include the outer IPv4 header (`has_outer_ipv4 = 1`); IPv6 replies start
- * directly at ICMPv6 (`has_outer_ipv4 = 0`), and all wire decoding runs in pure Blood via
- * `net.wire`. */
+ * Temporary FFI shim tracked under `anomalyco/blood#1848`, `GAP-NET-07`, and `GAP-NET-08`.
+ *
+ * Supports `SOCK_DGRAM`, `SOCK_RAW`, and `DgramOrRaw`, source-IP bind, `IP_BOUND_IF` /
+ * `IPV6_BOUND_IF`, `IP_TOS` / `IPV6_TCLASS`, `IP_DONTFRAG` (IPv4), default-TTL restoration,
+ * `getifaddrs` interface resolution in `route_source`, and 1 MiB default socket buffers. */
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
 #endif
@@ -15,6 +14,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -27,7 +27,9 @@
 typedef struct {
     int      fd;
     uint8_t  family;
+    uint8_t  is_raw;
     uint8_t  last_ttl;
+    uint8_t  default_ttl;
     uint32_t if_index;
 } darwin_icmp_handle_t;
 
@@ -83,6 +85,17 @@ static void sockaddr_to_addr(const struct sockaddr *sa, blood_icmp_addr_t *out) 
     }
 }
 
+static uint8_t read_default_ttl(int fd, int v6) {
+    int val = 0;
+    socklen_t len = (socklen_t)sizeof(val);
+    if (getsockopt(fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP,
+                   v6 ? IPV6_UNICAST_HOPS : IP_TTL, &val, &len) == 0 &&
+        val >= 1 && val <= 255) {
+        return (uint8_t)val;
+    }
+    return 64u;
+}
+
 static int copy_iface_cstr(const uint8_t *ptr, size_t len, char out[IF_NAMESIZE]) {
     if (len == 0) {
         out[0] = '\0';
@@ -97,21 +110,65 @@ static int copy_iface_cstr(const uint8_t *ptr, size_t len, char out[IF_NAMESIZE]
     return 0;
 }
 
+static void find_iface_for_addr(const blood_icmp_addr_t *addr, uint32_t *out_idx, char out_name[IF_NAMESIZE]) {
+    struct ifaddrs *ifas = NULL;
+    if (getifaddrs(&ifas) != 0 || ifas == NULL) return;
+    for (struct ifaddrs *it = ifas; it != NULL; it = it->ifa_next) {
+        if (it->ifa_addr == NULL || it->ifa_name == NULL) continue;
+        if (addr->family == BLOOD_ICMP_FAM_V4 && it->ifa_addr->sa_family == AF_INET) {
+            const struct sockaddr_in *v4 = (const struct sockaddr_in *)it->ifa_addr;
+            if (memcmp(&v4->sin_addr, addr->ip, 4) == 0) {
+                unsigned idx = if_nametoindex(it->ifa_name);
+                if (idx != 0) {
+                    *out_idx = (uint32_t)idx;
+                    size_t n = strnlen(it->ifa_name, IF_NAMESIZE - 1);
+                    memcpy(out_name, it->ifa_name, n);
+                    out_name[n] = '\0';
+                    break;
+                }
+            }
+        } else if (addr->family == BLOOD_ICMP_FAM_V6 && it->ifa_addr->sa_family == AF_INET6) {
+            const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)it->ifa_addr;
+            if (memcmp(&v6->sin6_addr, addr->ip, 16) == 0) {
+                if (addr->scope_id != 0 && v6->sin6_scope_id != 0 && v6->sin6_scope_id != addr->scope_id) {
+                    continue;
+                }
+                unsigned idx = if_nametoindex(it->ifa_name);
+                if (idx != 0) {
+                    *out_idx = (uint32_t)idx;
+                    size_t n = strnlen(it->ifa_name, IF_NAMESIZE - 1);
+                    memcpy(out_name, it->ifa_name, n);
+                    out_name[n] = '\0';
+                    break;
+                }
+            }
+        }
+    }
+    freeifaddrs(ifas);
+}
+
 int32_t blood_icmp_open(
     const blood_icmp_open_opts_t *opts,
     const uint8_t *iface_ptr,
     size_t iface_len,
     int64_t *out_handle,
     int32_t *out_fd,
-    uint16_t *out_local_id
+    uint16_t *out_local_id,
+    int32_t *out_is_raw
 ) {
-    if (opts == NULL || out_handle == NULL || out_fd == NULL || out_local_id == NULL) return EINVAL;
+    if (opts == NULL || out_handle == NULL || out_fd == NULL || out_local_id == NULL || out_is_raw == NULL) {
+        return EINVAL;
+    }
     if (opts->family != BLOOD_ICMP_FAM_V4 && opts->family != BLOOD_ICMP_FAM_V6) return EAFNOSUPPORT;
     if (opts->dscp > 63u) return EINVAL;
+    if (opts->mode > BLOOD_ICMP_MODE_DGRAM_OR_RAW) return EINVAL;
+    if (opts->source.family != BLOOD_ICMP_FAM_NONE && opts->source.family != opts->family) {
+        return EAFNOSUPPORT;
+    }
 
     const int v6 = (opts->family == BLOOD_ICMP_FAM_V6);
     if (v6 && opts->dont_fragment != 0) {
-        /* macOS does not support IP_DONTFRAG on IPv6 ICMP datagram sockets. */
+        /* macOS does not support IP_DONTFRAG on IPv6 ICMP sockets. */
         return ENOTSUP;
     }
 
@@ -129,7 +186,19 @@ int32_t blood_icmp_open(
     const int proto = v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP;
     const int level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
 
-    int fd = socket(af, SOCK_DGRAM, proto);
+    int is_raw = 0;
+    int fd = -1;
+    if (opts->mode == BLOOD_ICMP_MODE_RAW) {
+        fd = socket(af, SOCK_RAW, proto);
+        is_raw = 1;
+    } else {
+        fd = socket(af, SOCK_DGRAM, proto);
+        if (fd < 0 && opts->mode == BLOOD_ICMP_MODE_DGRAM_OR_RAW &&
+            (errno == EACCES || errno == EPERM || errno == EPROTONOSUPPORT)) {
+            fd = socket(af, SOCK_RAW, proto);
+            is_raw = 1;
+        }
+    }
     if (fd < 0) return errno;
 
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
@@ -141,6 +210,21 @@ int32_t blood_icmp_open(
     if (if_index != 0) {
         unsigned int idx = (unsigned int)if_index;
         if (setsockopt(fd, level, v6 ? IPV6_BOUND_IF : IP_BOUND_IF, &idx, (socklen_t)sizeof(idx)) < 0) {
+            int err = errno;
+            close(fd);
+            return err;
+        }
+    }
+
+    if (opts->source.family != BLOOD_ICMP_FAM_NONE) {
+        struct sockaddr_storage src_ss;
+        socklen_t src_len = 0;
+        int rc = addr_to_sockaddr(&opts->source, 0, &src_ss, &src_len);
+        if (rc != 0) {
+            close(fd);
+            return rc;
+        }
+        if (bind(fd, (const struct sockaddr *)&src_ss, src_len) < 0) {
             int err = errno;
             close(fd);
             return err;
@@ -177,12 +261,15 @@ int32_t blood_icmp_open(
     }
     h->fd = fd;
     h->family = opts->family;
+    h->is_raw = (uint8_t)is_raw;
     h->last_ttl = 0;
+    h->default_ttl = read_default_ttl(fd, v6);
     h->if_index = if_index;
 
     *out_handle = (int64_t)(intptr_t)h;
     *out_fd = fd;
     *out_local_id = 0;
+    *out_is_raw = is_raw;
     return 0;
 }
 
@@ -201,11 +288,13 @@ int32_t blood_icmp_send_echo(
     uint8_t ttl,
     uint16_t ident,
     uint16_t seq,
+    uint32_t timeout_ms,
     const uint8_t *packet_ptr,
     size_t packet_len,
     blood_icmp_send_info_t *out_info
 ) {
     (void)seq;
+    (void)timeout_ms;
     if (handle == 0 || dst == NULL || out_info == NULL) return EINVAL;
     if (packet_len == 0 || packet_ptr == NULL) return EINVAL;
 
@@ -217,14 +306,21 @@ int32_t blood_icmp_send_echo(
     int rc = addr_to_sockaddr(dst, 0, &ss, &slen);
     if (rc != 0) return rc;
 
+    const int v6 = (h->family == BLOOD_ICMP_FAM_V6);
     if (ttl != 0 && ttl != h->last_ttl) {
-        const int v6 = (h->family == BLOOD_ICMP_FAM_V6);
         int val = (int)ttl;
         if (setsockopt(h->fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP,
                        v6 ? IPV6_UNICAST_HOPS : IP_TTL, &val, (socklen_t)sizeof(val)) < 0) {
             return errno;
         }
         h->last_ttl = ttl;
+    } else if (ttl == 0 && h->last_ttl != 0) {
+        int val = (int)h->default_ttl;
+        if (setsockopt(h->fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP,
+                       v6 ? IPV6_UNICAST_HOPS : IP_TTL, &val, (socklen_t)sizeof(val)) < 0) {
+            return errno;
+        }
+        h->last_ttl = 0;
     }
 
     int64_t wall_ns = clock_ns(CLOCK_REALTIME);
@@ -265,15 +361,27 @@ int32_t blood_icmp_recv(
     if (n < 0) return (errno == EWOULDBLOCK) ? EAGAIN : errno;
 
     const int v6 = (h->family == BLOOD_ICMP_FAM_V6);
+    size_t pkt_len = (size_t)n;
+    if (!v6) {
+        /* On Darwin/XNU, IPv4 SOCK_DGRAM and SOCK_RAW ICMP sockets prepend an outer IPv4 header
+         * whose ip_len (minus ihl) and ip_off fields are in host byte order. Strip the outer IPv4
+         * header here so net.wire decodes the bare ICMPv4 message cleanly regardless of DF/len. */
+        if (pkt_len < 20u || (buf_ptr[0] >> 4) != 4u) return EPROTO;
+        size_t ihl = (size_t)(buf_ptr[0] & 0x0fu) * 4u;
+        if (ihl < 20u || ihl > pkt_len) return EPROTO;
+        pkt_len -= ihl;
+        if (pkt_len > 0u) memmove(buf_ptr, buf_ptr + ihl, pkt_len);
+    }
+
     memset(out_rx, 0, sizeof(*out_rx));
     out_rx->kind = BLOOD_ICMP_RX_PACKET;
     out_rx->origin = v6 ? BLOOD_ICMP_ORIGIN_ICMP6 : BLOOD_ICMP_ORIGIN_ICMP4;
     out_rx->rx_mono_ns = clock_ns(CLOCK_MONOTONIC);
     out_rx->rx_wall_ns = clock_ns(CLOCK_REALTIME);
     out_rx->rtt_ns_override = -1;
-    out_rx->packet_len = (uint64_t)n;
+    out_rx->packet_len = (uint64_t)pkt_len;
     out_rx->has_kernel_ts = 0;
-    out_rx->has_outer_ipv4 = v6 ? 0u : 1u;
+    out_rx->has_outer_ipv4 = 0u;
     sockaddr_to_addr((const struct sockaddr *)&peer_ss, &out_rx->peer);
     return 0;
 }
@@ -378,6 +486,9 @@ int32_t blood_icmp_route_source(
 
     sockaddr_to_addr((const struct sockaddr *)&local_ss, out_src);
     uint32_t idx = if_index ? if_index : out_src->scope_id;
+    if (idx == 0 && ifname[0] == '\0') {
+        find_iface_for_addr(out_src, &idx, ifname);
+    }
     *out_if_index = idx;
     *out_if_name_written = 0;
     if (ifname[0] == '\0' && idx != 0) {

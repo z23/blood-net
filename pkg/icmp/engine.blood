@@ -1,0 +1,314 @@
+/// High-level ICMP probing engines (ping statistics, traceroute/MTR hop sweep, and Path MTU
+/// discovery) built purely over `service Icmp` (`namespace net.icmp`).
+namespace net.icmp
+
+/// Aggregated statistics for a series of ICMP echo probes.
+@derive(std.Eq, std.Show)
+pub struct PingStats {
+    pub sent: u64,
+    pub received: u64,
+    pub lost: u64,
+    /// Packet loss in basis points (`0..=10_000`, where `10_000` is 100.00%).
+    pub loss_bps: u32,
+    pub min_rtt_ns: u64,
+    pub avg_rtt_ns: u64,
+    pub max_rtt_ns: u64,
+    /// Mean absolute consecutive RTT delta (jitter) in nanoseconds.
+    pub jitter_ns: u64,
+    pub outcomes: Vec<ProbeOutcome>,
+}
+
+/// Summarizes a slice of [[ProbeOutcome]] samples into latency, loss, and jitter statistics.
+pub fn summarize_outcomes(outcomes: [ProbeOutcome]) -> PingStats {
+    let sent: u64 = outcomes.len()
+    let received: u64 = 0
+    let min_rtt: u64 = std.u64.MAX
+    let max_rtt: u64 = 0
+    let sum_rtt: u64 = 0
+    let prev_rtt: Option<u64> = .None
+    let jitter_sum: u64 = 0
+    let jitter_samples: u64 = 0
+    let copy_out: Vec<ProbeOutcome> = Vec.with_capacity(sent)
+
+    for i in 0..sent {
+        copy_out.push(clone_outcome(outcomes[i]))
+        let rtt_opt: Option<u64> = match outcomes[i] {
+            .Reply { rtt_ns, .. } => .Some(rtt_ns),
+            .Hop { rtt_ns, .. } => .Some(rtt_ns),
+            _ => .None,
+        }
+        if rtt_opt is .Some(rtt) {
+            received += 1
+            if rtt < min_rtt { min_rtt = rtt }
+            if rtt > max_rtt { max_rtt = rtt }
+            sum_rtt = std.u64.saturating_add(sum_rtt, rtt)
+            if prev_rtt is .Some(prev) {
+                let delta: u64 = if rtt >= prev { rtt - prev } else { prev - rtt }
+                jitter_sum = std.u64.saturating_add(jitter_sum, delta)
+                jitter_samples += 1
+            }
+            prev_rtt = .Some(rtt)
+        }
+    }
+
+    let lost: u64 = sent - received
+    let loss_bps: u32 = if sent == 0 {
+        0u32
+    } else {
+        ((lost * 10_000u64) / sent).to_u32()
+    }
+    PingStats {
+        sent,
+        received,
+        lost,
+        loss_bps,
+        min_rtt_ns: if received > 0 { min_rtt } else { 0 },
+        avg_rtt_ns: if received > 0 { sum_rtt / received } else { 0 },
+        max_rtt_ns: max_rtt,
+        jitter_ns: if jitter_samples > 0 { jitter_sum / jitter_samples } else { 0 },
+        outcomes: copy_out,
+    }
+}
+
+/// Executes `count` sequential echo probes to `target`, incrementing `seq` on each probe, and
+/// returns aggregated [[PingStats]].
+pub fn ping_series(
+    target: Peer,
+    count: u64,
+    template: ProbeRequest,
+) -> PingStats needs { Icmp } fails { Error } {
+    let outcomes: Vec<ProbeOutcome> = Vec.with_capacity(count)
+    for i in 0..count {
+        let seq: u16 = ((template.seq.to_u64() + i) & 0xffffu64).to_u16()
+        let req: ProbeRequest = ProbeRequest {
+            ident: template.ident,
+            seq,
+            ttl: template.ttl,
+            timeout_ms: template.timeout_ms,
+            payload: template.payload.clone(),
+            max_packet_bytes: template.max_packet_bytes,
+            open: template.open.clone(),
+        }
+        outcomes.push(Icmp.probe(target, req)?)
+    }
+    summarize_outcomes(outcomes.view_of())
+}
+
+/// Configuration for [[traceroute]].
+@derive(std.Eq, std.Show)
+pub struct TraceOptions {
+    pub first_ttl: u8 = 1,
+    pub max_hops: u8 = 30,
+    pub probes_per_hop: u8 = 3,
+    pub timeout_ms: u32 = 1500,
+    /// Stop early after this many consecutive all-timeout hops (`0` disables early stop).
+    pub max_consecutive_timeouts: u8 = 5,
+    pub ident: u16 = 0,
+    pub payload: Vec<u8> = [],
+    pub open: OpenOptions = OpenOptions {},
+}
+
+/// Per-TTL summary produced by [[traceroute]].
+@derive(std.Eq, std.Show)
+pub struct HopReport {
+    pub ttl: u8,
+    pub responder: Option<Peer>,
+    pub stats: PingStats,
+    pub reached: bool,
+    pub terminal_error: Option<net.wire.ErrorClass>,
+}
+
+/// Full path trace produced by [[traceroute]].
+@derive(std.Eq, std.Show)
+pub struct TraceReport {
+    pub target: Peer,
+    pub reached: bool,
+    pub hops: Vec<HopReport>,
+}
+
+/// Runs an ICMP TTL-sweep traceroute to `target` using `options`.
+pub fn traceroute(target: Peer, options: TraceOptions) -> TraceReport needs { Icmp } fails { Error } {
+    let first: u64 = if options.first_ttl == 0u8 { 1u64 } else { options.first_ttl.to_u64() }
+    let last: u64 = if options.max_hops.to_u64() < first { first } else { options.max_hops.to_u64() }
+    let per_hop: u64 = if options.probes_per_hop == 0u8 { 1u64 } else { options.probes_per_hop.to_u64() }
+
+    let hops: Vec<HopReport> = []
+    let reached: bool = false
+    let seq_counter: u64 = 1
+    let consecutive_timeouts: u64 = 0
+
+    for ttl_u64 in first..=last {
+        let ttl: u8 = ttl_u64.to_u8()
+        let hop_outcomes: Vec<ProbeOutcome> = Vec.with_capacity(per_hop)
+        let responder: Option<Peer> = .None
+        let hop_reached: bool = false
+        let terminal_error: Option<net.wire.ErrorClass> = .None
+
+        for _ in 0..per_hop {
+            let seq: u16 = (seq_counter & 0xffffu64).to_u16()
+            seq_counter += 1
+            let req: ProbeRequest = ProbeRequest {
+                ident: options.ident,
+                seq,
+                ttl,
+                timeout_ms: options.timeout_ms,
+                payload: options.payload.clone(),
+                open: options.open.clone(),
+            }
+            let out: ProbeOutcome = Icmp.probe(target, req)?
+            match out {
+                .Reply { responder: r, .. } => {
+                    if responder is .None { responder = .Some(r) }
+                    hop_reached = true
+                },
+                .Hop { responder: r, .. } => {
+                    if responder is .None { responder = .Some(r) }
+                },
+                .Error { responder: r, class, .. } => {
+                    if responder is .None { responder = .Some(r) }
+                    if !(class is .TimeExceeded) {
+                        terminal_error = .Some(class)
+                    }
+                },
+                .Timeout => (),
+            }
+            hop_outcomes.push(move out)
+        }
+
+        let stats: PingStats = summarize_outcomes(hop_outcomes.view_of())
+        let any_response: bool = responder is .Some(_)
+        hops.push(HopReport {
+            ttl,
+            responder,
+            stats,
+            reached: hop_reached,
+            terminal_error,
+        })
+
+        if hop_reached {
+            reached = true
+            break
+        }
+        if terminal_error is .Some(_) {
+            break
+        }
+        if any_response {
+            consecutive_timeouts = 0
+        } else {
+            consecutive_timeouts += 1
+            if options.max_consecutive_timeouts > 0u8
+                && consecutive_timeouts >= options.max_consecutive_timeouts.to_u64()
+            {
+                break
+            }
+        }
+    }
+
+    TraceReport { target, reached, hops }
+}
+
+/// Configuration for [[discover_pmtu]].
+@derive(std.Eq, std.Show)
+pub struct PmtudOptions {
+    /// Minimum plausible Path MTU (default 576 for IPv4, clamped to >= 1280 for IPv6 if unset).
+    pub min_mtu: u32 = 576,
+    /// Upper bound for binary search (default 9000 for jumbo frames).
+    pub max_mtu: u32 = 9000,
+    pub timeout_ms: u32 = 1500,
+    pub max_steps: u8 = 16,
+    pub ident: u16 = 0,
+    pub open: OpenOptions = OpenOptions {},
+}
+
+/// Result of binary-search Path MTU discovery ([[discover_pmtu]]).
+@derive(std.Eq, std.Show, Copy)
+pub struct PmtudResult {
+    pub target: Peer,
+    /// Largest IP-layer MTU (including IP + ICMP headers) that elicited an Echo Reply, or `0` if unreachable.
+    pub mtu: u32,
+    pub probes_sent: u32,
+    /// Explicit next-hop MTU reported by an intermediate router via Packet Too Big / Frag Needed, if any.
+    pub reported_mtu: Option<u32>,
+}
+
+/// Performs RFC 1191 / RFC 8201 / PLPMTUD-style binary-search Path MTU discovery using
+/// `dont_fragment: true` ICMP echo probes.
+pub fn discover_pmtu(target: Peer, options: PmtudOptions) -> PmtudResult needs { Icmp } fails { Error } {
+    let overhead: u32 = match target.family() {
+        .V4 => 28u32,
+        .V6 => 48u32,
+    }
+    let min_floor: u32 = match target.family() {
+        .V4 => 68u32,
+        .V6 => 1280u32,
+    }
+    let max_ceiling: u32 = 65_535u32
+    let lo_raw: u32 = if options.min_mtu < min_floor { min_floor } else { options.min_mtu }
+    let lo: u32 = if lo_raw > max_ceiling { max_ceiling } else { lo_raw }
+    let hi_clamped: u32 = if options.max_mtu > max_ceiling { max_ceiling } else { options.max_mtu }
+    let hi: u32 = if hi_clamped < lo { lo } else { hi_clamped }
+    let best: u32 = 0
+    let reported_mtu: Option<u32> = .None
+    let probes_sent: u32 = 0
+    let max_steps: u32 = if options.max_steps == 0u8 { 16u32 } else { options.max_steps.to_u32() }
+
+    let open_df: OpenOptions = OpenOptions {
+        interface: options.open.interface.clone(),
+        if_index: options.open.if_index,
+        source: options.open.source,
+        dscp: options.open.dscp,
+        dont_fragment: true,
+        mode: options.open.mode,
+        recv_buf_bytes: options.open.recv_buf_bytes,
+        send_buf_bytes: options.open.send_buf_bytes,
+    }
+
+    while lo <= hi && probes_sent < max_steps {
+        let mid: u32 = lo + (hi - lo) / 2u32
+        let pay_len: u64 = if mid > overhead { (mid - overhead).to_u64() } else { 0u64 }
+        probes_sent += 1
+        let req: ProbeRequest = ProbeRequest {
+            ident: options.ident,
+            seq: probes_sent.to_u16(),
+            ttl: 0,
+            timeout_ms: options.timeout_ms,
+            payload: Vec.filled(pay_len, 0x55u8),
+            max_packet_bytes: mid.to_u64() + 256u64,
+            open: open_df.clone(),
+        }
+        let outcome: ProbeOutcome = Icmp.probe(target, req)?
+        match outcome {
+            .Reply { .. } => {
+                if mid > best { best = mid }
+                if mid >= max_ceiling { break }
+                lo = mid + 1u32
+            },
+            .Error { class: .PacketTooBig, mtu, .. } => {
+                let fail_hi: u32 = if mid > 0u32 { mid - 1u32 } else { 0u32 }
+                if mtu >= overhead && mtu < mid {
+                    reported_mtu = .Some(mtu)
+                    let clamped_mtu: u32 = if mtu < min_floor { min_floor } else { mtu }
+                    hi = if clamped_mtu < fail_hi { clamped_mtu } else { fail_hi }
+                    if best == 0u32 && lo > hi {
+                        lo = hi
+                    }
+                } else {
+                    if mtu >= overhead { reported_mtu = .Some(mtu) }
+                    if mid == 0u32 { break }
+                    hi = fail_hi
+                }
+            },
+            _ => {
+                if mid == 0u32 { break }
+                hi = mid - 1u32
+            },
+        }
+    }
+
+    PmtudResult {
+        target,
+        mtu: best,
+        probes_sent,
+        reported_mtu,
+    }
+}

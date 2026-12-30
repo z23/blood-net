@@ -1,9 +1,13 @@
-/* Linux unprivileged ICMP datagram socket shim for `net.icmp`.
+/* Linux ICMP datagram and raw socket shim for `net.icmp`.
  *
- * Uses `SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK` with `IPPROTO_ICMP` / `IPPROTO_ICMPV6`,
- * `IP_RECVERR` / `IPV6_RECVERR` (`MSG_ERRQUEUE` + `SO_EE_OFFENDER`), `SO_TIMESTAMPNS`,
- * `IPV6_RECVPKTINFO`, TTL/hop-limit, DSCP, `IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER`, and
- * `SO_BINDTODEVICE`. Works for ordinary unprivileged users whenever `ping_group_range` permits. */
+ * Temporary FFI shim tracked under `anomalyco/blood#1848`, `GAP-NET-07`, and `GAP-NET-08`.
+ *
+ * Supports:
+ * - Unprivileged `SOCK_DGRAM` (`IPPROTO_ICMP` / `IPPROTO_ICMPV6`) with `IP_RECVERR` / `IPV6_RECVERR`.
+ * - Privileged `SOCK_RAW` (or `DgramOrRaw` automatic fallback) for full wire packets including
+ *   RFC 4884 / RFC 4950 MPLS ICMP extensions and hosts with restricted `ping_group_range`.
+ * - Source-IP bind, `SO_BINDTODEVICE`, DSCP, `IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER`,
+ *   `SO_TIMESTAMPNS`, default-TTL restoration, and `getifaddrs` interface resolution in `route_source`. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -12,6 +16,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <ifaddrs.h>
 #include <linux/errqueue.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -25,7 +30,9 @@
 typedef struct {
     int      fd;
     uint8_t  family;
+    uint8_t  is_raw;
     uint8_t  last_ttl;
+    uint8_t  default_ttl;
     uint16_t local_id;
 } linux_icmp_handle_t;
 
@@ -93,6 +100,17 @@ static uint16_t read_local_id(int fd, uint8_t family) {
     return 0;
 }
 
+static uint8_t read_default_ttl(int fd, int v6) {
+    int val = 0;
+    socklen_t len = (socklen_t)sizeof(val);
+    if (getsockopt(fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP,
+                   v6 ? IPV6_UNICAST_HOPS : IP_TTL, &val, &len) == 0 &&
+        val >= 1 && val <= 255) {
+        return (uint8_t)val;
+    }
+    return 64u;
+}
+
 static int copy_iface_cstr(const uint8_t *ptr, size_t len, char out[IF_NAMESIZE]) {
     if (len == 0) {
         out[0] = '\0';
@@ -107,17 +125,61 @@ static int copy_iface_cstr(const uint8_t *ptr, size_t len, char out[IF_NAMESIZE]
     return 0;
 }
 
+static void find_iface_for_addr(const blood_icmp_addr_t *addr, uint32_t *out_idx, char out_name[IF_NAMESIZE]) {
+    struct ifaddrs *ifas = NULL;
+    if (getifaddrs(&ifas) != 0 || ifas == NULL) return;
+    for (struct ifaddrs *it = ifas; it != NULL; it = it->ifa_next) {
+        if (it->ifa_addr == NULL || it->ifa_name == NULL) continue;
+        if (addr->family == BLOOD_ICMP_FAM_V4 && it->ifa_addr->sa_family == AF_INET) {
+            const struct sockaddr_in *v4 = (const struct sockaddr_in *)it->ifa_addr;
+            if (memcmp(&v4->sin_addr, addr->ip, 4) == 0) {
+                unsigned idx = if_nametoindex(it->ifa_name);
+                if (idx != 0) {
+                    *out_idx = (uint32_t)idx;
+                    size_t n = strnlen(it->ifa_name, IF_NAMESIZE - 1);
+                    memcpy(out_name, it->ifa_name, n);
+                    out_name[n] = '\0';
+                    break;
+                }
+            }
+        } else if (addr->family == BLOOD_ICMP_FAM_V6 && it->ifa_addr->sa_family == AF_INET6) {
+            const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)it->ifa_addr;
+            if (memcmp(&v6->sin6_addr, addr->ip, 16) == 0) {
+                if (addr->scope_id != 0 && v6->sin6_scope_id != 0 && v6->sin6_scope_id != addr->scope_id) {
+                    continue;
+                }
+                unsigned idx = if_nametoindex(it->ifa_name);
+                if (idx != 0) {
+                    *out_idx = (uint32_t)idx;
+                    size_t n = strnlen(it->ifa_name, IF_NAMESIZE - 1);
+                    memcpy(out_name, it->ifa_name, n);
+                    out_name[n] = '\0';
+                    break;
+                }
+            }
+        }
+    }
+    freeifaddrs(ifas);
+}
+
 int32_t blood_icmp_open(
     const blood_icmp_open_opts_t *opts,
     const uint8_t *iface_ptr,
     size_t iface_len,
     int64_t *out_handle,
     int32_t *out_fd,
-    uint16_t *out_local_id
+    uint16_t *out_local_id,
+    int32_t *out_is_raw
 ) {
-    if (opts == NULL || out_handle == NULL || out_fd == NULL || out_local_id == NULL) return EINVAL;
+    if (opts == NULL || out_handle == NULL || out_fd == NULL || out_local_id == NULL || out_is_raw == NULL) {
+        return EINVAL;
+    }
     if (opts->family != BLOOD_ICMP_FAM_V4 && opts->family != BLOOD_ICMP_FAM_V6) return EAFNOSUPPORT;
     if (opts->dscp > 63u) return EINVAL;
+    if (opts->mode > BLOOD_ICMP_MODE_DGRAM_OR_RAW) return EINVAL;
+    if (opts->source.family != BLOOD_ICMP_FAM_NONE && opts->source.family != opts->family) {
+        return EAFNOSUPPORT;
+    }
 
     char ifname[IF_NAMESIZE];
     int rc = copy_iface_cstr(iface_ptr, iface_len, ifname);
@@ -131,7 +193,19 @@ int32_t blood_icmp_open(
     const int proto = v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP;
     const int level = v6 ? IPPROTO_IPV6 : IPPROTO_IP;
 
-    int fd = socket(af, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
+    int is_raw = 0;
+    int fd = -1;
+    if (opts->mode == BLOOD_ICMP_MODE_RAW) {
+        fd = socket(af, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
+        is_raw = 1;
+    } else {
+        fd = socket(af, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
+        if (fd < 0 && opts->mode == BLOOD_ICMP_MODE_DGRAM_OR_RAW &&
+            (errno == EACCES || errno == EPERM || errno == EPROTONOSUPPORT)) {
+            fd = socket(af, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
+            is_raw = 1;
+        }
+    }
     if (fd < 0) return errno;
 
     if (ifname[0] != '\0') {
@@ -142,11 +216,28 @@ int32_t blood_icmp_open(
         }
     }
 
+    if (opts->source.family != BLOOD_ICMP_FAM_NONE) {
+        struct sockaddr_storage src_ss;
+        socklen_t src_len = 0;
+        rc = addr_to_sockaddr(&opts->source, 0, &src_ss, &src_len);
+        if (rc != 0) {
+            close(fd);
+            return rc;
+        }
+        if (bind(fd, (const struct sockaddr *)&src_ss, src_len) < 0) {
+            int err = errno;
+            close(fd);
+            return err;
+        }
+    }
+
     const int one = 1;
-    if (setsockopt(fd, level, v6 ? IPV6_RECVERR : IP_RECVERR, &one, (socklen_t)sizeof(one)) < 0) {
-        int err = errno;
-        close(fd);
-        return err;
+    if (!is_raw) {
+        if (setsockopt(fd, level, v6 ? IPV6_RECVERR : IP_RECVERR, &one, (socklen_t)sizeof(one)) < 0) {
+            int err = errno;
+            close(fd);
+            return err;
+        }
     }
 
     if (opts->dscp != 0) {
@@ -188,12 +279,15 @@ int32_t blood_icmp_open(
     }
     h->fd = fd;
     h->family = opts->family;
+    h->is_raw = (uint8_t)is_raw;
     h->last_ttl = 0;
-    h->local_id = read_local_id(fd, opts->family);
+    h->default_ttl = read_default_ttl(fd, v6);
+    h->local_id = is_raw ? 0u : read_local_id(fd, opts->family);
 
     *out_handle = (int64_t)(intptr_t)h;
     *out_fd = fd;
     *out_local_id = h->local_id;
+    *out_is_raw = is_raw;
     return 0;
 }
 
@@ -212,12 +306,13 @@ int32_t blood_icmp_send_echo(
     uint8_t ttl,
     uint16_t ident,
     uint16_t seq,
+    uint32_t timeout_ms,
     const uint8_t *packet_ptr,
     size_t packet_len,
     blood_icmp_send_info_t *out_info
 ) {
-    (void)ident;
     (void)seq;
+    (void)timeout_ms;
     if (handle == 0 || dst == NULL || out_info == NULL) return EINVAL;
     if (packet_len == 0 || packet_ptr == NULL) return EINVAL;
 
@@ -229,14 +324,21 @@ int32_t blood_icmp_send_echo(
     int rc = addr_to_sockaddr(dst, 0, &ss, &slen);
     if (rc != 0) return rc;
 
+    const int v6 = (h->family == BLOOD_ICMP_FAM_V6);
     if (ttl != 0 && ttl != h->last_ttl) {
-        const int v6 = (h->family == BLOOD_ICMP_FAM_V6);
         int val = (int)ttl;
         if (setsockopt(h->fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP,
                        v6 ? IPV6_UNICAST_HOPS : IP_TTL, &val, (socklen_t)sizeof(val)) < 0) {
             return errno;
         }
         h->last_ttl = ttl;
+    } else if (ttl == 0 && h->last_ttl != 0) {
+        int val = (int)h->default_ttl;
+        if (setsockopt(h->fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP,
+                       v6 ? IPV6_UNICAST_HOPS : IP_TTL, &val, (socklen_t)sizeof(val)) < 0) {
+            return errno;
+        }
+        h->last_ttl = 0;
     }
 
     int64_t wall_ns = clock_ns(CLOCK_REALTIME);
@@ -248,7 +350,7 @@ int32_t blood_icmp_send_echo(
 
     if (sent < 0) return errno;
 
-    if (h->local_id == 0) {
+    if (!h->is_raw && h->local_id == 0) {
         h->local_id = read_local_id(h->fd, h->family);
     }
 
@@ -256,7 +358,7 @@ int32_t blood_icmp_send_echo(
     out_info->sent_mono_ns = mono_ns;
     out_info->sent_wall_ns = wall_ns;
     out_info->bytes_sent = (uint64_t)sent;
-    out_info->local_id = h->local_id;
+    out_info->local_id = h->is_raw ? ident : h->local_id;
     return 0;
 }
 
@@ -332,7 +434,7 @@ static int recv_once(
     out_rx->rtt_ns_override = -1;
     out_rx->packet_len = (uint64_t)n;
     out_rx->has_kernel_ts = has_kts;
-    out_rx->has_outer_ipv4 = 0;
+    out_rx->has_outer_ipv4 = (!errqueue && h->is_raw && !v6) ? 1u : 0u;
 
     if (errqueue) {
         out_rx->kind = BLOOD_ICMP_RX_ERRQUEUE;
@@ -343,7 +445,10 @@ static int recv_once(
         if (ee != NULL) {
             out_rx->icmp_type = ee->ee_type;
             out_rx->icmp_code = ee->ee_code;
-            out_rx->mtu = ee->ee_info;
+            int is_ptb = (ee->ee_errno == EMSGSIZE) ||
+                (v6 && ee->ee_origin == SO_EE_ORIGIN_ICMP6 && ee->ee_type == 2u) ||
+                (!v6 && ee->ee_origin == SO_EE_ORIGIN_ICMP && ee->ee_type == 3u && ee->ee_code == 4u);
+            out_rx->mtu = is_ptb ? ee->ee_info : 0u;
             out_rx->os_errno = (int32_t)ee->ee_errno;
             if (ee->ee_origin == SO_EE_ORIGIN_ICMP) out_rx->origin = BLOOD_ICMP_ORIGIN_ICMP4;
             else if (ee->ee_origin == SO_EE_ORIGIN_ICMP6) out_rx->origin = BLOOD_ICMP_ORIGIN_ICMP6;
@@ -368,11 +473,19 @@ int32_t blood_icmp_recv(
     if (handle == 0 || buf_ptr == NULL || buf_len == 0 || out_rx == NULL) return EINVAL;
     linux_icmp_handle_t *h = (linux_icmp_handle_t *)(intptr_t)handle;
 
-    int rc = recv_once(h, 1, buf_ptr, buf_len, out_rx);
-    if (rc == 0) return 0;
-    if (rc != EAGAIN && rc != EWOULDBLOCK) return rc;
+    if (!h->is_raw) {
+        int rc = recv_once(h, 1, buf_ptr, buf_len, out_rx);
+        if (rc == 0) return 0;
+        if (rc != EAGAIN && rc != EWOULDBLOCK) return rc;
+    }
 
-    rc = recv_once(h, 0, buf_ptr, buf_len, out_rx);
+    int rc = recv_once(h, 0, buf_ptr, buf_len, out_rx);
+    if (!h->is_raw && rc != 0 && rc != EAGAIN && rc != EWOULDBLOCK) {
+        /* An async ICMP error can arrive between the initial MSG_ERRQUEUE probe and recvmsg(..., 0),
+         * causing Linux to return sk_err (e.g. EHOSTUNREACH/EMSGSIZE); drain MSG_ERRQUEUE once. */
+        int erc = recv_once(h, 1, buf_ptr, buf_len, out_rx);
+        if (erc == 0) return 0;
+    }
     return (rc == EWOULDBLOCK) ? EAGAIN : rc;
 }
 
@@ -466,6 +579,9 @@ int32_t blood_icmp_route_source(
 
     sockaddr_to_addr((const struct sockaddr *)&local_ss, dst->scope_id, out_src);
     uint32_t idx = (ifname[0] != '\0') ? (uint32_t)if_nametoindex(ifname) : out_src->scope_id;
+    if (idx == 0 && ifname[0] == '\0') {
+        find_iface_for_addr(out_src, &idx, ifname);
+    }
     *out_if_index = idx;
     *out_if_name_written = 0;
     if (ifname[0] == '\0' && idx != 0) {
