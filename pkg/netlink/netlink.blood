@@ -1,22 +1,47 @@
-/// Safe Blood wrapper and mockable `Netlink` service over Linux `NETLINK_ROUTE`.
+/// Safe Blood wrapper, multicast event `Monitor`, and mockable `Netlink` service over Linux `NETLINK_ROUTE`.
 namespace net.netlink
 
-/// Service interface for kernel routing, link, address, and neighbor queries.
+/// Service interface for kernel routing, policy rules, nexthops, links, addresses, and neighbors.
 pub shareable service Netlink {
-    /// Policy-aware FIB lookup (`RTM_GETROUTE`) matching destination, DSCP, OIF, protocol, port, and fwmark.
+    /// Policy-aware FIB lookup (`RTM_GETROUTE`).
     fn route_lookup(query: RouteQuery) -> Route fails { Error }
     /// Dumps routes for `family` (`Family.Unspec` returns both IPv4 and IPv6).
     fn list_routes(family: Family) -> Vec<Route> fails { Error }
-    /// Dumps all network interfaces (`RTM_GETLINK`) including 64-bit stats and master index.
+    /// Dumps all network interfaces (`RTM_GETLINK`) including linkinfo, carrier, and 64-bit stats.
     fn list_links() -> Vec<Link> fails { Error }
     /// Dumps assigned interface IP addresses (`RTM_GETADDR`).
     fn list_addrs(family: Family) -> Vec<InterfaceAddr> fails { Error }
     /// Dumps ARP / NDP neighbor entries (`RTM_GETNEIGH`).
     fn list_neighbors(family: Family) -> Vec<Neighbor> fails { Error }
+    /// Dumps Linux policy routing rules (`RTM_GETRULE`).
+    fn list_rules(family: Family) -> Vec<Rule> fails { Error }
+    /// Dumps Linux 5.3+ standalone nexthop objects (`RTM_GETNEXTHOP`).
+    fn list_nexthops(family: Family) -> Vec<NexthopObject> fails { Error }
     /// Resolves an interface name (e.g. `"eth0"`, `"lo"`) to its kernel index.
     fn if_index(name: str) -> u32 fails { Error }
     /// Resolves a kernel interface index to its name.
     fn if_name(index: u32) -> str fails { Error }
+
+    /// Installs (or replaces when `replace: true`) a route (`RTM_NEWROUTE`).
+    fn add_route(spec: RouteSpec, replace: bool) fails { Error }
+    /// Deletes a matching route (`RTM_DELROUTE`).
+    fn delete_route(spec: RouteSpec) fails { Error }
+    /// Adds (or replaces) an IP address on `if_index` (`RTM_NEWADDR`).
+    fn add_addr(if_index: u32, addr: std.sys.IpAddr, prefix_len: u8, replace: bool) fails { Error }
+    /// Deletes an IP address from `if_index` (`RTM_DELADDR`).
+    fn delete_addr(if_index: u32, addr: std.sys.IpAddr, prefix_len: u8) fails { Error }
+    /// Brings `if_index` administratively up (`up: true`) or down (`up: false`) (`RTM_NEWLINK`).
+    fn set_link_up(if_index: u32, up: bool) fails { Error }
+    /// Updates `if_index`'s link MTU (`RTM_NEWLINK` + `IFLA_MTU`).
+    fn set_link_mtu(if_index: u32, mtu: u32) fails { Error }
+    /// Adds or replaces an ARP/NDP neighbor entry (`RTM_NEWNEIGH`).
+    fn add_neighbor(if_index: u32, dst: std.sys.IpAddr, mac: MacAddr, permanent: bool, replace: bool) fails { Error }
+    /// Deletes an ARP/NDP neighbor entry (`RTM_DELNEIGH`).
+    fn delete_neighbor(if_index: u32, dst: std.sys.IpAddr) fails { Error }
+    /// Installs a policy routing rule (`RTM_NEWRULE`).
+    fn add_rule(rule: Rule) fails { Error }
+    /// Deletes a policy routing rule (`RTM_DELRULE`).
+    fn delete_rule(rule: Rule) fails { Error }
 }
 
 /// Convenience helper for an unconstrained destination route lookup.
@@ -36,55 +61,162 @@ priv fn decode_ip(rec: [u8], off: u64, fam: u8) -> Option<std.sys.IpAddr> requir
     .None
 }
 
-priv fn decode_cstr_field(rec: [u8], off: u64, max_len: u64) -> str fails { Error } requires off + max_len <= rec.len() {
-    let end: u64 = 0
-    while end < max_len && rec[off + end] != 0u8 {
-        end = end + 1
+priv fn decode_str_slice(rec: [u8], off: u64, len: u64) -> str fails { Error } {
+    if off + len > rec.len() { fail .Protocol }
+    std.text.from_utf8_slice(rec[off..off + len]) catch {
+        std.Malformed { .. } => fail .Protocol
     }
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
-    b.push_bytes(rec[off..(off + end)])
-    try { b.to_str()? } catch { _ => fail .Protocol }
 }
 
-priv fn decode_route_rec(rec: [u8], off: u64) -> Route fails { Error } requires off + ROUTE_REC_LEN <= rec.len() {
-    let fam: u8 = rec[off + 64]
-    let dst: Option<std.sys.IpAddr> = if rec[off + 65] != 0u8 { decode_ip(rec, off + 0, fam) } else { .None }
-    let gateway: Option<std.sys.IpAddr> = if rec[off + 67] != 0u8 { decode_ip(rec, off + 16, fam) } else { .None }
-    let pref_src: Option<std.sys.IpAddr> = if rec[off + 68] != 0u8 { decode_ip(rec, off + 32, fam) } else { .None }
-    let oif_name: str = decode_cstr_field(rec, off + 72, 16)?
-    Route {
+priv fn decode_encap_block(rec: [u8], off: u64, end: u64) -> (Option<RouteEncap>, u64) fails { Error } {
+    if off + 4 > end { fail .Protocol }
+    let etype: u16 = std.bytes.load_u16_le(rec, off)
+    let plen: u64 = std.bytes.load_u16_le(rec, off + 2).to_u64()
+    let pstart: u64 = off + 4
+    if pstart + plen > end { fail .Protocol }
+    let next_off: u64 = pstart + plen
+    if etype == ENCAP_NONE {
+        return (.None, next_off)
+    }
+    if etype == ENCAP_MPLS {
+        if (plen % 4u64) != 0u64 { fail .Protocol }
+        let n: u64 = plen / 4u64
+        if n > (end - pstart) / 4u64 { fail .Protocol }
+        let labels: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n {
+            labels.push(std.bytes.load_u32_le(rec, pstart + i * 4u64))
+        }
+        return (.Some(.Mpls(labels)), next_off)
+    }
+    if etype == ENCAP_SEG6 {
+        if plen < 4u64 || ((plen - 4u64) % 16u64) != 0u64 { fail .Protocol }
+        let mode: u32 = std.bytes.load_u32_le(rec, pstart)
+        let n: u64 = (plen - 4u64) / 16u64
+        if n > (end - pstart) / 16u64 { fail .Protocol }
+        let segs: Vec<std.sys.Ipv6Addr> = Vec.with_capacity(n)
+        for i in 0..n {
+            let so: u64 = pstart + 4u64 + i * 16u64
+            let octs: [u8; 16] = [0u8; 16]
+            for j in 0..16u64 { octs[j] = rec[so + j] }
+            segs.push(std.sys.Ipv6Addr.from_octets(octs))
+        }
+        return (.Some(.Seg6 { mode, segments: segs }), next_off)
+    }
+    (.Some(.Other { encap_type: etype, raw: rec[pstart..next_off].to_vec() }), next_off)
+}
+
+priv fn decode_route_var(rec: [u8], off: u64) -> (Route, u64) fails { Error } {
+    if off + 104u64 > rec.len() { fail .Protocol }
+    let rec_len: u64 = std.bytes.load_u32_le(rec, off).to_u64()
+    if rec_len < 104u64 || off + rec_len > rec.len() { fail .Protocol }
+    let end: u64 = off + rec_len
+
+    let fam: u8 = rec[off + 92]
+    let dst: Option<std.sys.IpAddr> = if rec[off + 93] != 0u8 { decode_ip(rec, off + 4, fam) } else { .None }
+    let dst_len: u8 = rec[off + 94]
+    let gateway: Option<std.sys.IpAddr> = if rec[off + 95] != 0u8 { decode_ip(rec, off + 20, fam) } else { .None }
+    let pref_src: Option<std.sys.IpAddr> = if rec[off + 96] != 0u8 { decode_ip(rec, off + 36, fam) } else { .None }
+    let via_fam: u8 = rec[off + 97]
+    let via: Option<std.sys.IpAddr> = if via_fam != 0u8 { decode_ip(rec, off + 52, via_fam) } else { .None }
+    let oif_index: u32 = std.bytes.load_u32_le(rec, off + 68)
+    let table: u32 = std.bytes.load_u32_le(rec, off + 72)
+    let priority: u32 = std.bytes.load_u32_le(rec, off + 76)
+    let mtu: u32 = std.bytes.load_u32_le(rec, off + 80)
+    let flags: u32 = std.bytes.load_u32_le(rec, off + 84)
+    let nh_id: u32 = std.bytes.load_u32_le(rec, off + 88)
+    let protocol: u8 = rec[off + 98]
+    let scope: u8 = rec[off + 99]
+    let kind: u8 = rec[off + 100]
+    let oif_nlen: u64 = rec[off + 101].to_u64()
+    let nh_count: u64 = std.bytes.load_u16_le(rec, off + 102).to_u64()
+
+    let cur: u64 = off + 104u64
+    if cur + oif_nlen > end { fail .Protocol }
+    let oif_name: str = decode_str_slice(rec, cur, oif_nlen)?
+    cur += oif_nlen
+
+    let (encap, after_enc): (Option<RouteEncap>, u64) = decode_encap_block(rec, cur, end)?
+    cur = after_enc
+
+    // Each serialized nexthop is at least 48 bytes (12B header + 32B IPs + 4B encap header).
+    if nh_count * 48u64 > end - cur { fail .Protocol }
+    let nexthops: Vec<Nexthop> = Vec.with_capacity(nh_count)
+    for _ in 0..nh_count {
+        if cur + 44u64 > end { fail .Protocol }
+        let gw_f: u8 = rec[cur]
+        let v_f: u8 = rec[cur + 1]
+        let nh_fl: u8 = rec[cur + 2]
+        let nh_nlen: u64 = rec[cur + 3].to_u64()
+        let weight: u16 = std.bytes.load_u16_le(rec, cur + 4)
+        let nh_oif: u32 = std.bytes.load_u32_le(rec, cur + 8)
+        let nh_gw: Option<std.sys.IpAddr> = if gw_f != 0u8 { decode_ip(rec, cur + 12, gw_f) } else { .None }
+        let nh_via: Option<std.sys.IpAddr> = if v_f != 0u8 { decode_ip(rec, cur + 28, v_f) } else { .None }
+        cur += 44u64
+        if cur + nh_nlen > end { fail .Protocol }
+        let nh_name: str = decode_str_slice(rec, cur, nh_nlen)?
+        cur += nh_nlen
+        let (nh_encap, next_cur): (Option<RouteEncap>, u64) = decode_encap_block(rec, cur, end)?
+        cur = next_cur
+        nexthops.push(Nexthop {
+            gateway: nh_gw,
+            via: nh_via,
+            oif_index: nh_oif,
+            oif_name: nh_name,
+            weight,
+            flags: nh_fl,
+            encap: nh_encap,
+        })
+    }
+
+    let route: Route = Route {
         family: family_from_raw(fam),
         dst,
-        dst_len: rec[off + 66],
+        dst_len,
         gateway,
         pref_src,
-        oif_index: std.bytes.load_u32_le(rec, off + 48),
+        oif_index,
         oif_name,
-        table: std.bytes.load_u32_le(rec, off + 52),
-        priority: std.bytes.load_u32_le(rec, off + 56),
-        mtu: std.bytes.load_u32_le(rec, off + 60),
-        protocol: rec[off + 69],
-        scope: rec[off + 70],
-        kind: rec[off + 71],
+        table,
+        priority,
+        mtu,
+        protocol,
+        scope,
+        kind,
+        flags,
+        nh_id,
+        via,
+        nexthops,
+        encap,
     }
+    (route, end)
 }
 
-priv fn decode_link_rec(rec: [u8], off: u64) -> Link fails { Error } requires off + LINK_REC_LEN <= rec.len() {
-    let mac: Option<MacAddr> = if rec[off + 19] != 0u8 {
-        .Some(MacAddr { octets: [rec[off + 20], rec[off + 21], rec[off + 22], rec[off + 23], rec[off + 24], rec[off + 25]] })
+priv fn decode_link_var(rec: [u8], off: u64) -> (Link, u64) fails { Error } {
+    if off + 112u64 > rec.len() { fail .Protocol }
+    let rec_len: u64 = std.bytes.load_u32_le(rec, off).to_u64()
+    if rec_len < 112u64 || off + rec_len > rec.len() { fail .Protocol }
+    let end: u64 = off + rec_len
+
+    let name_len: u64 = rec[off + 35].to_u64()
+    let kind_len: u64 = rec[off + 36].to_u64()
+    if off + 112u64 + name_len + kind_len > end { fail .Protocol }
+    let name: str = decode_str_slice(rec, off + 112u64, name_len)?
+    let kind: str = decode_str_slice(rec, off + 112u64 + name_len, kind_len)?
+
+    let mac: Option<MacAddr> = if rec[off + 33] != 0u8 {
+        .Some(MacAddr { octets: [rec[off + 40], rec[off + 41], rec[off + 42], rec[off + 43], rec[off + 44], rec[off + 45]] })
     } else {
         .None
     }
-    let name: str = decode_cstr_field(rec, off + 26, 16)?
-    Link {
-        index: std.bytes.load_u32_le(rec, off + 0),
+    let link: Link = Link {
+        index: std.bytes.load_u32_le(rec, off + 4),
         name,
-        mtu: std.bytes.load_u32_le(rec, off + 4),
-        flags: std.bytes.load_u32_le(rec, off + 8),
-        oper_state: OperState.from_u8(rec[off + 18]),
-        if_type: std.bytes.load_u16_le(rec, off + 16),
+        mtu: std.bytes.load_u32_le(rec, off + 8),
+        flags: std.bytes.load_u32_le(rec, off + 12),
+        oper_state: OperState.from_u8(rec[off + 32]),
+        if_type: std.bytes.load_u16_le(rec, off + 28),
         mac,
-        master_index: std.bytes.load_u32_le(rec, off + 12),
+        master_index: std.bytes.load_u32_le(rec, off + 16),
         stats: LinkStats {
             rx_bytes: std.bytes.load_u64_le(rec, off + 48),
             tx_bytes: std.bytes.load_u64_le(rec, off + 56),
@@ -95,7 +227,13 @@ priv fn decode_link_rec(rec: [u8], off: u64) -> Link fails { Error } requires of
             rx_dropped: std.bytes.load_u64_le(rec, off + 96),
             tx_dropped: std.bytes.load_u64_le(rec, off + 104),
         },
+        carrier: rec[off + 34] != 0u8,
+        tx_qlen: std.bytes.load_u32_le(rec, off + 20),
+        kind,
+        vrf_table: std.bytes.load_u32_le(rec, off + 24),
+        vlan_id: std.bytes.load_u16_le(rec, off + 30),
     }
+    (link, end)
 }
 
 priv fn decode_addr_rec(rec: [u8], off: u64) -> InterfaceAddr fails { Error } requires off + ADDR_REC_LEN <= rec.len() {
@@ -127,10 +265,300 @@ priv fn decode_neigh_rec(rec: [u8], off: u64) -> Neighbor fails { Error } requir
     }
 }
 
-priv fn alloc_zero_bytes(len: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(len)
-    for _ in 0..len { out.push(0u8) }
+priv fn decode_rule_rec(rec: [u8], off: u64) -> Rule fails { Error } requires off + RULE_REC_LEN <= rec.len() {
+    let fam: u8 = rec[off + 56]
+    let src: Option<std.sys.IpAddr> = if rec[off + 57] != 0u8 { decode_ip(rec, off + 0, fam) } else { .None }
+    let dst: Option<std.sys.IpAddr> = if rec[off + 59] != 0u8 { decode_ip(rec, off + 16, fam) } else { .None }
+    let iif_len: u64 = rec[off + 66].to_u64()
+    let oif_len: u64 = rec[off + 67].to_u64()
+    if iif_len > 16u64 || oif_len > 16u64 { fail .Protocol }
+    let iif_name: str = decode_str_slice(rec, off + 68, iif_len)?
+    let oif_name: str = decode_str_slice(rec, off + 84, oif_len)?
+    Rule {
+        family: family_from_raw(fam),
+        priority: std.bytes.load_u32_le(rec, off + 32),
+        table: std.bytes.load_u32_le(rec, off + 36),
+        action: rec[off + 61],
+        src,
+        src_len: rec[off + 58],
+        dst,
+        dst_len: rec[off + 60],
+        iif_name,
+        oif_name,
+        fwmark: std.bytes.load_u32_le(rec, off + 40),
+        fwmask: std.bytes.load_u32_le(rec, off + 44),
+        dscp: rec[off + 62],
+        ip_proto: rec[off + 63],
+        sport_start: std.bytes.load_u16_le(rec, off + 48),
+        sport_end: std.bytes.load_u16_le(rec, off + 50),
+        dport_start: std.bytes.load_u16_le(rec, off + 52),
+        dport_end: std.bytes.load_u16_le(rec, off + 54),
+        l3mdev: rec[off + 64] != 0u8,
+        invert: rec[off + 65] != 0u8,
+    }
+}
+
+priv fn decode_nexthop_var(rec: [u8], off: u64) -> (NexthopObject, u64) fails { Error } {
+    if off + 36u64 > rec.len() { fail .Protocol }
+    let rec_len: u64 = std.bytes.load_u32_le(rec, off).to_u64()
+    if rec_len < 36u64 || off + rec_len > rec.len() { fail .Protocol }
+    let end: u64 = off + rec_len
+
+    let id: u32 = std.bytes.load_u32_le(rec, off + 4)
+    let oif_index: u32 = std.bytes.load_u32_le(rec, off + 8)
+    let fam: u8 = rec[off + 12]
+    let has_gw: bool = rec[off + 13] != 0u8
+    let blackhole: bool = rec[off + 14] != 0u8
+    let group_type: u8 = rec[off + 15]
+    let gateway: Option<std.sys.IpAddr> = if has_gw { decode_ip(rec, off + 16, fam) } else { .None }
+    let mcount: u64 = std.bytes.load_u16_le(rec, off + 32).to_u64()
+    if mcount * 8u64 > end - (off + 36u64) { fail .Protocol }
+    let members: Vec<NexthopGroupMember> = Vec.with_capacity(mcount)
+    for i in 0..mcount {
+        let mo: u64 = off + 36u64 + i * 8u64
+        members.push(NexthopGroupMember {
+            id: std.bytes.load_u32_le(rec, mo),
+            weight: rec[mo + 4],
+        })
+    }
+    let obj: NexthopObject = NexthopObject {
+        id,
+        family: family_from_raw(fam),
+        oif_index,
+        gateway,
+        blackhole,
+        group_type,
+        members,
+    }
+    (obj, end)
+}
+
+priv fn encode_route_spec(spec: RouteSpec) -> Vec<u8> fails { Error } {
+    let fam: u8 = raw_family(spec.family)
+    if fam != FAM_V4 && fam != FAM_V6 { fail .InvalidArgument }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100u64 + spec.nexthops.len() * 44u64)
+    let dst_b: [u8; 16] = [0u8; 16]
+    let has_dst: u8 = 0u8
+    if spec.dst is .Some(d) {
+        let (b, f): ([u8; 16], u8) = ip_to_bytes16(d)
+        if f != fam { fail .InvalidArgument }
+        dst_b = b; has_dst = 1u8
+    }
+    let gw_b: [u8; 16] = [0u8; 16]
+    let has_gw: u8 = 0u8
+    if spec.gateway is .Some(g) {
+        let (b, f): ([u8; 16], u8) = ip_to_bytes16(g)
+        if f != fam { fail .InvalidArgument }
+        gw_b = b; has_gw = 1u8
+    }
+    let ps_b: [u8; 16] = [0u8; 16]
+    let has_ps: u8 = 0u8
+    if spec.pref_src is .Some(p) {
+        let (b, f): ([u8; 16], u8) = ip_to_bytes16(p)
+        if f != fam { fail .InvalidArgument }
+        ps_b = b; has_ps = 1u8
+    }
+    let via_b: [u8; 16] = [0u8; 16]
+    let via_fam: u8 = 0u8
+    if spec.via is .Some(v) {
+        let (b, f): ([u8; 16], u8) = ip_to_bytes16(v)
+        via_b = b; via_fam = f
+    }
+
+    buf.push_bytes(dst_b)
+    buf.push_bytes(gw_b)
+    buf.push_bytes(ps_b)
+    buf.push_bytes(via_b)
+    buf.push_u32_le(spec.oif_index)
+    buf.push_u32_le(spec.table)
+    buf.push_u32_le(spec.priority)
+    buf.push_u32_le(spec.mtu)
+    buf.push_u32_le(spec.flags)
+    buf.push_u32_le(spec.nh_id)
+    buf.push_byte(fam)
+    buf.push_byte(has_dst)
+    buf.push_byte(spec.dst_len)
+    buf.push_byte(has_gw)
+    buf.push_byte(has_ps)
+    buf.push_byte(via_fam)
+    buf.push_byte(spec.protocol)
+    buf.push_byte(spec.scope)
+    buf.push_byte(spec.kind)
+    buf.push_byte(0u8)
+    buf.push_u16_le(spec.nexthops.len().to_u16())
+
+    for i in 0..spec.nexthops.len() {
+        let nh: Nexthop = spec.nexthops[i]
+        let ngw: [u8; 16] = [0u8; 16]
+        let ngw_f: u8 = 0u8
+        if nh.gateway is .Some(g) {
+            let (b, f): ([u8; 16], u8) = ip_to_bytes16(g)
+            if f != fam { fail .InvalidArgument }
+            ngw = b; ngw_f = f
+        }
+        let nvia: [u8; 16] = [0u8; 16]
+        let nvia_f: u8 = 0u8
+        if nh.via is .Some(v) {
+            let (b, f): ([u8; 16], u8) = ip_to_bytes16(v)
+            nvia = b; nvia_f = f
+        }
+        buf.push_byte(ngw_f)
+        buf.push_byte(nvia_f)
+        buf.push_byte(nh.flags)
+        buf.push_byte(0u8)
+        buf.push_u16_le(nh.weight)
+        buf.push_u16_le(0u16)
+        buf.push_u32_le(nh.oif_index)
+        buf.push_bytes(ngw)
+        buf.push_bytes(nvia)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn encode_rule_rec(rule: Rule) -> Vec<u8> fails { Error } {
+    let fam: u8 = raw_family(rule.family)
+    if fam != FAM_V4 && fam != FAM_V6 { fail .InvalidArgument }
+    let iif_raw: [u8] = rule.iif_name
+    let oif_raw: [u8] = rule.oif_name
+    if iif_raw.len() > 15u64 || oif_raw.len() > 15u64 { fail .InvalidArgument }
+
+    let out: Vec<u8> = Vec.filled(RULE_REC_LEN, 0u8)
+    let sl: [u8] = out.slice_mut(0, RULE_REC_LEN)
+    if rule.src is .Some(s) {
+        let (b, f): ([u8; 16], u8) = ip_to_bytes16(s)
+        if f != fam { fail .InvalidArgument }
+        for i in 0..16u64 { sl[i] = b[i] }
+        sl[57] = 1u8
+    }
+    if rule.dst is .Some(d) {
+        let (b, f): ([u8; 16], u8) = ip_to_bytes16(d)
+        if f != fam { fail .InvalidArgument }
+        for i in 0..16u64 { sl[16 + i] = b[i] }
+        sl[59] = 1u8
+    }
+    std.bytes.store_u32_le_slice(mut sl, 32, rule.priority)
+    std.bytes.store_u32_le_slice(mut sl, 36, rule.table)
+    std.bytes.store_u32_le_slice(mut sl, 40, rule.fwmark)
+    std.bytes.store_u32_le_slice(mut sl, 44, rule.fwmask)
+    std.bytes.store_u16_le_slice(mut sl, 48, rule.sport_start)
+    std.bytes.store_u16_le_slice(mut sl, 50, rule.sport_end)
+    std.bytes.store_u16_le_slice(mut sl, 52, rule.dport_start)
+    std.bytes.store_u16_le_slice(mut sl, 54, rule.dport_end)
+    sl[56] = fam
+    sl[58] = rule.src_len
+    sl[60] = rule.dst_len
+    sl[61] = rule.action
+    sl[62] = rule.dscp
+    sl[63] = rule.ip_proto
+    sl[64] = if rule.l3mdev { 1u8 } else { 0u8 }
+    sl[65] = if rule.invert { 1u8 } else { 0u8 }
+    sl[66] = iif_raw.len().to_u8()
+    sl[67] = oif_raw.len().to_u8()
+    for i in 0..iif_raw.len() { sl[68 + i] = iif_raw[i] }
+    for i in 0..oif_raw.len() { sl[84 + i] = oif_raw[i] }
     out
+}
+
+/// Linear guard ensuring every opened [[Monitor]] is explicitly closed via [[Monitor.close]].
+priv linear struct MonitorGuard {}
+priv fn MonitorGuard.close(move g: MonitorGuard) { let MonitorGuard {} = g }
+
+/// Non-blocking Linux `NETLINK_ROUTE` multicast event monitor (routes, links, addresses,
+/// neighbors, and policy rules).
+pub struct Monitor {
+    priv guard: MonitorGuard,
+    priv handle: i64,
+    priv fd: i32,
+}
+
+/// Opens a non-blocking `NETLINK_ROUTE` multicast event monitor subscribed to `groups`
+/// (bitwise OR of `RTMGRP_*` constants).
+pub fn Monitor.open(groups: u32) -> Monitor needs { Sys } fails { Error } {
+    if std.os.target() is .Wasm { fail .Unsupported }
+    let handle: i64 = 0
+    let fd: i32 = -1
+    let rc: i32 = Sys.monitor_open(groups, mut handle, mut fd)
+    map_rc(rc)?
+    Monitor { guard: MonitorGuard {}, handle, fd }
+}
+
+/// Returns the underlying POSIX netlink file descriptor for external `poll`/`epoll` loops.
+pub fn Monitor.raw_fd(m: Monitor) -> Option<i32> {
+    if m.fd >= 0 { .Some(m.fd) } else { .None }
+}
+
+/// Waits up to `timeout_ms` milliseconds (`< 0` waits indefinitely) for an event to arrive.
+pub fn Monitor.wait_readable(m: Monitor, timeout_ms: i32) -> bool needs { Sys } fails { Error } {
+    if std.os.target() is .Wasm { fail .Unsupported }
+    let ready: i32 = 0
+    let rc: i32 = Sys.monitor_wait(m.handle, timeout_ms, mut ready)
+    map_rc(rc)?
+    ready != 0
+}
+
+/// Reads the next queued multicast [[Event]], returning `.None` when nothing is immediately ready.
+pub fn Monitor.next_event(mut m: Monitor) -> Option<Event> needs { Sys } fails { Error } {
+    if std.os.target() is .Wasm { fail .Unsupported }
+    let buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let ev_kind: u16 = 0
+    let written: u64 = 0
+    let rc: i32 = Sys.monitor_recv(m.handle, mut buf.slice_mut(0, 8192u64), mut ev_kind, mut written)
+    if rc == NL_ERR_AGAIN { return .None }
+    map_rc(rc)?
+    if written > 8192u64 { fail .Protocol }
+    let slice: [u8] = buf.view_of()[0..written]
+    match ev_kind {
+        EV_NEW_ROUTE => {
+            let (r, _): (Route, u64) = decode_route_var(slice, 0)?
+            .Some(.NewRoute(r))
+        },
+        EV_DEL_ROUTE => {
+            let (r, _): (Route, u64) = decode_route_var(slice, 0)?
+            .Some(.DelRoute(r))
+        },
+        EV_NEW_LINK => {
+            let (l, _): (Link, u64) = decode_link_var(slice, 0)?
+            .Some(.NewLink(l))
+        },
+        EV_DEL_LINK => {
+            let (l, _): (Link, u64) = decode_link_var(slice, 0)?
+            .Some(.DelLink(l))
+        },
+        EV_NEW_ADDR => {
+            if slice.len() < ADDR_REC_LEN { fail .Protocol }
+            .Some(.NewAddr(decode_addr_rec(slice, 0)?))
+        },
+        EV_DEL_ADDR => {
+            if slice.len() < ADDR_REC_LEN { fail .Protocol }
+            .Some(.DelAddr(decode_addr_rec(slice, 0)?))
+        },
+        EV_NEW_NEIGH => {
+            if slice.len() < NEIGH_REC_LEN { fail .Protocol }
+            .Some(.NewNeighbor(decode_neigh_rec(slice, 0)?))
+        },
+        EV_DEL_NEIGH => {
+            if slice.len() < NEIGH_REC_LEN { fail .Protocol }
+            .Some(.DelNeighbor(decode_neigh_rec(slice, 0)?))
+        },
+        EV_NEW_RULE => {
+            if slice.len() < RULE_REC_LEN { fail .Protocol }
+            .Some(.NewRule(decode_rule_rec(slice, 0)?))
+        },
+        EV_DEL_RULE => {
+            if slice.len() < RULE_REC_LEN { fail .Protocol }
+            .Some(.DelRule(decode_rule_rec(slice, 0)?))
+        },
+        _ => .None,
+    }
+}
+
+/// Closes the monitor socket and frees its handle.
+pub fn Monitor.close(move m: Monitor) needs { Sys } {
+    let Monitor { guard, handle, .. } = move m
+    MonitorGuard.close(move guard)
+    if !(std.os.target() is .Wasm) && handle != 0 {
+        let _ = Sys.monitor_close(handle)
+    }
 }
 
 priv fn family_matches(filter: Family, addr: std.sys.IpAddr) -> bool {
@@ -184,34 +612,155 @@ priv fn prefix_matches(dst: std.sys.IpAddr, route_dst: Option<std.sys.IpAddr>, p
     }
 }
 
+priv fn rule_matches_query(rule: Rule, query: RouteQuery, links: [Link]) -> bool {
+    let want_fam: Family = match query.dst { .V4(_) => .Ipv4, .V6(_) => .Ipv6 }
+    if rule.family != want_fam { return false }
+
+    let matched: bool = true
+    if rule.dst_len > 0u8 && !prefix_matches(query.dst, rule.dst, rule.dst_len) { matched = false }
+    if matched && rule.src_len > 0u8 {
+        match query.src {
+            .Some(s) => if !prefix_matches(s, rule.src, rule.src_len) { matched = false },
+            .None => matched = false,
+        }
+    }
+    if matched && rule.dscp != 0u8 && rule.dscp != query.dscp { matched = false }
+    if matched && rule.ip_proto != 0u8 && rule.ip_proto != query.ip_proto { matched = false }
+    if matched && (rule.fwmark != 0u32 || rule.fwmask != 0u32) {
+        let mask: u32 = if rule.fwmask != 0u32 { rule.fwmask } else { 0xffff_ffffu32 }
+        if (query.mark & mask) != (rule.fwmark & mask) { matched = false }
+    }
+    if matched && (rule.sport_start != 0u16 || rule.sport_end != 0u16) {
+        let hi: u16 = if rule.sport_end != 0u16 { rule.sport_end } else { rule.sport_start }
+        if query.src_port < rule.sport_start || query.src_port > hi { matched = false }
+    }
+    if matched && (rule.dport_start != 0u16 || rule.dport_end != 0u16) {
+        let hi: u16 = if rule.dport_end != 0u16 { rule.dport_end } else { rule.dport_start }
+        if query.dst_port < rule.dport_start || query.dst_port > hi { matched = false }
+    }
+    if matched && !rule.oif_name.is_empty() {
+        let ok_oif: bool = false
+        for i in 0..links.len() {
+            if links[i].index == query.oif_index && links[i].name == rule.oif_name { ok_oif = true }
+        }
+        if !ok_oif { matched = false }
+    }
+    if matched && !rule.iif_name.is_empty() {
+        let ok_iif: bool = false
+        for i in 0..links.len() {
+            if links[i].index == query.iif_index && links[i].name == rule.iif_name { ok_iif = true }
+        }
+        if !ok_iif { matched = false }
+    }
+    if rule.invert { !matched } else { matched }
+}
+
+priv fn lpm_in_routes(
+    routes: [Route],
+    want_fam: Family,
+    query: RouteQuery,
+    table_filter: Option<u32>,
+) -> Option<Route> {
+    let best_idx: Option<u64> = .None
+    let best_len: u8 = 0
+    let best_prio: u32 = 0xffff_ffffu32
+    for i in 0..routes.len() {
+        let r: Route = routes[i]
+        if r.family != want_fam { continue }
+        if table_filter is .Some(t) && r.table != t { continue }
+        if query.oif_index != 0u32 && r.oif_index != query.oif_index { continue }
+        if !prefix_matches(query.dst, r.dst, r.dst_len) { continue }
+        let better: bool = match best_idx {
+            .None => true,
+            .Some(_) => r.dst_len > best_len || (r.dst_len == best_len && r.priority < best_prio),
+        }
+        if better {
+            best_idx = .Some(i)
+            best_len = r.dst_len
+            best_prio = r.priority
+        }
+    }
+    match best_idx {
+        .Some(idx) => .Some(routes[idx].clone()),
+        .None => .None,
+    }
+}
+
+priv fn lookup_in_snapshot(snap: Snapshot, query: RouteQuery) -> Route fails { Error } {
+    let want_fam: Family = match query.dst { .V4(_) => .Ipv4, .V6(_) => .Ipv6 }
+    if !snap.rules.is_empty() {
+        // Evaluate rules in ascending priority order (Linux RPDB semantics).
+        let order: Vec<u64> = Vec.with_capacity(snap.rules.len())
+        for i in 0..snap.rules.len() { order.push(i) }
+        order.sort_by({ a, b =>
+            let pa: u32 = snap.rules[a].priority
+            let pb: u32 = snap.rules[b].priority
+            if pa < pb { .Less } else if pa > pb { .Greater } else if a < b { .Less } else { .Greater }
+        })
+        for i in 0..order.len() {
+            let rule: Rule = snap.rules[order[i]]
+            if !rule_matches_query(rule, query, snap.links.view_of()) { continue }
+            if rule.action == FR_ACT_BLACKHOLE || rule.action == FR_ACT_UNREACHABLE || rule.action == FR_ACT_PROHIBIT {
+                fail .NotFound
+            }
+            if rule.action == FR_ACT_TO_TBL {
+                if lpm_in_routes(snap.routes.view_of(), want_fam, query, .Some(rule.table)) is .Some(found) {
+                    return found
+                }
+            }
+        }
+        fail .NotFound
+    }
+    let .Some(found) = lpm_in_routes(snap.routes.view_of(), want_fam, query, .None) else {
+        fail .NotFound
+    }
+    found
+}
+
 /// Live Linux `NETLINK_ROUTE` layer backed by [[Sys]].
 pub layer Netlink.Live: Netlink needs { Sys } {
     fn route_lookup(query: RouteQuery) -> Route fails { Error } {
         let raw: RawRouteQuery = raw_query_from(query)
-        let rec: [u8; 88] = [0u8; 88]
-        let rc: i32 = Sys.route_lookup(raw, mut rec)
-        map_rc(rc)?
-        decode_route_rec(rec, 0)?
+        let cap: u64 = 1024
+        for _ in 0..4u64 {
+            let buf: Vec<u8> = Vec.filled(cap, 0u8)
+            let needed: u64 = 0
+            let rc: i32 = Sys.route_lookup(raw, mut buf.slice_mut(0, cap), mut needed)
+            if rc == NL_ERR_TOO_SMALL && needed > cap {
+                cap = needed + 256u64
+                continue
+            }
+            map_rc(rc)?
+            let (route, _): (Route, u64) = decode_route_var(buf.view_of()[0..needed], 0)?
+            return route
+        }
+        fail .Protocol
     }
 
     fn list_routes(family: Family) -> Vec<Route> fails { Error } {
         let fam: u8 = raw_family(family)
-        let cap: u64 = 16_384
-        for _ in 0..4u64 {
-            let buf: Vec<u8> = alloc_zero_bytes(cap)
+        let cap: u64 = 32_768
+        for _ in 0..6u64 {
+            let buf: Vec<u8> = Vec.filled(cap, 0u8)
             let count: u32 = 0
             let needed: u64 = 0
             let rc: i32 = Sys.list_routes(fam, mut buf.slice_mut(0, cap), mut count, mut needed)
+            if rc == NL_ERR_DUMP_INTR { continue }
             if rc == NL_ERR_TOO_SMALL && needed > cap {
-                cap = needed + ROUTE_REC_LEN * 16
+                cap = needed + 4096u64
                 continue
             }
             map_rc(rc)?
             let view: [u8] = buf.view_of()
+            if needed > view.len() { fail .Protocol }
             let n: u64 = count.to_u64()
-            if n * ROUTE_REC_LEN > view.len() { fail .Protocol }
-            let out: Vec<Route> = Vec.with_capacity(n)
-            for i in 0..n { out.push(decode_route_rec(view, i * ROUTE_REC_LEN)?) }
+            let out: Vec<Route> = []
+            let off: u64 = 0
+            for _ in 0..n {
+                let (route, next_off): (Route, u64) = decode_route_var(view[0..needed], off)?
+                out.push(move route)
+                off = next_off
+            }
             return out
         }
         fail .Protocol
@@ -219,21 +768,27 @@ pub layer Netlink.Live: Netlink needs { Sys } {
 
     fn list_links() -> Vec<Link> fails { Error } {
         let cap: u64 = 16_384
-        for _ in 0..4u64 {
-            let buf: Vec<u8> = alloc_zero_bytes(cap)
+        for _ in 0..6u64 {
+            let buf: Vec<u8> = Vec.filled(cap, 0u8)
             let count: u32 = 0
             let needed: u64 = 0
             let rc: i32 = Sys.list_links(mut buf.slice_mut(0, cap), mut count, mut needed)
+            if rc == NL_ERR_DUMP_INTR { continue }
             if rc == NL_ERR_TOO_SMALL && needed > cap {
-                cap = needed + LINK_REC_LEN * 8
+                cap = needed + 2048u64
                 continue
             }
             map_rc(rc)?
             let view: [u8] = buf.view_of()
+            if needed > view.len() { fail .Protocol }
             let n: u64 = count.to_u64()
-            if n * LINK_REC_LEN > view.len() { fail .Protocol }
-            let out: Vec<Link> = Vec.with_capacity(n)
-            for i in 0..n { out.push(decode_link_rec(view, i * LINK_REC_LEN)?) }
+            let out: Vec<Link> = []
+            let off: u64 = 0
+            for _ in 0..n {
+                let (link, next_off): (Link, u64) = decode_link_var(view[0..needed], off)?
+                out.push(move link)
+                off = next_off
+            }
             return out
         }
         fail .Protocol
@@ -242,11 +797,12 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     fn list_addrs(family: Family) -> Vec<InterfaceAddr> fails { Error } {
         let fam: u8 = raw_family(family)
         let cap: u64 = 8_192
-        for _ in 0..4u64 {
-            let buf: Vec<u8> = alloc_zero_bytes(cap)
+        for _ in 0..6u64 {
+            let buf: Vec<u8> = Vec.filled(cap, 0u8)
             let count: u32 = 0
             let needed: u64 = 0
             let rc: i32 = Sys.list_addrs(fam, mut buf.slice_mut(0, cap), mut count, mut needed)
+            if rc == NL_ERR_DUMP_INTR { continue }
             if rc == NL_ERR_TOO_SMALL && needed > cap {
                 cap = needed + ADDR_REC_LEN * 16
                 continue
@@ -265,11 +821,12 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     fn list_neighbors(family: Family) -> Vec<Neighbor> fails { Error } {
         let fam: u8 = raw_family(family)
         let cap: u64 = 8_192
-        for _ in 0..4u64 {
-            let buf: Vec<u8> = alloc_zero_bytes(cap)
+        for _ in 0..6u64 {
+            let buf: Vec<u8> = Vec.filled(cap, 0u8)
             let count: u32 = 0
             let needed: u64 = 0
             let rc: i32 = Sys.list_neighbors(fam, mut buf.slice_mut(0, cap), mut count, mut needed)
+            if rc == NL_ERR_DUMP_INTR { continue }
             if rc == NL_ERR_TOO_SMALL && needed > cap {
                 cap = needed + NEIGH_REC_LEN * 16
                 continue
@@ -280,6 +837,59 @@ pub layer Netlink.Live: Netlink needs { Sys } {
             if n * NEIGH_REC_LEN > view.len() { fail .Protocol }
             let out: Vec<Neighbor> = Vec.with_capacity(n)
             for i in 0..n { out.push(decode_neigh_rec(view, i * NEIGH_REC_LEN)?) }
+            return out
+        }
+        fail .Protocol
+    }
+
+    fn list_rules(family: Family) -> Vec<Rule> fails { Error } {
+        let fam: u8 = raw_family(family)
+        let cap: u64 = 8_192
+        for _ in 0..6u64 {
+            let buf: Vec<u8> = Vec.filled(cap, 0u8)
+            let count: u32 = 0
+            let needed: u64 = 0
+            let rc: i32 = Sys.list_rules(fam, mut buf.slice_mut(0, cap), mut count, mut needed)
+            if rc == NL_ERR_DUMP_INTR { continue }
+            if rc == NL_ERR_TOO_SMALL && needed > cap {
+                cap = needed + RULE_REC_LEN * 16
+                continue
+            }
+            map_rc(rc)?
+            let view: [u8] = buf.view_of()
+            let n: u64 = count.to_u64()
+            if n * RULE_REC_LEN > view.len() { fail .Protocol }
+            let out: Vec<Rule> = Vec.with_capacity(n)
+            for i in 0..n { out.push(decode_rule_rec(view, i * RULE_REC_LEN)?) }
+            return out
+        }
+        fail .Protocol
+    }
+
+    fn list_nexthops(family: Family) -> Vec<NexthopObject> fails { Error } {
+        let fam: u8 = raw_family(family)
+        let cap: u64 = 8_192
+        for _ in 0..6u64 {
+            let buf: Vec<u8> = Vec.filled(cap, 0u8)
+            let count: u32 = 0
+            let needed: u64 = 0
+            let rc: i32 = Sys.list_nexthops(fam, mut buf.slice_mut(0, cap), mut count, mut needed)
+            if rc == NL_ERR_DUMP_INTR { continue }
+            if rc == NL_ERR_TOO_SMALL && needed > cap {
+                cap = needed + 2048u64
+                continue
+            }
+            map_rc(rc)?
+            let view: [u8] = buf.view_of()
+            if needed > view.len() { fail .Protocol }
+            let n: u64 = count.to_u64()
+            let out: Vec<NexthopObject> = []
+            let off: u64 = 0
+            for _ in 0..n {
+                let (obj, next_off): (NexthopObject, u64) = decode_nexthop_var(view[0..needed], off)?
+                out.push(move obj)
+                off = next_off
+            }
             return out
         }
         fail .Protocol
@@ -299,42 +909,71 @@ pub layer Netlink.Live: Netlink needs { Sys } {
         let rc: i32 = Sys.if_name(index, mut buf, mut written)
         map_rc(rc)?
         if written > 32u64 { fail .Protocol }
-        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(written)
-        out.push_bytes(buf[0..written])
-        try { out.to_str()? } catch { _ => fail .Protocol }
+        decode_str_slice(buf, 0, written)?
+    }
+
+    fn add_route(spec: RouteSpec, replace: bool) fails { Error } {
+        let raw: Vec<u8> = encode_route_spec(spec)?
+        map_rc(Sys.route_modify(0, if replace { 1 } else { 0 }, raw.view_of()))?
+    }
+
+    fn delete_route(spec: RouteSpec) fails { Error } {
+        let raw: Vec<u8> = encode_route_spec(spec)?
+        map_rc(Sys.route_modify(1, 0, raw.view_of()))?
+    }
+
+    fn add_addr(if_index: u32, addr: std.sys.IpAddr, prefix_len: u8, replace: bool) fails { Error } {
+        let (ip_b, fam): ([u8; 16], u8) = ip_to_bytes16(addr)
+        let n: u64 = if fam == FAM_V4 { 4u64 } else { 16u64 }
+        map_rc(Sys.addr_modify(0, if replace { 1 } else { 0 }, if_index, fam, prefix_len, ip_b[0..n]))?
+    }
+
+    fn delete_addr(if_index: u32, addr: std.sys.IpAddr, prefix_len: u8) fails { Error } {
+        let (ip_b, fam): ([u8; 16], u8) = ip_to_bytes16(addr)
+        let n: u64 = if fam == FAM_V4 { 4u64 } else { 16u64 }
+        map_rc(Sys.addr_modify(1, 0, if_index, fam, prefix_len, ip_b[0..n]))?
+    }
+
+    fn set_link_up(if_index: u32, up: bool) fails { Error } {
+        map_rc(Sys.link_set_up(if_index, if up { 1 } else { 0 }))?
+    }
+
+    fn set_link_mtu(if_index: u32, mtu: u32) fails { Error } {
+        map_rc(Sys.link_set_mtu(if_index, mtu))?
+    }
+
+    fn add_neighbor(if_index: u32, dst: std.sys.IpAddr, mac: MacAddr, permanent: bool, replace: bool) fails { Error } {
+        let (ip_b, fam): ([u8; 16], u8) = ip_to_bytes16(dst)
+        let n: u64 = if fam == FAM_V4 { 4u64 } else { 16u64 }
+        map_rc(Sys.neigh_modify(0, if replace { 1 } else { 0 }, if permanent { 1 } else { 0 }, if_index, fam, ip_b[0..n], mac.octets))?
+    }
+
+    fn delete_neighbor(if_index: u32, dst: std.sys.IpAddr) fails { Error } {
+        let (ip_b, fam): ([u8; 16], u8) = ip_to_bytes16(dst)
+        let n: u64 = if fam == FAM_V4 { 4u64 } else { 16u64 }
+        let empty: [u8; 6] = [0u8; 6]
+        map_rc(Sys.neigh_modify(1, 0, 0, if_index, fam, ip_b[0..n], empty))?
+    }
+
+    fn add_rule(rule: Rule) fails { Error } {
+        let raw: Vec<u8> = encode_rule_rec(rule)?
+        map_rc(Sys.rule_modify(0, raw.view_of()))?
+    }
+
+    fn delete_rule(rule: Rule) fails { Error } {
+        let raw: Vec<u8> = encode_rule_rec(rule)?
+        map_rc(Sys.rule_modify(1, raw.view_of()))?
     }
 }
 
-/// Deterministic in-memory `Netlink` layer for offline testing on any OS.
+/// Deterministic read-only in-memory `Netlink` layer for offline testing on any OS.
 ///
-/// `route_lookup` performs longest-prefix match (breaking ties by lowest `priority`)
-/// filtered by address family and optional `oif_index`.
+/// Supports full RPDB policy rule matching when `snapshot.rules` is non-empty, and falls back to
+/// longest-prefix match across `snapshot.routes` when `snapshot.rules` is empty. Mutation calls
+/// fail `Error.Unsupported`; use [[MemoryStore]] + [[Netlink.MockMutable]] for mutation tests.
 pub layer Netlink.Mock(snapshot: Snapshot): Netlink {
     fn route_lookup(query: RouteQuery) -> Route fails { Error } {
-        let want_fam: Family = match query.dst {
-            .V4(_) => .Ipv4,
-            .V6(_) => .Ipv6,
-        }
-        let best_idx: Option<u64> = .None
-        let best_len: u8 = 0
-        let best_prio: u32 = 0xffff_ffff
-        for i in 0..snapshot.routes.len() {
-            let r: Route = snapshot.routes[i]
-            if r.family != want_fam { continue }
-            if query.oif_index != 0u32 && r.oif_index != query.oif_index { continue }
-            if !prefix_matches(query.dst, r.dst, r.dst_len) { continue }
-            let better: bool = match best_idx {
-                .None => true,
-                .Some(_) => r.dst_len > best_len || (r.dst_len == best_len && r.priority < best_prio),
-            }
-            if better {
-                best_idx = .Some(i)
-                best_len = r.dst_len
-                best_prio = r.priority
-            }
-        }
-        let .Some(idx) = best_idx else { fail .NotFound }
-        snapshot.routes[idx].clone()
+        lookup_in_snapshot(snapshot, query)?
     }
 
     fn list_routes(family: Family) -> Vec<Route> fails { Error } {
@@ -373,6 +1012,26 @@ pub layer Netlink.Mock(snapshot: Snapshot): Netlink {
         out
     }
 
+    fn list_rules(family: Family) -> Vec<Rule> fails { Error } {
+        let out: Vec<Rule> = []
+        for i in 0..snapshot.rules.len() {
+            if route_family_matches(family, snapshot.rules[i].family) {
+                out.push(snapshot.rules[i].clone())
+            }
+        }
+        out
+    }
+
+    fn list_nexthops(family: Family) -> Vec<NexthopObject> fails { Error } {
+        let out: Vec<NexthopObject> = []
+        for i in 0..snapshot.nexthops.len() {
+            if route_family_matches(family, snapshot.nexthops[i].family) {
+                out.push(snapshot.nexthops[i].clone())
+            }
+        }
+        out
+    }
+
     fn if_index(name: str) -> u32 fails { Error } {
         for i in 0..snapshot.links.len() {
             if snapshot.links[i].name == name { return snapshot.links[i].index }
@@ -385,5 +1044,349 @@ pub layer Netlink.Mock(snapshot: Snapshot): Netlink {
             if snapshot.links[i].index == index { return snapshot.links[i].name.clone() }
         }
         fail .NotFound
+    }
+
+    fn add_route(_spec: RouteSpec, _replace: bool) fails { Error } { fail .Unsupported }
+    fn delete_route(_spec: RouteSpec) fails { Error } { fail .Unsupported }
+    fn add_addr(_if_index: u32, _addr: std.sys.IpAddr, _prefix_len: u8, _replace: bool) fails { Error } { fail .Unsupported }
+    fn delete_addr(_if_index: u32, _addr: std.sys.IpAddr, _prefix_len: u8) fails { Error } { fail .Unsupported }
+    fn set_link_up(_if_index: u32, _up: bool) fails { Error } { fail .Unsupported }
+    fn set_link_mtu(_if_index: u32, _mtu: u32) fails { Error } { fail .Unsupported }
+    fn add_neighbor(_if_index: u32, _dst: std.sys.IpAddr, _mac: MacAddr, _permanent: bool, _replace: bool) fails { Error } { fail .Unsupported }
+    fn delete_neighbor(_if_index: u32, _dst: std.sys.IpAddr) fails { Error } { fail .Unsupported }
+    fn add_rule(_rule: Rule) fails { Error } { fail .Unsupported }
+    fn delete_rule(_rule: Rule) fails { Error } { fail .Unsupported }
+}
+
+/// Thread-safe mutable in-memory store backing [[Netlink.MockMutable]] for privilege-free
+/// route/address/link/neighbor/rule mutation testing on any OS.
+pub struct MemoryStore {
+    priv state: std.sync.Shared<std.sync.Mutex<Snapshot>>,
+}
+
+/// Creates a mutable in-memory netlink store seeded with `initial`.
+pub fn MemoryStore.new(move initial: Snapshot) -> MemoryStore {
+    MemoryStore { state: std.sync.Shared.new_mutex(move initial) }
+}
+
+/// Clones a handle to the same underlying in-memory store.
+pub fn MemoryStore.share(store: MemoryStore) -> MemoryStore {
+    MemoryStore { state: std.sync.Shared.share(store.state) }
+}
+
+/// Returns a cloned [[Snapshot]] of the store's current state.
+pub fn MemoryStore.snapshot(store: MemoryStore) -> Snapshot {
+    std.sync.Shared.with_mutex<Snapshot, Snapshot>(store.state, { mut st =>
+        let links: Vec<Link> = Vec.with_capacity(st.links.len())
+        for i in 0..st.links.len() { links.push(st.links[i].clone()) }
+        let addrs: Vec<InterfaceAddr> = Vec.with_capacity(st.addrs.len())
+        for i in 0..st.addrs.len() { addrs.push(st.addrs[i]) }
+        let routes: Vec<Route> = Vec.with_capacity(st.routes.len())
+        for i in 0..st.routes.len() { routes.push(st.routes[i].clone()) }
+        let neighbors: Vec<Neighbor> = Vec.with_capacity(st.neighbors.len())
+        for i in 0..st.neighbors.len() { neighbors.push(st.neighbors[i]) }
+        let rules: Vec<Rule> = Vec.with_capacity(st.rules.len())
+        for i in 0..st.rules.len() { rules.push(st.rules[i].clone()) }
+        let nexthops: Vec<NexthopObject> = Vec.with_capacity(st.nexthops.len())
+        for i in 0..st.nexthops.len() { nexthops.push(st.nexthops[i].clone()) }
+        Snapshot { links, addrs, routes, neighbors, rules, nexthops }
+    })
+}
+
+/// Releases this handle to `store`.
+pub fn MemoryStore.close(move store: MemoryStore) {
+    let MemoryStore { state } = move store
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn link_name_for(links: [Link], idx: u32) -> str {
+    for i in 0..links.len() {
+        if links[i].index == idx { return links[i].name.clone() }
+    }
+    ""
+}
+
+/// Mutable in-memory `Netlink` layer supporting every read and write operation offline.
+pub layer Netlink.MockMutable(store: MemoryStore): Netlink {
+    fn route_lookup(query: RouteQuery) -> Route fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<Route, Error>>(store.state, { mut st =>
+            try lookup_in_snapshot(st, query)
+        })?
+    }
+
+    fn list_routes(family: Family) -> Vec<Route> fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Vec<Route>>(store.state, { mut st =>
+            let out: Vec<Route> = []
+            for i in 0..st.routes.len() {
+                if route_family_matches(family, st.routes[i].family) { out.push(st.routes[i].clone()) }
+            }
+            out
+        })
+    }
+
+    fn list_links() -> Vec<Link> fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Vec<Link>>(store.state, { mut st =>
+            let out: Vec<Link> = Vec.with_capacity(st.links.len())
+            for i in 0..st.links.len() { out.push(st.links[i].clone()) }
+            out
+        })
+    }
+
+    fn list_addrs(family: Family) -> Vec<InterfaceAddr> fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Vec<InterfaceAddr>>(store.state, { mut st =>
+            let out: Vec<InterfaceAddr> = []
+            for i in 0..st.addrs.len() {
+                if family_matches(family, st.addrs[i].addr) { out.push(st.addrs[i]) }
+            }
+            out
+        })
+    }
+
+    fn list_neighbors(family: Family) -> Vec<Neighbor> fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Vec<Neighbor>>(store.state, { mut st =>
+            let out: Vec<Neighbor> = []
+            for i in 0..st.neighbors.len() {
+                if family_matches(family, st.neighbors[i].dst) { out.push(st.neighbors[i]) }
+            }
+            out
+        })
+    }
+
+    fn list_rules(family: Family) -> Vec<Rule> fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Vec<Rule>>(store.state, { mut st =>
+            let out: Vec<Rule> = []
+            for i in 0..st.rules.len() {
+                if route_family_matches(family, st.rules[i].family) { out.push(st.rules[i].clone()) }
+            }
+            out
+        })
+    }
+
+    fn list_nexthops(family: Family) -> Vec<NexthopObject> fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Vec<NexthopObject>>(store.state, { mut st =>
+            let out: Vec<NexthopObject> = []
+            for i in 0..st.nexthops.len() {
+                if route_family_matches(family, st.nexthops[i].family) { out.push(st.nexthops[i].clone()) }
+            }
+            out
+        })
+    }
+
+    fn if_index(name: str) -> u32 fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<u32, Error>>(store.state, { mut st =>
+            for i in 0..st.links.len() {
+                if st.links[i].name == name { return .Ok(st.links[i].index) }
+            }
+            .Err(.NotFound)
+        })?
+    }
+
+    fn if_name(index: u32) -> str fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<str, Error>>(store.state, { mut st =>
+            for i in 0..st.links.len() {
+                if st.links[i].index == index { return .Ok(st.links[i].name.clone()) }
+            }
+            .Err(.NotFound)
+        })?
+    }
+
+    fn add_route(spec: RouteSpec, replace: bool) fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<(), Error>>(store.state, { mut st =>
+            let oif_name: str = link_name_for(st.links.view_of(), spec.oif_index)
+            let nhs: Vec<Nexthop> = Vec.with_capacity(spec.nexthops.len())
+            for i in 0..spec.nexthops.len() {
+                let nh: Nexthop = spec.nexthops[i]
+                let nname: str = if nh.oif_name.is_empty() { link_name_for(st.links.view_of(), nh.oif_index) } else { nh.oif_name.clone() }
+                nhs.push(Nexthop {
+                    gateway: nh.gateway,
+                    via: nh.via,
+                    oif_index: nh.oif_index,
+                    oif_name: nname,
+                    weight: nh.weight,
+                    flags: nh.flags,
+                    encap: nh.encap.clone(),
+                })
+            }
+            let new_r: Route = Route {
+                family: spec.family,
+                dst: spec.dst,
+                dst_len: spec.dst_len,
+                gateway: spec.gateway,
+                pref_src: spec.pref_src,
+                oif_index: spec.oif_index,
+                oif_name,
+                table: spec.table,
+                priority: spec.priority,
+                mtu: spec.mtu,
+                protocol: spec.protocol,
+                scope: spec.scope,
+                kind: spec.kind,
+                flags: spec.flags,
+                nh_id: spec.nh_id,
+                via: spec.via,
+                nexthops: nhs,
+                encap: .None,
+            }
+            for i in 0..st.routes.len() {
+                let cur: Route = st.routes[i]
+                if cur.family == new_r.family && cur.dst == new_r.dst && cur.dst_len == new_r.dst_len
+                    && cur.table == new_r.table && cur.priority == new_r.priority
+                {
+                    if !replace { return .Err(.AlreadyExists) }
+                    let _ = st.routes.replace(i, move new_r) catch { NotFound => return .Err(.Protocol) }
+                    return .Ok(())
+                }
+            }
+            st.routes.push(move new_r)
+            .Ok(())
+        })?
+    }
+
+    fn delete_route(spec: RouteSpec) fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<(), Error>>(store.state, { mut st =>
+            let kept: Vec<Route> = []
+            let removed: bool = false
+            for i in 0..st.routes.len() {
+                let cur: Route = st.routes[i]
+                if !removed && cur.family == spec.family && cur.dst == spec.dst
+                    && cur.dst_len == spec.dst_len && cur.table == spec.table
+                    && (spec.priority == 0u32 || cur.priority == spec.priority)
+                {
+                    removed = true
+                } else {
+                    kept.push(cur.clone())
+                }
+            }
+            if !removed { return .Err(.NotFound) }
+            st.routes = kept
+            .Ok(())
+        })?
+    }
+
+    fn add_addr(if_index: u32, addr: std.sys.IpAddr, prefix_len: u8, replace: bool) fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<(), Error>>(store.state, { mut st =>
+            let entry: InterfaceAddr = InterfaceAddr { if_index, addr, prefix_len, scope: 0, flags: 0 }
+            for i in 0..st.addrs.len() {
+                if st.addrs[i].if_index == if_index && st.addrs[i].addr == addr && st.addrs[i].prefix_len == prefix_len {
+                    if !replace { return .Err(.AlreadyExists) }
+                    st.addrs[i] = entry
+                    return .Ok(())
+                }
+            }
+            st.addrs.push(entry)
+            .Ok(())
+        })?
+    }
+
+    fn delete_addr(if_index: u32, addr: std.sys.IpAddr, prefix_len: u8) fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<(), Error>>(store.state, { mut st =>
+            let kept: Vec<InterfaceAddr> = []
+            let removed: bool = false
+            for i in 0..st.addrs.len() {
+                if !removed && st.addrs[i].if_index == if_index && st.addrs[i].addr == addr && st.addrs[i].prefix_len == prefix_len {
+                    removed = true
+                } else {
+                    kept.push(st.addrs[i])
+                }
+            }
+            if !removed { return .Err(.NotFound) }
+            st.addrs = kept
+            .Ok(())
+        })?
+    }
+
+    fn set_link_up(if_index: u32, up: bool) fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<(), Error>>(store.state, { mut st =>
+            for i in 0..st.links.len() {
+                if st.links[i].index == if_index {
+                    let l: Link = st.links[i].clone()
+                    l.flags = if up { l.flags | IFF_UP } else { l.flags & ~IFF_UP }
+                    l.oper_state = if up { .Up } else { .Down }
+                    let _ = st.links.replace(i, move l) catch { NotFound => return .Err(.Protocol) }
+                    return .Ok(())
+                }
+            }
+            .Err(.NotFound)
+        })?
+    }
+
+    fn set_link_mtu(if_index: u32, mtu: u32) fails { Error } {
+        if mtu < 68u32 { fail .InvalidArgument }
+        std.sync.Shared.with_mutex<Snapshot, Result<(), Error>>(store.state, { mut st =>
+            for i in 0..st.links.len() {
+                if st.links[i].index == if_index {
+                    let l: Link = st.links[i].clone()
+                    l.mtu = mtu
+                    let _ = st.links.replace(i, move l) catch { NotFound => return .Err(.Protocol) }
+                    return .Ok(())
+                }
+            }
+            .Err(.NotFound)
+        })?
+    }
+
+    fn add_neighbor(if_index: u32, dst: std.sys.IpAddr, mac: MacAddr, permanent: bool, replace: bool) fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<(), Error>>(store.state, { mut st =>
+            let n: Neighbor = Neighbor {
+                if_index,
+                dst,
+                mac: .Some(mac),
+                state: if permanent { NUD_PERMANENT } else { NUD_REACHABLE },
+                flags: 0,
+            }
+            for i in 0..st.neighbors.len() {
+                if st.neighbors[i].if_index == if_index && st.neighbors[i].dst == dst {
+                    if !replace { return .Err(.AlreadyExists) }
+                    st.neighbors[i] = n
+                    return .Ok(())
+                }
+            }
+            st.neighbors.push(n)
+            .Ok(())
+        })?
+    }
+
+    fn delete_neighbor(if_index: u32, dst: std.sys.IpAddr) fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<(), Error>>(store.state, { mut st =>
+            let kept: Vec<Neighbor> = []
+            let removed: bool = false
+            for i in 0..st.neighbors.len() {
+                if !removed && st.neighbors[i].if_index == if_index && st.neighbors[i].dst == dst {
+                    removed = true
+                } else {
+                    kept.push(st.neighbors[i])
+                }
+            }
+            if !removed { return .Err(.NotFound) }
+            st.neighbors = kept
+            .Ok(())
+        })?
+    }
+
+    fn add_rule(rule: Rule) fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<(), Error>>(store.state, { mut st =>
+            for i in 0..st.rules.len() {
+                if st.rules[i] == rule { return .Err(.AlreadyExists) }
+            }
+            st.rules.push(rule.clone())
+            .Ok(())
+        })?
+    }
+
+    fn delete_rule(rule: Rule) fails { Error } {
+        std.sync.Shared.with_mutex<Snapshot, Result<(), Error>>(store.state, { mut st =>
+            let kept: Vec<Rule> = []
+            let removed: bool = false
+            for i in 0..st.rules.len() {
+                if !removed && st.rules[i] == rule {
+                    removed = true
+                } else {
+                    kept.push(st.rules[i].clone())
+                }
+            }
+            if !removed { return .Err(.NotFound) }
+            st.rules = kept
+            .Ok(())
+        })?
     }
 }

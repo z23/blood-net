@@ -1,5 +1,7 @@
 /* Windows IP Helper unprivileged ICMP shim for `net.icmp`.
  *
+ * Temporary FFI shim tracked under `anomalyco/blood#1848`, `GAP-NET-07`, and `GAP-NET-08`.
+ *
  * Uses `IcmpCreateFile` / `Icmp6CreateFile`, `IcmpSendEcho2Ex` / `Icmp6SendEcho2` with
  * per-probe Win32 events, `WaitForMultipleObjects`, `IcmpParseReplies` / `Icmp6ParseReplies`,
  * and `GetBestRoute2` — matching the non-blocking send/wait/recv model of Linux and macOS. */
@@ -35,19 +37,45 @@ typedef struct {
 } win_slot_t;
 
 typedef struct {
-    HANDLE   icmp_handle;
-    uint8_t  family;
-    uint8_t  dont_fragment;
-    uint32_t if_index;
-    win_slot_t slots[BLOOD_WIN_MAX_INFLIGHT];
+    HANDLE            icmp_handle;
+    uint8_t           family;
+    uint8_t           dont_fragment;
+    uint32_t          if_index;
+    blood_icmp_addr_t source;
+    win_slot_t        slots[BLOOD_WIN_MAX_INFLIGHT];
 } win_icmp_handle_t;
+
+static INIT_ONCE g_wsa_once = INIT_ONCE_STATIC_INIT;
+static int g_wsa_ok = 0;
+
+static BOOL CALLBACK init_wsa_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+        g_wsa_ok = 1;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static int ensure_wsa(void) {
+    InitOnceExecuteOnce(&g_wsa_once, init_wsa_once, NULL, NULL);
+    return g_wsa_ok ? 0 : EIO;
+}
 
 static int64_t win_mono_ns(void) {
     static LARGE_INTEGER freq = {0};
     if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    if (freq.QuadPart <= 0) return 0;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    return (freq.QuadPart > 0) ? (int64_t)((now.QuadPart * 1000000000LL) / freq.QuadPart) : 0;
+    uint64_t ticks = (uint64_t)now.QuadPart;
+    uint64_t f = (uint64_t)freq.QuadPart;
+    uint64_t secs = ticks / f;
+    uint64_t rem = ticks % f;
+    return (int64_t)(secs * 1000000000ULL + (rem * 1000000000ULL) / f);
 }
 
 static int64_t win_wall_ns(void) {
@@ -124,17 +152,24 @@ int32_t blood_icmp_open(
     size_t iface_len,
     int64_t *out_handle,
     int32_t *out_fd,
-    uint16_t *out_local_id
+    uint16_t *out_local_id,
+    int32_t *out_is_raw
 ) {
-    if (opts == NULL || out_handle == NULL || out_fd == NULL || out_local_id == NULL) return EINVAL;
+    if (opts == NULL || out_handle == NULL || out_fd == NULL || out_local_id == NULL || out_is_raw == NULL) {
+        return EINVAL;
+    }
     if (opts->family != BLOOD_ICMP_FAM_V4 && opts->family != BLOOD_ICMP_FAM_V6) return EAFNOSUPPORT;
     if (opts->dscp != 0) return ENOTSUP;
+    if (opts->mode == BLOOD_ICMP_MODE_RAW) return ENOTSUP;
+    if (opts->source.family != BLOOD_ICMP_FAM_NONE && opts->source.family != opts->family) {
+        return EAFNOSUPPORT;
+    }
 
     const int v6 = (opts->family == BLOOD_ICMP_FAM_V6);
     if (v6 && opts->dont_fragment != 0) return ENOTSUP;
 
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return EIO;
+    int wsa_err = ensure_wsa();
+    if (wsa_err != 0) return wsa_err;
 
     uint32_t if_index = opts->if_index;
     if (iface_len > 0) {
@@ -156,10 +191,12 @@ int32_t blood_icmp_open(
     h->family = opts->family;
     h->dont_fragment = opts->dont_fragment;
     h->if_index = if_index;
+    h->source = opts->source;
 
     *out_handle = (int64_t)(intptr_t)h;
     *out_fd = -1;
     *out_local_id = 0;
+    *out_is_raw = 0;
     return 0;
 }
 
@@ -167,13 +204,14 @@ int32_t blood_icmp_close(int64_t handle) {
     if (handle == 0) return 0;
     win_icmp_handle_t *h = (win_icmp_handle_t *)(intptr_t)handle;
     if (h->icmp_handle != INVALID_HANDLE_VALUE) {
+        /* Closing the ICMP handle cancels all pending async operations and signals their events. */
         IcmpCloseHandle(h->icmp_handle);
         h->icmp_handle = INVALID_HANDLE_VALUE;
     }
     for (int i = 0; i < BLOOD_WIN_MAX_INFLIGHT; ++i) {
         if (h->slots[i].active) {
-            if (h->slots[i].event != NULL) {
-                WaitForSingleObject(h->slots[i].event, 100);
+            if (!h->slots[i].completed && h->slots[i].event != NULL) {
+                WaitForSingleObject(h->slots[i].event, INFINITE);
             }
             free_slot(&h->slots[i]);
         }
@@ -188,6 +226,7 @@ int32_t blood_icmp_send_echo(
     uint8_t ttl,
     uint16_t ident,
     uint16_t seq,
+    uint32_t timeout_ms,
     const uint8_t *packet_ptr,
     size_t packet_len,
     blood_icmp_send_info_t *out_info
@@ -214,7 +253,7 @@ int32_t blood_icmp_send_echo(
     memset(slot, 0, sizeof(*slot));
     slot->payload_len = (uint16_t)pay_len;
     slot->payload = (uint8_t *)malloc(pay_len > 0 ? pay_len : 1);
-    slot->reply_buf_len = (DWORD)(pay_len + 256);
+    slot->reply_buf_len = (DWORD)(pay_len + sizeof(ICMPV6_ECHO_REPLY) + 256);
     slot->reply_buf = (uint8_t *)calloc(1, slot->reply_buf_len);
     slot->event = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (slot->payload == NULL || slot->reply_buf == NULL || slot->event == NULL) {
@@ -228,7 +267,12 @@ int32_t blood_icmp_send_echo(
     slot->target = *dst;
     addr_to_sockaddr_inet(dst, &slot->dst_addr);
 
-    if (h->if_index != 0) {
+    if (h->source.family != BLOOD_ICMP_FAM_NONE) {
+        if (addr_to_sockaddr_inet(&h->source, &slot->src_addr) != 0) {
+            free_slot(slot);
+            return EINVAL;
+        }
+    } else if (h->if_index != 0) {
         MIB_IPFORWARD_ROW2 row;
         memset(&row, 0, sizeof(row));
         if (GetBestRoute2(NULL, h->if_index, NULL, &slot->dst_addr, 0, &row, &slot->src_addr) != NO_ERROR) {
@@ -241,6 +285,7 @@ int32_t blood_icmp_send_echo(
 
     slot->opts.Ttl = ttl ? ttl : 128;
     slot->opts.Flags = h->dont_fragment ? IP_FLAG_DF : 0;
+    DWORD eff_timeout = timeout_ms ? (DWORD)timeout_ms : 1500u;
 
     int64_t wall_ns = win_wall_ns();
     int64_t mono_ns = win_mono_ns();
@@ -250,25 +295,25 @@ int32_t blood_icmp_send_echo(
             h->icmp_handle, slot->event, NULL, NULL,
             &slot->src_addr.Ipv6, &slot->dst_addr.Ipv6,
             slot->payload, slot->payload_len, &slot->opts,
-            slot->reply_buf, slot->reply_buf_len, 1500
+            slot->reply_buf, slot->reply_buf_len, eff_timeout
         );
     } else {
         count = IcmpSendEcho2Ex(
             h->icmp_handle, slot->event, NULL, NULL,
             slot->src_addr.Ipv4.sin_addr.s_addr, slot->dst_addr.Ipv4.sin_addr.s_addr,
             slot->payload, slot->payload_len, &slot->opts,
-            slot->reply_buf, slot->reply_buf_len, 1500
+            slot->reply_buf, slot->reply_buf_len, eff_timeout
         );
     }
     DWORD err = count ? NO_ERROR : GetLastError();
     slot->active = 1;
-    if (count == 0 && err != ERROR_IO_PENDING) {
-        slot->completed = 1;
-        slot->immediate_err = err;
-        SetEvent(slot->event);
-    } else if (count != 0 && count != ERROR_IO_PENDING) {
+    if (count > 0) {
         slot->completed = 1;
         slot->immediate_err = NO_ERROR;
+        SetEvent(slot->event);
+    } else if (err != ERROR_IO_PENDING) {
+        slot->completed = 1;
+        slot->immediate_err = err;
         SetEvent(slot->event);
     }
 
@@ -324,6 +369,13 @@ int32_t blood_icmp_recv(
         memcpy(out_rx->peer.ip, rep.Address.sin6_addr, 16);
         if (IN6_IS_ADDR_LINKLOCAL((const struct in6_addr *)rep.Address.sin6_addr)) {
             out_rx->peer.scope_id = rep.Address.sin6_scope_id;
+        }
+        /* For IPv6 IP Helper replies, echoed payload bytes immediately follow ICMPV6_ECHO_REPLY. */
+        if (status == IP_SUCCESS && ready->payload_len > 0 &&
+            ready->reply_buf_len >= sizeof(ICMPV6_ECHO_REPLY) + ready->payload_len) {
+            size_t copy_n = (ready->payload_len < buf_len) ? (size_t)ready->payload_len : buf_len;
+            memcpy(buf_ptr, ready->reply_buf + sizeof(ICMPV6_ECHO_REPLY), copy_n);
+            out_rx->packet_len = (uint64_t)copy_n;
         }
     } else {
         ICMP_ECHO_REPLY rep;

@@ -1,11 +1,11 @@
-/// Linear unprivileged ICMP socket handle, mockable `Icmp` service, and probing helpers.
+/// Linear ICMP socket handle, mockable `Icmp` service, and low-level probing helpers.
 namespace net.icmp
 
 /// Linear guard ensuring every opened [[Socket]] is explicitly closed via [[Socket.close]].
 priv linear struct SocketGuard {}
 priv fn SocketGuard.close(move g: SocketGuard) { let SocketGuard {} = g }
 
-/// An owned, non-blocking, unprivileged ICMPv4 or ICMPv6 datagram socket.
+/// An owned, non-blocking ICMPv4 or ICMPv6 socket (`SOCK_DGRAM` or `SOCK_RAW`).
 ///
 /// Structurally linear: forgetting to call [[Socket.close]] is a compile-time error.
 pub struct Socket {
@@ -14,6 +14,7 @@ pub struct Socket {
     priv fd: i32,
     priv family: std.sys.IpFamily,
     priv local_id: u16,
+    priv raw_mode: bool,
 }
 
 priv fn ensure_native_target() fails { Error } {
@@ -92,28 +93,39 @@ pub fn Peer.resolve(s: str) -> Peer needs { Sys } fails { Error } {
     Peer.v6_scoped(v6, scope_id)
 }
 
-/// Opens a non-blocking, unprivileged ICMP socket for `family` with `options`.
+/// Opens a non-blocking ICMP socket for `family` with `options`.
 pub fn Socket.open(family: std.sys.IpFamily, options: OpenOptions) -> Socket needs { Sys } fails { Error } {
     ensure_native_target()?
     if options.dscp > 63 {
         fail .InvalidOption { why: "DSCP must be in 0..=63" }
     }
+    let raw_src: RawAddr = match options.source {
+        .Some(src) => {
+            if src.family() != family {
+                fail .InvalidOption { why: "source IP family does not match socket family" }
+            }
+            raw_addr_from_peer(src)
+        },
+        .None => raw_addr_empty(),
+    }
     let raw_opts: RawOpenOptions = RawOpenOptions {
+        source: raw_src,
         recv_buf_bytes: options.recv_buf_bytes,
         send_buf_bytes: options.send_buf_bytes,
         if_index: options.if_index,
         family: match family { .V4 => FAM_V4, .V6 => FAM_V6 },
         dscp: options.dscp,
         dont_fragment: if options.dont_fragment { 1u8 } else { 0u8 },
-        pad: 0,
+        mode: raw_mode(options.mode),
     }
     let handle: i64 = 0
     let fd: i32 = -1
     let local_id: u16 = 0
+    let is_raw: i32 = 0
     let rc: i32 = if std.os.target() is .Wasm {
         std.os.ENOSYS
     } else {
-        Sys.open(raw_opts, options.interface, mut handle, mut fd, mut local_id)
+        Sys.open(raw_opts, options.interface, mut handle, mut fd, mut local_id, mut is_raw)
     }
     if rc != 0 { fail .Os { code: rc, op: "open" } }
     Socket {
@@ -122,11 +134,15 @@ pub fn Socket.open(family: std.sys.IpFamily, options: OpenOptions) -> Socket nee
         fd,
         family,
         local_id,
+        raw_mode: is_raw != 0,
     }
 }
 
 /// Returns the IP family (`V4` or `V6`) of `sock`.
 pub fn Socket.family(sock: Socket) -> std.sys.IpFamily { sock.family }
+
+/// Returns `true` when `sock` is backed by a `SOCK_RAW` descriptor rather than `SOCK_DGRAM`.
+pub fn Socket.is_raw(sock: Socket) -> bool { sock.raw_mode }
 
 /// Returns the underlying POSIX file descriptor for readiness polling (`poll`/`epoll`/`kqueue`),
 /// or `.None` on Windows (which uses IP Helper event handles).
@@ -138,14 +154,16 @@ pub fn Socket.raw_fd(sock: Socket) -> Option<i32> {
 /// once bound or after the first [[Socket.send_echo]]), or `0` when the OS preserves caller IDs.
 pub fn Socket.local_id(sock: Socket) -> u16 { sock.local_id }
 
-/// Sends one ICMPv4 or ICMPv6 Echo Request to `target` with `ttl` (`0` keeps the OS default),
-/// `ident`, `seq`, and `payload`.
-pub fn Socket.send_echo(
+/// Sends one ICMPv4 or ICMPv6 Echo Request to `target` with `ttl` (`0` restores/uses the OS
+/// default), `ident`, `seq`, per-probe `timeout_ms` (used by Windows IP Helper; `0` defaults to
+/// 1500 ms), and `payload`.
+pub fn Socket.send_echo_with_timeout(
     mut sock: Socket,
     target: Peer,
     ttl: u8,
     ident: u16,
     seq: u16,
+    timeout_ms: u32,
     payload: [u8],
 ) -> SendInfo needs { Sys } fails { Error } {
     ensure_native_target()?
@@ -168,10 +186,10 @@ pub fn Socket.send_echo(
     let rc: i32 = if std.os.target() is .Wasm {
         std.os.ENOSYS
     } else {
-        Sys.send_echo(sock.handle, raw_dst, ttl, ident, seq, pkt.view_of(), mut raw_info)
+        Sys.send_echo(sock.handle, raw_dst, ttl, ident, seq, timeout_ms, pkt.view_of(), mut raw_info)
     }
     if rc != 0 { fail .Os { code: rc, op: "send_echo" } }
-    if raw_info.local_id != 0 {
+    if !sock.raw_mode && raw_info.local_id != 0 {
         sock.local_id = raw_info.local_id
     }
     SendInfo {
@@ -179,6 +197,39 @@ pub fn Socket.send_echo(
         sent_mono_ns: raw_info.sent_mono_ns,
         sent_wall_ns: raw_info.sent_wall_ns,
         local_id: if raw_info.local_id != 0 { raw_info.local_id } else { ident },
+    }
+}
+
+/// Sends one ICMPv4 or ICMPv6 Echo Request to `target` with `ttl` (`0` uses OS default),
+/// `ident`, `seq`, and `payload`.
+pub fn Socket.send_echo(
+    mut sock: Socket,
+    target: Peer,
+    ttl: u8,
+    ident: u16,
+    seq: u16,
+    payload: [u8],
+) -> SendInfo needs { Sys } fails { Error } {
+    sock.send_echo_with_timeout(target, ttl, ident, seq, 0u32, payload)?
+}
+
+/// Parses RFC 4884 / RFC 4950 (MPLS) / RFC 5837 (Interface Info) extensions carried in an
+/// [[Event.Error]] packet slice inside `buf`, returning `.None` if absent or malformed.
+pub fn extract_extensions(
+    family: std.sys.IpFamily,
+    ev: Event,
+    buf: [u8],
+) -> Option<net.wire.IcmpExtensions> {
+    match ev {
+        .Error { icmp_offset, icmp_len, .. } => {
+            if icmp_len == 0 || icmp_offset + icmp_len > buf.len() { return .None }
+            let slice: [u8] = buf[icmp_offset..icmp_offset + icmp_len]
+            match try net.wire.parse_icmp_extensions(slice, family is .V6) {
+                .Ok(ext) => ext,
+                .Err(_) => .None,
+            }
+        },
+        _ => .None,
     }
 }
 
@@ -223,6 +274,8 @@ priv fn decode_rx_event(
             os_errno: raw.os_errno,
             quoted_dst,
             quoted: .Some(.IcmpEcho { ident: raw.ident, seq: raw.seq }),
+            icmp_offset: 0,
+            icmp_len: 0,
             rx_mono_ns: raw.rx_mono_ns,
             rx_wall_ns: raw.rx_wall_ns,
             has_kernel_ts: has_kts,
@@ -261,6 +314,8 @@ priv fn decode_rx_event(
             os_errno: raw.os_errno,
             quoted_dst,
             quoted,
+            icmp_offset: 0,
+            icmp_len: 0,
             rx_mono_ns: raw.rx_mono_ns,
             rx_wall_ns: raw.rx_wall_ns,
             has_kernel_ts: has_kts,
@@ -268,7 +323,18 @@ priv fn decode_rx_event(
         })
     }
 
-    // Standard received packet (Linux Echo Reply, or Darwin Echo Reply / quoted ICMP error).
+    // Standard received packet (Linux Echo Reply / SOCK_RAW error, or Darwin packet).
+    let icmp_offset: u64 = 0
+    let icmp_end: u64 = packet.len()
+    if family is .V4 && raw.has_outer_ipv4 != 0 {
+        let outer: net.wire.Ipv4Header = net.wire.parse_ipv4_header(packet) catch {
+            e => fail .Wire(e)
+        }
+        icmp_offset = outer.ihl_bytes
+        if outer.total_len != 0u16 && outer.total_len.to_u64() <= packet.len() {
+            icmp_end = outer.total_len.to_u64()
+        }
+    }
     let decoded: net.wire.DecodedIcmp = match family {
         .V4 => net.wire.decode_icmpv4(packet, raw.has_outer_ipv4 != 0) catch {
             e => fail .Wire(e)
@@ -279,8 +345,8 @@ priv fn decode_rx_event(
     }
     match decoded {
         .EchoReply { ident, seq, payload_offset } => {
-            let pay_len: u64 = if packet.len() >= payload_offset {
-                packet.len() - payload_offset
+            let pay_len: u64 = if icmp_end >= payload_offset {
+                icmp_end - payload_offset
             } else {
                 0
             }
@@ -296,7 +362,7 @@ priv fn decode_rx_event(
                 rtt_ns_override: raw.rtt_ns_override,
             })
         },
-        .Error { kind, code, class, mtu, quoted_dst, quoted } => .Some(.Error {
+        .Error { kind, code, class, mtu, quoted_dst, quoted, .. } => .Some(.Error {
             responder,
             origin: origin_from_raw(raw.origin),
             kind,
@@ -306,6 +372,8 @@ priv fn decode_rx_event(
             os_errno: raw.os_errno,
             quoted_dst: .Some(quoted_dst),
             quoted: .Some(quoted),
+            icmp_offset,
+            icmp_len: if icmp_end >= icmp_offset { icmp_end - icmp_offset } else { 0 },
             rx_mono_ns: raw.rx_mono_ns,
             rx_wall_ns: raw.rx_wall_ns,
             has_kernel_ts: has_kts,
@@ -315,9 +383,9 @@ priv fn decode_rx_event(
 }
 
 /// Attempts one non-blocking receive from `sock` into `buf` (draining the Linux error queue
-/// before normal echo replies).
+/// before normal echo replies on `SOCK_DGRAM` sockets).
 ///
-/// On macOS, `SOCK_DGRAM` `IPPROTO_ICMP` sockets receive copies of all incoming host ICMP
+/// On macOS and on `SOCK_RAW` sockets, the kernel delivers copies of all incoming host ICMP
 /// packets, so low-level callers must drain and filter by `(responder, ident, seq)`.
 ///
 /// Returns `.None` when no event is currently queued (`EAGAIN`/`EWOULDBLOCK`).
@@ -432,9 +500,15 @@ priv fn event_matches_probe(
 
 priv fn probe_live_once(target: Peer, req: ProbeRequest) -> ProbeOutcome needs { Sys } fails { Error } {
     let sock: Socket = Socket.open(target.family(), req.open)?
-    let buf: [u8; 2048] = [0u8; 2048]
+    let min_buf: u64 = std.num.max(4096u64, req.max_packet_bytes)
+    let needed_buf: u64 = std.num.max(min_buf, req.payload.len() + 256u64)
+    let buf_len: u64 = if needed_buf > 65_535u64 { 65_535u64 } else { needed_buf }
+    let buf: Vec<u8> = Vec.filled(buf_len, 0u8)
+
     let sent: SendInfo = try {
-        sock.send_echo(target, req.ttl, req.ident, req.seq, req.payload.view_of())?
+        sock.send_echo_with_timeout(
+            target, req.ttl, req.ident, req.seq, req.timeout_ms, req.payload.view_of(),
+        )?
     } catch {
         e => {
             Socket.close(move sock)
@@ -442,7 +516,7 @@ priv fn probe_live_once(target: Peer, req: ProbeRequest) -> ProbeOutcome needs {
         }
     }
     let want_id: u16 = if sent.local_id != 0 { sent.local_id } else { req.ident }
-    let strict_id: bool = !(std.os.target() is .Linux) || want_id != 0
+    let strict_id: bool = sock.is_raw() || !(std.os.target() is .Linux) || want_id != 0
     let deadline: i64 = sent.sent_mono_ns + req.timeout_ms.to_i64() * 1_000_000
 
     let outcome: ProbeOutcome = loop {
@@ -467,7 +541,7 @@ priv fn probe_live_once(target: Peer, req: ProbeRequest) -> ProbeOutcome needs {
 
         let matched: Option<ProbeOutcome> = loop {
             let ev_opt: Option<Event> = try {
-                sock.recv(mut buf)?
+                sock.recv(mut buf.slice_mut(0, buf_len))?
             } catch {
                 Error.Wire(_) => continue,
                 e => {
@@ -527,7 +601,7 @@ pub shareable service Icmp {
     fn route_source(target: Peer, interface: str) -> RouteInfo fails { Error }
 }
 
-/// Live OS-backed layer for [[Icmp]], executing real unprivileged ICMP probes via [[Sys]].
+/// Live OS-backed layer for [[Icmp]], executing real ICMP probes via [[Sys]].
 pub layer Icmp.Live: Icmp needs { Sys } {
     fn probe(target: Peer, req: ProbeRequest) -> ProbeOutcome fails { Error } {
         probe_live_once(target, req)?
@@ -539,13 +613,16 @@ pub layer Icmp.Live: Icmp needs { Sys } {
 
 /// One scripted response rule for [[Icmp.Mock]].
 ///
-/// Optional selectors (`target`, `ttl`, `seq`) match any value when `.None`; the first matching
-/// rule in the list wins, and unmatched probes return [[ProbeOutcome.Timeout]].
+/// Optional selectors (`target`, `ttl`, `seq`, `min_payload_len`, `max_payload_len`) match any
+/// value when `.None`; the first matching rule in the list wins, and unmatched probes return
+/// [[ProbeOutcome.Timeout]].
 @derive(std.Eq, std.Show)
 pub struct MockRule {
     pub target: Option<Peer> = .None,
     pub ttl: Option<u8> = .None,
     pub seq: Option<u16> = .None,
+    pub min_payload_len: Option<u64> = .None,
+    pub max_payload_len: Option<u64> = .None,
     pub outcome: ProbeOutcome,
 }
 
@@ -575,6 +652,8 @@ pub layer Icmp.Mock(rules: Vec<MockRule>, routes: Vec<MockRoute>): Icmp {
             if r.target is .Some(t) && t != target { continue }
             if r.ttl is .Some(want_ttl) && want_ttl != req.ttl { continue }
             if r.seq is .Some(want_seq) && want_seq != req.seq { continue }
+            if r.min_payload_len is .Some(lo) && req.payload.len() < lo { continue }
+            if r.max_payload_len is .Some(hi) && req.payload.len() > hi { continue }
             return clone_outcome(r.outcome)
         }
         .Timeout

@@ -1,6 +1,9 @@
 /* Shared C11 ABI between Blood `pkg/icmp/ffi.blood` and the OS-specific ICMP shims
  * (`icmp_linux.c`, `icmp_darwin.c`, `icmp_windows.c`).
  *
+ * Temporary FFI shim tracked for future removal under `anomalyco/blood#1848`,
+ * `GAP-NET-07`, and `GAP-NET-08` in `docs/UPSTREAM_BLOOD_GAPS.md`.
+ *
  * Every struct is explicitly padded with natural alignment and verified with `_Static_assert`
  * so field layouts match `@repr(C)` in `ffi.blood` across Linux, macOS, and Windows. */
 #ifndef BLOOD_ICMP_ABI_H
@@ -14,6 +17,10 @@ _Static_assert(sizeof(void *) <= sizeof(int64_t), "pointer must fit in int64_t h
 #define BLOOD_ICMP_FAM_NONE 0u
 #define BLOOD_ICMP_FAM_V4   4u
 #define BLOOD_ICMP_FAM_V6   6u
+
+#define BLOOD_ICMP_MODE_DGRAM        0u
+#define BLOOD_ICMP_MODE_RAW          1u
+#define BLOOD_ICMP_MODE_DGRAM_OR_RAW 2u
 
 #define BLOOD_ICMP_RX_NONE       0u
 #define BLOOD_ICMP_RX_PACKET     1u
@@ -43,13 +50,14 @@ typedef struct {
 } blood_icmp_addr_t;
 
 typedef struct {
+    blood_icmp_addr_t source;
     uint32_t recv_buf_bytes;
     uint32_t send_buf_bytes;
     uint32_t if_index;
     uint8_t  family;
     uint8_t  dscp;
     uint8_t  dont_fragment;
-    uint8_t  pad;
+    uint8_t  mode;
 } blood_icmp_open_opts_t;
 
 typedef struct {
@@ -84,7 +92,7 @@ typedef struct {
 } blood_icmp_rx_t;
 
 _Static_assert(sizeof(blood_icmp_addr_t) == 24, "blood_icmp_addr_t size mismatch");
-_Static_assert(sizeof(blood_icmp_open_opts_t) == 16, "blood_icmp_open_opts_t size mismatch");
+_Static_assert(sizeof(blood_icmp_open_opts_t) == 40, "blood_icmp_open_opts_t size mismatch");
 _Static_assert(sizeof(blood_icmp_send_info_t) == 32, "blood_icmp_send_info_t size mismatch");
 _Static_assert(sizeof(blood_icmp_rx_t) == 104, "blood_icmp_rx_t size mismatch");
 
@@ -94,7 +102,8 @@ int32_t blood_icmp_open(
     size_t iface_len,
     int64_t *out_handle,
     int32_t *out_fd,
-    uint16_t *out_local_id
+    uint16_t *out_local_id,
+    int32_t *out_is_raw
 );
 
 int32_t blood_icmp_close(int64_t handle);
@@ -105,6 +114,7 @@ int32_t blood_icmp_send_echo(
     uint8_t ttl,
     uint16_t ident,
     uint16_t seq,
+    uint32_t timeout_ms,
     const uint8_t *packet_ptr,
     size_t packet_len,
     blood_icmp_send_info_t *out_info

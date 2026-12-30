@@ -1,15 +1,17 @@
 # net.icmp
 
-Unprivileged IPv4 and IPv6 ICMP datagram sockets and a mockable `net.icmp.Icmp` probing service for Blood.
+IPv4 and IPv6 ICMP sockets (`SOCK_DGRAM` and `SOCK_RAW`), ping/traceroute/PMTUD engines, and a mockable `net.icmp.Icmp` probing service for Blood.
+
+> **Temporary FFI shim — marked for future removal.** The C11 OS shims (`icmp_linux.c`, `icmp_darwin.c`, `icmp_windows.c`) exist until Blood's `std.sys.Net` supports ICMP/raw sockets and kernel packet timestamps natively (`anomalyco/blood#1848`, `GAP-NET-07`, and `GAP-NET-08` in `docs/UPSTREAM_BLOOD_GAPS.md`).
 
 ## Features
 
-- **Unprivileged by default** (no root / `CAP_NET_RAW` required):
-  - **Linux:** `SOCK_DGRAM` + `IPPROTO_ICMP` / `IPPROTO_ICMPV6`, `IP_RECVERR` / `IPV6_RECVERR` (`MSG_ERRQUEUE` + `SO_EE_OFFENDER`), `SO_TIMESTAMPNS`, `IPV6_RECVPKTINFO`, `IP_TTL` / `IPV6_UNICAST_HOPS`, `IP_TOS` / `IPV6_TCLASS` (DSCP), `IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER` (DF), and `SO_BINDTODEVICE`.
-  - **macOS:** `SOCK_DGRAM` + `IPPROTO_ICMP` / `IPPROTO_ICMPV6`, `IP_BOUND_IF` / `IPV6_BOUND_IF`, `IP_TOS` / `IPV6_TCLASS`, `IP_DONTFRAG` (IPv4), 1 MiB default socket buffers, with outer IPv4 header and quoted-error decoding in pure Blood (`net.wire`).
-  - **Windows:** IP Helper (`IcmpCreateFile` / `Icmp6CreateFile`, `IcmpSendEcho2Ex` / `Icmp6SendEcho2`, `GetBestRoute2`).
+- **Unprivileged by default, with `SOCK_RAW` fallback (`SocketMode.Dgram`, `Raw`, `DgramOrRaw`):**
+  - **Linux:** `SOCK_DGRAM` (`IP_RECVERR`/`IPV6_RECVERR`) or `SOCK_RAW` (delivers full wire ICMP errors including RFC 4884/4950 MPLS & RFC 5837 interface extensions), source-IP `bind`, `SO_TIMESTAMPNS`, `IPV6_RECVPKTINFO`, TTL/hop-limit with default restoration, DSCP, `IP_MTU_DISCOVER`/`IPV6_MTU_DISCOVER`, `SO_BINDTODEVICE`, and `getifaddrs`-backed `route_source`.
+  - **macOS:** `SOCK_DGRAM` or `SOCK_RAW`, source-IP `bind`, `IP_BOUND_IF`/`IPV6_BOUND_IF`, DSCP, `IP_DONTFRAG` (IPv4), 1 MiB default socket buffers, `getifaddrs`-backed `route_source`, and pure-Blood wire decoding (`net.wire`).
+  - **Windows:** IP Helper (`IcmpCreateFile`/`Icmp6CreateFile`, `IcmpSendEcho2Ex`/`Icmp6SendEcho2` with configurable timeout and source IP, `GetBestRoute2`).
+- **High-level probing engines (`ping_series`, `traceroute`, `discover_pmtu`):** pure over `service Icmp`, working identically against `Icmp.Live` and `Icmp.Mock`.
 - **Linear socket handle (`Socket`):** compile-time guarantee against descriptor leaks; exposes `raw_fd()` on POSIX for external `poll`/`epoll`/`kqueue` loops.
-- **Mockable `Icmp` service:** swap `Icmp.Live` for `Icmp.Mock` in tests for deterministic multi-hop traces, Packet Too Big / MTU events, and timeouts with zero sockets.
 
 ## Trust boundary
 
