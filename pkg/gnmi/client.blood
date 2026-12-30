@@ -17,11 +17,14 @@ priv fn attach_credentials(move opts: grpc.CallOptions, creds: Option<Credential
 pub struct Client {
     priv channel: grpc.Channel,
     priv credentials: Option<Credentials>,
+    priv client_id: u64,
 }
 
 /// Wraps an opened `grpc.Channel` with optional OpenConfig gNMI username/password metadata.
 pub fn Client.new(move channel: grpc.Channel, credentials: Option<Credentials>) -> Client {
-    Client { channel, credentials: credentials.clone() }
+    // Non-zero per-instance tag used to detect mismatched SubscribeStream <-> Client usage.
+    let tag: u64 = std.perf.now_ns() | 1u64
+    Client { channel, credentials: credentials.clone(), client_id: tag }
 }
 
 /// Closes the underlying HTTP/2 `grpc.Channel`.
@@ -30,15 +33,26 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.C
     grpc.Channel.close(move channel)
 }
 
-/// Invokes `/gnmi.gNMI/Capabilities`.
+/// Invokes `/gnmi.gNMI/Capabilities` with a default empty `CapabilityRequest`.
 pub fn Client.capabilities(
     mut c: Client,
     move options: grpc.CallOptions,
 ) -> CapabilityResponse
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { Error } {
+    c.capabilities_with(CapabilityRequest {}, move options)?
+}
+
+/// Invokes `/gnmi.gNMI/Capabilities` with an explicit `CapabilityRequest` (e.g. carrying extensions).
+pub fn Client.capabilities_with(
+    mut c: Client,
+    req: CapabilityRequest,
+    move options: grpc.CallOptions,
+) -> CapabilityResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
     let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
-    let req_bytes: Vec<u8> = encode_capability_request(CapabilityRequest {})
+    let req_bytes: Vec<u8> = encode_capability_request(req)
     let reply: grpc.UnaryReply = grpc.Channel.unary(mut c.channel, RPC_CAPABILITIES, req_bytes.view_of(), move opts) catch {
         st => fail map_grpc_err(st)
     }
@@ -77,16 +91,23 @@ pub fn Client.set(
     decode_set_response(reply.payload.view_of())?
 }
 
-/// Must-consume handle for an active bidirectional `/gnmi.gNMI/Subscribe` stream bound to a [[Client]].
+/// Must-consume handle for an active bidirectional `/gnmi.gNMI/Subscribe` stream bound to one [[Client]].
 pub linear struct SubscribeStream {
+    priv client_id: u64,
     priv tx: grpc.CallSender,
     priv rx: grpc.CallReceiver,
 }
 
-/// Opens a bidirectional `/gnmi.gNMI/Subscribe` stream and sends the initial `SubscribeRequest`.
-pub fn Client.subscribe(
+priv fn verify_stream_owner(s: SubscribeStream, c: Client) fails { Error } {
+    if s.client_id != c.client_id {
+        fail .Grpc { code: .FailedPrecondition, message: "SubscribeStream does not belong to this Client" }
+    }
+}
+
+/// Opens a bidirectional `/gnmi.gNMI/Subscribe` stream and sends an initial `SubscribeRequestEnvelope`.
+pub fn Client.subscribe_envelope(
     mut c: Client,
-    initial: SubscribeRequest,
+    initial: SubscribeRequestEnvelope,
     move options: grpc.CallOptions,
 ) -> SubscribeStream
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
@@ -97,23 +118,44 @@ pub fn Client.subscribe(
     }
     let tx: grpc.CallSender = pair.0
     let rx: grpc.CallReceiver = pair.1
-    let init_bytes: Vec<u8> = encode_subscribe_request(initial)
+    let init_bytes: Vec<u8> = encode_subscribe_request_envelope(initial)
     let sent = try grpc.Channel.send(mut c.channel, tx, init_bytes.view_of())
     if sent is .Err(st) {
         grpc.Channel.release(mut c.channel, rx)
         fail map_grpc_err(st)
     }
-    SubscribeStream { tx, rx }
+    SubscribeStream { client_id: c.client_id, tx, rx }
 }
 
-/// Sends an additional `SubscribeRequest` (such as `.Poll`) on an open stream.
+/// Opens a bidirectional `/gnmi.gNMI/Subscribe` stream and sends the initial `SubscribeRequest`.
+pub fn Client.subscribe(
+    mut c: Client,
+    initial: SubscribeRequest,
+    move options: grpc.CallOptions,
+) -> SubscribeStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    c.subscribe_envelope(SubscribeRequestEnvelope { request: .Some(initial.clone()), extensions: [] }, move options)?
+}
+
+/// Sends a `SubscribeRequestEnvelope` (request and/or extensions) on an open stream.
+pub fn SubscribeStream.send_envelope(
+    s: SubscribeStream,
+    mut c: Client,
+    env: SubscribeRequestEnvelope,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_stream_owner(s, c)?
+    let bytes: Vec<u8> = encode_subscribe_request_envelope(env)
+    grpc.Channel.send(mut c.channel, s.tx, bytes.view_of()) catch { st => fail map_grpc_err(st) }
+}
+
+/// Sends an additional `SubscribeRequest` (such as `.Poll` or `.Aliases`) on an open stream.
 pub fn SubscribeStream.send(
     s: SubscribeStream,
     mut c: Client,
     req: SubscribeRequest,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
-    let bytes: Vec<u8> = encode_subscribe_request(req)
-    grpc.Channel.send(mut c.channel, s.tx, bytes.view_of()) catch { st => fail map_grpc_err(st) }
+    s.send_envelope(mut c, SubscribeRequestEnvelope { request: .Some(req.clone()), extensions: [] })?
 }
 
 /// Sends a `SubscribeRequest.Poll` trigger on a `POLL`-mode telemetry stream.
@@ -124,18 +166,34 @@ pub fn SubscribeStream.poll(
     s.send(mut c, .Poll)?
 }
 
-/// Receives the next `SubscribeResponse` (`Update` notification or `SyncResponse`), or `.None` on clean EOF.
+/// Receives the next `SubscribeResponseEnvelope` (preserving extensions), or `.None` on clean EOF.
+pub fn SubscribeStream.recv_envelope(
+    s: SubscribeStream,
+    mut c: Client,
+) -> Option<SubscribeResponseEnvelope>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_stream_owner(s, c)?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch { st => fail map_grpc_err(st) }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_subscribe_response_envelope(raw.view_of())?),
+    }
+}
+
+/// Receives the next `SubscribeResponse` (`Update`, `SyncResponse`, or `Error`), or `.None` on EOF.
 pub fn SubscribeStream.recv(
     s: SubscribeStream,
     mut c: Client,
 ) -> Option<SubscribeResponse>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { Error } {
-    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch { st => fail map_grpc_err(st) }
-    match next {
-        .None => .None,
-        .Some(raw) => .Some(decode_subscribe_response(raw.view_of())?),
+    let next: Option<SubscribeResponseEnvelope> = s.recv_envelope(mut c)?
+    let .Some(env) = next else { return .None }
+    let .Some(resp) = env.response else {
+        fail .Proto { detail: "missing SubscribeResponse oneof" }
     }
+    .Some(resp)
 }
 
 /// Consumes `s`, half-closes the request side, and releases the gRPC call slot on `c`.
@@ -143,16 +201,113 @@ pub fn SubscribeStream.close(
     move s: SubscribeStream,
     mut c: Client,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let SubscribeStream { tx, rx } = move s
-    let _hc = try grpc.Channel.half_close(mut c.channel, tx)
-    grpc.Channel.release(mut c.channel, rx)
+    let SubscribeStream { client_id, tx, rx } = move s
+    if client_id == c.client_id {
+        let _hc = try grpc.Channel.half_close(mut c.channel, tx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
 }
 
-/// Mockable high-level gNMI service for deterministic offline testing.
+/// Connection configuration for [[Gnmi.Live]].
+@derive(std.Eq, std.Show)
+pub struct LiveConfig {
+    pub host: str,
+    pub port: u16 = DEFAULT_PORT,
+    pub credentials: Option<Credentials> = .None,
+    /// When `true`, connects with TLS 1.3 using `ca_pem` (or system roots when `.None`).
+    pub use_tls: bool = false,
+    /// Optional PEM-encoded trust-anchor CA bundle for TLS verification.
+    pub ca_pem: Option<Vec<u8>> = .None,
+    pub timeout_ms: u64 = 15_000,
+    pub allow_private_ips: bool = false,
+}
+
+priv fn open_live_client(config: LiveConfig) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { Error } {
+    if !config.use_tls && config.ca_pem is .Some(_) {
+        fail .Grpc { code: .InvalidArgument, message: "ca_pem requires use_tls: true" }
+    }
+    let cfg: grpc.ChannelConfig = if config.use_tls {
+        let roots: tls.TrustStore = match config.ca_pem {
+            .Some(pem) => tls.TrustStore.from_pem(pem.view_of()) catch {
+                e => fail .Grpc { code: .InvalidArgument, message: std.text.show(e) }
+            },
+            .None => tls.TrustStore.system() catch {
+                e => fail .Grpc { code: .Internal, message: std.text.show(e) }
+            },
+        }
+        grpc.ChannelConfig.tls(config.host, config.port, move roots) catch { st => fail map_grpc_err(st) }
+    } else {
+        grpc.ChannelConfig.cleartext(config.host, config.port) catch { st => fail map_grpc_err(st) }
+    }
+    let cfg2: grpc.ChannelConfig = if config.allow_private_ips { cfg.with_private_ips() } else { move cfg }
+    let cfg3: grpc.ChannelConfig = cfg2.with_connect_timeout_ms(config.timeout_ms).with_default_timeout_ms(config.timeout_ms)
+    let ch: grpc.Channel = grpc.Channel.open(move cfg3) catch { st => fail map_grpc_err(st) }
+    Client.new(move ch, config.credentials)
+}
+
+/// Mockable high-level gNMI service for production wiring ([[Gnmi.Live]]) and offline tests ([[Gnmi.Mock]]).
 pub shareable service Gnmi {
     fn capabilities() -> CapabilityResponse fails { Error }
     fn get(req: GetRequest) -> GetResponse fails { Error }
     fn set(req: SetRequest) -> SetResponse fails { Error }
+    /// Executes a `ONCE` subscription (or reads until `SyncResponse(true)` / EOF) and returns all responses.
+    fn subscribe_once(list: SubscriptionList) -> Vec<SubscribeResponse> fails { Error }
+}
+
+/// Live gRPC-backed layer for [[Gnmi]].
+pub layer Gnmi.Live(config: LiveConfig): Gnmi
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    fn capabilities() -> CapabilityResponse fails { Error } {
+        let client: Client = open_live_client(config)?
+        defer Client.close(move client)
+        client.capabilities(grpc.CallOptions.default())?
+    }
+
+    fn get(req: GetRequest) -> GetResponse fails { Error } {
+        let client: Client = open_live_client(config)?
+        defer Client.close(move client)
+        client.get(req, grpc.CallOptions.default())?
+    }
+
+    fn set(req: SetRequest) -> SetResponse fails { Error } {
+        let client: Client = open_live_client(config)?
+        defer Client.close(move client)
+        client.set(req, grpc.CallOptions.default())?
+    }
+
+    fn subscribe_once(list: SubscriptionList) -> Vec<SubscribeResponse> fails { Error } {
+        let client: Client = open_live_client(config)?
+        defer Client.close(move client)
+        let req_list: SubscriptionList = SubscriptionList {
+            prefix: list.prefix.clone(),
+            subscriptions: list.subscriptions.clone(),
+            qos_marking: list.qos_marking,
+            mode: .Once,
+            allow_aggregation: list.allow_aggregation,
+            use_models: list.use_models.clone(),
+            encoding: list.encoding,
+            updates_only: list.updates_only,
+        }
+        let stream: SubscribeStream = client.subscribe(.Subscribe(req_list), grpc.CallOptions.default())?
+        let out: Vec<SubscribeResponse> = []
+        let loop_res: Result<(), Error> = try {
+            loop {
+                let next: Option<SubscribeResponse> = stream.recv(mut client)?
+                let .Some(resp) = next else { break }
+                let done: bool = resp is .SyncResponse(true)
+                out.push(move resp)
+                if done { break }
+            }
+            .Ok(())
+        } catch { e => .Err(e) }
+        SubscribeStream.close(move stream, mut client)
+        match loop_res {
+            .Ok(_) => out,
+            .Err(e) => fail e,
+        }
+    }
 }
 
 /// Static fixture data backing [[Gnmi.Mock]].
@@ -160,6 +315,7 @@ pub struct MockDevice {
     pub capabilities: CapabilityResponse = CapabilityResponse {},
     pub get_response: GetResponse = GetResponse {},
     pub set_response: SetResponse = SetResponse {},
+    pub subscribe_responses: Vec<SubscribeResponse> = [],
 }
 
 /// Deterministic in-memory `Gnmi` layer for offline tests.
@@ -167,4 +323,7 @@ pub layer Gnmi.Mock(device: MockDevice): Gnmi {
     fn capabilities() -> CapabilityResponse fails { Error } { device.capabilities.clone() }
     fn get(_req: GetRequest) -> GetResponse fails { Error } { device.get_response.clone() }
     fn set(_req: SetRequest) -> SetResponse fails { Error } { device.set_response.clone() }
+    fn subscribe_once(_list: SubscriptionList) -> Vec<SubscribeResponse> fails { Error } {
+        device.subscribe_responses.clone()
+    }
 }
