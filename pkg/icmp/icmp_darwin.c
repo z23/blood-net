@@ -361,15 +361,27 @@ int32_t blood_icmp_recv(
     if (n < 0) return (errno == EWOULDBLOCK) ? EAGAIN : errno;
 
     const int v6 = (h->family == BLOOD_ICMP_FAM_V6);
+    size_t pkt_len = (size_t)n;
+    if (!v6) {
+        /* On Darwin/XNU, IPv4 SOCK_DGRAM and SOCK_RAW ICMP sockets prepend an outer IPv4 header
+         * whose ip_len (minus ihl) and ip_off fields are in host byte order. Strip the outer IPv4
+         * header here so net.wire decodes the bare ICMPv4 message cleanly regardless of DF/len. */
+        if (pkt_len < 20u || (buf_ptr[0] >> 4) != 4u) return EPROTO;
+        size_t ihl = (size_t)(buf_ptr[0] & 0x0fu) * 4u;
+        if (ihl < 20u || ihl > pkt_len) return EPROTO;
+        pkt_len -= ihl;
+        if (pkt_len > 0u) memmove(buf_ptr, buf_ptr + ihl, pkt_len);
+    }
+
     memset(out_rx, 0, sizeof(*out_rx));
     out_rx->kind = BLOOD_ICMP_RX_PACKET;
     out_rx->origin = v6 ? BLOOD_ICMP_ORIGIN_ICMP6 : BLOOD_ICMP_ORIGIN_ICMP4;
     out_rx->rx_mono_ns = clock_ns(CLOCK_MONOTONIC);
     out_rx->rx_wall_ns = clock_ns(CLOCK_REALTIME);
     out_rx->rtt_ns_override = -1;
-    out_rx->packet_len = (uint64_t)n;
+    out_rx->packet_len = (uint64_t)pkt_len;
     out_rx->has_kernel_ts = 0;
-    out_rx->has_outer_ipv4 = v6 ? 0u : 1u;
+    out_rx->has_outer_ipv4 = 0u;
     sockaddr_to_addr((const struct sockaddr *)&peer_ss, &out_rx->peer);
     return 0;
 }

@@ -11,37 +11,43 @@ int32_t blood_nl_route_lookup(const blood_nl_route_query_t *q, uint8_t *b, size_
 
 int32_t blood_nl_list_routes(uint8_t f, uint8_t *b, size_t l, uint32_t *c, uint64_t *n) {
     (void)f; (void)b; (void)l;
-    if (c) *c = 0; if (n) *n = 0;
+    if (c) *c = 0;
+    if (n) *n = 0;
     return BLOOD_NL_ERR_UNSUPPORTED;
 }
 
 int32_t blood_nl_list_links(uint8_t *b, size_t l, uint32_t *c, uint64_t *n) {
     (void)b; (void)l;
-    if (c) *c = 0; if (n) *n = 0;
+    if (c) *c = 0;
+    if (n) *n = 0;
     return BLOOD_NL_ERR_UNSUPPORTED;
 }
 
 int32_t blood_nl_list_addrs(uint8_t f, uint8_t *b, size_t l, uint32_t *c, uint64_t *n) {
     (void)f; (void)b; (void)l;
-    if (c) *c = 0; if (n) *n = 0;
+    if (c) *c = 0;
+    if (n) *n = 0;
     return BLOOD_NL_ERR_UNSUPPORTED;
 }
 
 int32_t blood_nl_list_neighbors(uint8_t f, uint8_t *b, size_t l, uint32_t *c, uint64_t *n) {
     (void)f; (void)b; (void)l;
-    if (c) *c = 0; if (n) *n = 0;
+    if (c) *c = 0;
+    if (n) *n = 0;
     return BLOOD_NL_ERR_UNSUPPORTED;
 }
 
 int32_t blood_nl_list_rules(uint8_t f, uint8_t *b, size_t l, uint32_t *c, uint64_t *n) {
     (void)f; (void)b; (void)l;
-    if (c) *c = 0; if (n) *n = 0;
+    if (c) *c = 0;
+    if (n) *n = 0;
     return BLOOD_NL_ERR_UNSUPPORTED;
 }
 
 int32_t blood_nl_list_nexthops(uint8_t f, uint8_t *b, size_t l, uint32_t *c, uint64_t *n) {
     (void)f; (void)b; (void)l;
-    if (c) *c = 0; if (n) *n = 0;
+    if (c) *c = 0;
+    if (n) *n = 0;
     return BLOOD_NL_ERR_UNSUPPORTED;
 }
 
@@ -77,7 +83,8 @@ int32_t blood_nl_rule_modify(int32_t d, const uint8_t *b, size_t l) {
 
 int32_t blood_nl_monitor_open(uint32_t g, int64_t *h, int32_t *fd) {
     (void)g;
-    if (h) *h = 0; if (fd) *fd = -1;
+    if (h) *h = 0;
+    if (fd) *fd = -1;
     return BLOOD_NL_ERR_UNSUPPORTED;
 }
 
@@ -89,7 +96,8 @@ int32_t blood_nl_monitor_wait(int64_t h, int32_t t, int32_t *r) {
 
 int32_t blood_nl_monitor_recv(int64_t h, uint8_t *b, size_t l, uint16_t *k, uint64_t *w) {
     (void)h; (void)b; (void)l;
-    if (k) *k = BLOOD_NL_EV_NONE; if (w) *w = 0;
+    if (k) *k = BLOOD_NL_EV_NONE;
+    if (w) *w = 0;
     return BLOOD_NL_ERR_UNSUPPORTED;
 }
 

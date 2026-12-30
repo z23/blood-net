@@ -22,6 +22,7 @@
 typedef struct {
     int               active;
     int               completed;
+    int               needs_parse;
     HANDLE            event;
     uint8_t          *payload;
     uint16_t          payload_len;
@@ -47,6 +48,8 @@ typedef struct {
 
 static INIT_ONCE g_wsa_once = INIT_ONCE_STATIC_INIT;
 static int g_wsa_ok = 0;
+static INIT_ONCE g_qpc_once = INIT_ONCE_STATIC_INIT;
+static uint64_t g_qpc_freq = 0;
 
 static BOOL CALLBACK init_wsa_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once;
@@ -60,22 +63,31 @@ static BOOL CALLBACK init_wsa_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     return FALSE;
 }
 
+static BOOL CALLBACK init_qpc_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    LARGE_INTEGER freq = {0};
+    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+        g_qpc_freq = (uint64_t)freq.QuadPart;
+    }
+    return TRUE;
+}
+
 static int ensure_wsa(void) {
     InitOnceExecuteOnce(&g_wsa_once, init_wsa_once, NULL, NULL);
     return g_wsa_ok ? 0 : EIO;
 }
 
 static int64_t win_mono_ns(void) {
-    static LARGE_INTEGER freq = {0};
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
-    if (freq.QuadPart <= 0) return 0;
+    InitOnceExecuteOnce(&g_qpc_once, init_qpc_once, NULL, NULL);
+    if (g_qpc_freq == 0) return 0;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     uint64_t ticks = (uint64_t)now.QuadPart;
-    uint64_t f = (uint64_t)freq.QuadPart;
-    uint64_t secs = ticks / f;
-    uint64_t rem = ticks % f;
-    return (int64_t)(secs * 1000000000ULL + (rem * 1000000000ULL) / f);
+    uint64_t secs = ticks / g_qpc_freq;
+    uint64_t rem = ticks % g_qpc_freq;
+    return (int64_t)(secs * 1000000000ULL + (rem * 1000000000ULL) / g_qpc_freq);
 }
 
 static int64_t win_wall_ns(void) {
@@ -127,12 +139,12 @@ static uint8_t classify_ip_status(DWORD status, int v6) {
     case IP_PACKET_TOO_BIG:
         return BLOOD_ICMP_WIN_CLASS_TOO_BIG;
     case IP_DEST_PROHIBITED:
+        /* Note: IP_DEST_PROT_UNREACHABLE shares value 11004 with IP_DEST_PROHIBITED in <ipexport.h>. */
         return v6 ? BLOOD_ICMP_WIN_CLASS_FILTERED : BLOOD_ICMP_WIN_CLASS_UNREACHABLE;
     case IP_DEST_UNREACHABLE:
     case IP_DEST_NET_UNREACHABLE:
     case IP_DEST_HOST_UNREACHABLE:
     case IP_DEST_PORT_UNREACHABLE:
-    case IP_DEST_PROT_UNREACHABLE:
         return BLOOD_ICMP_WIN_CLASS_UNREACHABLE;
     default:
         return BLOOD_ICMP_WIN_CLASS_OTHER;
@@ -204,9 +216,9 @@ int32_t blood_icmp_close(int64_t handle) {
     if (handle == 0) return 0;
     win_icmp_handle_t *h = (win_icmp_handle_t *)(intptr_t)handle;
     if (h->icmp_handle != INVALID_HANDLE_VALUE) {
-        /* Closing the ICMP handle cancels all pending async operations and signals their events. */
-        IcmpCloseHandle(h->icmp_handle);
-        h->icmp_handle = INVALID_HANDLE_VALUE;
+        /* Cancel pending async IRPs first, wait for every kernel completion to release
+         * reply_buf/event safely, and only then close the ICMP handle. */
+        (void)CancelIoEx(h->icmp_handle, NULL);
     }
     for (int i = 0; i < BLOOD_WIN_MAX_INFLIGHT; ++i) {
         if (h->slots[i].active) {
@@ -215,6 +227,10 @@ int32_t blood_icmp_close(int64_t handle) {
             }
             free_slot(&h->slots[i]);
         }
+    }
+    if (h->icmp_handle != INVALID_HANDLE_VALUE) {
+        IcmpCloseHandle(h->icmp_handle);
+        h->icmp_handle = INVALID_HANDLE_VALUE;
     }
     free(h);
     return 0;
@@ -309,12 +325,16 @@ int32_t blood_icmp_send_echo(
     slot->active = 1;
     if (count > 0) {
         slot->completed = 1;
+        slot->needs_parse = 0;
         slot->immediate_err = NO_ERROR;
         SetEvent(slot->event);
     } else if (err != ERROR_IO_PENDING) {
         slot->completed = 1;
+        slot->needs_parse = 0;
         slot->immediate_err = err;
         SetEvent(slot->event);
+    } else {
+        slot->needs_parse = 1;
     }
 
     memset(out_info, 0, sizeof(*out_info));
@@ -333,78 +353,103 @@ int32_t blood_icmp_recv(
 ) {
     if (handle == 0 || buf_ptr == NULL || buf_len == 0 || out_rx == NULL) return EINVAL;
     win_icmp_handle_t *h = (win_icmp_handle_t *)(intptr_t)handle;
-
-    win_slot_t *ready = NULL;
-    for (int i = 0; i < BLOOD_WIN_MAX_INFLIGHT; ++i) {
-        if (!h->slots[i].active) continue;
-        if (h->slots[i].completed || WaitForSingleObject(h->slots[i].event, 0) == WAIT_OBJECT_0) {
-            ready = &h->slots[i];
-            break;
-        }
-    }
-    if (ready == NULL) return EAGAIN;
-
     const int v6 = (h->family == BLOOD_ICMP_FAM_V6);
-    DWORD count = v6
-        ? Icmp6ParseReplies(ready->reply_buf, ready->reply_buf_len)
-        : IcmpParseReplies(ready->reply_buf, ready->reply_buf_len);
-    DWORD err = ready->immediate_err ? ready->immediate_err : (count ? NO_ERROR : GetLastError());
 
-    memset(out_rx, 0, sizeof(*out_rx));
-    out_rx->rx_mono_ns = win_mono_ns();
-    out_rx->rx_wall_ns = win_wall_ns();
-    out_rx->origin = BLOOD_ICMP_ORIGIN_IPHELPER;
-    out_rx->ident = ready->ident;
-    out_rx->seq = ready->seq;
-    out_rx->target = ready->target;
+    for (;;) {
+        win_slot_t *ready = NULL;
+        for (int i = 0; i < BLOOD_WIN_MAX_INFLIGHT; ++i) {
+            if (!h->slots[i].active) continue;
+            if (h->slots[i].completed || WaitForSingleObject(h->slots[i].event, 0) == WAIT_OBJECT_0) {
+                ready = &h->slots[i];
+                break;
+            }
+        }
+        if (ready == NULL) return EAGAIN;
 
-    DWORD status = err;
-    DWORD rtt_ms = 0;
-    if (v6) {
-        ICMPV6_ECHO_REPLY rep;
-        memcpy(&rep, ready->reply_buf, sizeof(rep));
-        if (err == NO_ERROR || rep.Status == err) status = rep.Status;
-        rtt_ms = rep.RoundTripTime;
-        out_rx->peer.family = BLOOD_ICMP_FAM_V6;
-        memcpy(out_rx->peer.ip, rep.Address.sin6_addr, 16);
-        if (IN6_IS_ADDR_LINKLOCAL((const struct in6_addr *)rep.Address.sin6_addr)) {
-            out_rx->peer.scope_id = rep.Address.sin6_scope_id;
-        }
-        /* For IPv6 IP Helper replies, echoed payload bytes immediately follow ICMPV6_ECHO_REPLY. */
-        if (status == IP_SUCCESS && ready->payload_len > 0 &&
-            ready->reply_buf_len >= sizeof(ICMPV6_ECHO_REPLY) + ready->payload_len) {
-            size_t copy_n = (ready->payload_len < buf_len) ? (size_t)ready->payload_len : buf_len;
-            memcpy(buf_ptr, ready->reply_buf + sizeof(ICMPV6_ECHO_REPLY), copy_n);
-            out_rx->packet_len = (uint64_t)copy_n;
-        }
-    } else {
-        ICMP_ECHO_REPLY rep;
-        memcpy(&rep, ready->reply_buf, sizeof(rep));
-        if (err == NO_ERROR || rep.Status == err) status = rep.Status;
-        rtt_ms = rep.RoundTripTime;
-        out_rx->peer.family = BLOOD_ICMP_FAM_V4;
-        memcpy(out_rx->peer.ip, &rep.Address, 4);
-        if (rep.Data != NULL && rep.DataSize > 0) {
-            size_t copy_n = (rep.DataSize < buf_len) ? (size_t)rep.DataSize : buf_len;
-            memcpy(buf_ptr, rep.Data, copy_n);
-            out_rx->packet_len = (uint64_t)copy_n;
-        }
-    }
+        memset(out_rx, 0, sizeof(*out_rx));
+        out_rx->rx_mono_ns = win_mono_ns();
+        out_rx->rx_wall_ns = win_wall_ns();
+        out_rx->origin = BLOOD_ICMP_ORIGIN_IPHELPER;
+        out_rx->ident = ready->ident;
+        out_rx->seq = ready->seq;
+        out_rx->target = ready->target;
 
-    out_rx->rtt_ns_override = (int64_t)rtt_ms * 1000000LL;
-    out_rx->os_errno = (int32_t)status;
-    if (status == IP_SUCCESS) {
-        out_rx->kind = BLOOD_ICMP_RX_WIN_REPLY;
-    } else if (status == IP_REQ_TIMED_OUT) {
-        free_slot(ready);
-        return EAGAIN;
-    } else {
+        if (ready->immediate_err != NO_ERROR) {
+            DWORD status = ready->immediate_err;
+            out_rx->peer = ready->target;
+            out_rx->rtt_ns_override = 0;
+            out_rx->os_errno = (int32_t)status;
+            if (status == IP_REQ_TIMED_OUT) {
+                free_slot(ready);
+                continue;
+            }
+            out_rx->kind = BLOOD_ICMP_RX_WIN_ERROR;
+            out_rx->win_class = classify_ip_status(status, v6);
+            free_slot(ready);
+            return 0;
+        }
+
+        DWORD count = 1;
+        DWORD err = NO_ERROR;
+        if (ready->needs_parse) {
+            count = v6
+                ? Icmp6ParseReplies(ready->reply_buf, ready->reply_buf_len)
+                : IcmpParseReplies(ready->reply_buf, ready->reply_buf_len);
+            err = count ? NO_ERROR : GetLastError();
+        }
+
+        DWORD status = err;
+        DWORD rtt_ms = 0;
+        if (count > 0) {
+            if (v6) {
+                ICMPV6_ECHO_REPLY rep;
+                memcpy(&rep, ready->reply_buf, sizeof(rep));
+                status = rep.Status;
+                rtt_ms = rep.RoundTripTime;
+                out_rx->peer.family = BLOOD_ICMP_FAM_V6;
+                memcpy(out_rx->peer.ip, rep.Address.sin6_addr, 16);
+                if (IN6_IS_ADDR_LINKLOCAL((const struct in6_addr *)rep.Address.sin6_addr)) {
+                    out_rx->peer.scope_id = rep.Address.sin6_scope_id;
+                }
+                if (status == IP_SUCCESS && ready->payload_len > 0 &&
+                    ready->reply_buf_len >= sizeof(ICMPV6_ECHO_REPLY) + ready->payload_len) {
+                    size_t copy_n = (ready->payload_len < buf_len) ? (size_t)ready->payload_len : buf_len;
+                    memcpy(buf_ptr, ready->reply_buf + sizeof(ICMPV6_ECHO_REPLY), copy_n);
+                    out_rx->packet_len = (uint64_t)copy_n;
+                }
+            } else {
+                ICMP_ECHO_REPLY rep;
+                memcpy(&rep, ready->reply_buf, sizeof(rep));
+                status = rep.Status;
+                rtt_ms = rep.RoundTripTime;
+                out_rx->peer.family = BLOOD_ICMP_FAM_V4;
+                memcpy(out_rx->peer.ip, &rep.Address, 4);
+                if (rep.Data != NULL && rep.DataSize > 0) {
+                    size_t copy_n = (rep.DataSize < buf_len) ? (size_t)rep.DataSize : buf_len;
+                    memcpy(buf_ptr, rep.Data, copy_n);
+                    out_rx->packet_len = (uint64_t)copy_n;
+                }
+            }
+        } else {
+            out_rx->peer = ready->target;
+        }
+
+        out_rx->rtt_ns_override = (int64_t)rtt_ms * 1000000LL;
+        out_rx->os_errno = (int32_t)status;
+        if (status == IP_SUCCESS) {
+            out_rx->kind = BLOOD_ICMP_RX_WIN_REPLY;
+            free_slot(ready);
+            return 0;
+        }
+        if (status == IP_REQ_TIMED_OUT) {
+            free_slot(ready);
+            continue;
+        }
         out_rx->kind = BLOOD_ICMP_RX_WIN_ERROR;
         out_rx->win_class = classify_ip_status(status, v6);
+        free_slot(ready);
+        return 0;
     }
-
-    free_slot(ready);
-    return 0;
 }
 
 int32_t blood_icmp_wait(int64_t handle, int32_t timeout_ms, int32_t *out_ready) {

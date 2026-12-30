@@ -893,8 +893,9 @@ static int encode_nexthop_msg_var(const struct nlmsghdr *nlh, uint8_t want_af, r
     rb_u16(rb, 0u);
     for (size_t i = 0; i < grp_count; ++i) {
         rb_u32(rb, grp[i].id);
-        rb_u8(rb, grp[i].weight);
-        rb_u8(rb, 0u); rb_u8(rb, 0u); rb_u8(rb, 0u);
+        uint16_t w = (uint16_t)grp[i].weight + 1u;
+        rb_u16(rb, w);
+        rb_u16(rb, 0u);
     }
     if (!rb->oom && rb->len >= 4u) {
         put_u32_le(rb->data, (uint32_t)rb->len);
@@ -914,6 +915,7 @@ int32_t blood_nl_route_lookup(
 
     uint8_t af = family_to_af(query->family);
     if (af != AF_INET && af != AF_INET6) return BLOOD_NL_ERR_INVAL;
+    if (query->dscp > 63u) return BLOOD_NL_ERR_INVAL;
     size_t addr_len = (af == AF_INET) ? 4u : 16u;
 
     int fd = open_netlink_socket(0u, 0);
@@ -1337,7 +1339,7 @@ int32_t blood_nl_route_modify(
         if (append_rta(&req.nlh, sizeof(req.raw), RTA_PRIORITY, &priority, sizeof(priority)) < 0) return BLOOD_NL_ERR_INVAL;
     }
     if (mtu != 0u) {
-        uint8_t mbuf[16];
+        _Alignas(struct rtattr) uint8_t mbuf[16];
         memset(mbuf, 0, sizeof(mbuf));
         struct rtattr *mrta = (struct rtattr *)mbuf;
         mrta->rta_type = RTAX_MTU;
@@ -1351,18 +1353,19 @@ int32_t blood_nl_route_modify(
         if (append_rta(&req.nlh, sizeof(req.raw), RTA_NH_ID, &nh_id, sizeof(nh_id)) < 0) return BLOOD_NL_ERR_INVAL;
     }
     if (nh_count > 0u) {
-        uint8_t mpbuf[2048];
+        _Alignas(struct rtnexthop) uint8_t mpbuf[2048];
+        memset(mpbuf, 0, sizeof(mpbuf));
         size_t mpoff = 0;
         for (uint16_t i = 0; i < nh_count; ++i) {
             const uint8_t *p = spec_buf + 100u + (size_t)i * 44u;
             uint8_t gw_f = p[0], via_f = p[1], nh_fl = p[2];
             uint16_t weight = get_u16_le(p + 4);
             uint32_t nh_oif = get_u32_le(p + 8);
+            if (weight > 256u) return BLOOD_NL_ERR_INVAL;
             if (mpoff + sizeof(struct rtnexthop) + 48u > sizeof(mpbuf)) return BLOOD_NL_ERR_INVAL;
             struct rtnexthop *nh = (struct rtnexthop *)(mpbuf + mpoff);
-            memset(nh, 0, sizeof(*nh));
             nh->rtnh_flags = nh_fl;
-            nh->rtnh_hops = (weight > 0u && weight <= 256u) ? (uint8_t)(weight - 1u) : 0u;
+            nh->rtnh_hops = (weight > 0u) ? (uint8_t)(weight - 1u) : 0u;
             nh->rtnh_ifindex = (int)nh_oif;
             size_t len = sizeof(struct rtnexthop);
             if (gw_f == fam) {
@@ -1374,6 +1377,7 @@ int32_t blood_nl_route_modify(
             } else if (via_f == BLOOD_NL_FAM_V4 || via_f == BLOOD_NL_FAM_V6) {
                 size_t vlen = (via_f == BLOOD_NL_FAM_V4) ? 4u : 16u;
                 uint8_t vbuf[20];
+                memset(vbuf, 0, sizeof(vbuf));
                 uint16_t vaf = (via_f == BLOOD_NL_FAM_V4) ? AF_INET : AF_INET6;
                 memcpy(vbuf, &vaf, 2u);
                 memcpy(vbuf + 2u, p + 28, vlen);
@@ -1730,8 +1734,7 @@ int32_t blood_nl_monitor_recv(
             continue;
         }
         size_t adv = NLMSG_ALIGN(nlh->nlmsg_len);
-        if (adv == 0 || m->rx_off + adv > m->rx_len) m->rx_off = m->rx_len;
-        else m->rx_off += adv;
+        size_t next_off = (adv == 0 || m->rx_off + adv > m->rx_len) ? m->rx_len : (m->rx_off + adv);
 
         uint16_t kind = BLOOD_NL_EV_NONE;
         uint8_t fixed[128];
@@ -1746,19 +1749,23 @@ int32_t blood_nl_monitor_recv(
             if (rtm->rtm_family == AF_INET || rtm->rtm_family == AF_INET6) {
                 rb_init(&rb, 256u);
                 encode_route_msg_var(nlh, NULL, &rb);
-                if (!rb.oom) {
-                    kind = (nlh->nlmsg_type == RTM_NEWROUTE) ? BLOOD_NL_EV_NEW_ROUTE : BLOOD_NL_EV_DEL_ROUTE;
-                    payload = rb.data; plen = rb.len;
+                if (rb.oom) {
+                    rb_free(&rb);
+                    return ENOMEM;
                 }
+                kind = (nlh->nlmsg_type == RTM_NEWROUTE) ? BLOOD_NL_EV_NEW_ROUTE : BLOOD_NL_EV_DEL_ROUTE;
+                payload = rb.data; plen = rb.len;
             }
         } else if ((nlh->nlmsg_type == RTM_NEWLINK || nlh->nlmsg_type == RTM_DELLINK) &&
                    NLMSG_PAYLOAD(nlh, 0) >= sizeof(struct ifinfomsg)) {
             rb_init(&rb, 256u);
             encode_link_msg_var(nlh, &rb);
-            if (!rb.oom) {
-                kind = (nlh->nlmsg_type == RTM_NEWLINK) ? BLOOD_NL_EV_NEW_LINK : BLOOD_NL_EV_DEL_LINK;
-                payload = rb.data; plen = rb.len;
+            if (rb.oom) {
+                rb_free(&rb);
+                return ENOMEM;
             }
+            kind = (nlh->nlmsg_type == RTM_NEWLINK) ? BLOOD_NL_EV_NEW_LINK : BLOOD_NL_EV_DEL_LINK;
+            payload = rb.data; plen = rb.len;
         } else if ((nlh->nlmsg_type == RTM_NEWADDR || nlh->nlmsg_type == RTM_DELADDR) &&
                    NLMSG_PAYLOAD(nlh, 0) >= sizeof(struct ifaddrmsg)) {
             if (encode_addr_msg(nlh, AF_UNSPEC, fixed)) {
@@ -1780,13 +1787,17 @@ int32_t blood_nl_monitor_recv(
         }
 
         if (kind == BLOOD_NL_EV_NONE || payload == NULL || plen == 0) {
+            m->rx_off = next_off;
             rb_free(&rb);
             continue;
         }
         if (plen > out_buf_len) {
+            /* Keep m->rx_off unchanged so the caller can retry with a larger buffer without dropping the event. */
+            *out_written = (uint64_t)plen;
             rb_free(&rb);
             return BLOOD_NL_ERR_TOO_SMALL;
         }
+        m->rx_off = next_off;
         memcpy(out_buf, payload, plen);
         *out_event_kind = kind;
         *out_written = (uint64_t)plen;

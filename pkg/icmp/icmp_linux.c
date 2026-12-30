@@ -480,6 +480,12 @@ int32_t blood_icmp_recv(
     }
 
     int rc = recv_once(h, 0, buf_ptr, buf_len, out_rx);
+    if (!h->is_raw && rc != 0 && rc != EAGAIN && rc != EWOULDBLOCK) {
+        /* An async ICMP error can arrive between the initial MSG_ERRQUEUE probe and recvmsg(..., 0),
+         * causing Linux to return sk_err (e.g. EHOSTUNREACH/EMSGSIZE); drain MSG_ERRQUEUE once. */
+        int erc = recv_once(h, 1, buf_ptr, buf_len, out_rx);
+        if (erc == 0) return 0;
+    }
     return (rc == EWOULDBLOCK) ? EAGAIN : rc;
 }
 

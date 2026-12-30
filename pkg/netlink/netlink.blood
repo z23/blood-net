@@ -318,7 +318,7 @@ priv fn decode_nexthop_var(rec: [u8], off: u64) -> (NexthopObject, u64) fails { 
         let mo: u64 = off + 36u64 + i * 8u64
         members.push(NexthopGroupMember {
             id: std.bytes.load_u32_le(rec, mo),
-            weight: rec[mo + 4],
+            weight: std.bytes.load_u16_le(rec, mo + 4),
         })
     }
     let obj: NexthopObject = NexthopObject {
@@ -336,6 +336,7 @@ priv fn decode_nexthop_var(rec: [u8], off: u64) -> (NexthopObject, u64) fails { 
 priv fn encode_route_spec(spec: RouteSpec) -> Vec<u8> fails { Error } {
     let fam: u8 = raw_family(spec.family)
     if fam != FAM_V4 && fam != FAM_V6 { fail .InvalidArgument }
+    if spec.nexthops.len() > 65_535u64 { fail .InvalidArgument }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100u64 + spec.nexthops.len() * 44u64)
     let dst_b: [u8; 16] = [0u8; 16]
     let has_dst: u8 = 0u8
@@ -389,6 +390,8 @@ priv fn encode_route_spec(spec: RouteSpec) -> Vec<u8> fails { Error } {
 
     for i in 0..spec.nexthops.len() {
         let nh: Nexthop = spec.nexthops[i]
+        if nh.encap is .Some(_) { fail .Unsupported }
+        if nh.weight > 256u16 { fail .InvalidArgument }
         let ngw: [u8; 16] = [0u8; 16]
         let ngw_f: u8 = 0u8
         if nh.gateway is .Some(g) {
@@ -499,13 +502,22 @@ pub fn Monitor.wait_readable(m: Monitor, timeout_ms: i32) -> bool needs { Sys } 
 /// Reads the next queued multicast [[Event]], returning `.None` when nothing is immediately ready.
 pub fn Monitor.next_event(mut m: Monitor) -> Option<Event> needs { Sys } fails { Error } {
     if std.os.target() is .Wasm { fail .Unsupported }
-    let buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let cap: u64 = 8192u64
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
     let ev_kind: u16 = 0
     let written: u64 = 0
-    let rc: i32 = Sys.monitor_recv(m.handle, mut buf.slice_mut(0, 8192u64), mut ev_kind, mut written)
-    if rc == NL_ERR_AGAIN { return .None }
-    map_rc(rc)?
-    if written > 8192u64 { fail .Protocol }
+    for _ in 0..4u64 {
+        let rc: i32 = Sys.monitor_recv(m.handle, mut buf.slice_mut(0, cap), mut ev_kind, mut written)
+        if rc == NL_ERR_AGAIN { return .None }
+        if rc == NL_ERR_TOO_SMALL && written > cap && written <= 65_536u64 {
+            cap = written + 256u64
+            buf = Vec.filled(cap, 0u8)
+            continue
+        }
+        map_rc(rc)?
+        break
+    }
+    if written > buf.len() { fail .Protocol }
     let slice: [u8] = buf.view_of()[0..written]
     match ev_kind {
         EV_NEW_ROUTE => {
@@ -655,6 +667,34 @@ priv fn rule_matches_query(rule: Rule, query: RouteQuery, links: [Link]) -> bool
     if rule.invert { !matched } else { matched }
 }
 
+priv fn route_matches_oif(r: Route, oif_index: u32) -> bool {
+    if oif_index == 0u32 { return true }
+    if r.oif_index == oif_index { return true }
+    for i in 0..r.nexthops.len() {
+        if r.nexthops[i].oif_index == oif_index { return true }
+    }
+    false
+}
+
+priv fn resolve_vrf_table(links: [Link], if_index: u32) -> Option<u32> {
+    if if_index == 0u32 { return .None }
+    for i in 0..links.len() {
+        if links[i].index == if_index {
+            if links[i].vrf_table != 0u32 { return .Some(links[i].vrf_table) }
+            let master: u32 = links[i].master_index
+            if master != 0u32 {
+                for j in 0..links.len() {
+                    if links[j].index == master && links[j].vrf_table != 0u32 {
+                        return .Some(links[j].vrf_table)
+                    }
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
 priv fn lpm_in_routes(
     routes: [Route],
     want_fam: Family,
@@ -668,7 +708,7 @@ priv fn lpm_in_routes(
         let r: Route = routes[i]
         if r.family != want_fam { continue }
         if table_filter is .Some(t) && r.table != t { continue }
-        if query.oif_index != 0u32 && r.oif_index != query.oif_index { continue }
+        if !route_matches_oif(r, query.oif_index) { continue }
         if !prefix_matches(query.dst, r.dst, r.dst_len) { continue }
         let better: bool = match best_idx {
             .None => true,
@@ -687,21 +727,40 @@ priv fn lpm_in_routes(
 }
 
 priv fn lookup_in_snapshot(snap: Snapshot, query: RouteQuery) -> Route fails { Error } {
+    if query.dscp > 63u8 { fail .InvalidArgument }
     let want_fam: Family = match query.dst { .V4(_) => .Ipv4, .V6(_) => .Ipv6 }
-    if !snap.rules.is_empty() {
-        // Evaluate rules in ascending priority order (Linux RPDB semantics).
-        let order: Vec<u64> = Vec.with_capacity(snap.rules.len())
-        for i in 0..snap.rules.len() { order.push(i) }
-        order.sort_by({ a, b =>
+    if query.src is .Some(s) {
+        let sf: Family = match s { .V4(_) => .Ipv4, .V6(_) => .Ipv6 }
+        if sf != want_fam { fail .InvalidArgument }
+    }
+    let fam_rules: Vec<u64> = []
+    for i in 0..snap.rules.len() {
+        if snap.rules[i].family == want_fam { fam_rules.push(i) }
+    }
+    if !fam_rules.is_empty() {
+        // Evaluate family-matching rules in ascending priority order (Linux RPDB semantics).
+        fam_rules.sort_by({ a, b =>
             let pa: u32 = snap.rules[a].priority
             let pb: u32 = snap.rules[b].priority
             if pa < pb { .Less } else if pa > pb { .Greater } else if a < b { .Less } else { .Greater }
         })
-        for i in 0..order.len() {
-            let rule: Rule = snap.rules[order[i]]
+        for i in 0..fam_rules.len() {
+            let rule: Rule = snap.rules[fam_rules[i]]
             if !rule_matches_query(rule, query, snap.links.view_of()) { continue }
             if rule.action == FR_ACT_BLACKHOLE || rule.action == FR_ACT_UNREACHABLE || rule.action == FR_ACT_PROHIBIT {
                 fail .NotFound
+            }
+            if rule.l3mdev {
+                let vrf_tbl: Option<u32> = match resolve_vrf_table(snap.links.view_of(), query.oif_index) {
+                    .Some(t) => .Some(t),
+                    .None => resolve_vrf_table(snap.links.view_of(), query.iif_index),
+                }
+                if vrf_tbl is .Some(tbl) {
+                    if lpm_in_routes(snap.routes.view_of(), want_fam, query, .Some(tbl)) is .Some(found) {
+                        return found
+                    }
+                }
+                continue
             }
             if rule.action == FR_ACT_TO_TBL {
                 if lpm_in_routes(snap.routes.view_of(), want_fam, query, .Some(rule.table)) is .Some(found) {
@@ -720,7 +779,8 @@ priv fn lookup_in_snapshot(snap: Snapshot, query: RouteQuery) -> Route fails { E
 /// Live Linux `NETLINK_ROUTE` layer backed by [[Sys]].
 pub layer Netlink.Live: Netlink needs { Sys } {
     fn route_lookup(query: RouteQuery) -> Route fails { Error } {
-        let raw: RawRouteQuery = raw_query_from(query)
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let raw: RawRouteQuery = raw_query_from(query)?
         let cap: u64 = 1024
         for _ in 0..4u64 {
             let buf: Vec<u8> = Vec.filled(cap, 0u8)
@@ -731,6 +791,7 @@ pub layer Netlink.Live: Netlink needs { Sys } {
                 continue
             }
             map_rc(rc)?
+            if needed > cap { fail .Protocol }
             let (route, _): (Route, u64) = decode_route_var(buf.view_of()[0..needed], 0)?
             return route
         }
@@ -738,6 +799,7 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     }
 
     fn list_routes(family: Family) -> Vec<Route> fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let fam: u8 = raw_family(family)
         let cap: u64 = 32_768
         for _ in 0..6u64 {
@@ -745,7 +807,10 @@ pub layer Netlink.Live: Netlink needs { Sys } {
             let count: u32 = 0
             let needed: u64 = 0
             let rc: i32 = Sys.list_routes(fam, mut buf.slice_mut(0, cap), mut count, mut needed)
-            if rc == NL_ERR_DUMP_INTR { continue }
+            if rc == NL_ERR_DUMP_INTR {
+                if needed > cap { cap = needed + 4096u64 }
+                continue
+            }
             if rc == NL_ERR_TOO_SMALL && needed > cap {
                 cap = needed + 4096u64
                 continue
@@ -767,13 +832,17 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     }
 
     fn list_links() -> Vec<Link> fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let cap: u64 = 16_384
         for _ in 0..6u64 {
             let buf: Vec<u8> = Vec.filled(cap, 0u8)
             let count: u32 = 0
             let needed: u64 = 0
             let rc: i32 = Sys.list_links(mut buf.slice_mut(0, cap), mut count, mut needed)
-            if rc == NL_ERR_DUMP_INTR { continue }
+            if rc == NL_ERR_DUMP_INTR {
+                if needed > cap { cap = needed + 2048u64 }
+                continue
+            }
             if rc == NL_ERR_TOO_SMALL && needed > cap {
                 cap = needed + 2048u64
                 continue
@@ -795,6 +864,7 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     }
 
     fn list_addrs(family: Family) -> Vec<InterfaceAddr> fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let fam: u8 = raw_family(family)
         let cap: u64 = 8_192
         for _ in 0..6u64 {
@@ -802,7 +872,10 @@ pub layer Netlink.Live: Netlink needs { Sys } {
             let count: u32 = 0
             let needed: u64 = 0
             let rc: i32 = Sys.list_addrs(fam, mut buf.slice_mut(0, cap), mut count, mut needed)
-            if rc == NL_ERR_DUMP_INTR { continue }
+            if rc == NL_ERR_DUMP_INTR {
+                if needed > cap { cap = needed + ADDR_REC_LEN * 16 }
+                continue
+            }
             if rc == NL_ERR_TOO_SMALL && needed > cap {
                 cap = needed + ADDR_REC_LEN * 16
                 continue
@@ -819,6 +892,7 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     }
 
     fn list_neighbors(family: Family) -> Vec<Neighbor> fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let fam: u8 = raw_family(family)
         let cap: u64 = 8_192
         for _ in 0..6u64 {
@@ -826,7 +900,10 @@ pub layer Netlink.Live: Netlink needs { Sys } {
             let count: u32 = 0
             let needed: u64 = 0
             let rc: i32 = Sys.list_neighbors(fam, mut buf.slice_mut(0, cap), mut count, mut needed)
-            if rc == NL_ERR_DUMP_INTR { continue }
+            if rc == NL_ERR_DUMP_INTR {
+                if needed > cap { cap = needed + NEIGH_REC_LEN * 16 }
+                continue
+            }
             if rc == NL_ERR_TOO_SMALL && needed > cap {
                 cap = needed + NEIGH_REC_LEN * 16
                 continue
@@ -843,6 +920,7 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     }
 
     fn list_rules(family: Family) -> Vec<Rule> fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let fam: u8 = raw_family(family)
         let cap: u64 = 8_192
         for _ in 0..6u64 {
@@ -850,7 +928,10 @@ pub layer Netlink.Live: Netlink needs { Sys } {
             let count: u32 = 0
             let needed: u64 = 0
             let rc: i32 = Sys.list_rules(fam, mut buf.slice_mut(0, cap), mut count, mut needed)
-            if rc == NL_ERR_DUMP_INTR { continue }
+            if rc == NL_ERR_DUMP_INTR {
+                if needed > cap { cap = needed + RULE_REC_LEN * 16 }
+                continue
+            }
             if rc == NL_ERR_TOO_SMALL && needed > cap {
                 cap = needed + RULE_REC_LEN * 16
                 continue
@@ -867,6 +948,7 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     }
 
     fn list_nexthops(family: Family) -> Vec<NexthopObject> fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let fam: u8 = raw_family(family)
         let cap: u64 = 8_192
         for _ in 0..6u64 {
@@ -874,7 +956,10 @@ pub layer Netlink.Live: Netlink needs { Sys } {
             let count: u32 = 0
             let needed: u64 = 0
             let rc: i32 = Sys.list_nexthops(fam, mut buf.slice_mut(0, cap), mut count, mut needed)
-            if rc == NL_ERR_DUMP_INTR { continue }
+            if rc == NL_ERR_DUMP_INTR {
+                if needed > cap { cap = needed + 2048u64 }
+                continue
+            }
             if rc == NL_ERR_TOO_SMALL && needed > cap {
                 cap = needed + 2048u64
                 continue
@@ -896,6 +981,7 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     }
 
     fn if_index(name: str) -> u32 fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let raw: [u8] = name
         let idx: u32 = 0
         let rc: i32 = Sys.if_index(raw, mut idx)
@@ -904,6 +990,7 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     }
 
     fn if_name(index: u32) -> str fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let buf: [u8; 32] = [0u8; 32]
         let written: u64 = 0
         let rc: i32 = Sys.if_name(index, mut buf, mut written)
@@ -913,42 +1000,50 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     }
 
     fn add_route(spec: RouteSpec, replace: bool) fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let raw: Vec<u8> = encode_route_spec(spec)?
         map_rc(Sys.route_modify(0, if replace { 1 } else { 0 }, raw.view_of()))?
     }
 
     fn delete_route(spec: RouteSpec) fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let raw: Vec<u8> = encode_route_spec(spec)?
         map_rc(Sys.route_modify(1, 0, raw.view_of()))?
     }
 
     fn add_addr(if_index: u32, addr: std.sys.IpAddr, prefix_len: u8, replace: bool) fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let (ip_b, fam): ([u8; 16], u8) = ip_to_bytes16(addr)
         let n: u64 = if fam == FAM_V4 { 4u64 } else { 16u64 }
         map_rc(Sys.addr_modify(0, if replace { 1 } else { 0 }, if_index, fam, prefix_len, ip_b[0..n]))?
     }
 
     fn delete_addr(if_index: u32, addr: std.sys.IpAddr, prefix_len: u8) fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let (ip_b, fam): ([u8; 16], u8) = ip_to_bytes16(addr)
         let n: u64 = if fam == FAM_V4 { 4u64 } else { 16u64 }
         map_rc(Sys.addr_modify(1, 0, if_index, fam, prefix_len, ip_b[0..n]))?
     }
 
     fn set_link_up(if_index: u32, up: bool) fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         map_rc(Sys.link_set_up(if_index, if up { 1 } else { 0 }))?
     }
 
     fn set_link_mtu(if_index: u32, mtu: u32) fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         map_rc(Sys.link_set_mtu(if_index, mtu))?
     }
 
     fn add_neighbor(if_index: u32, dst: std.sys.IpAddr, mac: MacAddr, permanent: bool, replace: bool) fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let (ip_b, fam): ([u8; 16], u8) = ip_to_bytes16(dst)
         let n: u64 = if fam == FAM_V4 { 4u64 } else { 16u64 }
         map_rc(Sys.neigh_modify(0, if replace { 1 } else { 0 }, if permanent { 1 } else { 0 }, if_index, fam, ip_b[0..n], mac.octets))?
     }
 
     fn delete_neighbor(if_index: u32, dst: std.sys.IpAddr) fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let (ip_b, fam): ([u8; 16], u8) = ip_to_bytes16(dst)
         let n: u64 = if fam == FAM_V4 { 4u64 } else { 16u64 }
         let empty: [u8; 6] = [0u8; 6]
@@ -956,11 +1051,13 @@ pub layer Netlink.Live: Netlink needs { Sys } {
     }
 
     fn add_rule(rule: Rule) fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let raw: Vec<u8> = encode_rule_rec(rule)?
         map_rc(Sys.rule_modify(0, raw.view_of()))?
     }
 
     fn delete_rule(rule: Rule) fails { Error } {
+        if std.os.target() is .Wasm { fail .Unsupported }
         let raw: Vec<u8> = encode_rule_rec(rule)?
         map_rc(Sys.rule_modify(1, raw.view_of()))?
     }
