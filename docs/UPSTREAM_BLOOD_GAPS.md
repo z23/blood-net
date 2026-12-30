@@ -1,6 +1,8 @@
 # Upstream `anomalyco/blood` Standard Library & Core Package Gaps
 
-This file tracks networking, socket, TLS, and cryptographic capabilities needed by `z23/blood-net` that are currently absent from Blood `0.0.24`.
+This file tracks networking, socket, TLS, and cryptographic capabilities needed by `z23/blood-net` that are currently absent from Blood `0.0.28`.
+
+Note: Blood `0.0.28` introduced the swappable `tls.Tls` capability and native AWS-LC backends (`tls.awslc`, `crypto.awslc`) with TLS 1.3 client and server support, replacing `tls.openssl` / `crypto.openssl`. The gaps below reflect what remains missing after `0.0.28`.
 
 Every temporary C11 FFI shim in `blood-net` (e.g., `pkg/sockopt`, `pkg/icmp`, `pkg/netlink`, `pkg/tuntap`, `pkg/pcap/io`) links to an ID in this document or an existing `anomalyco/blood` issue so shims can be removed cleanly as Blood's standard library expands.
 
@@ -32,7 +34,7 @@ Every temporary C11 FFI shim in `blood-net` (e.g., `pkg/sockopt`, `pkg/icmp`, `p
 | `anomalyco/blood#4160` | `[tls] TLS 1.2 server support` | RadSec / Syslog-TLS / NETCONF-TLS servers |
 | `anomalyco/blood#1694` | `[tls] Client certificate authentication (mTLS)` *(has-pr)* | RFC 8040 RESTCONF, RFC 7589 NETCONF-TLS, RFC 6614 RadSec, RFC 9887 TACACS+ TLS, LDAP `EXTERNAL`, gNMI mTLS |
 | `anomalyco/blood#2227` | `[pkg/tls] TLS 1.3 (P-384/P-521, mTLS, resumption, EKM)` | EKM (`export_keying_material`) for EAP-TLS MSK/EMSK & AD LDAP Channel Binding (RFC 5929) |
-| `anomalyco/blood#10561` | `[tls.openssl] Server TLS, mTLS, optional TLS 1.2, EKM` | Audited TLS backend across all TLS-enabled packages |
+| `anomalyco/blood#10561` | `[tls.openssl] Server TLS, mTLS, optional TLS 1.2, EKM` *(server TLS shipped in `tls.awslc` in `0.0.28`; mTLS, TLS 1.2, and EKM remain open)* | Audited TLS backend across all TLS-enabled packages |
 | `anomalyco/blood#2936` | `feat(http): custom CA bundles and mTLS client identities` | `net.restconf` & `net.gnmi` production TLS |
 | `anomalyco/blood#9193` | `pkg/tls & pkg/http: custom cert verification (self-signed / TOFU)` | Lab/router self-signed certs |
 | `anomalyco/blood#1817` | `[quic] Client certificates and server-side mTLS` | `net.dns` DoQ |

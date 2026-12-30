@@ -1,6 +1,6 @@
 # `net.sockopt` (Temporary OS Socket-Option Shim)
 
-> **Temporary shim — marked for removal.** Every operation in this package exists solely because Blood `0.0.24`'s `std.sys.Net` / `std.sys.Unix` does not yet expose that OS primitive without `.Ffi`. Pure-Blood protocol packages (`net.bfd`, `net.dhcp`, `net.syslog`, `net.bgp.io`) stay free of mandatory `allow_ffi`; callers that want OS-level GTSM, DSCP, `SO_BINDTODEVICE`, `TCP_MD5SIG`, `SO_REUSEPORT`, or `/dev/log` opt into `net.sockopt`.
+> **Temporary shim — marked for removal.** Every operation in this package exists solely because Blood `0.0.28`'s `std.sys.Net` / `std.sys.Unix` does not yet expose that OS primitive without `.Ffi`. Pure-Blood protocol packages (`net.bfd`, `net.dhcp`, `net.syslog`, `net.bgp.io`) stay free of mandatory `allow_ffi`; callers that want OS-level GTSM, DSCP, `SO_BINDTODEVICE`, `TCP_MD5SIG`, `SO_REUSEPORT`, or `/dev/log` opt into `net.sockopt`.
 
 ## Upstream Removal Map
 
