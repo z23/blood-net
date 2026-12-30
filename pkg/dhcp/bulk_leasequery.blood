@@ -405,10 +405,16 @@ priv fn tcp_send_all_until(
                     }
                     switched_writable = true
                 }
-                let ready: bool = wait_tcp_poller_until(mut poller, deadline_ns)?
-                if !ready {
-                    restore_readable_quiet(fd, mut poller, tok)
-                    fail .Timeout
+                match (try wait_tcp_poller_until(mut poller, deadline_ns)) {
+                    .Ok(true) => (),
+                    .Ok(false) => {
+                        restore_readable_quiet(fd, mut poller, tok)
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        restore_readable_quiet(fd, mut poller, tok)
+                        fail e
+                    },
                 }
             },
             .Err(std.sys.IoError { kind, .. }) => {
@@ -515,11 +521,12 @@ pub fn BulkLeasequeryV4Client.recv_reply(
 }
 
 /// Sends `query` and collects all matching lease packets until `DHCPLEASEQUERYDONE` under a single
-/// cumulative monotonic deadline.
+/// cumulative monotonic deadline, validating `BootReply` op and `xid` correlation on every frame.
 pub fn BulkLeasequeryV4Client.query_all(
     mut c: BulkLeasequeryV4Client,
     query: V4Packet,
 ) -> BulkLeasequeryV4Result needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let want_xid: u32 = query.xid
     let frame: Vec<u8> = frame_bulk_v4(query)?
     let eff_ms: u64 = if c.timeout_ms == 0u32 { 1u64 } else { c.timeout_ms.to_u64() }
     let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
@@ -528,10 +535,12 @@ pub fn BulkLeasequeryV4Client.query_all(
     let leases: Vec<V4Packet> = []
     loop {
         let .Some(pkt) = c.recv_reply_until(deadline_ns)? else { fail .Truncated }
-        if pkt.message_type() == .Some(.LeaseQueryDone) {
-            return BulkLeasequeryV4Result { leases, done: pkt }
+        if pkt.op != .BootReply || pkt.xid != want_xid { fail .BadReply }
+        match pkt.message_type() {
+            .Some(.LeaseQueryDone) => return BulkLeasequeryV4Result { leases, done: pkt },
+            .Some(.LeaseActive) | .Some(.LeaseUnassigned) | .Some(.LeaseUnknown) => leases.push(pkt),
+            _ => fail .BadReply,
         }
-        leases.push(pkt)
     }
 }
 
@@ -641,20 +650,27 @@ priv fn v6_reply_has_client_data(msg: V6Message) -> bool {
 }
 
 /// Sends `query` and collects the RFC 5460 §5.4 response stream (`LeaseQueryReply`, optional
-/// `LeaseQueryData` records, and terminating `LeaseQueryDone`) under a single cumulative deadline.
+/// `LeaseQueryData` records, and terminating `LeaseQueryDone`) under a single cumulative deadline,
+/// validating `transaction_id` correlation on every frame and `StatusCode` on both `LeaseQueryReply`
+/// and `LeaseQueryDone`.
 pub fn BulkLeasequeryV6Client.query_all(
     mut c: BulkLeasequeryV6Client,
     query: V6Message,
 ) -> BulkLeasequeryV6Result needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let .ClientServer { msg_type: .LeaseQuery, transaction_id: raw_txid, .. } = query else {
+        fail .BadReply
+    }
+    let want_txid: u32 = raw_txid & 0x00ff_ffffu32
     let frame: Vec<u8> = frame_bulk_v6(query)?
     let eff_ms: u64 = if c.timeout_ms == 0u32 { 1u64 } else { c.timeout_ms.to_u64() }
     let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
     tcp_send_all_until(c.fd, mut c.poller, frame.view_of(), deadline_ns)?
 
     let .Some(first) = c.recv_reply_until(deadline_ns)? else { fail .Truncated }
-    let .ClientServer { msg_type: .LeaseQueryReply, options: first_opts, .. } = first else {
+    let .ClientServer { msg_type: .LeaseQueryReply, transaction_id: first_txid, options: first_opts } = first else {
         fail .BadReply
     }
+    if first_txid != want_txid { fail .BadReply }
     for i in 0..first_opts.len() {
         if first_opts[i] is .StatusCode { code, .. } && code != V6_STATUS_SUCCESS {
             fail .V6StatusError { code }
@@ -668,10 +684,19 @@ pub fn BulkLeasequeryV6Client.query_all(
     loop {
         let .Some(msg) = c.recv_reply_until(deadline_ns)? else { fail .Truncated }
         match msg {
-            .ClientServer { msg_type: .LeaseQueryDone, .. } => {
+            .ClientServer { msg_type: .LeaseQueryDone, transaction_id: done_txid, options: done_opts } => {
+                if done_txid != want_txid { fail .BadReply }
+                for i in 0..done_opts.len() {
+                    if done_opts[i] is .StatusCode { code, .. } && code != V6_STATUS_SUCCESS {
+                        fail .V6StatusError { code }
+                    }
+                }
                 return BulkLeasequeryV6Result { reply: first, data, done: .Some(msg) }
             },
-            .ClientServer { msg_type: .LeaseQueryData, .. } => data.push(msg),
+            .ClientServer { msg_type: .LeaseQueryData, transaction_id: data_txid, .. } => {
+                if data_txid != want_txid { fail .BadReply }
+                data.push(msg)
+            },
             _ => fail .BadReply,
         }
     }

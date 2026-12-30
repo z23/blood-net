@@ -211,11 +211,19 @@ pub struct UdpServerConfig {
     pub allow_accounting_without_ma: bool = true,
 }
 
+priv fn is_valid_request_code(code: Code) -> bool {
+    code is .AccessRequest
+        | .AccountingRequest
+        | .StatusServer
+        | .CoaRequest
+        | .DisconnectRequest
+}
+
 priv fn mode_accepts_code(mode: UdpServerMode, code: Code) -> bool {
     match mode {
         .Radius => code is .AccessRequest | .AccountingRequest | .StatusServer,
         .CoaDm => code is .CoaRequest | .DisconnectRequest | .StatusServer,
-        .Any => true,
+        .Any => is_valid_request_code(code),
     }
 }
 
@@ -279,16 +287,30 @@ pub fn UdpServer.bind(
     move clients: NasTable,
     config: UdpServerConfig,
 ) -> UdpServer needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
-    let seed: [u8; 16] = random_authenticator()?
-    let fd: std.os.Fd = std.sys.bind_udp(addr) catch { e => fail .Io(e) }
+    let seed: [u8; 16] = match try random_authenticator() {
+        .Ok(s) => s,
+        .Err(e) => {
+            clients.clear_and_wipe()
+            fail e
+        },
+    }
+    let fd: std.os.Fd = match try std.sys.bind_udp(addr) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            clients.clear_and_wipe()
+            fail .Io(e)
+        },
+    }
     let nb_res = try std.sys.Net.set_nonblocking(fd, true)
     if nb_res is .Err(e) {
+        clients.clear_and_wipe()
         std.sys.Net.close_quiet(move fd)
         fail .Io(e)
     }
     let port: u16 = match try std.sys.Net.local_port(fd) {
         .Ok(p) => p,
         .Err(e) => {
+            clients.clear_and_wipe()
             std.sys.Net.close_quiet(move fd)
             fail .Io(e)
         },
@@ -296,6 +318,7 @@ pub fn UdpServer.bind(
     let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), std.sys.Interest.of(.Readable)) {
         .Ok(p) => p,
         .Err(e) => {
+            clients.clear_and_wipe()
             std.sys.Net.close_quiet(move fd)
             fail e
         },
@@ -500,6 +523,7 @@ pub fn UdpServer.close(move s: UdpServer) needs { std.sys.Net, std.sys.Poll } {
 /// Configuration for [[TcpServer]] (RFC 6613 RADIUS-over-TCP).
 @derive(std.Eq, std.Show, Copy)
 pub struct TcpServerConfig {
+    pub mode: UdpServerMode = .Any,
     pub policy: DecodePolicy = DecodePolicy {},
     pub include_response_ma: bool = true,
     pub allow_accounting_without_ma: bool = true,
@@ -602,6 +626,9 @@ pub fn TcpServer.serve_connection<H: Handler>(
             .Ok(p) => p,
             .Err(_) => continue,
         }
+        if !mode_accepts_code(s.config.mode, req.code) {
+            continue
+        }
         let ctx: RequestContext = RequestContext {
             peer,
             client_name: "",
@@ -633,7 +660,8 @@ pub fn TcpServer.serve_connection<H: Handler>(
                     fail e
                 },
             }
-            if (try send_all_plain(conn, mut conn_poller, mut cur_interest, wire.view_of(), deadline_ns)) is .Err(_) {
+            let wrote_any: bool = false
+            if (try send_all_plain(conn, mut conn_poller, mut cur_interest, wire.view_of(), deadline_ns, mut wrote_any)) is .Err(_) {
                 break
             }
         }
@@ -679,9 +707,12 @@ pub fn TcpServer.close(move s: TcpServer) needs { std.sys.Net, std.sys.Poll } {
 pub struct RadSecServerConfig {
     /// Shared secret; RFC 6614 §3.4 mandates `"radsec"` by default over TLS.
     pub secret: str = RADSEC_DEFAULT_SECRET,
+    pub mode: UdpServerMode = .Any,
     pub policy: DecodePolicy = DecodePolicy {},
     pub include_response_ma: bool = true,
     pub allow_accounting_without_ma: bool = true,
+    /// Require clients to negotiate an allowed RFC 6614 ALPN protocol (defaults empty server ALPN to `["radius/tls"]`).
+    pub require_alpn: bool = true,
     /// Maximum unread stream buffer size per TLS connection (bytes).
     pub max_buffer_len: u64 = 131072,
     /// Cumulative TLS 1.3 handshake timeout per accepted connection (ms).
@@ -692,7 +723,11 @@ pub struct RadSecServerConfig {
 
 pub impl std.Show for RadSecServerConfig {
     fn show(c: RadSecServerConfig, mut out: str) {
-        out.push("RadSecServerConfig { secret: <redacted>, handshake_timeout_ms: ")
+        out.push("RadSecServerConfig { secret: <redacted>, mode: ")
+        std.Show.show(c.mode, mut out)
+        out.push(", require_alpn: ")
+        std.Show.show(c.require_alpn, mut out)
+        out.push(", handshake_timeout_ms: ")
         std.Show.show(c.handshake_timeout_ms, mut out)
         out.push(", connection_timeout_ms: ")
         std.Show.show(c.connection_timeout_ms, mut out)
@@ -711,15 +746,22 @@ pub linear struct RadSecServer {
     priv tls_server: tls.Server,
     priv secret_bytes: Vec<u8>,
     priv port: u16,
+    priv allowed_alpn: Vec<str>,
 }
 
 /// Binds a non-blocking RFC 6614 [[RadSecServer]] on `addr` using `tls_config` and `config`.
+/// When `config.require_alpn` is `true` and `tls_config.alpn` is empty, defaults ALPN to `[RADSEC_ALPN]`.
 pub fn RadSecServer.bind(
     addr: std.sys.SocketAddr,
     move tls_config: tls.ServerConfig,
     config: RadSecServerConfig,
 ) -> RadSecServer needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
-    let tls_server: tls.Server = tls.Tls.open_server(move tls_config) catch {
+    let cfg: tls.ServerConfig = move tls_config
+    if config.require_alpn && cfg.alpn.is_empty() {
+        cfg.alpn = [RADSEC_ALPN]
+    }
+    let allowed_alpn: Vec<str> = cfg.alpn.clone()
+    let tls_server: tls.Server = tls.Tls.open_server(move cfg) catch {
         _ => fail .TlsError { detail: "open_server failed" }
     }
     if config.secret.len() == 0 {
@@ -754,13 +796,16 @@ pub fn RadSecServer.bind(
             fail e
         },
     }
+    let stored_cfg: RadSecServerConfig = config.clone()
+    stored_cfg.secret = ""
     RadSecServer {
-        config: config.clone(),
+        config: stored_cfg,
         listener,
         poller,
         tls_server,
         secret_bytes: std.bytes.of_str(config.secret),
         port,
+        allowed_alpn,
     }
 }
 
@@ -866,6 +911,11 @@ pub fn RadSecServer.serve_connection<H: Handler>(
     )?
     let cur: tls.io.Stream = move stream
     let negotiated_alpn: Option<str> = cur.alpn()
+    if s.config.require_alpn && !s.allowed_alpn.is_empty() && !alpn_is_allowed(negotiated_alpn, s.allowed_alpn) {
+        close_poller_quiet(mut conn_poller)
+        let _ = cur.shutdown_write().close()
+        fail .TlsError { detail: "ALPN mismatch" }
+    }
     let framer: TcpStream = TcpStream.with_limits(s.config.policy.max_packet_len, s.config.max_buffer_len)
     let deadline_ns: u64 = deadline_from_ms(s.config.connection_timeout_ms)
 
@@ -895,6 +945,9 @@ pub fn RadSecServer.serve_connection<H: Handler>(
         let req: Packet = match try decode_request_with(frame.view_of(), s.secret_bytes.view_of(), eff_policy) {
             .Ok(p) => p,
             .Err(_) => continue,
+        }
+        if !mode_accepts_code(s.config.mode, req.code) {
+            continue
         }
         let ctx: RequestContext = RequestContext {
             peer,
@@ -927,12 +980,14 @@ pub fn RadSecServer.serve_connection<H: Handler>(
                     fail e
                 },
             }
+            let wrote_any: bool = false
             let (s_after, send_err): (tls.io.Stream, Option<Error>) = send_all_tls(
                 move cur,
                 mut conn_poller,
                 mut cur_interest,
                 wire.view_of(),
                 deadline_ns,
+                mut wrote_any,
             )
             cur = move s_after
             if send_err is .Some(_) { break }
@@ -969,7 +1024,7 @@ pub fn RadSecServer.accept_and_serve_one<H: Handler>(
 
 /// Wipes the shared secret buffer, closes `tls.Server`, and releases `s`'s poller and listener.
 pub fn RadSecServer.close(move s: RadSecServer) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
-    let RadSecServer { config: _, listener, poller, tls_server, secret_bytes, port: _ } = move s
+    let RadSecServer { config: _, listener, poller, tls_server, secret_bytes, port: _, allowed_alpn: _ } = move s
     std.crypto.Wipe.wipe_in_place(mut secret_bytes)
     tls.Tls.close_server(move tls_server)
     close_poller_quiet(mut poller)

@@ -382,6 +382,7 @@ priv struct AuthAndAcctHandler {
     pub last_acct_delay: Option<u32> = .None,
     pub drop_first_acct: bool = false,
     pub acct_seen: u64 = 0,
+    pub seen_acct_ids: Vec<u8> = [],
 }
 
 impl Handler for AuthAndAcctHandler {
@@ -398,6 +399,7 @@ impl Handler for AuthAndAcctHandler {
             }),
             .AccountingRequest => {
                 h.acct_seen += 1u64
+                h.seen_acct_ids.push(req.id)
                 if h.drop_first_acct && h.acct_seen == 1u64 {
                     return .None
                 }
@@ -1058,4 +1060,1102 @@ test "live rfc 6614 RadSecClient <-> RadSecServer loopback over tls 1.3 with rad
         assert (try ep_shown.find("top-secret-pool")) is .Err(_)
         assert (try ep_shown.find("<redacted>")) is .Ok(_)
     }
+}
+
+// --- 7. Regression Tests for Adversarial Review Findings (1-10) ---
+
+@derive(Copy)
+priv struct FailPollState {
+    pub fail_remaining: u64 = 1u64,
+}
+
+priv layer FailFirstOpenPoll(
+    state: std.sync.Shared<std.sync.Mutex<FailPollState>>,
+): std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let should_fail: bool = std.sync.Shared.with_mutex<FailPollState, bool>(
+            state,
+            |mut st: FailPollState| -> bool {
+                if st.fail_remaining > 0u64 {
+                    st.fail_remaining -= 1u64
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        if should_fail {
+            fail std.sys.IoError { kind: .Other { code: 24 }, path: "" }
+        }
+        std.sys.Poll.open()?
+    }
+    fn register(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn modify(
+        mut p: std.sys.Poller,
+        fd: i32,
+        token: std.sys.Token,
+        interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+    fn wait(
+        mut p: std.sys.Poller,
+        mut out: Vec<std.sys.PollEvent>,
+        timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sys.Poll.close(mut p)?
+    }
+    fn batch_capacity() -> u64 {
+        std.sys.Poll.batch_capacity()
+    }
+}
+
+priv layer FailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+@derive(Copy)
+priv struct SilentHandler {
+    pub calls: u64 = 0,
+}
+
+impl Handler for SilentHandler {
+    fn handle(mut h: SilentHandler, _ctx: RequestContext, _req: Packet) -> Option<Packet> fails { Error } {
+        h.calls += 1u64
+        .None
+    }
+}
+
+// Finding 1: RFC 5281 §10.2 EAP-TTLS AVP non-zero padding validation
+test "finding 1: decode_ttls_avps rejects non-zero padding between AVPs and on final AVP" {
+    let two_avps: Vec<u8> = encode_ttls_avps([
+        TtlsAvp.from_attribute(Attribute.text(ATTR_USER_NAME, "bob"), true),
+        TtlsAvp { code: 99u32, mandatory: false, vendor_id: .None, data: [0x01u8] },
+    ])?
+    // First AVP ("bob"): len=11 -> pad byte at offset 11
+    let bad_mid_pad: Vec<u8> = two_avps.clone()
+    bad_mid_pad[11] = 0x01u8
+    assert (try decode_ttls_avps(bad_mid_pad.view_of())) is .Err(.BadEap)
+
+    // Second AVP (1 byte data): len=9 -> pad bytes at offsets 21, 22, 23
+    for idx in 21..24u64 {
+        let bad_tail: Vec<u8> = two_avps.clone()
+        bad_tail[idx] = 0xffu8
+        assert (try decode_ttls_avps(bad_tail.view_of())) is .Err(.BadEap)
+    }
+
+    // Single final AVP with partial padding (len=9, wire len=10 or 11) rejected
+    let single: Vec<u8> = encode_ttls_avps([
+        TtlsAvp { code: 1u32, mandatory: true, vendor_id: .None, data: [0x41u8] },
+    ])?
+    assert (try decode_ttls_avps(single.view_of()[0..10])) is .Err(.BadEap)
+    assert (try decode_ttls_avps(single.view_of()[0..11])) is .Err(.BadEap)
+
+    // Single final AVP with non-zero trailing pad byte rejected
+    let bad_single: Vec<u8> = single.clone()
+    bad_single[10] = 0x42u8
+    assert (try decode_ttls_avps(bad_single.view_of())) is .Err(.BadEap)
+}
+
+// Finding 2: Secret hygiene across ClientOptions, UdpClient, TcpClient, RadSecClient, RadSecServer, UdpServer.bind
+test "finding 2: ClientOptions redacts secret, stored client/server configs clear plaintext secret, and UdpServer.bind cleans up on error" {
+    // ClientOptions Show redacts secret and Eq compares with constant-time secret comparison
+    let co1: ClientOptions = ClientOptions {
+        server: std.sys.SocketAddr.localhost(PORT_AUTH),
+        secret: "ultra-secret-radius-key",
+        timeout_ms: 1500u32,
+        attempts: 2u8,
+    }
+    let co2: ClientOptions = ClientOptions {
+        server: std.sys.SocketAddr.localhost(PORT_AUTH),
+        secret: "ultra-secret-radius-key",
+        timeout_ms: 1500u32,
+        attempts: 2u8,
+    }
+    let co_diff_secret: ClientOptions = ClientOptions {
+        server: std.sys.SocketAddr.localhost(PORT_AUTH),
+        secret: "ultra-secret-radius-kez",
+        timeout_ms: 1500u32,
+        attempts: 2u8,
+    }
+    let co_diff_len: ClientOptions = ClientOptions {
+        server: std.sys.SocketAddr.localhost(PORT_AUTH),
+        secret: "short",
+        timeout_ms: 1500u32,
+        attempts: 2u8,
+    }
+    assert co1 == co2
+    assert co1 != co_diff_secret
+    assert co1 != co_diff_len
+    let shown_co: str = std.text.show(co1)
+    assert (try shown_co.find("ultra-secret-radius-key")) is .Err(_)
+    assert (try shown_co.find("<redacted>")) is .Ok(_)
+
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        // UdpClient clears stored options.secret while still authenticating exchanges via secret_bytes
+        let udp_secret: str = "udp-sole-secret"
+        let nas_u: NasTable = NasTable.new()
+        nas_u.insert_str(.V4(std.sys.Ipv4Addr.LOCALHOST), udp_secret, "nas-u")?
+        let udp_srv: UdpServer = UdpServer.bind(std.sys.SocketAddr.localhost(0u16), move nas_u, UdpServerConfig {})?
+        defer UdpServer.close(move udp_srv)
+        let udp_port: u16 = udp_srv.local_port()
+
+        let hu: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let (udp_opts_empty, udp_resp) = scope {
+            let t = fork {
+                let udp_cli: UdpClient = UdpClient.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(udp_port),
+                    secret: udp_secret.clone(),
+                    timeout_ms: 2000u32,
+                    attempts: 1u8,
+                })?
+                defer UdpClient.close(move udp_cli)
+                let empty_secret: bool = udp_cli.options.secret == ""
+                let r: Packet = udp_cli.exchange(Packet { code: .AccessRequest, id: 1u8 })?
+                (empty_secret, r)
+            }
+            let srv_res = try udp_srv.serve_once(mut hu, 3000u32)
+            let out = t.join()?
+            assert srv_res?
+            out
+        }
+        assert udp_opts_empty
+        assert udp_resp.code is .AccessAccept
+
+        // TcpClient clears stored options.secret while still authenticating exchanges via secret_bytes
+        let tcp_secret: str = "tcp-sole-secret"
+        let tcp_srv: TcpServer = TcpServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            tcp_secret,
+            TcpServerConfig { connection_timeout_ms: 3000u32 },
+        )?
+        defer TcpServer.close(move tcp_srv)
+        let tcp_port: u16 = tcp_srv.local_port()
+
+        let ht: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let (tcp_opts_empty, tcp_resp) = scope {
+            let t = fork {
+                let tc: TcpClient = TcpClient.connect(TcpClientOptions {
+                    server: std.sys.SocketAddr.localhost(tcp_port),
+                    secret: tcp_secret.clone(),
+                    timeout_ms: 3000u32,
+                })?
+                defer TcpClient.close(move tc)
+                let empty_secret: bool = tc.options.secret == ""
+                let r: Packet = tc.exchange(Packet { code: .AccessRequest, id: 2u8 })?
+                (empty_secret, r)
+            }
+            let srv_res = try tcp_srv.accept_and_serve_one(mut ht, 3000u32)
+            let out = t.join()?
+            assert srv_res?
+            out
+        }
+        assert tcp_opts_empty
+        assert tcp_resp.code is .AccessAccept
+
+        // RadSecServer & RadSecClient clear stored config/options secret while authenticating via secret_bytes
+        let (leaf_der, ca_der): (Vec<u8>, Vec<u8>) = make_radsec_test_certs()?
+        let tls_cfg: tls.ServerConfig = make_radsec_server_tls_config(leaf_der.view_of(), ca_der.view_of())?
+        let rs_srv: RadSecServer = RadSecServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            move tls_cfg,
+            RadSecServerConfig { handshake_timeout_ms: 4000u32, connection_timeout_ms: 4000u32 },
+        )?
+        defer RadSecServer.close(move rs_srv)
+        assert rs_srv.config.secret == ""
+        let rs_port: u16 = rs_srv.local_port()
+
+        let hr: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let (rs_opts_empty, rs_resp) = scope {
+            let t = fork {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+                let rc: RadSecClient = RadSecClient.connect_with_roots(
+                    RadSecClientOptions {
+                        server: std.sys.SocketAddr.localhost(rs_port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 4000u32,
+                    },
+                    move roots,
+                )?
+                defer RadSecClient.close(move rc)
+                let empty_secret: bool = rc.options.secret == ""
+                let r: Packet = rc.exchange(Packet { code: .AccessRequest, id: 3u8 })?
+                (empty_secret, r)
+            }
+            let srv_res = try rs_srv.accept_and_serve_one(mut hr, 4000u32)
+            let out = t.join()?
+            assert srv_res?
+            out
+        }
+        assert rs_opts_empty
+        assert rs_resp.code is .AccessAccept
+
+        // UdpServer.bind error exit paths (random failure, poller failure, duplicate bind) clean up NasTable
+        let nas_err1: NasTable = NasTable.new()
+        nas_err1.insert_str(.V4(std.sys.Ipv4Addr.LOCALHOST), "wipe-on-rand-fail", "nas-e1")?
+        let rand_fail = provide { FailRandom } {
+            try UdpServer.bind(std.sys.SocketAddr.localhost(0u16), move nas_err1, UdpServerConfig {})
+        }
+        let rand_failed_ok: bool = match move rand_fail {
+            .Ok(s) => { UdpServer.close(move s); false },
+            .Err(.RandomFailed(_)) => true,
+            .Err(_) => false,
+        }
+        assert rand_failed_ok
+
+        let nas_err2: NasTable = NasTable.new()
+        nas_err2.insert_str(.V4(std.sys.Ipv4Addr.LOCALHOST), "wipe-on-poll-fail", "nas-e2")?
+        let poll_st: std.sync.Shared<std.sync.Mutex<FailPollState>> =
+            std.sync.Shared.new_mutex(FailPollState { fail_remaining: 1u64 })
+        defer std.sync.Shared.release_mutex(move poll_st)
+        let poll_fail = provide { FailFirstOpenPoll(poll_st) } {
+            try UdpServer.bind(std.sys.SocketAddr.localhost(0u16), move nas_err2, UdpServerConfig {})
+        }
+        let poll_failed_ok: bool = match move poll_fail {
+            .Ok(s) => { UdpServer.close(move s); false },
+            .Err(.Io(_)) => true,
+            .Err(_) => false,
+        }
+        assert poll_failed_ok
+
+        let nas_err3: NasTable = NasTable.new()
+        nas_err3.insert_str(.V4(std.sys.Ipv4Addr.LOCALHOST), "wipe-on-bind-fail", "nas-e3")?
+        let dup_bind_fail = try UdpServer.bind(
+            std.sys.SocketAddr.localhost(udp_port),
+            move nas_err3,
+            UdpServerConfig {},
+        )
+        let dup_failed_ok: bool = match move dup_bind_fail {
+            .Ok(s) => { UdpServer.close(move s); false },
+            .Err(.Io(_)) => true,
+            .Err(_) => false,
+        }
+        assert dup_failed_ok
+    }
+}
+
+priv fn make_radsec_server_tls_config_with_alpn(
+    leaf_der: [u8],
+    ca_der: [u8],
+    alpn: Vec<str>,
+) -> tls.ServerConfig fails { Error } {
+    let leaf_key: [u8; 32] = [0x42u8; 32]
+    let skey: tls.ServerKey = tls.ServerKey.p256(leaf_key) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let id: tls.ServerIdentity = tls.ServerIdentity {
+        chain: [std.slice.to_vec(leaf_der), std.slice.to_vec(ca_der)],
+        key: move skey,
+        names: [],
+    }
+    tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+        alpn: alpn.clone(),
+    }
+}
+
+// Finding 3: RFC 6614 RadSec ALPN verification (client + server + empty default)
+test "finding 3: RadSec enforces ALPN radius/tls on client and server and defaults empty server ALPN" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (leaf_der, ca_der): (Vec<u8>, Vec<u8>) = make_radsec_test_certs()?
+
+        // 1) Server with empty tls_config.alpn defaults to [RADSEC_ALPN] when require_alpn is true
+        let empty_alpn_tls: tls.ServerConfig = make_radsec_server_tls_config_with_alpn(
+            leaf_der.view_of(),
+            ca_der.view_of(),
+            [],
+        )?
+        let srv_def: RadSecServer = RadSecServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            move empty_alpn_tls,
+            RadSecServerConfig { handshake_timeout_ms: 4000u32, connection_timeout_ms: 4000u32 },
+        )?
+        defer RadSecServer.close(move srv_def)
+        let port_def: u16 = srv_def.local_port()
+
+        let h_def: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let def_alpn: Option<str> = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+                let cli: RadSecClient = RadSecClient.connect_with_roots(
+                    RadSecClientOptions {
+                        server: std.sys.SocketAddr.localhost(port_def),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 4000u32,
+                    },
+                    move roots,
+                )?
+                defer RadSecClient.close(move cli)
+                let _ = cli.exchange(Packet { code: .AccessRequest, id: 1u8 })?
+                cli.alpn()
+            }
+            let srv_res = try srv_def.accept_and_serve_one(mut h_def, 4000u32)
+            let out = cli_task.join()?
+            assert srv_res?
+            out
+        }
+        assert def_alpn == .Some(RADSEC_ALPN)
+        assert h_def.last_alpn == .Some(RADSEC_ALPN)
+
+        // 2) Client with require_alpn: true rejects server that negotiates no ALPN
+        let no_alpn_tls: tls.ServerConfig = make_radsec_server_tls_config_with_alpn(
+            leaf_der.view_of(),
+            ca_der.view_of(),
+            [],
+        )?
+        let srv_no_alpn: RadSecServer = RadSecServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            move no_alpn_tls,
+            RadSecServerConfig {
+                require_alpn: false,
+                handshake_timeout_ms: 4000u32,
+                connection_timeout_ms: 4000u32,
+            },
+        )?
+        defer RadSecServer.close(move srv_no_alpn)
+        let port_no_alpn: u16 = srv_no_alpn.local_port()
+
+        let h_no_alpn: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let cli_reject_res = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+                let res = try RadSecClient.connect_with_roots(
+                    RadSecClientOptions {
+                        server: std.sys.SocketAddr.localhost(port_no_alpn),
+                        server_name: "127.0.0.1",
+                        alpn: [RADSEC_ALPN],
+                        require_alpn: true,
+                        timeout_ms: 4000u32,
+                    },
+                    move roots,
+                )
+                let outcome: Result<bool, Error> = match move res {
+                    .Ok(c) => {
+                        RadSecClient.close(move c)
+                        .Ok(true)
+                    },
+                    .Err(e) => .Err(e),
+                }
+                outcome
+            }
+            let _ = try srv_no_alpn.accept_and_serve_one(mut h_no_alpn, 4000u32)
+            cli_task.join()?
+        }
+        assert cli_reject_res is .Err(.TlsError { .. })
+        assert h_no_alpn.calls == 0u64
+
+        // 3) Server with require_alpn: true rejects client that omits ALPN
+        let strict_srv_tls: tls.ServerConfig = make_radsec_server_tls_config_with_alpn(
+            leaf_der.view_of(),
+            ca_der.view_of(),
+            [RADSEC_ALPN],
+        )?
+        let srv_strict: RadSecServer = RadSecServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            move strict_srv_tls,
+            RadSecServerConfig {
+                require_alpn: true,
+                handshake_timeout_ms: 4000u32,
+                connection_timeout_ms: 4000u32,
+            },
+        )?
+        defer RadSecServer.close(move srv_strict)
+        let port_strict: u16 = srv_strict.local_port()
+
+        let h_strict: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let srv_reject_res = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+                let cli_res = try RadSecClient.connect_with_roots(
+                    RadSecClientOptions {
+                        server: std.sys.SocketAddr.localhost(port_strict),
+                        server_name: "127.0.0.1",
+                        alpn: [],
+                        require_alpn: false,
+                        timeout_ms: 1000u32,
+                    },
+                    move roots,
+                )
+                if move cli_res is .Ok(cli) {
+                    let _ = try cli.exchange(Packet { code: .AccessRequest, id: 1u8 })
+                    RadSecClient.close(move cli)
+                }
+                0u8
+            }
+            let sres = try srv_strict.accept_and_serve_one(mut h_strict, 4000u32)
+            let _ = cli_task.join()?
+            sres
+        }
+        assert srv_reject_res is .Err(.TlsError { .. })
+        assert h_strict.calls == 0u64
+
+        // 4) Both client and server opting out of ALPN succeed with negotiated alpn == None
+        let optout_tls: tls.ServerConfig = make_radsec_server_tls_config_with_alpn(
+            leaf_der.view_of(),
+            ca_der.view_of(),
+            [],
+        )?
+        let srv_optout: RadSecServer = RadSecServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            move optout_tls,
+            RadSecServerConfig {
+                require_alpn: false,
+                handshake_timeout_ms: 4000u32,
+                connection_timeout_ms: 4000u32,
+            },
+        )?
+        defer RadSecServer.close(move srv_optout)
+        let port_optout: u16 = srv_optout.local_port()
+
+        let h_optout: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let (optout_alpn, optout_resp) = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+                let cli: RadSecClient = RadSecClient.connect_with_roots(
+                    RadSecClientOptions {
+                        server: std.sys.SocketAddr.localhost(port_optout),
+                        server_name: "127.0.0.1",
+                        alpn: [],
+                        require_alpn: false,
+                        timeout_ms: 4000u32,
+                    },
+                    move roots,
+                )?
+                defer RadSecClient.close(move cli)
+                let a: Option<str> = cli.alpn()
+                let r: Packet = cli.exchange(Packet { code: .AccessRequest, id: 5u8 })?
+                (a, r)
+            }
+            let srv_res = try srv_optout.accept_and_serve_one(mut h_optout, 4000u32)
+            let out = cli_task.join()?
+            assert srv_res?
+            out
+        }
+        assert optout_alpn is .None
+        assert h_optout.last_alpn is .None
+        assert optout_resp.code is .AccessAccept
+    }
+}
+
+// Findings 4, 5, 6: PooledClient accounting retry IDs, max_attempts==0 clamping, socket-open failover, local encode errors
+test "findings 4, 5, 6: PooledClient avoids duplicate accounting IDs, clamps max_attempts=0, fails over socket open, and spares breakers on local errors" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let secret: str = "pool-fixes-secret"
+
+        // --- Finding 4: duplicate Packet Identifier on accounting retry when base_pkt.id == next_pkt_id ---
+        let nas_id: NasTable = NasTable.new()
+        nas_id.insert_str(.V4(std.sys.Ipv4Addr.LOCALHOST), secret, "id-client")?
+        let id_srv: UdpServer = UdpServer.bind(std.sys.SocketAddr.localhost(0u16), move nas_id, UdpServerConfig {})?
+        defer UdpServer.close(move id_srv)
+        let id_port: u16 = id_srv.local_port()
+
+        let h_id: AuthAndAcctHandler = AuthAndAcctHandler { drop_first_acct: true }
+        let id_resp: Packet = scope {
+            let cli_task = fork {
+                let pool: PooledClient = PooledClient.open(
+                    [ServerEndpoint { server: std.sys.SocketAddr.localhost(id_port), secret: secret.clone() }],
+                    PoolOptions {
+                        backoff: rfc5080_backoff_config(60u64, 120u64, 2u32),
+                    },
+                )?
+                defer PooledClient.close(move pool)
+                // Direct exchange with id == 0 matches initial next_pkt_id == 0!
+                pool.exchange(Packet {
+                    code: .AccountingRequest,
+                    id: 0u8,
+                    attrs: [
+                        Attribute.u32(ATTR_ACCT_STATUS_TYPE, ACCT_STATUS_START),
+                        Attribute.text(ATTR_ACCT_SESSION_ID, "dup-id-check"),
+                    ],
+                })?
+            }
+            let srv_res = try id_srv.serve_n(mut h_id, 2u64, 3000u32)
+            let r: Packet = cli_task.join()?
+            let _ = srv_res?
+            r
+        }
+        assert id_resp.code is .AccountingResponse
+        assert h_id.seen_acct_ids.len() == 2
+        assert h_id.seen_acct_ids[0] == 0u8
+        assert h_id.seen_acct_ids[1] != h_id.seen_acct_ids[0]
+
+        // Finding 4B: failover from dead Server 0 to live Server 1 also avoids duplicate Packet ID
+        let dead_fo_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move dead_fo_fd)
+        let dead_fo_port: u16 = std.sys.Net.local_port(dead_fo_fd)?
+
+        let h_id_fo: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let id_fo_resp: Packet = scope {
+            let cli_task = fork {
+                let pool: PooledClient = PooledClient.open(
+                    [
+                        ServerEndpoint { server: std.sys.SocketAddr.localhost(dead_fo_port), secret: secret.clone() },
+                        ServerEndpoint { server: std.sys.SocketAddr.localhost(id_port), secret: secret.clone() },
+                    ],
+                    PoolOptions {
+                        strategy: .Priority,
+                        backoff: rfc5080_backoff_config(40u64, 80u64, 1u32),
+                    },
+                )?
+                defer PooledClient.close(move pool)
+                pool.exchange(Packet {
+                    code: .AccountingRequest,
+                    id: 0u8,
+                    attrs: [
+                        Attribute.u32(ATTR_ACCT_STATUS_TYPE, ACCT_STATUS_STOP),
+                        Attribute.text(ATTR_ACCT_SESSION_ID, "failover-id-check"),
+                    ],
+                })?
+            }
+            let srv_res = try id_srv.serve_once(mut h_id_fo, 3000u32)
+            let r: Packet = cli_task.join()?
+            assert srv_res?
+            r
+        }
+        assert id_fo_resp.code is .AccountingResponse
+        assert h_id_fo.seen_acct_ids.len() == 1
+        assert h_id_fo.seen_acct_ids[0] != 0u8
+
+        // --- Finding 5: max_attempts == 0 clamped in open() AND defensively in exchange_with_endpoint() ---
+        let dead_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move dead_fd)
+        let dead_port: u16 = std.sys.Net.local_port(dead_fd)?
+
+        let zero_pool: PooledClient = PooledClient.open(
+            [ServerEndpoint { server: std.sys.SocketAddr.localhost(dead_port), secret: secret.clone() }],
+            PoolOptions {
+                backoff: net.pool.BackoffConfig {
+                    initial_ns: 30_000_000u64,
+                    max_ns: 60_000_000u64,
+                    max_attempts: 0u32,
+                    jitter: .None,
+                },
+            },
+        )?
+        defer PooledClient.close(move zero_pool)
+        assert zero_pool.options.backoff.max_attempts == 1u32
+        assert (try zero_pool.exchange(Packet { code: .AccessRequest, id: 1u8 })) is .Err(.Timeout)
+
+        // Mutate max_attempts back to 0 directly to verify defensive clamp in exchange_with_endpoint
+        zero_pool.options.backoff.max_attempts = 0u32
+        assert (try zero_pool.exchange(Packet { code: .AccessRequest, id: 2u8 })) is .Err(.Timeout)
+
+        // --- Finding 6A: Local caller-side encoding errors must NOT trip circuit breakers ---
+        let local_pool: PooledClient = PooledClient.open(
+            [
+                ServerEndpoint { server: std.sys.SocketAddr.localhost(dead_port), secret: secret.clone() },
+                ServerEndpoint { server: std.sys.SocketAddr.localhost(id_port), secret: secret.clone() },
+            ],
+            PoolOptions {
+                strategy: .Priority,
+                circuit: net.pool.CircuitConfig {
+                    failure_threshold: 1u32,
+                    open_duration_ns: 60_000_000_000u64,
+                    half_open_successes: 1u32,
+                },
+                backoff: rfc5080_backoff_config(50u64, 100u64, 1u32),
+            },
+        )?
+        defer PooledClient.close(move local_pool)
+
+        // Oversized attribute value (> 253 bytes) -> .BadAttribute
+        let bad_attr_res = try local_pool.exchange(Packet {
+            code: .AccessRequest,
+            id: 1u8,
+            attrs: [Attribute { kind: ATTR_REPLY_MESSAGE, value: Vec.filled(254, 0x41u8) }],
+        })
+        assert bad_attr_res is .Err(.BadAttribute { .. })
+
+        // Bad Message-Authenticator length -> .BadMessageAuthenticator
+        let bad_ma_res = try local_pool.exchange(Packet {
+            code: .AccessRequest,
+            id: 2u8,
+            attrs: [Attribute { kind: ATTR_MESSAGE_AUTHENTICATOR, value: Vec.filled(8, 0u8) }],
+        })
+        assert bad_ma_res is .Err(.BadMessageAuthenticator)
+
+        // Duplicate Message-Authenticator -> .DuplicateMessageAuthenticator
+        let dup_ma_res = try local_pool.exchange(Packet {
+            code: .AccessRequest,
+            id: 3u8,
+            attrs: [
+                Attribute { kind: ATTR_MESSAGE_AUTHENTICATOR, value: Vec.filled(16, 0u8) },
+                Attribute { kind: ATTR_MESSAGE_AUTHENTICATOR, value: Vec.filled(16, 0u8) },
+            ],
+        })
+        assert dup_ma_res is .Err(.DuplicateMessageAuthenticator)
+
+        // PacketTooLarge (> 4096 bytes)
+        let big_attrs: Vec<Attribute> = []
+        for _ in 0..20 { big_attrs.push(Attribute { kind: ATTR_REPLY_MESSAGE, value: Vec.filled(250, 0x42u8) }) }
+        let big_res = try local_pool.exchange(Packet { code: .AccessRequest, id: 4u8, attrs: move big_attrs })
+        assert big_res is .Err(.PacketTooLarge)
+
+        assert local_pool.healthy_count() == 2u64
+        assert local_pool.breaker(0u64) is .Some(b0) && b0.state is .Closed && b0.consecutive_failures == 0u32
+        assert local_pool.breaker(1u64) is .Some(b1) && b1.state is .Closed && b1.consecutive_failures == 0u32
+
+        // --- Finding 6B: PoolSocket.open failure fails over to next endpoint and marks failed endpoint ---
+        let nas_fo: NasTable = NasTable.new()
+        nas_fo.insert_str(.V4(std.sys.Ipv4Addr.LOCALHOST), secret, "fo-client")?
+        let fo_srv: UdpServer = UdpServer.bind(std.sys.SocketAddr.localhost(0u16), move nas_fo, UdpServerConfig {})?
+        defer UdpServer.close(move fo_srv)
+        let fo_port: u16 = fo_srv.local_port()
+
+        let h_fo: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let (fo_resp, fo_b0_open) = scope {
+            let cli_task = fork {
+                let fo_pool: PooledClient = PooledClient.open(
+                    [
+                        ServerEndpoint { server: std.sys.SocketAddr.localhost(dead_port), secret: secret.clone() },
+                        ServerEndpoint { server: std.sys.SocketAddr.localhost(fo_port), secret: secret.clone() },
+                    ],
+                    PoolOptions {
+                        strategy: .Priority,
+                        circuit: net.pool.CircuitConfig {
+                            failure_threshold: 1u32,
+                            open_duration_ns: 60_000_000_000u64,
+                            half_open_successes: 1u32,
+                        },
+                        backoff: rfc5080_backoff_config(500u64, 1000u64, 1u32),
+                    },
+                )?
+                defer PooledClient.close(move fo_pool)
+
+                let fail_once: std.sync.Shared<std.sync.Mutex<FailPollState>> =
+                    std.sync.Shared.new_mutex(FailPollState { fail_remaining: 1u64 })
+                defer std.sync.Shared.release_mutex(move fail_once)
+                let resp: Packet = provide { FailFirstOpenPoll(fail_once) } {
+                    fo_pool.exchange(Packet { code: .AccessRequest, id: 10u8 })?
+                }
+                let b0_open: bool = fo_pool.breaker(0u64) is .Some(b) && b.state is .Open
+                (resp, b0_open)
+            }
+            let srv_res = try fo_srv.serve_once(mut h_fo, 3000u32)
+            let out = cli_task.join()?
+            assert srv_res?
+            out
+        }
+        assert fo_resp.code is .AccessAccept
+        assert fo_b0_open
+    }
+}
+
+// Finding 7: TcpClient and RadSecClient stream-poisoning guard
+test "finding 7: TcpClient and RadSecClient poison stream after timeout/framing error while preserving stream on pre-send error" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let secret: str = "poison-guard-secret"
+
+        // 1) TcpClient: local pre-send error leaves stream usable; post-send timeout poisons stream
+        let tcp_srv: TcpServer = TcpServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            secret,
+            TcpServerConfig { connection_timeout_ms: 3000u32 },
+        )?
+        defer TcpServer.close(move tcp_srv)
+        let tcp_port: u16 = tcp_srv.local_port()
+
+        let h_silent: SilentHandler = SilentHandler {}
+        let (pre_err_ok, first_to, second_closed) = scope {
+            let cli_task = fork {
+                let cli: TcpClient = TcpClient.connect(TcpClientOptions {
+                    server: std.sys.SocketAddr.localhost(tcp_port),
+                    secret: secret.clone(),
+                    timeout_ms: 120u32,
+                })?
+                defer TcpClient.close(move cli)
+
+                // Local encode error before sending MUST NOT poison stream
+                let pre = try cli.exchange(Packet {
+                    code: .AccessRequest,
+                    id: 1u8,
+                    attrs: [Attribute { kind: ATTR_REPLY_MESSAGE, value: Vec.filled(254, 0x41u8) }],
+                })
+                let is_pre_err: bool = pre is .Err(.BadAttribute { .. })
+
+                // Valid request sent to silent handler times out -> poisons stream
+                let r1 = try cli.exchange(Packet { code: .AccessRequest, id: 2u8 })
+                // Next call MUST fail immediately with ConnectionClosed
+                let r2 = try cli.exchange(Packet { code: .AccessRequest, id: 3u8 })
+                (is_pre_err, r1 is .Err(.Timeout), r2 is .Err(.ConnectionClosed))
+            }
+            let _ = try tcp_srv.accept_and_serve_one(mut h_silent, 3000u32)
+            cli_task.join()?
+        }
+        assert pre_err_ok && first_to && second_closed
+        assert h_silent.calls == 1u64
+
+        // 2) TcpClient: corrupt frame length poisons stream
+        let bad_listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions {},
+        ) catch { e => fail Error.Io(e) }
+        defer std.sys.Net.close_quiet(move bad_listener)
+        let bad_port: u16 = std.sys.Net.local_port(bad_listener) catch { e => fail Error.Io(e) }
+
+        let (bad_len_err, after_bad_len_closed) = scope {
+            let cli_task = fork {
+                let cli: TcpClient = TcpClient.connect(TcpClientOptions {
+                    server: std.sys.SocketAddr.localhost(bad_port),
+                    secret: secret.clone(),
+                    timeout_ms: 1000u32,
+                })?
+                defer TcpClient.close(move cli)
+                let r1 = try cli.exchange(Packet { code: .AccessRequest, id: 1u8 })
+                let r2 = try cli.exchange(Packet { code: .AccessRequest, id: 2u8 })
+                (r1 is .Err(.BadLength), r2 is .Err(.ConnectionClosed))
+            }
+            let conn_res = try std.sys.Net.accept(bad_listener)
+            if move conn_res is .Ok(conn) {
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+                let _ = try std.sys.Net.recv_upto(conn, mut rx, 256)
+                // Send corrupt RADIUS header with wire length 5 (< 20)
+                let _ = try std.sys.Net.send_vectored2(conn, [2u8, 1u8, 0u8, 5u8, 0u8], b"")
+                std.sys.Net.close_quiet(move conn)
+            }
+            cli_task.join()?
+        }
+        assert bad_len_err && after_bad_len_closed
+
+        // 3) RadSecClient: pre-send error keeps stream healthy; post-send timeout poisons stream
+        let (leaf_der, ca_der): (Vec<u8>, Vec<u8>) = make_radsec_test_certs()?
+        let tls_cfg: tls.ServerConfig = make_radsec_server_tls_config(leaf_der.view_of(), ca_der.view_of())?
+        let rs_srv: RadSecServer = RadSecServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            move tls_cfg,
+            RadSecServerConfig { handshake_timeout_ms: 4000u32, connection_timeout_ms: 3000u32 },
+        )?
+        defer RadSecServer.close(move rs_srv)
+        let rs_port: u16 = rs_srv.local_port()
+
+        let h_rs_silent: SilentHandler = SilentHandler {}
+        let (rs_pre_ok, rs_to, rs_closed) = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+                let cli: RadSecClient = RadSecClient.connect_with_roots(
+                    RadSecClientOptions {
+                        server: std.sys.SocketAddr.localhost(rs_port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 4000u32,
+                    },
+                    move roots,
+                )?
+                defer RadSecClient.close(move cli)
+                cli.options.timeout_ms = 120u32
+
+                let pre = try cli.exchange(Packet {
+                    code: .AccessRequest,
+                    id: 1u8,
+                    attrs: [Attribute { kind: ATTR_REPLY_MESSAGE, value: Vec.filled(254, 0x41u8) }],
+                })
+                let r1 = try cli.exchange(Packet { code: .AccessRequest, id: 2u8 })
+                let r2 = try cli.exchange(Packet { code: .AccessRequest, id: 3u8 })
+                (pre is .Err(.BadAttribute { .. }), r1 is .Err(.Timeout), r2 is .Err(.ConnectionClosed))
+            }
+            let _ = try rs_srv.accept_and_serve_one(mut h_rs_silent, 4000u32)
+            cli_task.join()?
+        }
+        assert rs_pre_ok && rs_to && rs_closed
+        assert h_rs_silent.calls == 1u64
+    }
+}
+
+// Finding 8: TcpServer and RadSecServer filter non-request packet codes before handler dispatch
+test "finding 8: TcpServer and RadSecServer discard non-request packet codes before dispatching to handler" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let secret: str = "filter-codes-secret"
+
+        // Craft authenticated frames for non-request codes (AccessAccept, Unknown(99)) + valid AccessRequest
+        let fake_accept: Vec<u8> = encode_request(
+            Packet { code: .AccessAccept, id: 1u8, authenticator: [0x11u8; 16] },
+            secret,
+            true,
+        )?
+        let fake_unknown: Vec<u8> = encode_request(
+            Packet { code: .Unknown(99u8), id: 2u8, authenticator: [0x22u8; 16] },
+            secret,
+            true,
+        )?
+        let real_req: Packet = Packet {
+            code: .AccessRequest,
+            id: 3u8,
+            authenticator: [0x33u8; 16],
+            attrs: [Attribute.text(ATTR_USER_NAME, "valid-user")],
+        }
+        let real_wire: Vec<u8> = encode_request(real_req, secret, true)?
+
+        // 1) TcpServer discards AccessAccept + Unknown(99) and dispatches only AccessRequest
+        let tcp_srv: TcpServer = TcpServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            secret,
+            TcpServerConfig { connection_timeout_ms: 3000u32 },
+        )?
+        defer TcpServer.close(move tcp_srv)
+        let tcp_port: u16 = tcp_srv.local_port()
+
+        let ht: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let tcp_reply: Packet = scope {
+            let cli_task = fork {
+                let fd: std.os.Fd = connect_tcp_nonblocking(std.sys.SocketAddr.localhost(tcp_port), 3000u32)?
+                defer std.sys.Net.close_quiet(move fd)
+                let cur_i: std.sys.Interest = std.sys.Interest.of(.Readable)
+                let poller: std.sys.Poller = open_fd_poller(fd.borrow(), cur_i)?
+                defer close_poller_quiet(mut poller)
+                let dl: u64 = deadline_from_ms(3000u32)
+                let wa: bool = false
+                send_all_plain(fd, mut poller, mut cur_i, fake_accept.view_of(), dl, mut wa)?
+                send_all_plain(fd, mut poller, mut cur_i, fake_unknown.view_of(), dl, mut wa)?
+                send_all_plain(fd, mut poller, mut cur_i, real_wire.view_of(), dl, mut wa)?
+                let framer: TcpStream = TcpStream.new()
+                let frame: Vec<u8> = recv_frame_plain(fd, mut poller, mut cur_i, mut framer, dl)?
+                decode_response(frame.view_of(), [0x33u8; 16], secret, true)?
+            }
+            let srv_res = try tcp_srv.accept_and_serve_one(mut ht, 3000u32)
+            let out = cli_task.join()?
+            assert srv_res?
+            out
+        }
+        assert tcp_reply.code is .AccessAccept && tcp_reply.id == 3u8
+        assert ht.calls == 1u64
+
+        // 2) RadSecServer discards AccessAccept + Unknown(99) and dispatches only AccessRequest
+        let (leaf_der, ca_der): (Vec<u8>, Vec<u8>) = make_radsec_test_certs()?
+        let tls_cfg: tls.ServerConfig = make_radsec_server_tls_config(leaf_der.view_of(), ca_der.view_of())?
+        let rs_srv: RadSecServer = RadSecServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            move tls_cfg,
+            RadSecServerConfig {
+                secret: secret.clone(),
+                handshake_timeout_ms: 4000u32,
+                connection_timeout_ms: 4000u32,
+            },
+        )?
+        defer RadSecServer.close(move rs_srv)
+        let rs_port: u16 = rs_srv.local_port()
+
+        let hr: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let rs_reply: Packet = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = tls.TrustStore.new()
+                roots.insert_der(ca_der.view_of()) catch { e => fail Error.TlsError { detail: std.text.show(e) } }
+                let fd: std.os.Fd = connect_tcp_nonblocking(std.sys.SocketAddr.localhost(rs_port), 4000u32)?
+                let dl: u64 = deadline_from_ms(4000u32)
+                let (s0, poller, cur_i) = drive_radsec_client_handshake(
+                    move fd,
+                    RadSecClientOptions {
+                        server: std.sys.SocketAddr.localhost(rs_port),
+                        server_name: "127.0.0.1",
+                        secret: secret.clone(),
+                        timeout_ms: 4000u32,
+                    },
+                    move roots,
+                    dl,
+                )?
+                let wa: bool = false
+                let (s1, e1) = send_all_tls(move s0, mut poller, mut cur_i, fake_accept.view_of(), dl, mut wa)
+                if e1 is .Some(err) { close_poller_quiet(mut poller); let _ = s1.shutdown_write().close(); fail err }
+                let (s2, e2) = send_all_tls(move s1, mut poller, mut cur_i, fake_unknown.view_of(), dl, mut wa)
+                if e2 is .Some(err) { close_poller_quiet(mut poller); let _ = s2.shutdown_write().close(); fail err }
+                let (s3, e3) = send_all_tls(move s2, mut poller, mut cur_i, real_wire.view_of(), dl, mut wa)
+                if e3 is .Some(err) { close_poller_quiet(mut poller); let _ = s3.shutdown_write().close(); fail err }
+                let framer: TcpStream = TcpStream.new()
+                let (s4, fres) = recv_frame_tls(move s3, mut poller, mut cur_i, mut framer, dl)
+                close_poller_quiet(mut poller)
+                let _ = s4.shutdown_write().close()
+                let frame: Vec<u8> = match fres {
+                    .Ok(f) => f,
+                    .Err(e) => fail e,
+                }
+                decode_response(frame.view_of(), [0x33u8; 16], secret, true)?
+            }
+            let srv_res = try rs_srv.accept_and_serve_one(mut hr, 4000u32)
+            let out = cli_task.join()?
+            assert srv_res?
+            out
+        }
+        assert rs_reply.code is .AccessAccept && rs_reply.id == 3u8
+        assert hr.calls == 1u64
+
+        // 3) TcpServer with mode: .CoaDm discards AccessRequest and dispatches CoaRequest
+        let coa_tcp_srv: TcpServer = TcpServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            secret,
+            TcpServerConfig { mode: .CoaDm, connection_timeout_ms: 3000u32 },
+        )?
+        defer TcpServer.close(move coa_tcp_srv)
+        let coa_tcp_port: u16 = coa_tcp_srv.local_port()
+
+        let coa_wire: Vec<u8> = encode_request(
+            Packet { code: .CoaRequest, id: 4u8, attrs: [Attribute.text(ATTR_ACCT_SESSION_ID, "coa-tcp")] },
+            secret,
+            true,
+        )?
+        let coa_auth: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { coa_auth[i] = coa_wire[4 + i] }
+
+        let h_coa: AuthAndAcctHandler = AuthAndAcctHandler {}
+        let coa_reply: Packet = scope {
+            let cli_task = fork {
+                let fd: std.os.Fd = connect_tcp_nonblocking(std.sys.SocketAddr.localhost(coa_tcp_port), 3000u32)?
+                defer std.sys.Net.close_quiet(move fd)
+                let cur_i: std.sys.Interest = std.sys.Interest.of(.Readable)
+                let poller: std.sys.Poller = open_fd_poller(fd.borrow(), cur_i)?
+                defer close_poller_quiet(mut poller)
+                let dl: u64 = deadline_from_ms(3000u32)
+                let wa: bool = false
+                // AccessRequest must be discarded under mode: .CoaDm; CoaRequest must be answered
+                send_all_plain(fd, mut poller, mut cur_i, real_wire.view_of(), dl, mut wa)?
+                send_all_plain(fd, mut poller, mut cur_i, coa_wire.view_of(), dl, mut wa)?
+                let framer: TcpStream = TcpStream.new()
+                let frame: Vec<u8> = recv_frame_plain(fd, mut poller, mut cur_i, mut framer, dl)?
+                decode_response(frame.view_of(), coa_auth, secret, true)?
+            }
+            let srv_res = try coa_tcp_srv.accept_and_serve_one(mut h_coa, 3000u32)
+            let out = cli_task.join()?
+            assert srv_res?
+            out
+        }
+        assert coa_reply.code is .CoaAck && coa_reply.id == 4u8
+        assert h_coa.calls == 1u64
+    }
+}
+
+// Finding 9: Dictionary.parse dotted OIDs inside BEGIN-TLV blocks
+test "finding 9: Dictionary.parse preserves vendor_id and tlv_path for dotted OIDs inside BEGIN-TLV blocks" {
+    let d: Dictionary = Dictionary.new()
+    let text: str = "VENDOR Acme 65100\nBEGIN-VENDOR Acme\nATTRIBUTE Acme-Tlv-Root 10 tlv\nEND-VENDOR Acme\nATTRIBUTE Evs-Tlv-Root 241.26.9.1 tlv\nATTRIBUTE Ext-Tlv-Root 242.4 tlv\nBEGIN-TLV Evs-Tlv-Root\nATTRIBUTE Evs-Dotted-Leaf 2.3 string\nATTRIBUTE Evs-Dotted-241 241.5 integer\nEND-TLV Evs-Tlv-Root\nBEGIN-TLV Ext-Tlv-Root\nATTRIBUTE Ext-Dotted-241 241.7 string\nEND-TLV Ext-Tlv-Root\nBEGIN-TLV Acme-Tlv-Root\nATTRIBUTE Acme-Big-Dotted 300.6 integer\nEND-TLV Acme-Tlv-Root\n"
+    let _ = d.parse(text)?
+
+    // Dotted OID inside EVS BEGIN-TLV inherits vendor_id=9 and ext_space=241
+    let .Some(evs_leaf) = d.find_tlv_attr(.Some(ATTR_EXTENDED_1), .Some(VENDOR_CISCO), [1u32, 2u32], 3u32) else {
+        assert false; return
+    }
+    assert evs_leaf.name == "Evs-Dotted-Leaf"
+    assert evs_leaf.vendor_id == .Some(VENDOR_CISCO)
+    assert evs_leaf.ext_space == .Some(ATTR_EXTENDED_1)
+    assert evs_leaf.tlv_path == [1u32, 2u32]
+
+    // Dotted OID starting with 241 inside EVS BEGIN-TLV is NOT hijacked as top-level Extended 241.5
+    let .Some(evs_241) = d.find_tlv_attr(.Some(ATTR_EXTENDED_1), .Some(VENDOR_CISCO), [1u32, 241u32], 5u32) else {
+        assert false; return
+    }
+    assert evs_241.name == "Evs-Dotted-241"
+    assert d.find_extended_attr(ATTR_EXTENDED_1, 5u32, .None) is .None
+
+    // Dotted OID starting with 241 inside Extended BEGIN-TLV (vendor=None) is NOT hijacked as Extended 241.7
+    let .Some(ext_241) = d.find_tlv_attr(.Some(ATTR_EXTENDED_2), .None, [4u32, 241u32], 7u32) else {
+        assert false; return
+    }
+    assert ext_241.name == "Ext-Dotted-241"
+    assert ext_241.vendor_id is .None
+    assert ext_241.ext_space == .Some(ATTR_EXTENDED_2)
+    assert d.find_extended_attr(ATTR_EXTENDED_1, 7u32, .None) is .None
+
+    // Dotted OID with p0 > 255 inside vendor BEGIN-TLV (outside BEGIN-VENDOR) inherits eff_vendor=65100
+    let .Some(acme_big) = d.find_tlv_attr(.None, .Some(65100u32), [10u32, 300u32], 6u32) else {
+        assert false; return
+    }
+    assert acme_big.name == "Acme-Big-Dotted"
+    assert acme_big.vendor_id == .Some(65100u32)
+    assert acme_big.tlv_path == [10u32, 300u32]
+}
+
+// Finding 10: PEAPv0 decode_peap_inner_eap and encode_peap_inner_eap bounds & edge cases
+test "finding 10: PEAPv0 preserves 4-byte Nak/Md5Challenge, rejects headerless Type 33, and enforces 65535-byte bound" {
+    // Headerless 4-byte EAP-Nak ([3, 25, 0, 4]) under default_code=.Response MUST decode as Nak, not Success
+    let nak_dec: EapPacket = decode_peap_inner_eap(.V0, [3u8, 25u8, 0u8, 4u8], .Response, 7u8)?
+    assert nak_dec.code is .Response
+    assert nak_dec.id == 7u8
+    assert nak_dec.method == .Some(.Nak)
+    assert std.bytes.eq(nak_dec.data.view_of(), [25u8, 0u8, 4u8])
+
+    // Headerless 4-byte EAP-Md5Challenge ([4, 1, 0, 4]) under default_code=.Request MUST decode as Md5Challenge, not Failure
+    let md5_dec: EapPacket = decode_peap_inner_eap(.V0, [4u8, 1u8, 0u8, 4u8], .Request, 8u8)?
+    assert md5_dec.code is .Request
+    assert md5_dec.id == 8u8
+    assert md5_dec.method == .Some(.Md5Challenge)
+    assert std.bytes.eq(md5_dec.data.view_of(), [1u8, 0u8, 4u8])
+
+    // Full 4-byte EAP-Success / EAP-Failure accepted when default_code is .Success / .Failure
+    let succ_wire: Vec<u8> = encode_peap_inner_eap(.V0, EapPacket { code: .Success, id: 12u8 })?
+    let succ_dec: EapPacket = decode_peap_inner_eap(.V0, succ_wire.view_of(), .Success, 12u8)?
+    assert succ_dec.code is .Success && succ_dec.id == 12u8 && succ_dec.method is .None
+
+    let fail_wire: Vec<u8> = encode_peap_inner_eap(.V0, EapPacket { code: .Failure, id: 13u8 })?
+    let fail_dec: EapPacket = decode_peap_inner_eap(.V0, fail_wire.view_of(), .Failure, 13u8)?
+    assert fail_dec.code is .Failure && fail_dec.id == 13u8 && fail_dec.method is .None
+
+    // Headerless Type 33 (EAP-Extensions) MUST be rejected per [MS-PEAP] §2.2.2
+    assert (try decode_peap_inner_eap(
+        .V0,
+        [EAP_TYPE_PEAP_EXTENSIONS, 0x80u8, 0x03u8, 0x00u8, 0x02u8, 0x00u8, 0x01u8],
+        .Request,
+        9u8,
+    )) is .Err(.BadEap)
+
+    // PEAPv0 encode enforces RFC 3748 65535-byte EAP length cap (5 + data.len() <= 65535)
+    let ok_max: Vec<u8> = encode_peap_inner_eap(.V0, EapPacket {
+        code: .Response,
+        id: 1u8,
+        method: .Some(.Identity),
+        data: Vec.filled(65530, 0x61u8),
+    })?
+    assert ok_max.len() == 65531
+    assert (try encode_peap_inner_eap(.V0, EapPacket {
+        code: .Response,
+        id: 1u8,
+        method: .Some(.Identity),
+        data: Vec.filled(65531, 0x61u8),
+    })) is .Err(.BadEap)
+
+    // PEAPv0 decode enforces matching 65535-byte bound (4 + bytes.len() <= 65535)
+    assert (try decode_peap_inner_eap(.V0, Vec.filled(65532, 1u8).view_of(), .Response, 1u8)) is .Err(.BadEap)
 }

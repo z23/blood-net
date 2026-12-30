@@ -168,9 +168,13 @@ pub fn PooledClient.open(
         addrs.push(ep.server)
         secrets.push(std.bytes.of_str(ep.secret))
     }
+    let eff_options: PoolOptions = options
+    if eff_options.backoff.max_attempts == 0u32 {
+        eff_options.backoff.max_attempts = 1u32
+    }
     PooledClient {
-        options,
-        pool: net.pool.EndpointPool.new(move addrs, options.strategy, options.circuit),
+        options: eff_options,
+        pool: net.pool.EndpointPool.new(move addrs, eff_options.strategy, eff_options.circuit),
         secrets,
         v4_sock: [],
         v6_sock: [],
@@ -285,9 +289,14 @@ priv fn exchange_with_endpoint(
         non_acct_id = non_acct_wire[1]
     }
 
-    let backoff: net.pool.Backoff = net.pool.Backoff.new(options.backoff)
+    let eff_backoff: net.pool.BackoffConfig = options.backoff
+    if eff_backoff.max_attempts == 0u32 {
+        eff_backoff.max_attempts = 1u32
+    }
+    let backoff: net.pool.Backoff = net.pool.Backoff.new(eff_backoff)
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_PACKET_LEN)
     let attempt: u32 = 0u32
+    let last_id: u8 = base_pkt.id
 
     loop {
         let r: u64 = random_u64()?
@@ -302,6 +311,7 @@ priv fn exchange_with_endpoint(
                 let init_wire: Vec<u8> = encode_request(base_pkt, secret, false)?
                 for i in 0..16u64 { req_auth[i] = init_wire[4 + i] }
                 want_id = init_wire[1]
+                last_id = want_id
                 wire = move init_wire
             } else {
                 let now_ns: u64 = std.perf.now_ns()
@@ -314,6 +324,11 @@ priv fn exchange_with_endpoint(
                 }
                 let retry_id: u8 = next_pkt_id
                 next_pkt_id = ((next_pkt_id.to_u16() + 1u16) & 0xffu16).to_u8()
+                if retry_id == last_id {
+                    retry_id = next_pkt_id
+                    next_pkt_id = ((next_pkt_id.to_u16() + 1u16) & 0xffu16).to_u8()
+                }
+                last_id = retry_id
                 let (updated, retry_wire) = encode_accounting_retry(
                     base_pkt,
                     base_delay_secs,
@@ -355,6 +370,26 @@ priv fn exchange_with_endpoint(
     fail .Timeout
 }
 
+priv fn acquire_pool_socket(
+    mut slot: Vec<PoolSocket>,
+    is_v6: bool,
+) -> PoolSocket needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if slot.is_empty() {
+        PoolSocket.open(is_v6)?
+    } else {
+        slot.pop() catch { std.NotFound {} => PoolSocket.open(is_v6)? }
+    }
+}
+
+priv fn is_local_encode_error(e: Error) -> bool {
+    e is .PacketTooLarge
+        | .BadAttribute { .. }
+        | .DuplicateMessageAuthenticator
+        | .BadMessageAuthenticator
+        | .BadTlv { .. }
+        | .BadEap
+}
+
 /// Sends `pkt` across the pool using `net.pool.EndpointPool` failover and RFC 5080 §2.2.1
 /// exponential backoff with jitter.
 ///
@@ -381,18 +416,19 @@ pub fn PooledClient.exchange(
         let secret: Vec<u8> = c.secrets[idx].clone()
         let is_v6: bool = server is .V6 { .. }
 
-        let sock: PoolSocket = if is_v6 {
-            if c.v6_sock.is_empty() {
-                PoolSocket.open(true)?
-            } else {
-                c.v6_sock.pop() catch { std.NotFound {} => PoolSocket.open(true)? }
-            }
+        let sock_res = if is_v6 {
+            try acquire_pool_socket(mut c.v6_sock, true)
         } else {
-            if c.v4_sock.is_empty() {
-                PoolSocket.open(false)?
-            } else {
-                c.v4_sock.pop() catch { std.NotFound {} => PoolSocket.open(false)? }
-            }
+            try acquire_pool_socket(mut c.v4_sock, false)
+        }
+        let sock: PoolSocket = match move sock_res {
+            .Ok(s) => move s,
+            .Err(e) => {
+                std.crypto.Wipe.wipe_in_place(mut secret)
+                c.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+                continue
+            },
         }
 
         let res = try exchange_with_endpoint(
@@ -420,6 +456,9 @@ pub fn PooledClient.exchange(
                 return resp
             },
             .Err(e) => {
+                if is_local_encode_error(e) {
+                    fail e
+                }
                 c.pool.mark_failure(idx, std.perf.now_ns())
                 last_err = e
             },

@@ -4,7 +4,7 @@
 namespace net.dhcp
 
 priv const POLL_TOKEN_UDP: u64 = 1u64
-priv const MAX_REWRAP_DEPTH: u64 = 8u64
+priv const MAX_REWRAP_DEPTH: u64 = 9u64
 
 /// Service interface for DHCPv4 and DHCPv6 exchanges and full DORA/SARR handshakes.
 pub shareable service Dhcp {
@@ -82,6 +82,28 @@ priv fn make_udp_backoff(max_attempts: u32, initial_retry_ms: u32) -> net.pool.B
     })
 }
 
+@derive(Copy)
+priv enum V4ReplyFilter {
+    AnyReply,
+    OfferFor { mac: [u8; 6] },
+    AckOrNakFor { mac: [u8; 6], server_id: std.sys.Ipv4Addr },
+}
+
+priv fn v4_reply_matches(dec: V4Packet, expected_xid: u32, filter: V4ReplyFilter) -> bool {
+    if dec.op != .BootReply || dec.xid != expected_xid { return false }
+    match filter {
+        .AnyReply => true,
+        .OfferFor { mac } =>
+            dec.mac() == .Some(mac)
+                && dec.message_type() == .Some(.Offer)
+                && dec.server_id() is .Some(_),
+        .AckOrNakFor { mac, server_id } =>
+            dec.mac() == .Some(mac)
+                && (dec.message_type() is .Some(.Ack) | .Some(.Nak))
+                && dec.server_id() == .Some(server_id),
+    }
+}
+
 priv fn exchange_v4_on_client(
     fd: std.os.Fd,
     mut poller: std.sys.Poller,
@@ -91,6 +113,7 @@ priv fn exchange_v4_on_client(
     max_attempts: u32,
     initial_retry_ms: u32,
     packet: V4Packet,
+    filter: V4ReplyFilter,
 ) -> V4Packet needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let wire: Vec<u8> = encode_v4(packet)?
     let eff_ms: u64 = if timeout_ms == 0u32 { 1u64 } else { timeout_ms.to_u64() }
@@ -131,7 +154,7 @@ priv fn exchange_v4_on_client(
                     .Ok(p) => p,
                     .Err(_) => continue,
                 }
-                if dec.op == .BootReply && dec.xid == packet.xid {
+                if v4_reply_matches(dec, packet.xid, filter) {
                     return dec
                 }
             }
@@ -145,6 +168,19 @@ priv fn inner_txid(msg: V6Message) -> Option<u32> {
         .Ok(.ClientServer { transaction_id, .. }) => .Some(transaction_id),
         _ => .None,
     }
+}
+
+priv fn inner_dhcpv4_xid_for(msg: V6Message, expected_type: V6MessageType) -> Option<u32> {
+    let inner_res = try unwrap_v6_inner(msg)
+    let .Ok(.ClientServer { msg_type, options, .. }) = inner_res else { return .None }
+    if msg_type != expected_type { return .None }
+    for i in 0..options.len() {
+        if options[i] is .Dhcpv4Msg(raw) {
+            let dec4_res = try decode_v4(raw.view_of())
+            if dec4_res is .Ok(pkt4) { return .Some(pkt4.xid) }
+        }
+    }
+    .None
 }
 
 priv fn is_v6_server_reply(msg: V6Message) -> bool {
@@ -176,7 +212,8 @@ priv fn exchange_v6_on_client(
     initial_retry_ms: u32,
     message: V6Message,
 ) -> V6Message needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let want_txid: Option<u32> = inner_txid(message)
+    let want_4o6_xid: Option<u32> = inner_dhcpv4_xid_for(message, .Dhcpv4Query)
+    let want_txid: Option<u32> = if want_4o6_xid is .Some(_) { .None } else { inner_txid(message) }
     let wire: Vec<u8> = encode_v6(message)?
     let eff_ms: u64 = if timeout_ms == 0u32 { 1u64 } else { timeout_ms.to_u64() }
     let total_deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
@@ -186,7 +223,10 @@ priv fn exchange_v6_on_client(
     loop {
         let send_now: u64 = std.perf.now_ns()
         if send_now >= total_deadline_ns { fail .Timeout }
-        let seed_tx: u64 = match want_txid { .Some(t) => t.to_u64(), .None => 0u64 }
+        let seed_tx: u64 = match want_4o6_xid {
+            .Some(x) => x.to_u64(),
+            .None => match want_txid { .Some(t) => t.to_u64(), .None => 0u64 },
+        }
         let .Some(delay_ns) = backoff.next_delay_ns(send_now ^ seed_tx) else {
             fail .Timeout
         }
@@ -218,7 +258,11 @@ priv fn exchange_v6_on_client(
                     .Err(_) => continue,
                 }
                 if !is_v6_server_reply(dec) { continue }
-                if want_txid is .None || inner_txid(dec) == want_txid {
+                if want_4o6_xid is .Some(xid4) {
+                    if inner_dhcpv4_xid_for(dec, .Dhcpv4Response) == .Some(xid4) {
+                        return dec
+                    }
+                } else if want_txid is .None || inner_txid(dec) == want_txid {
                     return dec
                 }
             }
@@ -417,6 +461,7 @@ pub fn UdpClient.exchange_v4(
         client.max_attempts,
         client.initial_retry_ms,
         packet,
+        .AnyReply,
     )?
 }
 
@@ -424,14 +469,19 @@ pub fn UdpClient.dora_v4(
     mut client: UdpClient,
     discover: V4Packet,
 ) -> LeaseV4 needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let offer: V4Packet = client.exchange_v4(discover)?
-    match offer.message_type() {
-        .Some(.Offer) => (),
-        .Some(.Nak) => fail .NakReceived,
-        _ => fail .NoOffer,
-    }
-    let .Some(server_id) = offer.server_id() else { fail .BadReply }
     let .Some(mac) = discover.mac() else { fail .BadReply }
+    let offer: V4Packet = exchange_v4_on_client(
+        client.fd,
+        mut client.poller,
+        client.server,
+        client.timeout_ms,
+        client.allow_any_server_src,
+        client.max_attempts,
+        client.initial_retry_ms,
+        discover,
+        .OfferFor { mac },
+    )?
+    let .Some(server_id) = offer.server_id() else { fail .BadReply }
     let req: V4Packet = build_v4_request(
         discover.xid,
         mac,
@@ -441,7 +491,17 @@ pub fn UdpClient.dora_v4(
         discover.relay_agent_info(),
     )
     req.broadcast = discover.broadcast
-    let ack: V4Packet = client.exchange_v4(req)?
+    let ack: V4Packet = exchange_v4_on_client(
+        client.fd,
+        mut client.poller,
+        client.server,
+        client.timeout_ms,
+        client.allow_any_server_src,
+        client.max_attempts,
+        client.initial_retry_ms,
+        req,
+        .AckOrNakFor { mac, server_id },
+    )?
     match ack.message_type() {
         .Some(.Ack) => extract_lease_v4(ack),
         .Some(.Nak) => fail .NakReceived,
@@ -484,21 +544,6 @@ pub fn UdpClient.sarr_v6(
     mut client: UdpClient,
     solicit: V6Message,
 ) -> LeaseV6 needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let solicit_rapid: bool = v6_msg_has_rapid_commit(solicit)
-    let first_reply: V6Message = client.exchange_v6(solicit)?
-    let inner_first: V6Message = unwrap_v6_inner(first_reply)?
-    match inner_first {
-        .ClientServer { msg_type: .Reply, .. } => {
-            // RFC 8415 §18.2.1: accept Reply to Solicit ONLY when RapidCommit was requested AND echoed.
-            if !solicit_rapid || !v6_msg_has_rapid_commit(first_reply) {
-                fail .BadReply
-            }
-            return extract_lease_v6(first_reply)?
-        },
-        .ClientServer { msg_type: .Advertise, .. } => (),
-        _ => fail .NoOffer,
-    }
-
     let inner_sol: V6Message = unwrap_v6_inner(solicit)?
     let .ClientServer { transaction_id: sol_txid, options: sol_opts, .. } = inner_sol else { fail .BadReply }
     let client_id: Option<Duid> = .None
@@ -512,13 +557,49 @@ pub fn UdpClient.sarr_v6(
     }
     let .Some(cid) = client_id else { fail .BadReply }
 
+    let solicit_rapid: bool = v6_msg_has_rapid_commit(solicit)
+    let first_reply: V6Message = client.exchange_v6(solicit)?
+    let inner_first: V6Message = unwrap_v6_inner(first_reply)?
+    let selected_sid: Duid = match inner_first {
+        .ClientServer { msg_type: .Reply, options: rep_opts, .. } => {
+            // RFC 8415 §18.2.1 / §16.10: accept Reply to Solicit ONLY when RapidCommit was requested
+            // AND echoed, with matching ClientId and present ServerId.
+            if !solicit_rapid || !v6_msg_has_rapid_commit(first_reply) {
+                fail .BadReply
+            }
+            if v6_opts_client_id(rep_opts.view_of()) != .Some(cid.clone()) {
+                fail .BadReply
+            }
+            if v6_opts_server_id(rep_opts.view_of()) is .None {
+                fail .BadReply
+            }
+            return extract_lease_v6(first_reply)?
+        },
+        .ClientServer { msg_type: .Advertise, options: adv_opts, .. } => {
+            // RFC 8415 §16.3: Advertise MUST carry matching ClientId and ServerId.
+            if v6_opts_client_id(adv_opts.view_of()) != .Some(cid.clone()) {
+                fail .BadReply
+            }
+            let .Some(sid) = v6_opts_server_id(adv_opts.view_of()) else { fail .BadReply }
+            sid
+        },
+        _ => fail .NoOffer,
+    }
+
     // RFC 8415 §18.2.2: Request MUST use a fresh transaction ID distinct from Solicit.
     let req_txid: u32 = client.fresh_v6_txid(sol_txid)
     let req_inner: V6Message = build_v6_request_from_advertise(req_txid, cid, first_reply, oro)?
     let req_msg: V6Message = rewrap_like_solicit(solicit, req_inner)?
     let final_reply: V6Message = client.exchange_v6(req_msg)?
     let inner_final: V6Message = unwrap_v6_inner(final_reply)?
-    if !(inner_final is .ClientServer { msg_type: .Reply, .. }) { fail .BadReply }
+    let .ClientServer { msg_type: .Reply, options: final_opts, .. } = inner_final else { fail .BadReply }
+    // RFC 8415 §16.10: Reply MUST carry matching ClientId and selected ServerId.
+    if v6_opts_client_id(final_opts.view_of()) != .Some(cid.clone()) {
+        fail .BadReply
+    }
+    if v6_opts_server_id(final_opts.view_of()) != .Some(selected_sid) {
+        fail .BadReply
+    }
     extract_lease_v6(final_reply)?
 }
 

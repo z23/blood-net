@@ -4,7 +4,8 @@
 namespace net.tacacs
 
 /// Connection and authentication options for TACACS+ TCP sessions.
-@derive(std.Eq, std.Show)
+/// Implements a custom redacted `std.Show` that hides `secret`.
+@derive(std.Eq)
 pub struct ClientOptions {
     pub server: std.sys.SocketAddr,
     pub secret: str,
@@ -12,6 +13,20 @@ pub struct ClientOptions {
     pub allow_unencrypted: bool = false,
     /// Requests RFC 8907 §4.3 `TAC_PLUS_SINGLE_CONNECT_FLAG` persistent TCP session reuse.
     pub single_connect: bool = false,
+}
+
+pub impl std.Show for ClientOptions {
+    fn show(opts: ClientOptions, mut out: str) {
+        out.push("ClientOptions { server: ")
+        std.Show.show(opts.server, mut out)
+        out.push(", secret: <redacted>, timeout_ms: ")
+        std.Show.show(opts.timeout_ms, mut out)
+        out.push(", allow_unencrypted: ")
+        std.Show.show(opts.allow_unencrypted, mut out)
+        out.push(", single_connect: ")
+        std.Show.show(opts.single_connect, mut out)
+        out.push(" }")
+    }
 }
 
 /// Credentials and client metadata for TACACS+ login authentication.
@@ -218,13 +233,15 @@ priv fn read_packet_nb_deadline(
     deadline_ns: u64,
 ) -> (Header, Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HEADER_LEN)
-    read_exact_nb_deadline(fd, mut fp, HEADER_LEN, deadline_ns, mut buf)?
-    let hdr: Header = decode_header(buf.view_of())?
-    let blen: u64 = hdr.body_len.to_u64()
-    if blen > 0u64 {
-        read_exact_nb_deadline(fd, mut fp, blen, deadline_ns, mut buf)?
+    let res = try {
+        read_exact_nb_deadline(fd, mut fp, HEADER_LEN, deadline_ns, mut buf)?
+        let hdr: Header = decode_header(buf.view_of())?
+        let blen: u64 = hdr.body_len.to_u64()
+        if blen > 0u64 {
+            read_exact_nb_deadline(fd, mut fp, blen, deadline_ns, mut buf)?
+        }
+        decode_packet(buf.view_of(), secret, allow_unencrypted)?
     }
-    let res = try decode_packet(buf.view_of(), secret, allow_unencrypted)
     std.crypto.Wipe.wipe_in_place(mut buf)
     res?
 }
@@ -266,6 +283,13 @@ priv fn connect_tacacs_nb(addr: std.sys.SocketAddr, timeout_ms: u32) -> std.os.F
         fail .Io(e)
     }
     fd
+}
+
+priv fn version_for_authen_type(t: AuthenType) -> u8 {
+    match t {
+        .Pap | .Chap | .MsChap | .MsChapV2 => VERSION_MINOR_ONE,
+        _ => VERSION_DEFAULT,
+    }
 }
 
 priv fn build_header_flags(options: ClientOptions, secret_empty: bool, send_single_connect: bool) -> u8 {
@@ -357,9 +381,9 @@ pub linear struct TcpClient {
     priv completed_exchanges: u64,
 }
 
-/// Opens a reusable TACACS+ TCP client connected to `options.server` with a persistent poller.
-pub fn TcpClient.open(
+priv fn tcp_client_open_with_secret_bytes(
     options: ClientOptions,
+    secret: [u8],
 ) -> TcpClient needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let fd: std.os.Fd = connect_tacacs_nb(options.server, options.timeout_ms)?
     let fp: FdPoller = match try fp_open() {
@@ -369,7 +393,7 @@ pub fn TcpClient.open(
             fail e
         },
     }
-    let secret_bytes: Vec<u8> = std.bytes.of_str(options.secret)
+    let secret_bytes: Vec<u8> = std.slice.to_vec(secret)
     let stored_opts: ClientOptions = ClientOptions {
         server: options.server,
         secret: "",
@@ -386,6 +410,16 @@ pub fn TcpClient.open(
         conn_first_packet: true,
         completed_exchanges: 0u64,
     }
+}
+
+/// Opens a reusable TACACS+ TCP client connected to `options.server` with a persistent poller.
+pub fn TcpClient.open(
+    options: ClientOptions,
+) -> TcpClient needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let secret_bytes: Vec<u8> = std.bytes.of_str(options.secret)
+    let res = try tcp_client_open_with_secret_bytes(options, secret_bytes.view_of())
+    std.crypto.Wipe.wipe_in_place(mut secret_bytes)
+    res?
 }
 
 /// Returns `true` if the server has negotiated persistent `FLAG_SINGLE_CONNECT` reuse.
@@ -445,12 +479,13 @@ priv fn TcpClient.after_session(mut client: TcpClient, first_reply_hdr: Header) 
     }
 }
 
-priv fn TcpClient.single_round(
+priv fn TcpClient.single_round_tracking_write(
     mut client: TcpClient,
     version: u8,
     kind: PacketType,
     body: [u8],
     allow_retry_after_write: bool,
+    mut wrote_any_out: bool,
 ) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let attempt: u64 = 0u64
     loop {
@@ -472,6 +507,7 @@ priv fn TcpClient.single_round(
             body,
             mut wrote_any,
         )
+        if wrote_any { wrote_any_out = true }
         match ex_res {
             .Ok((rhdr, rbody)) => {
                 client.after_session(rhdr)
@@ -491,6 +527,17 @@ priv fn TcpClient.single_round(
             },
         }
     }
+}
+
+priv fn TcpClient.single_round(
+    mut client: TcpClient,
+    version: u8,
+    kind: PacketType,
+    body: [u8],
+    allow_retry_after_write: bool,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let wrote_any: bool = false
+    client.single_round_tracking_write(version, kind, body, allow_retry_after_write, mut wrote_any)?
 }
 
 /// Sends an arbitrary single-round `AuthenStart` (e.g. `AuthenAction.SendAuth` or custom data).
@@ -521,7 +568,9 @@ pub fn TcpClient.authenticate_pap(
         rem_addr: req.rem_addr.clone(),
         data: std.bytes.of_str(req.password),
     }
-    client.send_auth(VERSION_MINOR_ONE, start)?
+    let res = try client.send_auth(VERSION_MINOR_ONE, start)
+    std.crypto.Wipe.wipe_in_place(mut start.data)
+    res?
 }
 
 /// Authenticates with CHAP (RFC 8907 §5.4.2.3, `VERSION_MINOR_ONE`, random 16-byte challenge).
@@ -628,20 +677,20 @@ priv fn TcpClient.run_one_ascii_session<P: AsciiPrompter>(
     mut prompter: P,
 ) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let attempt: u64 = 0u64
-    let first_reply_hdr: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 2u8, session_id: 0u32 }
+    let version: u8 = version_for_authen_type(start.authen_type)
+    let first_reply_hdr: Header = Header { version, kind: .Authen, seq_no: 2u8, session_id: 0u32 }
     let reply: AuthenReply = AuthenReply { status: .Fail }
     let sid: u32 = 0u32
-    let deadline_ns: u64 = 0u64
 
     // Round 1 (`AuthenStart`, seq 1 -> seq 2): retry once only if an idle reused connection dropped.
     loop {
         let actually_reused: bool = (client.fd is .Some(_)) && (client.completed_exchanges > 0u64)
         client.ensure_connected()?
         sid = random_session_id()?
-        deadline_ns = deadline_from_ms(client.options.timeout_ms)
+        let round1_deadline_ns: u64 = deadline_from_ms(client.options.timeout_ms)
         let first_flags: u8 = build_header_flags(client.options, client.secret_bytes.len() == 0u64, client.conn_first_packet)
         let body: Vec<u8> = encode_authen_start(start)?
-        let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1u8, flags: first_flags, session_id: sid }
+        let hdr: Header = Header { version, kind: .Authen, seq_no: 1u8, flags: first_flags, session_id: sid }
         let wrote_any: bool = false
         let .Some(fd_ref) = client.fd else {
             std.crypto.Wipe.wipe_in_place(mut body)
@@ -652,7 +701,7 @@ priv fn TcpClient.run_one_ascii_session<P: AsciiPrompter>(
             mut client.fp,
             client.secret_bytes.view_of(),
             client.options.allow_unencrypted,
-            deadline_ns,
+            round1_deadline_ns,
             hdr,
             body.view_of(),
             mut wrote_any,
@@ -661,7 +710,13 @@ priv fn TcpClient.run_one_ascii_session<P: AsciiPrompter>(
         match ex_res {
             .Ok((rhdr, rbody)) => {
                 first_reply_hdr = rhdr
-                reply = decode_authen_reply(rbody.view_of())?
+                reply = match try decode_authen_reply(rbody.view_of()) {
+                    .Ok(r) => r,
+                    .Err(e) => {
+                        client.drop_socket()
+                        fail e
+                    },
+                }
                 break
             },
             .Err(err) => {
@@ -676,13 +731,18 @@ priv fn TcpClient.run_one_ascii_session<P: AsciiPrompter>(
     }
 
     let cont_flags: u8 = build_header_flags(client.options, client.secret_bytes.len() == 0u64, false)
-    let seq: u8 = 3u8
+    let seq: u8 = 1u8
     let rounds: u64 = 0u64
     while reply.status is .GetUser | .GetPass | .GetData {
         if rounds >= MAX_ASCII_ROUNDS {
             client.drop_socket()
             fail .TooManyRounds
         }
+        if seq >= 253u8 {
+            client.drop_socket()
+            fail .SeqExhausted
+        }
+        seq += 2u8
         let prompt: AsciiPrompt = AsciiPrompt {
             status: reply.status,
             no_echo: reply.no_echo,
@@ -695,11 +755,22 @@ priv fn TcpClient.run_one_ascii_session<P: AsciiPrompter>(
             .ReplyWithData { user_msg, data } => (AuthenContinue { abort: false, user_msg, data }, false),
             .Abort(msg) => (AuthenContinue { abort: true, user_msg: msg }, true),
         }
-        let cont_body: Vec<u8> = encode_authen_continue(cont)?
-        let chdr: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: seq, flags: cont_flags, session_id: sid }
+        let cont_res = try encode_authen_continue(cont)
+        std.crypto.Wipe.wipe_in_place(mut cont.data)
+        let cont_body: Vec<u8> = match move cont_res {
+            .Ok(b) => move b,
+            .Err(e) => {
+                client.drop_socket()
+                fail e
+            },
+        }
+        // Recompute a fresh per-round network deadline after interactive prompt input returns.
+        let round_deadline_ns: u64 = deadline_from_ms(client.options.timeout_ms)
+        let chdr: Header = Header { version, kind: .Authen, seq_no: seq, flags: cont_flags, session_id: sid }
         let wrote_cont: bool = false
         let .Some(fd_ref) = client.fd else {
             std.crypto.Wipe.wipe_in_place(mut cont_body)
+            client.drop_socket()
             fail .ConnectionClosed
         }
         let next_res = try exchange_on_fd(
@@ -707,7 +778,7 @@ priv fn TcpClient.run_one_ascii_session<P: AsciiPrompter>(
             mut client.fp,
             client.secret_bytes.view_of(),
             client.options.allow_unencrypted,
-            deadline_ns,
+            round_deadline_ns,
             chdr,
             cont_body.view_of(),
             mut wrote_cont,
@@ -728,11 +799,6 @@ priv fn TcpClient.run_one_ascii_session<P: AsciiPrompter>(
             },
         }
         if was_abort { break }
-        if seq >= 253u8 {
-            client.drop_socket()
-            fail .SeqExhausted
-        }
-        seq += 2u8
         rounds += 1u64
     }
 
@@ -848,15 +914,30 @@ pub fn TcpClient.authorize(
     decode_author_response(rbody.view_of())?
 }
 
+priv fn tcp_client_account_with_write_flag(
+    mut client: TcpClient,
+    req: AcctRequest,
+    mut wrote_any: bool,
+) -> AcctReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let body: Vec<u8> = encode_acct_request(req)?
+    let rbody: Vec<u8> = client.single_round_tracking_write(
+        VERSION_DEFAULT,
+        .Acct,
+        body.view_of(),
+        false,
+        mut wrote_any,
+    )?
+    decode_acct_reply(rbody.view_of())?
+}
+
 /// Sends an Accounting REQUEST and decodes the [[AcctReply]].
 /// Never silently retries after bytes have been written to the socket (preventing duplicate sessions).
 pub fn TcpClient.account(
     mut client: TcpClient,
     req: AcctRequest,
 ) -> AcctReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
-    let body: Vec<u8> = encode_acct_request(req)?
-    let rbody: Vec<u8> = client.single_round(VERSION_DEFAULT, .Acct, body.view_of(), false)?
-    decode_acct_reply(rbody.view_of())?
+    let wrote_any: bool = false
+    tcp_client_account_with_write_flag(mut client, req, mut wrote_any)?
 }
 
 /// Closes the underlying TCP socket (if open), closes the persistent poller, and wipes the cached

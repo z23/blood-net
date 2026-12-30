@@ -56,7 +56,13 @@ pub fn SecretTable.with_default(secret: str, allow_unencrypted: bool) -> SecretT
 }
 
 /// Inserts or replaces the shared secret for `client_id` (wiping any previous secret for that key).
+/// Passing an empty `secret` removes and wipes any explicit entry for `client_id` (matching
+/// [[SecretTable.set_default]]) so empty secrets are never stored in the table.
 pub fn SecretTable.insert(mut t: SecretTable, client_id: str, secret: str) {
+    if secret.is_empty() {
+        let _ = t.remove(client_id)
+        return
+    }
     for i in 0..t.entries.len() {
         if t.entries[i].client_id == client_id {
             t.entries[i].wipe()
@@ -138,25 +144,53 @@ pub impl std.Show for SecretTable {
 priv struct ServerSessionEntry {
     pub session_id: u32,
     pub kind: PacketType,
+    pub version: u8,
     /// Next expected odd client `seq_no` (`3, 5, 7, ...`).
     pub expect_client_seq: u8,
+    /// Monotonic timestamp (`std.perf.now_ns()`) of the most recent packet on this session.
+    pub last_activity_ns: u64,
 }
 
-/// Bounded per-connection RFC 8907 §4.3 `SINGLE_CONNECT` multi-session `seq_no` validator.
+priv fn session_idle_ttl_ns(timeout_ms: u32) -> u64 {
+    let t_ns: u64 = timeout_ms.to_u64() * 1_000_000u64
+    if t_ns > DEFAULT_SESSION_IDLE_TTL_NS { t_ns } else { DEFAULT_SESSION_IDLE_TTL_NS }
+}
+
+/// Bounded per-connection RFC 8907 §4.3 `SINGLE_CONNECT` multi-session `seq_no` validator
+/// with idle-session TTL eviction and strict version / packet-type continuity checks.
 /// Shared by both [[TcpServer]] / [[TcpSession]] and [[TlsServer]] / [[TlsSession]].
 pub struct ServerSessionTracker {
     priv active: Vec<ServerSessionEntry>,
     priv max_sessions: u64,
+    priv idle_ttl_ns: u64,
 }
 
-/// Creates a [[ServerSessionTracker]] with default cap [[MAX_MUX_SESSIONS]].
+/// Creates a [[ServerSessionTracker]] with default cap [[MAX_MUX_SESSIONS]] and
+/// idle TTL [[DEFAULT_SESSION_IDLE_TTL_NS]].
 pub fn ServerSessionTracker.new() -> ServerSessionTracker {
-    ServerSessionTracker { active: [], max_sessions: MAX_MUX_SESSIONS }
+    ServerSessionTracker {
+        active: [],
+        max_sessions: MAX_MUX_SESSIONS,
+        idle_ttl_ns: DEFAULT_SESSION_IDLE_TTL_NS,
+    }
 }
 
-/// Creates a [[ServerSessionTracker]] with an explicit active-session cap.
+/// Creates a [[ServerSessionTracker]] with an explicit active-session cap and default idle TTL.
 pub fn ServerSessionTracker.with_max_sessions(max_sessions: u64) -> ServerSessionTracker {
-    ServerSessionTracker { active: [], max_sessions }
+    ServerSessionTracker {
+        active: [],
+        max_sessions,
+        idle_ttl_ns: DEFAULT_SESSION_IDLE_TTL_NS,
+    }
+}
+
+/// Creates a [[ServerSessionTracker]] with explicit active-session cap and idle-session TTL (ns).
+pub fn ServerSessionTracker.with_limits(max_sessions: u64, idle_ttl_ns: u64) -> ServerSessionTracker {
+    ServerSessionTracker { active: [], max_sessions, idle_ttl_ns }
+}
+
+priv fn tracker_set_max_sessions(mut t: ServerSessionTracker, max_sessions: u64) {
+    t.max_sessions = max_sessions
 }
 
 /// Returns the number of currently active multi-round sessions on this connection.
@@ -169,18 +203,49 @@ priv fn ServerSessionTracker.find_index(t: ServerSessionTracker, session_id: u32
     .None
 }
 
-/// Validates an inbound client packet header against active multi-session state:
+/// Evicts all tracked sessions that have been idle for at least `idle_ttl_ns` nanoseconds at
+/// `now_ns`. Returns the number of evicted sessions.
+pub fn ServerSessionTracker.evict_idle(
+    mut t: ServerSessionTracker,
+    now_ns: u64,
+    idle_ttl_ns: u64,
+) -> u64 {
+    let evicted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.active.len() {
+        let last: u64 = t.active[i].last_activity_ns
+        if now_ns >= last && (now_ns - last) >= idle_ttl_ns {
+            match try t.active.remove(i) {
+                .Ok(_) => evicted += 1u64,
+                .Err(std.NotFound {}) => i += 1u64,
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    evicted
+}
+
+/// Validates an inbound client packet header at monotonic timestamp `now_ns` against active
+/// multi-session state, evicting expired idle sessions first:
 /// - Odd `seq_no` is required (RFC 8907 §4.1).
 /// - `seq_no == 1` starts a new session (rejecting duplicate active `session_id` and enforcing `max_sessions`).
-/// - Odd `seq_no >= 3` must match an active `.Authen` session at its exact expected `seq_no`.
-pub fn ServerSessionTracker.validate_inbound(
+/// - Odd `seq_no >= 3` must match an active `.Authen` session at its exact expected `seq_no` and `version`.
+pub fn ServerSessionTracker.validate_inbound_at(
     mut t: ServerSessionTracker,
     hdr: Header,
+    now_ns: u64,
 ) fails { Error } {
+    if hdr.version != VERSION_DEFAULT && hdr.version != VERSION_MINOR_ONE {
+        fail .BadVersion
+    }
     if (hdr.seq_no & 1u8) == 0u8 {
         fail .BadSeq { expected: 1u8, got: hdr.seq_no }
     }
     if hdr.seq_no == 255u8 { fail .SeqExhausted }
+    if t.idle_ttl_ns > 0u64 {
+        let _ = t.evict_idle(now_ns, t.idle_ttl_ns)
+    }
     match t.find_index(hdr.session_id) {
         .None => {
             if hdr.seq_no != 1u8 {
@@ -192,7 +257,9 @@ pub fn ServerSessionTracker.validate_inbound(
             t.active.push(ServerSessionEntry {
                 session_id: hdr.session_id,
                 kind: hdr.kind,
+                version: hdr.version,
                 expect_client_seq: 3u8,
+                last_activity_ns: now_ns,
             })
         },
         .Some(idx) => {
@@ -200,9 +267,16 @@ pub fn ServerSessionTracker.validate_inbound(
             if hdr.kind != entry.kind {
                 fail .BadPacketType { expected: entry.kind, got: hdr.kind }
             }
+            if hdr.seq_no >= 3u8 && !(entry.kind is .Authen) {
+                fail .BadPacketType { expected: .Authen, got: entry.kind }
+            }
+            if hdr.version != entry.version {
+                fail .BadVersion
+            }
             if hdr.seq_no != entry.expect_client_seq {
                 fail .BadSeq { expected: entry.expect_client_seq, got: hdr.seq_no }
             }
+            t.active[idx].last_activity_ns = now_ns
             if hdr.seq_no >= 253u8 {
                 // Next client sequence after reply (seq + 1 = 254) would overflow.
                 t.active[idx].expect_client_seq = 255u8
@@ -211,6 +285,15 @@ pub fn ServerSessionTracker.validate_inbound(
             }
         },
     }
+}
+
+/// Validates an inbound client packet header against active multi-session state using the
+/// current monotonic clock (`std.perf.now_ns()`).
+pub fn ServerSessionTracker.validate_inbound(
+    mut t: ServerSessionTracker,
+    hdr: Header,
+) fails { Error } {
+    t.validate_inbound_at(hdr, std.perf.now_ns())?
 }
 
 /// Completes a server turn for `session_id`. Keeps the session active only when `keep_open` is
@@ -266,16 +349,33 @@ priv fn dispatch_client_packet<H: ServerHandler>(
     match msg {
         .AuthenStart(start) => {
             let rep: AuthenReply = handler.on_authen_start(ctx, start)
-            let keep: bool = rep.status is .GetUser | .GetPass | .GetData
+            let keep: bool = (hdr.seq_no < 253u8) && (rep.status is .GetUser | .GetPass | .GetData)
+            let encoded: Vec<u8> = match try encode_authen_reply(rep) {
+                .Ok(b) => move b,
+                .Err(e) => {
+                    tracker.finish_turn(hdr.session_id, false)
+                    fail e
+                },
+            }
             tracker.finish_turn(hdr.session_id, keep)
-            encode_authen_reply(rep)?
+            move encoded
         },
         .AuthenContinue(cont) => {
             let was_abort: bool = cont.abort
             let rep: AuthenReply = handler.on_authen_continue(ctx, cont)
-            let keep: bool = (!was_abort) && (rep.status is .GetUser | .GetPass | .GetData)
+            // At seq_no >= 253, reply is seq_no = 254 and no valid odd client seq_no can follow.
+            let keep: bool = (!was_abort)
+                && (hdr.seq_no < 253u8)
+                && (rep.status is .GetUser | .GetPass | .GetData)
+            let encoded: Vec<u8> = match try encode_authen_reply(rep) {
+                .Ok(b) => move b,
+                .Err(e) => {
+                    tracker.finish_turn(hdr.session_id, false)
+                    fail e
+                },
+            }
             tracker.finish_turn(hdr.session_id, keep)
-            encode_authen_reply(rep)?
+            move encoded
         },
         .AuthorRequest(req) => {
             let resp: AuthorResponse = handler.on_author_request(ctx, req)
@@ -317,6 +417,7 @@ pub linear struct TcpSession {
     priv allow_single_connect: bool,
     priv single_connect_active: bool,
     priv first_packet: bool,
+    priv non_sc_session_id: Option<u32>,
     priv timeout_ms: u32,
     priv peer_label: str,
     priv tracker: ServerSessionTracker,
@@ -357,9 +458,10 @@ pub fn TcpSession.from_accepted(
         allow_single_connect: options.single_connect,
         single_connect_active: false,
         first_packet: true,
+        non_sc_session_id: .None,
         timeout_ms: options.timeout_ms,
         peer_label: peer_label.clone(),
-        tracker: ServerSessionTracker.new(),
+        tracker: ServerSessionTracker.with_limits(MAX_MUX_SESSIONS, session_idle_ttl_ns(options.timeout_ms)),
     }
 }
 
@@ -425,6 +527,10 @@ pub fn TcpSession.send_reply(
     if s.first_packet {
         s.single_connect_active = s.allow_single_connect && ((req_hdr.flags & FLAG_SINGLE_CONNECT) != 0u8)
         s.first_packet = false
+        if !s.single_connect_active {
+            s.non_sc_session_id = .Some(req_hdr.session_id)
+            tracker_set_max_sessions(mut s.tracker, 1u64)
+        }
     }
 }
 
@@ -444,6 +550,16 @@ pub fn TcpSession.serve<H: ServerHandler>(
                 fail .ConnectionClosed
             },
             e => fail e,
+        }
+        if !s.first_packet && !s.single_connect_active {
+            let expected_sid: u32 = match s.non_sc_session_id {
+                .Some(sid) => sid,
+                .None => 0u32,
+            }
+            if hdr.session_id != expected_sid || hdr.seq_no == 1u8 {
+                std.crypto.Wipe.wipe_in_place(mut body)
+                fail .UnexpectedSession { expected: expected_sid, got: hdr.session_id }
+            }
         }
         let sc_effective: bool = if s.first_packet {
             s.allow_single_connect && ((hdr.flags & FLAG_SINGLE_CONNECT) != 0u8)
@@ -531,10 +647,16 @@ pub fn TcpServer.accept_for(
     srv: TcpServer,
     client_id: str,
 ) -> TcpSession needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let allow_plain: bool = srv.options.allow_unencrypted || srv.secrets.allow_unencrypted
     let secret_bytes: Vec<u8> = match srv.secrets.lookup(client_id) {
-        .Some(sec) => sec,
+        .Some(sec) => {
+            if sec.is_empty() && !allow_plain {
+                fail .InvalidSecret
+            }
+            sec
+        },
         .None => {
-            if !srv.options.allow_unencrypted && !srv.secrets.allow_unencrypted {
+            if !allow_plain {
                 fail .InvalidSecret
             }
             []
@@ -559,13 +681,14 @@ pub fn TcpServer.accept_for(
         fp,
         framer: TcpStream.with_max_buffer(srv.options.max_buf),
         secret_bytes,
-        allow_unencrypted: srv.options.allow_unencrypted || srv.secrets.allow_unencrypted,
+        allow_unencrypted: allow_plain,
         allow_single_connect: srv.options.single_connect,
         single_connect_active: false,
         first_packet: true,
+        non_sc_session_id: .None,
         timeout_ms: srv.options.timeout_ms,
         peer_label: client_id.clone(),
-        tracker: ServerSessionTracker.new(),
+        tracker: ServerSessionTracker.with_limits(MAX_MUX_SESSIONS, session_idle_ttl_ns(srv.options.timeout_ms)),
     }
 }
 

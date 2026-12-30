@@ -58,6 +58,8 @@ pub struct RadSecClientOptions {
     pub tls_trust: TlsTrust = .System,
     /// ALPN protocols offered (RFC 7301); defaults to `["radius/tls"]` (empty omits ALPN).
     pub alpn: Vec<str> = [RADSEC_ALPN],
+    /// Require RFC 6614 / RFC 7301 ALPN negotiation to match an offered `alpn` when non-empty.
+    pub require_alpn: bool = true,
     /// Cumulative connect / handshake / exchange timeout in milliseconds.
     pub timeout_ms: u32 = 5000,
     /// Send and require RFC 2869 `Message-Authenticator` (omitted on Accounting per RFC 2869 §5.19).
@@ -76,10 +78,20 @@ pub impl std.Show for RadSecClientOptions {
         out.push(o.server_name)
         out.push("\", secret: <redacted>, alpn: ")
         std.Show.show(o.alpn, mut out)
+        out.push(", require_alpn: ")
+        std.Show.show(o.require_alpn, mut out)
         out.push(", timeout_ms: ")
         std.Show.show(o.timeout_ms, mut out)
         out.push(" }")
     }
+}
+
+priv fn alpn_is_allowed(negotiated: Option<str>, allowed: Vec<str>) -> bool {
+    let .Some(proto) = negotiated else { return false }
+    for i in 0..allowed.len() {
+        if allowed[i] == proto { return true }
+    }
+    false
 }
 
 priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
@@ -220,6 +232,7 @@ priv fn send_all_plain(
     mut cur_interest: std.sys.Interest,
     data: [u8],
     deadline_ns: u64,
+    mut wrote_any: bool,
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let off: u64 = 0
     while off < data.len() {
@@ -228,6 +241,7 @@ priv fn send_all_plain(
         match res {
             .Ok(n) => {
                 if n == 0u64 { fail .ConnectionClosed }
+                wrote_any = true
                 off += n
             },
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
@@ -292,6 +306,7 @@ priv fn send_all_tls(
     mut cur_interest: std.sys.Interest,
     data: [u8],
     deadline_ns: u64,
+    mut wrote_any: bool,
 ) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let off: u64 = 0
     let cur: tls.io.Stream = move s
@@ -303,7 +318,10 @@ priv fn send_all_tls(
         let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[off..end])
         cur = move next
         match flow {
-            .Moved { n } => off += n,
+            .Moved { n } => {
+                if n > 0u64 { wrote_any = true }
+                off += n
+            },
             .Blocked => {
                 let wres = try wait_fd_interest(
                     mut poller,
@@ -440,6 +458,7 @@ pub linear struct TcpClient {
     priv framer: TcpStream,
     priv secret_bytes: Vec<u8>,
     priv next_pkt_id: u8,
+    priv broken: bool = false,
 }
 
 /// Connects a persistent RFC 6613 [[TcpClient]] to `options.server`.
@@ -464,14 +483,17 @@ pub fn TcpClient.connect(
         options.max_packet_len
     }
     let max_buf: u64 = if max_pkt * 2 > 131072 { max_pkt * 2 } else { 131072 }
+    let stored_opts: TcpClientOptions = options.clone()
+    stored_opts.secret = ""
     TcpClient {
-        options: options.clone(),
+        options: stored_opts,
         fd,
         poller,
         poll_interest: init_interest,
         framer: TcpStream.with_limits(max_pkt, max_buf),
         secret_bytes: std.bytes.of_str(options.secret),
         next_pkt_id: 0u8,
+        broken: false,
     }
 }
 
@@ -494,6 +516,7 @@ pub fn TcpClient.exchange(
     mut c: TcpClient,
     pkt: Packet,
 ) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
     let deadline_ns: u64 = deadline_from_ms(c.options.timeout_ms)
     let req: Packet = Packet {
         code: pkt.code,
@@ -512,8 +535,20 @@ pub fn TcpClient.exchange(
     let want_id: u8 = wire[1]
     let req_code: Code = req.code
 
-    send_all_plain(c.fd, mut c.poller, mut c.poll_interest, wire.view_of(), deadline_ns)?
-    let frame: Vec<u8> = recv_frame_plain(c.fd, mut c.poller, mut c.poll_interest, mut c.framer, deadline_ns)?
+    let wrote_any: bool = false
+    if (try send_all_plain(c.fd, mut c.poller, mut c.poll_interest, wire.view_of(), deadline_ns, mut wrote_any)) is .Err(e) {
+        if wrote_any || !(e is .Timeout) {
+            c.broken = true
+        }
+        fail e
+    }
+    let frame: Vec<u8> = match try recv_frame_plain(c.fd, mut c.poller, mut c.poll_interest, mut c.framer, deadline_ns) {
+        .Ok(f) => f,
+        .Err(e) => {
+            c.broken = true
+            fail e
+        },
+    }
 
     let policy: DecodePolicy = make_stream_decode_policy(
         is_acct,
@@ -549,7 +584,7 @@ pub fn TcpClient.status_server(
 
 /// Wipes the shared secret buffer and closes `c`'s poller and TCP socket.
 pub fn TcpClient.close(move c: TcpClient) needs { std.sys.Net, std.sys.Poll } {
-    let TcpClient { options: _, fd, poller, poll_interest: _, framer: _, secret_bytes, next_pkt_id: _ } = move c
+    let TcpClient { options: _, fd, poller, poll_interest: _, framer: _, secret_bytes, next_pkt_id: _, broken: _ } = move c
     std.crypto.Wipe.wipe_in_place(mut secret_bytes)
     close_poller_quiet(mut poller)
     std.sys.Net.close_quiet(move fd)
@@ -568,6 +603,7 @@ pub linear struct RadSecClient {
     priv framer: TcpStream,
     priv secret_bytes: Vec<u8>,
     priv next_pkt_id: u8,
+    priv broken: bool = false,
 }
 
 priv fn drive_radsec_client_handshake(
@@ -605,10 +641,10 @@ priv fn drive_radsec_client_handshake(
             fail .TlsError { detail: std.text.show(e) }
         },
     }
-    loop (hs: tls.io.Handshake = move init_hs) {
+    let stream: tls.io.Stream = loop (hs: tls.io.Handshake = move init_hs) {
         let step_res = try hs.advance()
         match move step_res {
-            .Ok(.Open { stream }) => break (move stream, move poller, cur_interest),
+            .Ok(.Open { stream }) => break move stream,
             .Ok(.Waiting { hs: waiting }) => {
                 if (try remaining_ns(deadline_ns)) is .Err(e) {
                     waiting.close()
@@ -647,6 +683,14 @@ priv fn drive_radsec_client_handshake(
             },
         }
     }
+    if options.require_alpn && !options.alpn.is_empty() {
+        if !alpn_is_allowed(stream.alpn(), options.alpn) {
+            close_poller_quiet(mut poller)
+            let _ = stream.shutdown_write().close()
+            fail .TlsError { detail: "ALPN mismatch" }
+        }
+    }
+    (move stream, move poller, cur_interest)
 }
 
 /// Connects an RFC 6614 [[RadSecClient]] over TLS 1.3 using an explicit [[tls.TrustStore]]
@@ -672,14 +716,17 @@ pub fn RadSecClient.connect_with_roots(
         options.max_packet_len
     }
     let max_buf: u64 = if max_pkt * 2 > 131072 { max_pkt * 2 } else { 131072 }
+    let stored_opts: RadSecClientOptions = options.clone()
+    stored_opts.secret = ""
     RadSecClient {
-        options: options.clone(),
+        options: stored_opts,
         stream_slot: [move stream],
         poller,
         poll_interest,
         framer: TcpStream.with_limits(max_pkt, max_buf),
         secret_bytes: std.bytes.of_str(options.secret),
         next_pkt_id: 0u8,
+        broken: false,
     }
 }
 
@@ -716,6 +763,7 @@ pub fn RadSecClient.exchange(
     mut c: RadSecClient,
     pkt: Packet,
 ) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
     let deadline_ns: u64 = deadline_from_ms(c.options.timeout_ms)
     let req: Packet = Packet {
         code: pkt.code,
@@ -735,14 +783,19 @@ pub fn RadSecClient.exchange(
     let req_code: Code = req.code
 
     let s0: tls.io.Stream = c.stream_slot.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+    let wrote_any: bool = false
     let (s1, send_err): (tls.io.Stream, Option<Error>) = send_all_tls(
         move s0,
         mut c.poller,
         mut c.poll_interest,
         wire.view_of(),
         deadline_ns,
+        mut wrote_any,
     )
     if send_err is .Some(e) {
+        if wrote_any || s1.wants_write() || !(e is .Timeout) {
+            c.broken = true
+        }
         c.stream_slot.push(move s1)
         fail e
     }
@@ -754,7 +807,13 @@ pub fn RadSecClient.exchange(
         deadline_ns,
     )
     c.stream_slot.push(move s2)
-    let frame: Vec<u8> = frame_res?
+    let frame: Vec<u8> = match frame_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            c.broken = true
+            fail e
+        },
+    }
 
     let policy: DecodePolicy = make_stream_decode_policy(
         is_acct,
@@ -790,7 +849,7 @@ pub fn RadSecClient.status_server(
 
 /// Sends TLS `close_notify`, wipes the shared secret buffer, and closes `c`'s poller and socket.
 pub fn RadSecClient.close(move c: RadSecClient) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
-    let RadSecClient { options: _, stream_slot, poller, poll_interest: _, framer: _, secret_bytes, next_pkt_id: _ } = move c
+    let RadSecClient { options: _, stream_slot, poller, poll_interest: _, framer: _, secret_bytes, next_pkt_id: _, broken: _ } = move c
     std.crypto.Wipe.wipe_in_place(mut secret_bytes)
     close_poller_quiet(mut poller)
     for stream in move stream_slot {

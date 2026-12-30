@@ -268,6 +268,10 @@ priv fn tls_send_all_deadline(
     (move cur, .None)
 }
 
+priv fn is_fatal_tls_recv_error(err: Error) -> bool {
+    !(err is .Timeout)
+}
+
 /// Reads the next RFC 9887 TACACS+ packet from TLS stream `s` via `framer`, strictly enforcing
 /// `FLAG_UNENCRYPTED` (rejecting obfuscated packets with [[Error.ObfuscationForbiddenOverTls]]).
 priv fn tls_recv_packet_deadline(
@@ -284,6 +288,9 @@ priv fn tls_recv_packet_deadline(
     }
     let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
     loop {
+        if framer.remaining_capacity() == 0u64 {
+            return (move cur, .Err(.BufferOverflow))
+        }
         if std.perf.now_ns() >= deadline_ns {
             return (move cur, .Err(.Timeout))
         }
@@ -587,7 +594,9 @@ pub fn TlsClient.authenticate_pap(
         rem_addr: req.rem_addr.clone(),
         data: std.bytes.of_str(req.password),
     }
-    client.send_auth(VERSION_MINOR_ONE, start)?
+    let res = try client.send_auth(VERSION_MINOR_ONE, start)
+    std.crypto.Wipe.wipe_in_place(mut start.data)
+    res?
 }
 
 /// Authenticates with CHAP over RFC 9887 TLS 1.3.
@@ -691,26 +700,32 @@ priv fn TlsClient.run_one_ascii_session<P: AsciiPrompter>(
     mut prompter: P,
 ) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let attempt: u64 = 0u64
-    let first_reply_hdr: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 2u8, session_id: 0u32 }
+    let version: u8 = version_for_authen_type(start.authen_type)
+    let first_reply_hdr: Header = Header { version, kind: .Authen, seq_no: 2u8, session_id: 0u32 }
     let reply: AuthenReply = AuthenReply { status: .Fail }
     let sid: u32 = 0u32
-    let deadline_ns: u64 = 0u64
 
     loop {
         let actually_reused: bool = (!client.stream.is_empty()) && (client.completed_exchanges > 0u64)
-        deadline_ns = deadline_from_ms(client.options.timeout_ms)
-        client.ensure_connected(deadline_ns)?
+        let round1_deadline_ns: u64 = deadline_from_ms(client.options.timeout_ms)
+        client.ensure_connected(round1_deadline_ns)?
         sid = random_session_id()?
         let first_flags: u8 = client.tls_flags(client.conn_first_packet)
         let body: Vec<u8> = encode_authen_start(start)?
-        let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1u8, flags: first_flags, session_id: sid }
+        let hdr: Header = Header { version, kind: .Authen, seq_no: 1u8, flags: first_flags, session_id: sid }
         let wrote_any: bool = false
-        let ex_res = try client.exchange_raw(deadline_ns, hdr, body.view_of(), mut wrote_any)
+        let ex_res = try client.exchange_raw(round1_deadline_ns, hdr, body.view_of(), mut wrote_any)
         std.crypto.Wipe.wipe_in_place(mut body)
         match ex_res {
             .Ok((rhdr, rbody)) => {
                 first_reply_hdr = rhdr
-                reply = decode_authen_reply(rbody.view_of())?
+                reply = match try decode_authen_reply(rbody.view_of()) {
+                    .Ok(r) => r,
+                    .Err(e) => {
+                        client.drop_connection()
+                        fail e
+                    },
+                }
                 break
             },
             .Err(err) => {
@@ -725,13 +740,18 @@ priv fn TlsClient.run_one_ascii_session<P: AsciiPrompter>(
     }
 
     let cont_flags: u8 = client.tls_flags(false)
-    let seq: u8 = 3u8
+    let seq: u8 = 1u8
     let rounds: u64 = 0u64
     while reply.status is .GetUser | .GetPass | .GetData {
         if rounds >= MAX_ASCII_ROUNDS {
             client.drop_connection()
             fail .TooManyRounds
         }
+        if seq >= 253u8 {
+            client.drop_connection()
+            fail .SeqExhausted
+        }
+        seq += 2u8
         let prompt: AsciiPrompt = AsciiPrompt {
             status: reply.status,
             no_echo: reply.no_echo,
@@ -744,10 +764,20 @@ priv fn TlsClient.run_one_ascii_session<P: AsciiPrompter>(
             .ReplyWithData { user_msg, data } => (AuthenContinue { abort: false, user_msg, data }, false),
             .Abort(msg) => (AuthenContinue { abort: true, user_msg: msg }, true),
         }
-        let cont_body: Vec<u8> = encode_authen_continue(cont)?
-        let chdr: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: seq, flags: cont_flags, session_id: sid }
+        let cont_res = try encode_authen_continue(cont)
+        std.crypto.Wipe.wipe_in_place(mut cont.data)
+        let cont_body: Vec<u8> = match move cont_res {
+            .Ok(b) => move b,
+            .Err(e) => {
+                client.drop_connection()
+                fail e
+            },
+        }
+        // Recompute a fresh per-round network deadline after interactive prompt input returns.
+        let round_deadline_ns: u64 = deadline_from_ms(client.options.timeout_ms)
+        let chdr: Header = Header { version, kind: .Authen, seq_no: seq, flags: cont_flags, session_id: sid }
         let wrote_cont: bool = false
-        let next_res = try client.exchange_raw(deadline_ns, chdr, cont_body.view_of(), mut wrote_cont)
+        let next_res = try client.exchange_raw(round_deadline_ns, chdr, cont_body.view_of(), mut wrote_cont)
         std.crypto.Wipe.wipe_in_place(mut cont_body)
         let (_, next_body): (Header, Vec<u8>) = match next_res {
             .Ok(v) => v,
@@ -764,11 +794,6 @@ priv fn TlsClient.run_one_ascii_session<P: AsciiPrompter>(
             },
         }
         if was_abort { break }
-        if seq >= 253u8 {
-            client.drop_connection()
-            fail .SeqExhausted
-        }
-        seq += 2u8
         rounds += 1u64
     }
 
@@ -917,6 +942,7 @@ pub linear struct TlsSession {
     priv allow_single_connect: bool,
     priv single_connect_active: bool,
     priv first_packet: bool,
+    priv non_sc_session_id: Option<u32>,
     priv timeout_ms: u32,
     priv peer_label: str,
     priv tracker: ServerSessionTracker,
@@ -937,8 +963,15 @@ pub fn TlsSession.borrow_fd(s: TlsSession) -> Option<std.os.BorrowedFd> from { s
     .Some(s.stream[0].borrow_fd())
 }
 
+priv fn TlsSession.drop_connection(mut s: TlsSession) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    close_tls_stream_vec(mut s.stream, mut s.fp)
+    s.framer.zeroize()
+    s.single_connect_active = false
+}
+
 /// Receives the next RFC 9887 TACACS+ packet from `s`, rejecting any packet lacking
-/// `FLAG_UNENCRYPTED` with [[Error.ObfuscationForbiddenOverTls]].
+/// `FLAG_UNENCRYPTED` with [[Error.ObfuscationForbiddenOverTls]] and immediately terminating the
+/// TLS connection on RFC 9887 §4.2 violations or fatal TLS/framing errors.
 pub fn TlsSession.recv_packet(
     mut s: TlsSession,
     timeout_ms: u32,
@@ -952,7 +985,15 @@ pub fn TlsSession.recv_packet(
         deadline_ns,
     )
     s.stream.push(move st2)
-    res?
+    match move res {
+        .Ok(pkt) => move pkt,
+        .Err(e) => {
+            if is_fatal_tls_recv_error(e) {
+                s.drop_connection()
+            }
+            fail e
+        },
+    }
 }
 
 /// Sends an arbitrary RFC 9887 TACACS+ packet over `s` (forces `FLAG_UNENCRYPTED`, zero MD5).
@@ -980,7 +1021,12 @@ pub fn TlsSession.send_packet(
     )
     std.crypto.Wipe.wipe_in_place(mut wire)
     s.stream.push(move st2)
-    if send_err is .Some(e) { fail e }
+    if send_err is .Some(e) {
+        if wrote_any || !(e is .Timeout) {
+            s.drop_connection()
+        }
+        fail e
+    }
 }
 
 /// Encodes and sends an RFC 9887 server reply for `req_hdr` within cumulative `timeout_ms`.
@@ -1009,10 +1055,19 @@ pub fn TlsSession.send_reply(
     )
     std.crypto.Wipe.wipe_in_place(mut wire)
     s.stream.push(move st2)
-    if send_err is .Some(e) { fail e }
+    if send_err is .Some(e) {
+        if wrote_any || !(e is .Timeout) {
+            s.drop_connection()
+        }
+        fail e
+    }
     if s.first_packet {
         s.single_connect_active = s.allow_single_connect && ((req_hdr.flags & FLAG_SINGLE_CONNECT) != 0u8)
         s.first_packet = false
+        if !s.single_connect_active {
+            s.non_sc_session_id = .Some(req_hdr.session_id)
+            tracker_set_max_sessions(mut s.tracker, 1u64)
+        }
     }
 }
 
@@ -1032,6 +1087,16 @@ pub fn TlsSession.serve<H: ServerHandler>(
                 fail .ConnectionClosed
             },
             e => fail e,
+        }
+        if !s.first_packet && !s.single_connect_active {
+            let expected_sid: u32 = match s.non_sc_session_id {
+                .Some(sid) => sid,
+                .None => 0u32,
+            }
+            if hdr.session_id != expected_sid || hdr.seq_no == 1u8 {
+                std.crypto.Wipe.wipe_in_place(mut body)
+                fail .UnexpectedSession { expected: expected_sid, got: hdr.session_id }
+            }
         }
         let sc_effective: bool = if s.first_packet {
             s.allow_single_connect && ((hdr.flags & FLAG_SINGLE_CONNECT) != 0u8)
@@ -1156,9 +1221,10 @@ pub fn TlsServer.accept(
         allow_single_connect: srv.options.single_connect,
         single_connect_active: false,
         first_packet: true,
+        non_sc_session_id: .None,
         timeout_ms: srv.options.timeout_ms,
         peer_label: "",
-        tracker: ServerSessionTracker.new(),
+        tracker: ServerSessionTracker.with_limits(MAX_MUX_SESSIONS, session_idle_ttl_ns(srv.options.timeout_ms)),
     }
 }
 
