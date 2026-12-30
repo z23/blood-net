@@ -60,15 +60,14 @@ pub shareable service Ldap {
     ) -> SearchEntry fails { Error }
 }
 
-priv enum Transport {
-    Plain { fd: std.os.Fd },
-    Tls { stream: tls.io.Stream },
-}
-
 /// Reusable linear LDAPv3 client supporting plain TCP, LDAPS (TLS 1.3), StartTLS upgrade,
-/// pipelined message IDs, RFC 2696 paged search, and clean Unbind teardown.
+/// `ldapi://` Unix-domain sockets, persistent `Poller`, pipelined message IDs, RFC 2696 paged
+/// search, enterprise controls, and clean Unbind teardown.
 pub linear struct Client {
-    priv transport: Vec<Transport>,
+    priv plain_fd: Vec<std.os.Fd>,
+    priv tls_stream: Vec<tls.io.Stream>,
+    priv poller: std.sys.Poller,
+    priv poller_interest: std.sys.Interest,
     priv stream: Stream,
     priv pending: Vec<Message>,
     priv next_id: i32,
@@ -136,29 +135,72 @@ priv fn random_seed_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
     seed
 }
 
-priv fn wait_fd_ns(
-    fd: std.os.BorrowedFd,
-    want_write: bool,
-    wait_ns: u64,
-) -> bool needs { std.sys.Poll } fails { Error } {
-    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
-    let interest: std.sys.Interest = if want_write {
-        std.sys.Interest.of(.Readable).with(.Writable)
-    } else {
-        std.sys.Interest.of(.Readable)
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => (),
+        .Err(_) => (),
     }
+}
+
+priv fn open_registered_poller(
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
     let reg_res = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest)
     if reg_res is .Err(e) {
         let close_res = try std.sys.Poll.close(mut poller)
         if close_res is .Err(ce) { fail .Io(ce) }
         fail .Io(e)
     }
+    poller
+}
+
+priv fn wait_poller_until(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    mut cur_interest: std.sys.Interest,
+    want: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    if want != cur_interest {
+        std.sys.Poll.modify_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, want) catch {
+            e => fail .Io(e)
+        }
+        cur_interest = want
+    }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
+    loop {
+        let rem: u64 = remaining_ns(deadline_ns)?
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem)) catch {
+            e => fail .Io(e)
+        }
+        if ready > 0u64 { return true }
+        if poller.was_interrupted() { continue }
+        return false
+    }
+}
+
+priv fn wait_fd_ns(
+    fd: std.os.BorrowedFd,
+    want_write: bool,
+    wait_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), wait_ns)
+    let interest: std.sys.Interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let poller: std.sys.Poller = open_registered_poller(fd, interest)?
+    let cur: std.sys.Interest = interest
+    let res = try wait_poller_until(mut poller, fd, mut cur, interest, deadline_ns)
     std.sys.Poll.close(mut poller) catch { e => fail .Io(e) }
-    match wait_res {
-        .Ok(ready) => ready > 0u64,
-        .Err(e) => fail .Io(e),
+    match res {
+        .Ok(ready) => ready,
+        .Err(.Timeout) => false,
+        .Err(e) => fail e,
     }
 }
 
@@ -174,6 +216,8 @@ priv fn remaining_ns(deadline_ns: u64) -> u64 fails { Error } {
 
 priv fn drive_tls_handshake(
     move fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut poller_interest: std.sys.Interest,
     server_name: str,
     addr: std.sys.SocketAddr,
     move roots: tls.TrustStore,
@@ -206,14 +250,18 @@ priv fn drive_tls_handshake(
         match move step {
             .Open { stream } => break move stream,
             .Waiting { hs: waiting } => {
-                let rem: u64 = match try remaining_ns(deadline_ns) {
-                    .Ok(v) => v,
-                    .Err(e) => {
-                        waiting.close()
-                        fail e.clone()
-                    },
+                let want: std.sys.Interest = if waiting.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
                 }
-                let ready_res = try wait_fd_ns(waiting.borrow_fd(), waiting.wants_write(), rem)
+                let ready_res = try wait_poller_until(
+                    mut poller,
+                    waiting.borrow_fd(),
+                    mut poller_interest,
+                    want,
+                    deadline_ns,
+                )
                 match ready_res {
                     .Ok(true) => continue(waiting),
                     .Ok(false) => {
@@ -244,14 +292,25 @@ priv fn connect_tcp_fd(addr: std.sys.SocketAddr, timeout_ms: u32) -> std.os.Fd n
     fd
 }
 
-/// Opens a plaintext TCP LDAPv3 connection (minimal host capabilities: `Net` only).
+/// Opens a plaintext TCP LDAPv3 connection with a persistent poller.
 pub fn Client.connect_plain(
     server: std.sys.SocketAddr,
     timeout_ms: u32,
-) -> Client needs { std.sys.Net } fails { Error } {
+) -> Client needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let fd: std.os.Fd = connect_tcp_fd(server, timeout_ms)?
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_registered_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
     Client {
-        transport: [.Plain { fd }],
+        plain_fd: [fd],
+        tls_stream: [],
+        poller,
+        poller_interest: init_interest,
         stream: Stream.new(),
         pending: [],
         next_id: 1,
@@ -259,6 +318,59 @@ pub fn Client.connect_plain(
         server,
         server_name: "",
     }
+}
+
+/// Opens a plaintext LDAPv3 connection over a local Unix-domain socket (`ldapi://`, zero FFI).
+pub fn Client.connect_unix(
+    path: str,
+    timeout_ms: u32,
+) -> Client needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    if path.is_empty() {
+        fail .BadUrl { reason: "empty Unix socket path" }
+    }
+    let path_raw: [u8] = path
+    for i in 0..path_raw.len() {
+        if path_raw[i] == 0u8 {
+            fail .BadUrl { reason: "embedded NUL byte in Unix socket path" }
+        }
+    }
+    let fd: std.os.Fd = std.sys.Unix.connect(path) catch { e => fail .Io(e) }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_registered_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    Client {
+        plain_fd: [fd],
+        tls_stream: [],
+        poller,
+        poller_interest: init_interest,
+        stream: Stream.new(),
+        pending: [],
+        next_id: 1,
+        timeout_ms,
+        server: std.sys.SocketAddr.unspecified(0u16),
+        server_name: path.clone(),
+    }
+}
+
+/// Connects to an `ldapi://` [[Url]] over a local Unix-domain socket.
+pub fn Client.connect_ldapi_url(
+    url: Url,
+    timeout_ms: u32,
+) -> Client needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { Error } {
+    let .Some(path) = url.unix_socket_path() else {
+        fail .BadUrl { reason: "expected ldapi:// URL with non-empty socket path" }
+    }
+    Client.connect_unix(path, timeout_ms)?
 }
 
 /// Opens an LDAPv3 connection (`Plain`, `Ldaps`, or `StartTls`) using an explicit [[tls.TrustStore]]
@@ -269,11 +381,23 @@ pub fn Client.connect_with_roots(
 ) -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
     let deadline_ns: u64 = deadline_from_ms(options.timeout_ms)
     let fd: std.os.Fd = connect_tcp_fd(options.server, options.timeout_ms)?
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_registered_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let poller_interest: std.sys.Interest = init_interest
     let max_msg: u64 = options.max_message_len
     let max_buf: u64 = if max_msg > MAX_BUFFER_LEN / 2u64 { max_msg } else { max_msg * 2u64 }
     match options.tls_mode {
         .Plain => Client {
-            transport: [.Plain { fd }],
+            plain_fd: [fd],
+            tls_stream: [],
+            poller,
+            poller_interest,
             stream: Stream.with_limits(max_msg, max_buf),
             pending: [],
             next_id: 1,
@@ -282,26 +406,40 @@ pub fn Client.connect_with_roots(
             server_name: options.server_name.clone(),
         },
         .Ldaps => {
-            let tls_stream: tls.io.Stream = drive_tls_handshake(
+            let hs_res = try drive_tls_handshake(
                 move fd,
+                mut poller,
+                mut poller_interest,
                 options.server_name,
                 options.server,
                 move roots,
                 deadline_ns,
-            )?
-            Client {
-                transport: [.Tls { stream: move tls_stream }],
-                stream: Stream.with_limits(max_msg, max_buf),
-                pending: [],
-                next_id: 1,
-                timeout_ms: options.timeout_ms,
-                server: options.server,
-                server_name: options.server_name.clone(),
+            )
+            match move hs_res {
+                .Ok(tls_stream) => Client {
+                    plain_fd: [],
+                    tls_stream: [move tls_stream],
+                    poller,
+                    poller_interest,
+                    stream: Stream.with_limits(max_msg, max_buf),
+                    pending: [],
+                    next_id: 1,
+                    timeout_ms: options.timeout_ms,
+                    server: options.server,
+                    server_name: options.server_name.clone(),
+                },
+                .Err(e) => {
+                    close_poller_quiet(mut poller)
+                    fail e
+                },
             }
         },
         .StartTls => {
             let c: Client = Client {
-                transport: [.Plain { fd }],
+                plain_fd: [fd],
+                tls_stream: [],
+                poller,
+                poller_interest,
                 stream: Stream.with_limits(max_msg, max_buf),
                 pending: [],
                 next_id: 1,
@@ -309,7 +447,7 @@ pub fn Client.connect_with_roots(
                 server: options.server,
                 server_name: options.server_name.clone(),
             }
-            let upgrade = try c.start_tls_with_roots(options.server_name, move roots)
+            let upgrade = try start_tls_with_roots_deadline(mut c, options.server_name, move roots, deadline_ns)
             if upgrade is .Err(e) {
                 c.close()
                 fail e
@@ -348,18 +486,30 @@ pub fn Client.connect_any(
 
 /// Returns `true` when `c` is currently protected by TLS (via LDAPS or StartTLS).
 pub fn Client.is_tls(c: Client) -> bool {
-    if c.transport.is_empty() { return false }
-    c.transport[0] is .Tls { .. }
+    !c.tls_stream.is_empty()
 }
 
-priv fn send_bytes_plain(
+/// Borrows the underlying OS socket descriptor for external readiness integration.
+pub fn Client.borrow_fd(c: Client) -> Option<std.os.BorrowedFd> from { c } {
+    if !c.plain_fd.is_empty() {
+        return .Some(c.plain_fd[0].borrow())
+    }
+    if !c.tls_stream.is_empty() {
+        return .Some(c.tls_stream[0].borrow_fd())
+    }
+    .None
+}
+
+priv fn send_bytes_plain_polled(
     fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut poller_interest: std.sys.Interest,
     data: [u8],
     deadline_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let off: u64 = 0
     while off < data.len() {
-        let rem: u64 = remaining_ns(deadline_ns)?
+        let _rem: u64 = remaining_ns(deadline_ns)?
         let res = try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"")
         match res {
             .Ok(n) => {
@@ -367,24 +517,31 @@ priv fn send_bytes_plain(
                 off += n
             },
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
-                if !wait_fd_ns(fd.borrow(), true, rem)? { fail .Timeout }
+                if !wait_poller_until(
+                    mut poller,
+                    fd.borrow(),
+                    mut poller_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )? { fail .Timeout }
             },
             .Err(e) => fail .Io(e),
         }
     }
 }
 
-priv fn send_bytes_tls(
+priv fn send_bytes_tls_polled(
     move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut poller_interest: std.sys.Interest,
     data: [u8],
     deadline_ns: u64,
 ) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let off: u64 = 0
     let cur: tls.io.Stream = move s
     while off < data.len() {
-        let rem: u64 = match try remaining_ns(deadline_ns) {
-            .Ok(v) => v,
-            .Err(e) => return (move cur, .Some(e.clone())),
+        if (try remaining_ns(deadline_ns)) is .Err(e) {
+            return (move cur, .Some(e.clone()))
         }
         let end: u64 = if data.len() - off > 16_384u64 { off + 16_384u64 } else { data.len() }
         let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[off..end])
@@ -392,7 +549,12 @@ priv fn send_bytes_tls(
         match flow {
             .Moved { n } => off += n,
             .Blocked => {
-                match try wait_fd_ns(cur.borrow_fd(), true, rem) {
+                let want: std.sys.Interest = if cur.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                match try wait_poller_until(mut poller, cur.borrow_fd(), mut poller_interest, want, deadline_ns) {
                     .Ok(true) => (),
                     .Ok(false) => return (move cur, .Some(.Timeout)),
                     .Err(e) => return (move cur, .Some(e.clone())),
@@ -402,16 +564,20 @@ priv fn send_bytes_tls(
             .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
         }
     }
-    // Flush any queued ciphertext before returning.
     while cur.wants_write() {
-        let rem: u64 = match try remaining_ns(deadline_ns) {
-            .Ok(v) => v,
-            .Err(e) => return (move cur, .Some(e.clone())),
+        if (try remaining_ns(deadline_ns)) is .Err(e) {
+            return (move cur, .Some(e.clone()))
         }
         match cur.flush() {
             .Done => break,
             .Pending => {
-                match try wait_fd_ns(cur.borrow_fd(), true, rem) {
+                match try wait_poller_until(
+                    mut poller,
+                    cur.borrow_fd(),
+                    mut poller_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                ) {
                     .Ok(true) => (),
                     .Ok(false) => return (move cur, .Some(.Timeout)),
                     .Err(e) => return (move cur, .Some(e.clone())),
@@ -423,30 +589,54 @@ priv fn send_bytes_tls(
     (move cur, .None)
 }
 
-priv fn send_raw(mut c: Client, data: [u8], deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
-    let tr: Transport = c.transport.pop() catch { std.NotFound {} => fail .ConnectionClosed }
-    match move tr {
-        .Plain { fd } => {
-            let res = try send_bytes_plain(fd, data, deadline_ns)
-            c.transport.push(.Plain { fd })
-            if res is .Err(e) { fail e }
-        },
-        .Tls { stream } => {
-            let (next, err_opt): (tls.io.Stream, Option<Error>) = send_bytes_tls(move stream, data, deadline_ns)
-            c.transport.push(.Tls { stream: move next })
-            if err_opt is .Some(e) { fail e }
-        },
+priv fn send_bytes_tls(
+    move s: tls.io.Stream,
+    data: [u8],
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let init_int: std.sys.Interest = std.sys.Interest.of(.Writable)
+    let poller: std.sys.Poller = match try open_registered_poller(s.borrow_fd(), init_int) {
+        .Ok(p) => p,
+        .Err(e) => return (move s, .Some(e.clone())),
     }
+    let cur_int: std.sys.Interest = init_int
+    let (next, err): (tls.io.Stream, Option<Error>) = send_bytes_tls_polled(
+        move s, mut poller, mut cur_int, data, deadline_ns,
+    )
+    close_poller_quiet(mut poller)
+    (move next, err)
 }
 
-priv fn recv_some_plain(
+priv fn send_raw(mut c: Client, data: [u8], deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    if !c.plain_fd.is_empty() {
+        let fd: std.os.Fd = c.plain_fd.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+        let res = try send_bytes_plain_polled(fd, mut c.poller, mut c.poller_interest, data, deadline_ns)
+        c.plain_fd.push(fd)
+        if res is .Err(e) { fail e }
+        return
+    }
+    if !c.tls_stream.is_empty() {
+        let stream: tls.io.Stream = c.tls_stream.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+        let (next, err_opt): (tls.io.Stream, Option<Error>) = send_bytes_tls_polled(
+            move stream, mut c.poller, mut c.poller_interest, data, deadline_ns,
+        )
+        c.tls_stream.push(move next)
+        if err_opt is .Some(e) { fail e }
+        return
+    }
+    fail .ConnectionClosed
+}
+
+priv fn recv_some_plain_polled(
     fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut poller_interest: std.sys.Interest,
     mut buf: std.bytes.Bytes,
     want: u64,
     deadline_ns: u64,
 ) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
     loop {
-        let rem: u64 = remaining_ns(deadline_ns)?
+        let _rem: u64 = remaining_ns(deadline_ns)?
         let res = try std.sys.Net.recv_upto(fd, mut buf, want)
         match res {
             .Ok(n) => {
@@ -454,30 +644,42 @@ priv fn recv_some_plain(
                 return n
             },
             .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
-                if !wait_fd_ns(fd.borrow(), false, rem)? { fail .Timeout }
+                if !wait_poller_until(
+                    mut poller,
+                    fd.borrow(),
+                    mut poller_interest,
+                    std.sys.Interest.of(.Readable),
+                    deadline_ns,
+                )? { fail .Timeout }
             },
             .Err(e) => fail .Io(e),
         }
     }
 }
 
-priv fn recv_some_tls(
+priv fn recv_some_tls_polled(
     move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut poller_interest: std.sys.Interest,
     mut plain: std.bytes.Bytes,
     deadline_ns: u64,
 ) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let cur: tls.io.Stream = move s
     loop {
-        let rem: u64 = match try remaining_ns(deadline_ns) {
-            .Ok(v) => v,
-            .Err(e) => return (move cur, .Some(e.clone())),
+        if (try remaining_ns(deadline_ns)) is .Err(e) {
+            return (move cur, .Some(e.clone()))
         }
         let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
         cur = move next
         match flow {
             .Moved { n } => if n > 0u64 { return (move cur, .None) },
             .Blocked => {
-                match try wait_fd_ns(cur.borrow_fd(), cur.wants_write(), rem) {
+                let want: std.sys.Interest = if cur.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                match try wait_poller_until(mut poller, cur.borrow_fd(), mut poller_interest, want, deadline_ns) {
                     .Ok(true) => (),
                     .Ok(false) => return (move cur, .Some(.Timeout)),
                     .Err(e) => return (move cur, .Some(e.clone())),
@@ -487,6 +689,24 @@ priv fn recv_some_tls(
             .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
         }
     }
+}
+
+priv fn recv_some_tls(
+    move s: tls.io.Stream,
+    mut plain: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let init_int: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_registered_poller(s.borrow_fd(), init_int) {
+        .Ok(p) => p,
+        .Err(e) => return (move s, .Some(e.clone())),
+    }
+    let cur_int: std.sys.Interest = init_int
+    let (next, err): (tls.io.Stream, Option<Error>) = recv_some_tls_polled(
+        move s, mut poller, mut cur_int, mut plain, deadline_ns,
+    )
+    close_poller_quiet(mut poller)
+    (move next, err)
 }
 
 priv fn recv_next_wire_message(
@@ -500,18 +720,22 @@ priv fn recv_next_wire_message(
         if avail == 0u64 { fail .BufferOverflow }
         let want: u64 = if avail < 4096u64 { avail } else { 4096u64 }
         tmp.clear()
-        let tr: Transport = c.transport.pop() catch { std.NotFound {} => fail .ConnectionClosed }
-        match move tr {
-            .Plain { fd } => {
-                let r = try recv_some_plain(fd, mut tmp, want, deadline_ns)
-                c.transport.push(.Plain { fd })
-                if r is .Err(e) { fail e }
-            },
-            .Tls { stream } => {
-                let (next, err_opt): (tls.io.Stream, Option<Error>) = recv_some_tls(move stream, mut tmp, deadline_ns)
-                c.transport.push(.Tls { stream: move next })
-                if err_opt is .Some(e) { fail e }
-            },
+        if !c.plain_fd.is_empty() {
+            let fd: std.os.Fd = c.plain_fd.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+            let r = try recv_some_plain_polled(
+                fd, mut c.poller, mut c.poller_interest, mut tmp, want, deadline_ns,
+            )
+            c.plain_fd.push(fd)
+            if r is .Err(e) { fail e }
+        } else if !c.tls_stream.is_empty() {
+            let stream: tls.io.Stream = c.tls_stream.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+            let (next, err_opt): (tls.io.Stream, Option<Error>) = recv_some_tls_polled(
+                move stream, mut c.poller, mut c.poller_interest, mut tmp, deadline_ns,
+            )
+            c.tls_stream.push(move next)
+            if err_opt is .Some(e) { fail e }
+        } else {
+            fail .ConnectionClosed
         }
         c.stream.push(tmp.view_of())?
         if c.stream.next_message()? is .Some(m) { return m }
@@ -527,6 +751,46 @@ priv fn take_pending_for(mut c: Client, id: i32) -> Option<Message> {
     .None
 }
 
+priv fn client_is_idle_healthy(mut c: Client) -> bool needs { std.sys.Net, tls.Tls } {
+    if c.stream.buffered_len() != 0u64 || !c.pending.is_empty() {
+        return false
+    }
+    if !c.plain_fd.is_empty() {
+        let fd: std.os.Fd = c.plain_fd.pop() catch { std.NotFound {} => return false }
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+        let r = try std.sys.Net.recv_upto(fd, mut tmp, 1u64)
+        c.plain_fd.push(fd)
+        return match r {
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => true,
+            _ => false,
+        }
+    }
+    if !c.tls_stream.is_empty() {
+        let stream: tls.io.Stream = c.tls_stream.pop() catch { std.NotFound {} => return false }
+        let cur: tls.io.Stream = move stream
+        let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+        let alive: bool = false
+        for _ in 0..8u64 {
+            tmp.clear()
+            let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut tmp)
+            cur = move next
+            match flow {
+                .Blocked => {
+                    alive = true
+                    break
+                },
+                .Moved { n } => {
+                    if n > 0u64 { break }
+                },
+                .Ended | .Failed { .. } => break,
+            }
+        }
+        c.tls_stream.push(move cur)
+        return alive
+    }
+    false
+}
+
 priv fn recv_message_for(
     mut c: Client,
     id: i32,
@@ -538,9 +802,8 @@ priv fn recv_message_for(
         if m.id == id { return m }
         if m.id == 0 {
             if m.op is .ExtendedResponse(er) && er.oid == .Some(OID_NOTICE_OF_DISCONNECTION) {
-                fail .Status {
+                fail .NoticeOfDisconnection {
                     code: er.result.code,
-                    matched_dn: er.result.matched_dn.clone(),
                     diagnostic: er.result.diagnostic.clone(),
                 }
             }
@@ -557,18 +820,77 @@ priv fn alloc_message_id(mut c: Client) -> i32 {
     id
 }
 
+priv fn wipe_and_drop_protocol_op(move op: ProtocolOp) {
+    match move op {
+        .BindRequest(req) => {
+            let BindRequest { auth, .. } = move req
+            match move auth {
+                .SimpleBytes { password } => {
+                    let pw: Vec<u8> = move password
+                    std.crypto.Wipe.wipe_in_place(mut pw)
+                },
+                .Sasl { credentials, .. } => {
+                    if (move credentials) is .Some(creds) {
+                        let cb: Vec<u8> = move creds
+                        std.crypto.Wipe.wipe_in_place(mut cb)
+                    }
+                },
+                .Simple { .. } => (),
+            }
+        },
+        .ModifyRequest(req) => {
+            let mr: ModifyRequest = move req
+            wipe_modify_request(mut mr)
+        },
+        .ExtendedRequest(req) => {
+            let ExtendedRequest { oid, value } = move req
+            if oid == OID_PASSWORD_MODIFY {
+                if (move value) is .Some(v) {
+                    let vb: Vec<u8> = move v
+                    std.crypto.Wipe.wipe_in_place(mut vb)
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn send_request_move_deadline(
+    mut c: Client,
+    move op: ProtocolOp,
+    move controls: Vec<Control>,
+    deadline_ns: u64,
+) -> i32 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let id: i32 = alloc_message_id(mut c)
+    let msg: Message = Message { id, op: move op, controls: move controls }
+    let enc_res = try encode_message(msg)
+    let Message { op: used_op, .. } = move msg
+    wipe_and_drop_protocol_op(move used_op)
+    let wire: Vec<u8> = enc_res?
+    let send_res = try send_raw(mut c, wire.view_of(), deadline_ns)
+    std.crypto.Wipe.wipe_in_place(mut wire)
+    send_res?
+    id
+}
+
+priv fn send_request_move(
+    mut c: Client,
+    move op: ProtocolOp,
+    move controls: Vec<Control>,
+) -> i32 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    send_request_move_deadline(mut c, move op, move controls, deadline_ns)?
+}
+
 /// Sends an arbitrary LDAPv3 request over `c` and returns its allocated `messageID` (enables
-/// pipelined/multiplexed searches over a single connection).
+/// pipelined/multiplexed searches over a single connection). Wipes sensitive request buffers and
+/// the encoded wire buffer after transmission so credentials never linger in heap memory.
 pub fn Client.send_request(
     mut c: Client,
     op: ProtocolOp,
     controls: Vec<Control>,
 ) -> i32 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
-    let id: i32 = alloc_message_id(mut c)
-    let wire: Vec<u8> = encode_message(Message { id, op: op.clone(), controls: controls.clone() })?
-    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
-    send_raw(mut c, wire.view_of(), deadline_ns)?
-    id
+    send_request_move(mut c, op.clone(), controls.clone())?
 }
 
 /// Receives the next LDAPv3 message matching `id` (buffering out-of-order pipelined responses).
@@ -588,6 +910,50 @@ pub fn Client.abandon(
     let _id: i32 = c.send_request(.AbandonRequest { message_id: target_id }, [])?
 }
 
+priv fn start_tls_with_roots_deadline(
+    mut c: Client,
+    server_name: str,
+    move roots: tls.TrustStore,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    if c.is_tls() { fail .TlsAlreadyActive }
+    // RFC 4511 §4.14.1: no outstanding operations or pending buffered responses may exist on StartTLS.
+    if !c.pending.is_empty() {
+        fail .TlsError { detail: "cannot start TLS while pending pipelined responses exist" }
+    }
+    let id: i32 = send_request_move_deadline(
+        mut c,
+        .ExtendedRequest(ExtendedRequest { oid: OID_START_TLS, value: .None }),
+        [],
+        deadline_ns,
+    )?
+    let resp_msg: Message = recv_message_for(mut c, id, deadline_ns)?
+    let resp: ExtendedResponse = match resp_msg.op {
+        .ExtendedResponse(er) => er,
+        other => fail .UnexpectedOp { expected: "ExtendedResponse", got: other.kind_name() },
+    }
+    resp.result.require_ok()?
+    // No cleartext LDAP bytes or pipelined messages may remain buffered before transitioning to TLS records.
+    if c.stream.buffered_len() != 0u64 || !c.pending.is_empty() {
+        fail .TlsError { detail: "unexpected trailing plaintext bytes before StartTLS handshake" }
+    }
+    let effective_name: str = if server_name.is_empty() { c.server_name.clone() } else { server_name.clone() }
+    let fd: std.os.Fd = c.plain_fd.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+    let tls_stream: tls.io.Stream = drive_tls_handshake(
+        move fd,
+        mut c.poller,
+        mut c.poller_interest,
+        effective_name,
+        c.server,
+        move roots,
+        deadline_ns,
+    )?
+    c.tls_stream.push(move tls_stream)
+    if !server_name.is_empty() {
+        c.server_name = server_name.clone()
+    }
+}
+
 /// Upgrades a plaintext [[Client]] in place via RFC 4511 §4.14 StartTLS (`1.3.6.1.4.1.1466.20037`)
 /// using an explicit [[tls.TrustStore]].
 pub fn Client.start_tls_with_roots(
@@ -595,31 +961,8 @@ pub fn Client.start_tls_with_roots(
     server_name: str,
     move roots: tls.TrustStore,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
-    if c.is_tls() { fail .TlsAlreadyActive }
     let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
-    let resp: ExtendedResponse = c.extended(OID_START_TLS, .None)?
-    resp.result.require_ok()?
-    // No cleartext LDAP bytes may remain buffered before transitioning to TLS records.
-    if c.stream.buffered_len() != 0u64 {
-        fail .TlsError { detail: "unexpected trailing plaintext bytes before StartTLS handshake" }
-    }
-    let tr: Transport = c.transport.pop() catch { std.NotFound {} => fail .ConnectionClosed }
-    match move tr {
-        .Plain { fd } => {
-            let tls_stream: tls.io.Stream = drive_tls_handshake(
-                move fd,
-                if server_name.is_empty() { c.server_name } else { server_name },
-                c.server,
-                move roots,
-                deadline_ns,
-            )?
-            c.transport.push(.Tls { stream: move tls_stream })
-        },
-        .Tls { stream } => {
-            c.transport.push(.Tls { stream: move stream })
-            fail .TlsAlreadyActive
-        },
-    }
+    start_tls_with_roots_deadline(mut c, server_name, move roots, deadline_ns)?
 }
 
 /// Upgrades a plaintext [[Client]] in place via StartTLS using `trust`.
@@ -632,19 +975,105 @@ pub fn Client.start_tls(
     c.start_tls_with_roots(server_name, move roots)?
 }
 
+/// Performs an RFC 4511 §4.2 Simple Bind with request controls and returns `(result, response_controls)`.
+pub fn Client.simple_bind_with_controls(
+    mut c: Client,
+    dn: str,
+    password: str,
+    controls: Vec<Control>,
+) -> (OpResult, Vec<Control>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let pw_bytes: Vec<u8> = std.bytes.of_str(password)
+    let id: i32 = send_request_move(
+        mut c,
+        .BindRequest(BindRequest {
+            version: VERSION_V3,
+            dn: dn.clone(),
+            auth: .SimpleBytes { password: move pw_bytes },
+        }),
+        controls.clone(),
+    )?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .BindResponse(br) => (br.result, resp.controls),
+        other => fail .UnexpectedOp { expected: "BindResponse", got: other.kind_name() },
+    }
+}
+
 /// Performs an RFC 4511 §4.2 Simple Bind (`dn` + `password`; empty both = anonymous bind).
 pub fn Client.simple_bind(
     mut c: Client,
     dn: str,
     password: str,
 ) -> OpResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
-    let id: i32 = c.send_request(
-        .BindRequest(BindRequest { version: VERSION_V3, dn: dn.clone(), auth: .Simple { password: password.clone() } }),
-        [],
+    let (res, _ctrls): (OpResult, Vec<Control>) = c.simple_bind_with_controls(dn, password, [])?
+    res
+}
+
+/// Performs an RFC 4511 §4.2 Simple Bind with arbitrary non-UTF-8 byte password and request controls.
+pub fn Client.simple_bind_bytes_with_controls(
+    mut c: Client,
+    dn: str,
+    password: [u8],
+    controls: Vec<Control>,
+) -> (OpResult, Vec<Control>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let pw_vec: Vec<u8> = std.slice.to_vec(password)
+    let id: i32 = send_request_move(
+        mut c,
+        .BindRequest(BindRequest {
+            version: VERSION_V3,
+            dn: dn.clone(),
+            auth: .SimpleBytes { password: move pw_vec },
+        }),
+        controls.clone(),
     )?
     let resp: Message = c.recv_response(id)?
     match resp.op {
-        .BindResponse(br) => br.result,
+        .BindResponse(br) => (br.result, resp.controls),
+        other => fail .UnexpectedOp { expected: "BindResponse", got: other.kind_name() },
+    }
+}
+
+/// Performs an RFC 4511 §4.2 Simple Bind using an arbitrary byte password (RFC 4511 allows non-UTF-8).
+pub fn Client.simple_bind_bytes(
+    mut c: Client,
+    dn: str,
+    password: [u8],
+) -> OpResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let (res, _ctrls): (OpResult, Vec<Control>) = c.simple_bind_bytes_with_controls(dn, password, [])?
+    res
+}
+
+/// Performs an RFC 4511 §4.2 SASL Bind with request controls and returns `(BindResponse, response_controls)`.
+pub fn Client.sasl_bind_with_controls(
+    mut c: Client,
+    dn: str,
+    mechanism: str,
+    credentials: Option<Vec<u8>>,
+    controls: Vec<Control>,
+) -> (BindResponse, Vec<Control>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    sasl_bind_with_control_slice(mut c, dn, mechanism, credentials.clone(), controls.view_of())?
+}
+
+priv fn sasl_bind_with_control_slice(
+    mut c: Client,
+    dn: str,
+    mechanism: str,
+    move credentials: Option<Vec<u8>>,
+    controls: [Control],
+) -> (BindResponse, Vec<Control>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let ctrls: Vec<Control> = std.slice.to_vec(controls)
+    let id: i32 = send_request_move(
+        mut c,
+        .BindRequest(BindRequest {
+            version: VERSION_V3,
+            dn: dn.clone(),
+            auth: .Sasl { mechanism: mechanism.clone(), credentials: move credentials },
+        }),
+        move ctrls,
+    )?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .BindResponse(br) => (br, resp.controls),
         other => fail .UnexpectedOp { expected: "BindResponse", got: other.kind_name() },
     }
 }
@@ -656,23 +1085,12 @@ pub fn Client.sasl_bind(
     mechanism: str,
     credentials: Option<Vec<u8>>,
 ) -> BindResponse needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
-    let id: i32 = c.send_request(
-        .BindRequest(BindRequest {
-            version: VERSION_V3,
-            dn: dn.clone(),
-            auth: .Sasl { mechanism: mechanism.clone(), credentials: credentials.clone() },
-        }),
-        [],
-    )?
-    let resp: Message = c.recv_response(id)?
-    match resp.op {
-        .BindResponse(br) => br,
-        other => fail .UnexpectedOp { expected: "BindResponse", got: other.kind_name() },
-    }
+    let (br, _ctrls): (BindResponse, Vec<Control>) = c.sasl_bind_with_controls(dn, mechanism, credentials, [])?
+    br
 }
 
-/// Executes an RFC 4511 §4.5 Search with optional request controls and collects all entries until
-/// `SearchResultDone`.
+/// Executes an RFC 4511 §4.5 Search with optional request controls and collects all entries,
+/// references, and `IntermediateResponse` messages until `SearchResultDone`.
 pub fn Client.search_with_controls(
     mut c: Client,
     req: SearchRequest,
@@ -685,18 +1103,29 @@ pub fn Client.search_with_controls(
         op: .SearchRequest(req.clone()),
         controls: controls.clone(),
     })?
-    send_raw(mut c, wire.view_of(), deadline_ns)?
+    let send_res = try send_raw(mut c, wire.view_of(), deadline_ns)
+    std.crypto.Wipe.wipe_in_place(mut wire)
+    send_res?
 
     let entries: Vec<SearchEntry> = []
     let referrals: Vec<Vec<str>> = []
+    let intermediates: Vec<IntermediateResponse> = []
     loop {
         let msg: Message = recv_message_for(mut c, id, deadline_ns)?
         match msg.op {
-            .SearchResultEntry(entry) => entries.push(entry),
+            .SearchResultEntry(entry) => {
+                entries.push(SearchEntry {
+                    dn: entry.dn,
+                    attrs: entry.attrs,
+                    controls: msg.controls,
+                })
+            },
             .SearchResultReference { uris } => referrals.push(uris),
+            .IntermediateResponse(ir) => intermediates.push(ir),
             .SearchResultDone(res) => return SearchResponse {
                 entries,
                 referrals,
+                intermediates,
                 result: res,
                 controls: msg.controls,
             },
@@ -715,6 +1144,8 @@ pub fn Client.search(
 
 /// Executes an RFC 2696 Simple Paged Results search, automatically following server cookies until
 /// completion or until `max_entries` entries have been collected (`max_entries == 0` = unbounded).
+/// When `max_entries` terminates paging while the server still holds a non-empty cookie, sends an
+/// RFC 2696 §3 abandon-page search (`size = 0`, same cookie) to release the server-side cursor.
 pub fn Client.search_paged(
     mut c: Client,
     req: SearchRequest,
@@ -724,8 +1155,15 @@ pub fn Client.search_paged(
     let effective_page: i32 = if page_size <= 0 { 500 } else { page_size }
     let all_entries: Vec<SearchEntry> = []
     let all_refs: Vec<Vec<str>> = []
+    let all_inter: Vec<IntermediateResponse> = []
     let cookie: Vec<u8> = []
+    let pages: u64 = 0u64
+    let empty_pages: u64 = 0u64
     loop {
+        if pages >= MAX_PAGED_SEARCH_PAGES {
+            fail .BadControl
+        }
+        pages += 1u64
         let ctrl: Control = encode_paged_results_control(
             PagedResultsControl { size: effective_page, cookie: cookie.clone() },
             false,
@@ -740,37 +1178,63 @@ pub fn Client.search_paged(
         for i in 0..page.referrals.len() {
             all_refs.push(page.referrals[i].clone())
         }
+        for i in 0..page.intermediates.len() {
+            all_inter.push(page.intermediates[i].clone())
+        }
         if !page.result.is_ok() {
             return SearchResponse {
                 entries: all_entries,
                 referrals: all_refs,
+                intermediates: all_inter,
                 result: page.result,
                 controls: page.controls,
             }
         }
+        let next_ctrl_opt: Option<PagedResultsControl> = decode_paged_results_control(page.controls.view_of())?
         if max_entries > 0u64 && all_entries.len() >= max_entries {
+            if next_ctrl_opt is .Some(next_ctrl) && !next_ctrl.cookie.is_empty() {
+                let abandon_ctrl: Control = encode_paged_results_control(
+                    PagedResultsControl { size: 0, cookie: next_ctrl.cookie },
+                    false,
+                )?
+                let _ = c.search_with_controls(req, [abandon_ctrl])?
+            }
             return SearchResponse {
                 entries: all_entries,
                 referrals: all_refs,
+                intermediates: all_inter,
                 result: page.result,
                 controls: page.controls,
             }
         }
-        match decode_paged_results_control(page.controls.view_of())? {
+        match next_ctrl_opt {
             .Some(next_ctrl) => {
                 if next_ctrl.cookie.is_empty() {
                     return SearchResponse {
                         entries: all_entries,
                         referrals: all_refs,
+                        intermediates: all_inter,
                         result: page.result,
                         controls: page.controls,
                     }
+                }
+                if !cookie.is_empty() && std.bytes.eq(next_ctrl.cookie.view_of(), cookie.view_of()) {
+                    fail .BadControl
+                }
+                if page.entries.is_empty() {
+                    empty_pages += 1u64
+                    if empty_pages >= MAX_PAGED_EMPTY_PAGES {
+                        fail .BadControl
+                    }
+                } else {
+                    empty_pages = 0u64
                 }
                 cookie = next_ctrl.cookie
             },
             .None => return SearchResponse {
                 entries: all_entries,
                 referrals: all_refs,
+                intermediates: all_inter,
                 result: page.result,
                 controls: page.controls,
             },
@@ -778,8 +1242,77 @@ pub fn Client.search_paged(
     }
 }
 
+/// Retrieves all values of an Active Directory ranged attribute (MS-ADTS §3.1.1.3.1.3.3, e.g.
+/// `member;range=0-1499` -> `member;range=1500-*`), stopping at `max_values` (`0` = unbounded).
+/// Fails `BadLength` on malformed/overlapping/overflowing ranges or if `max_rounds` (1024) is
+/// exhausted without receiving a terminal `*` range.
+pub fn Client.search_ranged_attr(
+    mut c: Client,
+    entry_dn: str,
+    attr_name: str,
+    max_values: u64,
+) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    let next_low: u64 = 0u64
+    let req_attr: str = attr_name.clone()
+    let max_rounds: u64 = 1024u64
+    for _ in 0..max_rounds {
+        let resp: SearchResponse = c.search(SearchRequest {
+            base_dn: entry_dn.clone(),
+            scope: .Base,
+            filter: Filter.present("objectClass"),
+            attributes: [req_attr.clone()],
+        })?
+        resp.result.require_ok()?
+        if resp.entries.is_empty() {
+            if next_low == 0u64 { return out }
+            fail .BadLength
+        }
+        let entry: SearchEntry = resp.entries[0]
+        let found_ranged: Option<RangedAttr> = .None
+        for i in 0..entry.attrs.len() {
+            let a: Attribute = entry.attrs[i]
+            if a.name.eq_ignore_ascii_case(attr_name) {
+                for j in 0..a.values.len() {
+                    if max_values > 0u64 && out.len() >= max_values { return out }
+                    out.push(a.values[j].clone())
+                }
+            } else if parse_ranged_attr_name(a.name) is .Some(ra) {
+                if ra.base_name.eq_ignore_ascii_case(attr_name) {
+                    if found_ranged is .Some(_) { fail .BadLength }
+                    if ra.low != next_low { fail .BadLength }
+                    if ra.high is .Some(hi) {
+                        if hi == std.u64.MAX || hi < ra.low { fail .BadLength }
+                    }
+                    for j in 0..a.values.len() {
+                        if max_values > 0u64 && out.len() >= max_values { return out }
+                        out.push(a.values[j].clone())
+                    }
+                    found_ranged = .Some(ra)
+                }
+            } else if has_ranged_option_for(a.name, attr_name) {
+                fail .BadLength
+            }
+        }
+        match found_ranged {
+            .Some(ra) => match ra.high {
+                .None => return out,
+                .Some(hi) => {
+                    next_low = hi + 1u64
+                    req_attr = format_ranged_attr_request(attr_name, next_low)
+                },
+            },
+            .None => {
+                if next_low == 0u64 { return out }
+                fail .BadLength
+            },
+        }
+    }
+    fail .BadLength
+}
+
 /// Queries the server's Root DSE (`""`, `Base`, `(objectClass=*)`) and parses RFC 4512 / AD
-/// capabilities and extensions.
+/// capabilities, extensions, and `subschemaSubentry`.
 pub fn Client.root_dse(mut c: Client) -> RootDse needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let req: SearchRequest = SearchRequest {
         base_dn: "",
@@ -788,6 +1321,7 @@ pub fn Client.root_dse(mut c: Client) -> RootDse needs { std.sys.Net, std.sys.Po
         attributes: [
             "namingContexts",
             "defaultNamingContext",
+            "subschemaSubentry",
             "supportedCapabilities",
             "supportedExtension",
             "supportedControl",
@@ -804,16 +1338,58 @@ pub fn Client.root_dse(mut c: Client) -> RootDse needs { std.sys.Net, std.sys.Po
     parse_root_dse(resp.entries[0])
 }
 
+/// Fetches and parses the directory server's RFC 4512 subschema entry (discovering its DN via
+/// `root_dse().subschema_subentry`, falling back to `"cn=Subschema"`).
+pub fn Client.fetch_schema(mut c: Client) -> Schema needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let dse: RootDse = c.root_dse()?
+    let schema_dn: str = dse.subschema_subentry ?? "cn=Subschema"
+    let resp: SearchResponse = c.search(SearchRequest {
+        base_dn: schema_dn,
+        scope: .Base,
+        filter: Filter.eq_str("objectClass", "subschema"),
+        attributes: ["objectClasses", "attributeTypes", "matchingRules", "ldapSyntaxes"],
+    })?
+    resp.result.require_ok()?
+    if resp.entries.is_empty() {
+        return Schema {}
+    }
+    parse_schema_entry(resp.entries[0])?
+}
+
+/// Executes an RFC 4511 §4.6 `ModifyRequest` with request controls and returns `(result, response_controls)`.
+pub fn Client.modify_with_controls(
+    mut c: Client,
+    req: ModifyRequest,
+    controls: Vec<Control>,
+) -> (OpResult, Vec<Control>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let id: i32 = send_request_move(mut c, .ModifyRequest(req.clone()), controls.clone())?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .ModifyResponse(r) => (r, resp.controls),
+        other => fail .UnexpectedOp { expected: "ModifyResponse", got: other.kind_name() },
+    }
+}
+
 /// Executes an RFC 4511 §4.6 `ModifyRequest`.
 pub fn Client.modify(
     mut c: Client,
     req: ModifyRequest,
 ) -> OpResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
-    let id: i32 = c.send_request(.ModifyRequest(req.clone()), [])?
+    let (r, _ctrls): (OpResult, Vec<Control>) = c.modify_with_controls(req, [])?
+    r
+}
+
+/// Executes an RFC 4511 §4.7 `AddRequest` with request controls and returns `(result, response_controls)`.
+pub fn Client.add_with_controls(
+    mut c: Client,
+    req: AddRequest,
+    controls: Vec<Control>,
+) -> (OpResult, Vec<Control>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let id: i32 = c.send_request(.AddRequest(req.clone()), controls)?
     let resp: Message = c.recv_response(id)?
     match resp.op {
-        .ModifyResponse(r) => r,
-        other => fail .UnexpectedOp { expected: "ModifyResponse", got: other.kind_name() },
+        .AddResponse(r) => (r, resp.controls),
+        other => fail .UnexpectedOp { expected: "AddResponse", got: other.kind_name() },
     }
 }
 
@@ -822,11 +1398,21 @@ pub fn Client.add(
     mut c: Client,
     req: AddRequest,
 ) -> OpResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
-    let id: i32 = c.send_request(.AddRequest(req.clone()), [])?
+    let (r, _ctrls): (OpResult, Vec<Control>) = c.add_with_controls(req, [])?
+    r
+}
+
+/// Executes an RFC 4511 §4.8 `DelRequest` with request controls and returns `(result, response_controls)`.
+pub fn Client.delete_with_controls(
+    mut c: Client,
+    dn: str,
+    controls: Vec<Control>,
+) -> (OpResult, Vec<Control>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let id: i32 = c.send_request(.DelRequest { dn: dn.clone() }, controls)?
     let resp: Message = c.recv_response(id)?
     match resp.op {
-        .AddResponse(r) => r,
-        other => fail .UnexpectedOp { expected: "AddResponse", got: other.kind_name() },
+        .DelResponse(r) => (r, resp.controls),
+        other => fail .UnexpectedOp { expected: "DelResponse", got: other.kind_name() },
     }
 }
 
@@ -835,11 +1421,21 @@ pub fn Client.delete(
     mut c: Client,
     dn: str,
 ) -> OpResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
-    let id: i32 = c.send_request(.DelRequest { dn: dn.clone() }, [])?
+    let (r, _ctrls): (OpResult, Vec<Control>) = c.delete_with_controls(dn, [])?
+    r
+}
+
+/// Executes an RFC 4511 §4.9 `ModifyDNRequest` with request controls and returns `(result, response_controls)`.
+pub fn Client.modify_dn_with_controls(
+    mut c: Client,
+    req: ModifyDnRequest,
+    controls: Vec<Control>,
+) -> (OpResult, Vec<Control>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let id: i32 = c.send_request(.ModifyDnRequest(req.clone()), controls)?
     let resp: Message = c.recv_response(id)?
     match resp.op {
-        .DelResponse(r) => r,
-        other => fail .UnexpectedOp { expected: "DelResponse", got: other.kind_name() },
+        .ModifyDnResponse(r) => (r, resp.controls),
+        other => fail .UnexpectedOp { expected: "ModifyDNResponse", got: other.kind_name() },
     }
 }
 
@@ -848,11 +1444,34 @@ pub fn Client.modify_dn(
     mut c: Client,
     req: ModifyDnRequest,
 ) -> OpResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
-    let id: i32 = c.send_request(.ModifyDnRequest(req.clone()), [])?
+    let (r, _ctrls): (OpResult, Vec<Control>) = c.modify_dn_with_controls(req, [])?
+    r
+}
+
+/// Executes an RFC 4511 §4.10 `CompareRequest` with request controls and returns `(matched, response_controls)`.
+pub fn Client.compare_with_controls(
+    mut c: Client,
+    dn: str,
+    attr: str,
+    value: [u8],
+    controls: Vec<Control>,
+) -> (bool, Vec<Control>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let id: i32 = c.send_request(
+        .CompareRequest(CompareRequest {
+            dn: dn.clone(),
+            attr: attr.clone(),
+            value: std.slice.to_vec(value),
+        }),
+        controls,
+    )?
     let resp: Message = c.recv_response(id)?
     match resp.op {
-        .ModifyDnResponse(r) => r,
-        other => fail .UnexpectedOp { expected: "ModifyDNResponse", got: other.kind_name() },
+        .CompareResponse(r) => match r.code {
+            .CompareTrue => (true, resp.controls),
+            .CompareFalse => (false, resp.controls),
+            _ => fail .Status { code: r.code, matched_dn: r.matched_dn, diagnostic: r.diagnostic },
+        },
+        other => fail .UnexpectedOp { expected: "CompareResponse", got: other.kind_name() },
     }
 }
 
@@ -864,22 +1483,26 @@ pub fn Client.compare(
     attr: str,
     value: [u8],
 ) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
-    let id: i32 = c.send_request(
-        .CompareRequest(CompareRequest {
-            dn: dn.clone(),
-            attr: attr.clone(),
-            value: std.slice.to_vec(value),
-        }),
-        [],
+    let (matched, _ctrls): (bool, Vec<Control>) = c.compare_with_controls(dn, attr, value, [])?
+    matched
+}
+
+/// Executes an RFC 4511 §4.12 `ExtendedRequest` with request controls and returns `(ExtendedResponse, response_controls)`.
+pub fn Client.extended_with_controls(
+    mut c: Client,
+    oid: str,
+    value: Option<Vec<u8>>,
+    controls: Vec<Control>,
+) -> (ExtendedResponse, Vec<Control>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let id: i32 = send_request_move(
+        mut c,
+        .ExtendedRequest(ExtendedRequest { oid: oid.clone(), value: value.clone() }),
+        controls.clone(),
     )?
     let resp: Message = c.recv_response(id)?
     match resp.op {
-        .CompareResponse(r) => match r.code {
-            .CompareTrue => true,
-            .CompareFalse => false,
-            _ => fail .Status { code: r.code, matched_dn: r.matched_dn, diagnostic: r.diagnostic },
-        },
-        other => fail .UnexpectedOp { expected: "CompareResponse", got: other.kind_name() },
+        .ExtendedResponse(er) => (er, resp.controls),
+        other => fail .UnexpectedOp { expected: "ExtendedResponse", got: other.kind_name() },
     }
 }
 
@@ -889,12 +1512,18 @@ pub fn Client.extended(
     oid: str,
     value: Option<Vec<u8>>,
 ) -> ExtendedResponse needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
-    let id: i32 = c.send_request(.ExtendedRequest(ExtendedRequest { oid: oid.clone(), value: value.clone() }), [])?
-    let resp: Message = c.recv_response(id)?
-    match resp.op {
-        .ExtendedResponse(er) => er,
-        other => fail .UnexpectedOp { expected: "ExtendedResponse", got: other.kind_name() },
-    }
+    let (er, _ctrls): (ExtendedResponse, Vec<Control>) = c.extended_with_controls(oid, value, [])?
+    er
+}
+
+/// Executes RFC 3909 Cancel Extended Operation (`1.3.6.1.1.8`) for an in-flight `target_id`.
+pub fn Client.cancel(
+    mut c: Client,
+    target_id: i32,
+) -> OpResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let val: Vec<u8> = encode_cancel_request_value(target_id)?
+    let er: ExtendedResponse = c.extended(OID_CANCEL, .Some(move val))?
+    er.result
 }
 
 /// Executes RFC 3062 Password Modify (`1.3.6.1.4.1.4203.1.11.1`).
@@ -903,7 +1532,16 @@ pub fn Client.password_modify(
     req: PasswordModifyRequest,
 ) -> PasswordModifyResponse needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let val: Vec<u8> = encode_password_modify_value(req)?
-    let er: ExtendedResponse = c.extended(OID_PASSWORD_MODIFY, .Some(move val))?
+    let id: i32 = send_request_move(
+        mut c,
+        .ExtendedRequest(ExtendedRequest { oid: OID_PASSWORD_MODIFY, value: .Some(move val) }),
+        [],
+    )?
+    let resp: Message = c.recv_response(id)?
+    let er: ExtendedResponse = match resp.op {
+        .ExtendedResponse(er) => er,
+        other => fail .UnexpectedOp { expected: "ExtendedResponse", got: other.kind_name() },
+    }
     decode_password_modify_response(er)?
 }
 
@@ -915,7 +1553,12 @@ pub fn Client.change_ad_password(
     new_password: str,
 ) -> OpResult needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
     let req: ModifyRequest = build_ad_password_change(user_dn, old_password, new_password)
-    c.modify(req)?
+    let id: i32 = send_request_move(mut c, .ModifyRequest(move req), [])?
+    let resp: Message = c.recv_response(id)?
+    match resp.op {
+        .ModifyResponse(r) => r,
+        other => fail .UnexpectedOp { expected: "ModifyResponse", got: other.kind_name() },
+    }
 }
 
 /// Executes RFC 4532 Who Am I? (`1.3.6.1.4.1.4203.1.11.3`), returning the server's authzId string.
@@ -937,16 +1580,15 @@ pub fn Client.unbind_and_close(move c: Client) needs { std.sys.Net, std.sys.Poll
     }
 }
 
-/// Closes the underlying TCP or TLS transport cleanly without sending `UnbindRequest`.
-pub fn Client.close(move c: Client) needs { std.sys.Net, tls.Tls } {
-    let Client { transport, .. } = move c
-    for tr in move transport {
-        match move tr {
-            .Plain { fd } => std.sys.Net.close_quiet(move fd),
-            .Tls { stream } => {
-                let _ = stream.shutdown_write().close()
-            },
-        }
+/// Closes the persistent poller and underlying TCP, Unix, or TLS transport cleanly without sending `UnbindRequest`.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Client { plain_fd, tls_stream, poller, .. } = move c
+    close_poller_quiet(mut poller)
+    for fd in move plain_fd {
+        std.sys.Net.close_quiet(move fd)
+    }
+    for stream in move tls_stream {
+        let _ = stream.shutdown_write().close()
     }
 }
 

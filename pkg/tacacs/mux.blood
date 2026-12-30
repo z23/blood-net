@@ -1,0 +1,1247 @@
+/// Concurrent multiplexed RFC 8907 §4.3 `SINGLE_CONNECT` session engine ([[MuxTable]],
+/// [[MuxClient]] over TCP, [[TlsMuxClient]] over RFC 9887 TLS 1.3) and multi-server failover
+/// [[PooledClient]] built on `net.pool.EndpointPool` (`namespace net.tacacs`).
+namespace net.tacacs
+
+// --- Sans-I/O Bounded Multiplexed Session Table ---
+
+priv struct MuxSessionEntry {
+    pub session_id: u32,
+    pub kind: PacketType,
+    pub version: u8,
+    pub expect_reply_seq: u8,
+    pub next_send_seq: u8,
+    pub awaiting_reply: bool,
+    pub inbox: Vec<(Header, Vec<u8>)>,
+}
+
+/// Sans-I/O RFC 8907 §4.3 concurrent `SINGLE_CONNECT` session router with bounded active sessions,
+/// bounded per-session and total pending reply buffers, and strict per-session `seq_no` validation.
+pub struct MuxTable {
+    priv sessions: Vec<MuxSessionEntry>,
+    priv max_sessions: u64,
+    priv max_pending_per_session: u64,
+    priv max_pending_total: u64,
+    priv pending_total: u64,
+}
+
+/// Creates a [[MuxTable]] with default limits ([[MAX_MUX_SESSIONS]], [[MAX_MUX_PENDING_TOTAL]]).
+pub fn MuxTable.new() -> MuxTable {
+    MuxTable {
+        sessions: [],
+        max_sessions: MAX_MUX_SESSIONS,
+        max_pending_per_session: MAX_MUX_PENDING_PER_SESSION,
+        max_pending_total: MAX_MUX_PENDING_TOTAL,
+        pending_total: 0u64,
+    }
+}
+
+/// Creates a [[MuxTable]] with explicit active-session and pending-reply caps.
+pub fn MuxTable.with_limits(
+    max_sessions: u64,
+    max_pending_per_session: u64,
+    max_pending_total: u64,
+) -> MuxTable {
+    MuxTable {
+        sessions: [],
+        max_sessions,
+        max_pending_per_session,
+        max_pending_total,
+        pending_total: 0u64,
+    }
+}
+
+/// Returns the number of currently active multiplexed sessions.
+pub fn MuxTable.active_count(t: MuxTable) -> u64 { t.sessions.len() }
+
+/// Returns the total number of buffered unread replies across all active sessions.
+pub fn MuxTable.pending_count(t: MuxTable) -> u64 { t.pending_total }
+
+priv fn MuxTable.find_index(t: MuxTable, session_id: u32) -> Option<u64> {
+    for i in 0..t.sessions.len() {
+        if t.sessions[i].session_id == session_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Returns `true` if `session_id` is currently registered in `t`.
+pub fn MuxTable.has_session(t: MuxTable, session_id: u32) -> bool {
+    t.find_index(session_id) is .Some(_)
+}
+
+/// Registers a new outbound session (`seq_no = 1`, expecting server reply `seq_no = 2`) with an
+/// explicit TACACS+ protocol version byte (`VERSION_DEFAULT` or `VERSION_MINOR_ONE`).
+pub fn MuxTable.open_session_with_version(
+    mut t: MuxTable,
+    session_id: u32,
+    kind: PacketType,
+    version: u8,
+) -> u8 fails { Error } {
+    if version != VERSION_DEFAULT && version != VERSION_MINOR_ONE { fail .BadVersion }
+    if t.find_index(session_id) is .Some(_) { fail .BadHeader }
+    if t.sessions.len() >= t.max_sessions { fail .SessionLimitReached }
+    t.sessions.push(MuxSessionEntry {
+        session_id,
+        kind,
+        version,
+        expect_reply_seq: 2u8,
+        next_send_seq: 3u8,
+        awaiting_reply: true,
+        inbox: [],
+    })
+    1u8
+}
+
+/// Registers a new outbound session (`seq_no = 1`, expecting server reply `seq_no = 2`,
+/// `VERSION_DEFAULT`).
+pub fn MuxTable.open_session(
+    mut t: MuxTable,
+    session_id: u32,
+    kind: PacketType,
+) -> u8 fails { Error } {
+    t.open_session_with_version(session_id, kind, VERSION_DEFAULT)?
+}
+
+/// Validates that `session_id` is an active `.Authen` session ready to send `AuthenContinue`
+/// without mutating `t`, returning `(version, next_send_seq)`.
+priv fn MuxTable.peek_continue(
+    t: MuxTable,
+    session_id: u32,
+) -> (u8, u8) fails { Error } {
+    let .Some(idx) = t.find_index(session_id) else {
+        fail .SessionNotFound { session_id }
+    }
+    if !(t.sessions[idx].kind is .Authen) {
+        fail .BadPacketType { expected: .Authen, got: t.sessions[idx].kind }
+    }
+    if t.sessions[idx].awaiting_reply {
+        fail .BadSeq { expected: t.sessions[idx].expect_reply_seq, got: t.sessions[idx].next_send_seq }
+    }
+    let seq: u8 = t.sessions[idx].next_send_seq
+    if seq == 255u8 { fail .SeqExhausted }
+    (t.sessions[idx].version, seq)
+}
+
+/// Advances an active `.Authen` session to its next odd client `AuthenContinue` `seq_no`.
+pub fn MuxTable.next_continue_seq(
+    mut t: MuxTable,
+    session_id: u32,
+) -> u8 fails { Error } {
+    let .Some(idx) = t.find_index(session_id) else {
+        fail .SessionNotFound { session_id }
+    }
+    if !(t.sessions[idx].kind is .Authen) {
+        fail .BadPacketType { expected: .Authen, got: t.sessions[idx].kind }
+    }
+    if t.sessions[idx].awaiting_reply {
+        fail .BadSeq { expected: t.sessions[idx].expect_reply_seq, got: t.sessions[idx].next_send_seq }
+    }
+    let seq: u8 = t.sessions[idx].next_send_seq
+    if seq == 255u8 { fail .SeqExhausted }
+    t.sessions[idx].expect_reply_seq = seq + 1u8
+    t.sessions[idx].next_send_seq = if seq >= 253u8 { 255u8 } else { seq + 2u8 }
+    t.sessions[idx].awaiting_reply = true
+    seq
+}
+
+/// Routes an inbound server reply `(hdr, body)` into its matching session buffer after verifying
+/// `session_id`, `hdr.kind`, `hdr.version`, `hdr.seq_no`, and bounded buffer capacity.
+pub fn MuxTable.route_inbound(
+    mut t: MuxTable,
+    hdr: Header,
+    move body: Vec<u8>,
+) fails { Error } {
+    let .Some(idx) = t.find_index(hdr.session_id) else {
+        std.crypto.Wipe.wipe_in_place(mut body)
+        fail .SessionNotFound { session_id: hdr.session_id }
+    }
+    let expected_kind: PacketType = t.sessions[idx].kind
+    if hdr.kind != expected_kind {
+        std.crypto.Wipe.wipe_in_place(mut body)
+        fail .BadPacketType { expected: expected_kind, got: hdr.kind }
+    }
+    let expected_version: u8 = t.sessions[idx].version
+    if hdr.version != expected_version {
+        std.crypto.Wipe.wipe_in_place(mut body)
+        fail .BadVersion
+    }
+    let expected_seq: u8 = t.sessions[idx].expect_reply_seq
+    if !t.sessions[idx].awaiting_reply || hdr.seq_no != expected_seq {
+        std.crypto.Wipe.wipe_in_place(mut body)
+        fail .BadSeq { expected: expected_seq, got: hdr.seq_no }
+    }
+    if t.sessions[idx].inbox.len() >= t.max_pending_per_session || t.pending_total >= t.max_pending_total {
+        std.crypto.Wipe.wipe_in_place(mut body)
+        fail .BufferOverflow
+    }
+    t.sessions[idx].awaiting_reply = false
+    t.sessions[idx].inbox.push((hdr, move body))
+    t.pending_total += 1u64
+}
+
+/// Pops the next queued inbound reply for `session_id`, if already received.
+pub fn MuxTable.take_reply(mut t: MuxTable, session_id: u32) -> Option<(Header, Vec<u8>)> {
+    let .Some(idx) = t.find_index(session_id) else { return .None }
+    if t.sessions[idx].inbox.is_empty() { return .None }
+    match try t.sessions[idx].inbox.remove(0u64) {
+        .Ok(pkt) => {
+            if t.pending_total > 0u64 { t.pending_total -= 1u64 }
+            .Some(move pkt)
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Removes `session_id` from `t` and wipes any unread buffered reply bodies for it.
+pub fn MuxTable.close_session(mut t: MuxTable, session_id: u32) {
+    let .Some(idx) = t.find_index(session_id) else { return }
+    match try t.sessions.remove(idx) {
+        .Ok(entry) => {
+            let n: u64 = entry.inbox.len()
+            for i in 0..n {
+                std.crypto.Wipe.wipe_in_place(mut entry.inbox[i].1)
+            }
+            if t.pending_total >= n { t.pending_total -= n } else { t.pending_total = 0u64 }
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Wipes all buffered reply bodies and clears all active sessions.
+pub fn MuxTable.clear(mut t: MuxTable) {
+    for i in 0..t.sessions.len() {
+        for j in 0..t.sessions[i].inbox.len() {
+            std.crypto.Wipe.wipe_in_place(mut t.sessions[i].inbox[j].1)
+        }
+    }
+    t.sessions.clear()
+    t.pending_total = 0u64
+}
+
+priv fn alloc_unique_sid(table: MuxTable) -> u32 needs { std.sys.Random } fails { Error } {
+    for _ in 0..16u64 {
+        let sid: u32 = random_session_id()?
+        if !table.has_session(sid) { return sid }
+    }
+    fail .SessionLimitReached
+}
+
+// --- Concurrent Multiplexed TCP SINGLE_CONNECT Client ---
+
+/// Linear RFC 8907 §4.3 multiplexed `SINGLE_CONNECT` TCP client supporting multiple concurrent
+/// in-flight `session_id`s over a single TCP connection with bounded reply routing.
+/// Must be consumed via [[MuxClient.close]].
+pub linear struct MuxClient {
+    priv fd: std.os.Fd,
+    priv fp: FdPoller,
+    priv framer: TcpStream,
+    priv table: MuxTable,
+    priv options: ClientOptions,
+    priv secret_bytes: Vec<u8>,
+    priv negotiated_single_connect: bool,
+    priv conn_first_packet: bool,
+    priv got_first_reply: bool,
+    priv broken: bool,
+}
+
+/// Opens a multiplexed `SINGLE_CONNECT` TCP TACACS+ client connected to `options.server`.
+pub fn MuxClient.open(
+    options: ClientOptions,
+) -> MuxClient needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = connect_tacacs_nb(options.server, options.timeout_ms)?
+    let fp: FdPoller = match try fp_open() {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let secret_bytes: Vec<u8> = std.bytes.of_str(options.secret)
+    let stored_opts: ClientOptions = ClientOptions {
+        server: options.server,
+        secret: "",
+        timeout_ms: options.timeout_ms,
+        allow_unencrypted: options.allow_unencrypted,
+        single_connect: true,
+    }
+    MuxClient {
+        fd,
+        fp,
+        framer: TcpStream.new(),
+        table: MuxTable.new(),
+        options: stored_opts,
+        secret_bytes,
+        negotiated_single_connect: false,
+        conn_first_packet: true,
+        got_first_reply: false,
+        broken: false,
+    }
+}
+
+/// Returns `true` once the server confirmed `FLAG_SINGLE_CONNECT` on the first reply.
+pub fn MuxClient.is_single_connect(c: MuxClient) -> bool { c.negotiated_single_connect }
+
+/// Returns the number of currently active in-flight sessions on `c`.
+pub fn MuxClient.active_sessions(c: MuxClient) -> u64 { c.table.active_count() }
+
+/// Borrows the underlying TCP socket descriptor.
+pub fn MuxClient.borrow_fd(c: MuxClient) -> std.os.BorrowedFd from { c } { c.fd.borrow() }
+
+priv fn MuxClient.send_frame(
+    mut c: MuxClient,
+    hdr: Header,
+    body: [u8],
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    let wire: Vec<u8> = encode_packet(hdr, body, c.secret_bytes.view_of())?
+    let deadline_ns: u64 = deadline_from_ms(c.options.timeout_ms)
+    let wrote_any: bool = false
+    let send_res = try send_all_deadline(c.fd, mut c.fp, wire.view_of(), deadline_ns, mut wrote_any)
+    std.crypto.Wipe.wipe_in_place(mut wire)
+    if send_res is .Err(e) {
+        if wrote_any {
+            c.broken = true
+        }
+        fail e
+    }
+}
+
+/// Starts a new concurrent Authentication session (`AuthenStart`, `seq_no = 1`) and returns its `session_id`.
+pub fn MuxClient.start_authen(
+    mut c: MuxClient,
+    version: u8,
+    start: AuthenStart,
+) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    let body: Vec<u8> = encode_authen_start(start)?
+    let sid: u32 = match try alloc_unique_sid(c.table) {
+        .Ok(id) => id,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut body)
+            fail e
+        },
+    }
+    let seq: u8 = match try c.table.open_session_with_version(sid, .Authen, version) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut body)
+            fail e
+        },
+    }
+    let flags: u8 = build_header_flags(c.options, c.secret_bytes.len() == 0u64, c.conn_first_packet)
+    let hdr: Header = Header { version, kind: .Authen, seq_no: seq, flags, session_id: sid }
+    let send_res = try c.send_frame(hdr, body.view_of())
+    std.crypto.Wipe.wipe_in_place(mut body)
+    if send_res is .Err(e) {
+        c.table.close_session(sid)
+        fail e
+    }
+    c.conn_first_packet = false
+    sid
+}
+
+/// Sends an `AuthenContinue` on active concurrent authentication session `session_id`.
+pub fn MuxClient.send_authen_continue(
+    mut c: MuxClient,
+    session_id: u32,
+    cont: AuthenContinue,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    let (version, seq): (u8, u8) = c.table.peek_continue(session_id)?
+    let body: Vec<u8> = encode_authen_continue(cont)?
+    let flags: u8 = build_header_flags(c.options, c.secret_bytes.len() == 0u64, false)
+    let hdr: Header = Header { version, kind: .Authen, seq_no: seq, flags, session_id }
+    let send_res = try c.send_frame(hdr, body.view_of())
+    std.crypto.Wipe.wipe_in_place(mut body)
+    send_res?
+    let _ = c.table.next_continue_seq(session_id)?
+}
+
+/// Starts a new concurrent Authorization session (`AuthorRequest`, `seq_no = 1`) and returns its `session_id`.
+pub fn MuxClient.start_author(
+    mut c: MuxClient,
+    req: AuthorRequest,
+) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    let body: Vec<u8> = encode_author_request(req)?
+    let sid: u32 = alloc_unique_sid(c.table)?
+    let seq: u8 = c.table.open_session_with_version(sid, .Author, VERSION_DEFAULT)?
+    let flags: u8 = build_header_flags(c.options, c.secret_bytes.len() == 0u64, c.conn_first_packet)
+    let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Author, seq_no: seq, flags, session_id: sid }
+    let send_res = try c.send_frame(hdr, body.view_of())
+    if send_res is .Err(e) {
+        c.table.close_session(sid)
+        fail e
+    }
+    c.conn_first_packet = false
+    sid
+}
+
+/// Starts a new concurrent Accounting session (`AcctRequest`, `seq_no = 1`) and returns its `session_id`.
+pub fn MuxClient.start_acct(
+    mut c: MuxClient,
+    req: AcctRequest,
+) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    let body: Vec<u8> = encode_acct_request(req)?
+    let sid: u32 = alloc_unique_sid(c.table)?
+    let seq: u8 = c.table.open_session_with_version(sid, .Acct, VERSION_DEFAULT)?
+    let flags: u8 = build_header_flags(c.options, c.secret_bytes.len() == 0u64, c.conn_first_packet)
+    let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Acct, seq_no: seq, flags, session_id: sid }
+    let send_res = try c.send_frame(hdr, body.view_of())
+    if send_res is .Err(e) {
+        c.table.close_session(sid)
+        fail e
+    }
+    c.conn_first_packet = false
+    sid
+}
+
+priv fn MuxClient.read_next_wire_packet(
+    mut c: MuxClient,
+    deadline_ns: u64,
+) -> (Header, Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.framer.next_packet(c.secret_bytes.view_of(), c.options.allow_unencrypted)? is .Some(pkt) {
+        return pkt
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let avail: u64 = c.framer.remaining_capacity()
+        if avail == 0u64 { fail .BufferOverflow }
+        let want: u64 = if avail < 4096u64 { avail } else { 4096u64 }
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+        tmp.clear()
+        match try std.sys.Net.recv_upto(c.fd, mut tmp, want) {
+            .Ok(0u64) => fail .ConnectionClosed,
+            .Ok(_) => {
+                let push_res = try c.framer.push(tmp.view_of())
+                std.crypto.Wipe.wipe_in_place(mut tmp)
+                push_res?
+                if c.framer.next_packet(c.secret_bytes.view_of(), c.options.allow_unencrypted)? is .Some(pkt) {
+                    return pkt
+                }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !fp_wait_deadline(mut c.fp, c.fd.borrow(), true, false, deadline_ns)? {
+                    fail .Timeout
+                }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+/// Receives the next raw reply packet for `session_id`, routing any interleaved replies for other
+/// active sessions into their bounded per-session queues.
+pub fn MuxClient.recv_raw_for(
+    mut c: MuxClient,
+    session_id: u32,
+) -> (Header, Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    if !c.table.has_session(session_id) { fail .SessionNotFound { session_id } }
+    if c.table.take_reply(session_id) is .Some(pkt) { return pkt }
+    let deadline_ns: u64 = deadline_from_ms(c.options.timeout_ms)
+    loop {
+        let (hdr, body): (Header, Vec<u8>) = match try c.read_next_wire_packet(deadline_ns) {
+            .Ok(pkt) => move pkt,
+            .Err(e) => {
+                if !(e is .Timeout) {
+                    c.broken = true
+                }
+                fail e
+            },
+        }
+        if !c.got_first_reply {
+            c.negotiated_single_connect = (hdr.flags & FLAG_SINGLE_CONNECT) != 0u8
+            c.got_first_reply = true
+        }
+        c.table.route_inbound(hdr, move body)?
+        if c.table.take_reply(session_id) is .Some(pkt) { return pkt }
+    }
+}
+
+/// Receives and decodes an [[AuthenReply]] for `session_id`, closing the session automatically on
+/// terminal statuses (`Pass`, `Fail`, `Error`, `Restart`, `Follow`) or decode errors.
+pub fn MuxClient.recv_authen_reply(
+    mut c: MuxClient,
+    session_id: u32,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let (_, body): (Header, Vec<u8>) = c.recv_raw_for(session_id)?
+    let res = try decode_authen_reply(body.view_of())
+    std.crypto.Wipe.wipe_in_place(mut body)
+    let reply: AuthenReply = match res {
+        .Ok(r) => r,
+        .Err(e) => {
+            c.table.close_session(session_id)
+            fail e
+        },
+    }
+    if !(reply.status is .GetUser | .GetPass | .GetData) {
+        c.table.close_session(session_id)
+    }
+    reply
+}
+
+/// Receives and decodes an [[AuthorResponse]] for `session_id` and removes the session.
+pub fn MuxClient.recv_author_response(
+    mut c: MuxClient,
+    session_id: u32,
+) -> AuthorResponse needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let (_, body): (Header, Vec<u8>) = c.recv_raw_for(session_id)?
+    c.table.close_session(session_id)
+    decode_author_response(body.view_of())?
+}
+
+/// Receives and decodes an [[AcctReply]] for `session_id` and removes the session.
+pub fn MuxClient.recv_acct_reply(
+    mut c: MuxClient,
+    session_id: u32,
+) -> AcctReply needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let (_, body): (Header, Vec<u8>) = c.recv_raw_for(session_id)?
+    c.table.close_session(session_id)
+    decode_acct_reply(body.view_of())?
+}
+
+/// Explicitly removes an active session from the multiplexing table.
+pub fn MuxClient.finish_session(mut c: MuxClient, session_id: u32) {
+    c.table.close_session(session_id)
+}
+
+/// Closes the multiplexed TCP connection, closes the poller, and wipes secrets and buffers.
+pub fn MuxClient.close(move c: MuxClient) needs { std.sys.Net, std.sys.Poll } {
+    let MuxClient { fd, fp, framer, table, secret_bytes, .. } = move c
+    fp_deregister(mut fp, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+    fp_close_quiet(mut fp)
+    framer.zeroize()
+    table.clear()
+    std.crypto.Wipe.wipe_in_place(mut secret_bytes)
+}
+
+// --- Concurrent Multiplexed RFC 9887 TLS 1.3 SINGLE_CONNECT Client ---
+
+/// Linear RFC 9887 TLS 1.3 multiplexed `SINGLE_CONNECT` client supporting multiple concurrent
+/// in-flight `session_id`s over a single TLS 1.3 stream (`ALPN = "tacacs"`, `FLAG_UNENCRYPTED`).
+pub linear struct TlsMuxClient {
+    priv stream: Vec<tls.io.Stream>,
+    priv fp: FdPoller,
+    priv framer: TcpStream,
+    priv table: MuxTable,
+    priv options: TlsClientOptions,
+    priv negotiated_single_connect: bool,
+    priv conn_first_packet: bool,
+    priv got_first_reply: bool,
+    priv negotiated_alpn: Option<str>,
+    priv broken: bool,
+}
+
+/// Opens a multiplexed RFC 9887 TLS 1.3 `SINGLE_CONNECT` client using an explicit [[tls.TrustStore]].
+pub fn TlsMuxClient.open_with_roots(
+    options: TlsClientOptions,
+    move roots: tls.TrustStore,
+) -> TlsMuxClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: build_tls_server_name(options.server_name, options.server),
+        roots,
+        alpn: [ALPN_TACACS],
+    }
+    let tls_cfg: tls.Client = tls.Client.from_config(move cfg)
+    let deadline_ns: u64 = deadline_from_ms(options.timeout_ms)
+    let fd: std.os.Fd = match try connect_tacacs_nb(options.server, options.timeout_ms) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            tls_cfg.close()
+            fail e
+        },
+    }
+    let fp: FdPoller = match try fp_open() {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            tls_cfg.close()
+            fail e
+        },
+    }
+    let stream_res = try drive_tls_client_handshake(
+        tls_cfg,
+        move fd,
+        mut fp,
+        options.require_alpn,
+        deadline_ns,
+    )
+    tls_cfg.close()
+    let stream: tls.io.Stream = match move stream_res {
+        .Ok(s) => move s,
+        .Err(e) => {
+            fp_close_quiet(mut fp)
+            fail e
+        },
+    }
+    let alpn: Option<str> = stream.alpn()
+    let stored_opts: TlsClientOptions = TlsClientOptions {
+        server: options.server,
+        server_name: options.server_name.clone(),
+        trust: options.trust.clone(),
+        timeout_ms: options.timeout_ms,
+        single_connect: true,
+        require_alpn: options.require_alpn,
+    }
+    TlsMuxClient {
+        stream: [move stream],
+        fp,
+        framer: TcpStream.new(),
+        table: MuxTable.new(),
+        options: stored_opts,
+        negotiated_single_connect: false,
+        conn_first_packet: true,
+        got_first_reply: false,
+        negotiated_alpn: alpn,
+        broken: false,
+    }
+}
+
+/// Opens a multiplexed RFC 9887 TLS 1.3 `SINGLE_CONNECT` client using `options.trust`.
+pub fn TlsMuxClient.open(
+    options: TlsClientOptions,
+) -> TlsMuxClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let roots: tls.TrustStore = build_tls_trust_store(options.trust)?
+    TlsMuxClient.open_with_roots(options, move roots)?
+}
+
+/// Returns the negotiated ALPN protocol (e.g. `.Some("tacacs")`).
+pub fn TlsMuxClient.alpn(c: TlsMuxClient) -> Option<str> { c.negotiated_alpn.clone() }
+
+/// Returns `true` once the server confirmed `FLAG_SINGLE_CONNECT`.
+pub fn TlsMuxClient.is_single_connect(c: TlsMuxClient) -> bool { c.negotiated_single_connect }
+
+/// Returns the number of currently active in-flight sessions on `c`.
+pub fn TlsMuxClient.active_sessions(c: TlsMuxClient) -> u64 { c.table.active_count() }
+
+/// Borrows the underlying TLS socket descriptor while connected.
+pub fn TlsMuxClient.borrow_fd(c: TlsMuxClient) -> Option<std.os.BorrowedFd> from { c } {
+    if c.stream.is_empty() { return .None }
+    .Some(c.stream[0].borrow_fd())
+}
+
+priv fn TlsMuxClient.drop_connection(mut c: TlsMuxClient) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    close_tls_stream_vec(mut c.stream, mut c.fp)
+    c.framer.zeroize()
+    c.negotiated_single_connect = false
+    c.conn_first_packet = true
+    c.got_first_reply = false
+    c.broken = true
+}
+
+priv fn TlsMuxClient.send_frame(
+    mut c: TlsMuxClient,
+    hdr: Header,
+    body: [u8],
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    let wire: Vec<u8> = encode_tls_packet(hdr, body)?
+    let deadline_ns: u64 = deadline_from_ms(c.options.timeout_ms)
+    let st: tls.io.Stream = c.stream.pop() catch {
+        std.NotFound {} => {
+            std.crypto.Wipe.wipe_in_place(mut wire)
+            c.broken = true
+            fail .ConnectionClosed
+        }
+    }
+    let wrote_any: bool = false
+    let (st2, send_err): (tls.io.Stream, Option<Error>) = tls_send_all_deadline(
+        move st,
+        mut c.fp,
+        wire.view_of(),
+        deadline_ns,
+        mut wrote_any,
+    )
+    std.crypto.Wipe.wipe_in_place(mut wire)
+    c.stream.push(move st2)
+    if send_err is .Some(e) {
+        if wrote_any || !(e is .Timeout) {
+            c.drop_connection()
+        }
+        fail e
+    }
+}
+
+/// Starts a new concurrent Authentication session over RFC 9887 TLS and returns its `session_id`.
+pub fn TlsMuxClient.start_authen(
+    mut c: TlsMuxClient,
+    version: u8,
+    start: AuthenStart,
+) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    let body: Vec<u8> = encode_authen_start(start)?
+    let sid: u32 = match try alloc_unique_sid(c.table) {
+        .Ok(id) => id,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut body)
+            fail e
+        },
+    }
+    let seq: u8 = match try c.table.open_session_with_version(sid, .Authen, version) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut body)
+            fail e
+        },
+    }
+    let flags: u8 = FLAG_UNENCRYPTED | (if c.conn_first_packet { FLAG_SINGLE_CONNECT } else { 0u8 })
+    let hdr: Header = Header { version, kind: .Authen, seq_no: seq, flags, session_id: sid }
+    let send_res = try c.send_frame(hdr, body.view_of())
+    std.crypto.Wipe.wipe_in_place(mut body)
+    if send_res is .Err(e) {
+        c.table.close_session(sid)
+        fail e
+    }
+    c.conn_first_packet = false
+    sid
+}
+
+/// Sends an `AuthenContinue` on active concurrent authentication session `session_id` over RFC 9887 TLS.
+pub fn TlsMuxClient.send_authen_continue(
+    mut c: TlsMuxClient,
+    session_id: u32,
+    cont: AuthenContinue,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    let (version, seq): (u8, u8) = c.table.peek_continue(session_id)?
+    let body: Vec<u8> = encode_authen_continue(cont)?
+    let hdr: Header = Header { version, kind: .Authen, seq_no: seq, flags: FLAG_UNENCRYPTED, session_id }
+    let send_res = try c.send_frame(hdr, body.view_of())
+    std.crypto.Wipe.wipe_in_place(mut body)
+    send_res?
+    let _ = c.table.next_continue_seq(session_id)?
+}
+
+/// Starts a new concurrent Authorization session over RFC 9887 TLS and returns its `session_id`.
+pub fn TlsMuxClient.start_author(
+    mut c: TlsMuxClient,
+    req: AuthorRequest,
+) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    let body: Vec<u8> = encode_author_request(req)?
+    let sid: u32 = alloc_unique_sid(c.table)?
+    let seq: u8 = c.table.open_session_with_version(sid, .Author, VERSION_DEFAULT)?
+    let flags: u8 = FLAG_UNENCRYPTED | (if c.conn_first_packet { FLAG_SINGLE_CONNECT } else { 0u8 })
+    let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Author, seq_no: seq, flags, session_id: sid }
+    let send_res = try c.send_frame(hdr, body.view_of())
+    if send_res is .Err(e) {
+        c.table.close_session(sid)
+        fail e
+    }
+    c.conn_first_packet = false
+    sid
+}
+
+/// Starts a new concurrent Accounting session over RFC 9887 TLS and returns its `session_id`.
+pub fn TlsMuxClient.start_acct(
+    mut c: TlsMuxClient,
+    req: AcctRequest,
+) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    let body: Vec<u8> = encode_acct_request(req)?
+    let sid: u32 = alloc_unique_sid(c.table)?
+    let seq: u8 = c.table.open_session_with_version(sid, .Acct, VERSION_DEFAULT)?
+    let flags: u8 = FLAG_UNENCRYPTED | (if c.conn_first_packet { FLAG_SINGLE_CONNECT } else { 0u8 })
+    let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Acct, seq_no: seq, flags, session_id: sid }
+    let send_res = try c.send_frame(hdr, body.view_of())
+    if send_res is .Err(e) {
+        c.table.close_session(sid)
+        fail e
+    }
+    c.conn_first_packet = false
+    sid
+}
+
+/// Receives the next raw RFC 9887 reply packet for `session_id`.
+/// Terminates the TLS connection immediately on [[Error.ObfuscationForbiddenOverTls]] or any fatal
+/// TLS/framing error (RFC 9887 §4.2).
+pub fn TlsMuxClient.recv_raw_for(
+    mut c: TlsMuxClient,
+    session_id: u32,
+) -> (Header, Vec<u8>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    if !c.table.has_session(session_id) { fail .SessionNotFound { session_id } }
+    if c.table.take_reply(session_id) is .Some(pkt) { return pkt }
+    let deadline_ns: u64 = deadline_from_ms(c.options.timeout_ms)
+    loop {
+        let st: tls.io.Stream = c.stream.pop() catch {
+            std.NotFound {} => {
+                c.broken = true
+                fail .ConnectionClosed
+            }
+        }
+        let (st2, pkt_res): (tls.io.Stream, Result<(Header, Vec<u8>), Error>) = tls_recv_packet_deadline(
+            move st,
+            mut c.fp,
+            mut c.framer,
+            deadline_ns,
+        )
+        c.stream.push(move st2)
+        let (hdr, body): (Header, Vec<u8>) = match move pkt_res {
+            .Ok(pkt) => move pkt,
+            .Err(e) => {
+                if is_fatal_tls_recv_error(e) {
+                    c.drop_connection()
+                }
+                fail e
+            },
+        }
+        if !c.got_first_reply {
+            c.negotiated_single_connect = (hdr.flags & FLAG_SINGLE_CONNECT) != 0u8
+            c.got_first_reply = true
+        }
+        c.table.route_inbound(hdr, move body)?
+        if c.table.take_reply(session_id) is .Some(pkt) { return pkt }
+    }
+}
+
+/// Receives and decodes an [[AuthenReply]] for `session_id` over RFC 9887 TLS, closing the session
+/// automatically on terminal statuses or decode errors.
+pub fn TlsMuxClient.recv_authen_reply(
+    mut c: TlsMuxClient,
+    session_id: u32,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let (_, body): (Header, Vec<u8>) = c.recv_raw_for(session_id)?
+    let res = try decode_authen_reply(body.view_of())
+    std.crypto.Wipe.wipe_in_place(mut body)
+    let reply: AuthenReply = match res {
+        .Ok(r) => r,
+        .Err(e) => {
+            c.table.close_session(session_id)
+            fail e
+        },
+    }
+    if !(reply.status is .GetUser | .GetPass | .GetData) {
+        c.table.close_session(session_id)
+    }
+    reply
+}
+
+/// Receives and decodes an [[AuthorResponse]] for `session_id` over RFC 9887 TLS.
+pub fn TlsMuxClient.recv_author_response(
+    mut c: TlsMuxClient,
+    session_id: u32,
+) -> AuthorResponse needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let (_, body): (Header, Vec<u8>) = c.recv_raw_for(session_id)?
+    c.table.close_session(session_id)
+    decode_author_response(body.view_of())?
+}
+
+/// Receives and decodes an [[AcctReply]] for `session_id` over RFC 9887 TLS and removes the session.
+pub fn TlsMuxClient.recv_acct_reply(
+    mut c: TlsMuxClient,
+    session_id: u32,
+) -> AcctReply needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let (_, body): (Header, Vec<u8>) = c.recv_raw_for(session_id)?
+    c.table.close_session(session_id)
+    decode_acct_reply(body.view_of())?
+}
+
+/// Explicitly removes an active session from the multiplexing table.
+pub fn TlsMuxClient.finish_session(mut c: TlsMuxClient, session_id: u32) {
+    c.table.close_session(session_id)
+}
+
+/// Closes the multiplexed RFC 9887 TLS stream, poller, framer, and session table.
+pub fn TlsMuxClient.close(move c: TlsMuxClient) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let TlsMuxClient { stream, fp, framer, table, .. } = move c
+    for st in move stream {
+        fp_deregister(mut fp, st.borrow_fd())
+        let _ = st.shutdown_write().close()
+    }
+    fp_close_quiet(mut fp)
+    framer.zeroize()
+    table.clear()
+}
+
+// --- Multi-Server Failover PooledClient (built on `net.pool.EndpointPool`) ---
+
+/// Multi-server TACACS+ failover client backed by [[net.pool.EndpointPool]] with per-endpoint
+/// circuit breakers, lazy persistent [[TcpClient]] slots, and RFC 8907 `Follow` / transport failover.
+/// Must be consumed via [[PooledClient.close]].
+pub linear struct PooledClient {
+    priv pool: net.pool.EndpointPool<ClientOptions>,
+    priv secrets: Vec<Vec<u8>>,
+    priv conns: Vec<Option<TcpClient>>,
+    priv last_idx: Option<u64>,
+}
+
+/// Creates a multi-server [[PooledClient]] over `targets`. Fails [[Error.NoTargets]] if empty.
+/// Extracts per-endpoint shared secrets into wipeable byte buffers and clears `ClientOptions.secret`.
+pub fn PooledClient.new(
+    move targets: Vec<ClientOptions>,
+    strategy: net.pool.SelectionStrategy,
+    circuit_config: net.pool.CircuitConfig,
+) -> PooledClient fails { Error } {
+    if targets.is_empty() { fail .NoTargets }
+    let n: u64 = targets.len()
+    let secrets: Vec<Vec<u8>> = Vec.with_capacity(n)
+    let redacted_targets: Vec<ClientOptions> = Vec.with_capacity(n)
+    let conns: Vec<Option<TcpClient>> = Vec.with_capacity(n)
+    for i in 0..n {
+        secrets.push(std.bytes.of_str(targets[i].secret))
+        redacted_targets.push(ClientOptions {
+            server: targets[i].server,
+            secret: "",
+            timeout_ms: targets[i].timeout_ms,
+            allow_unencrypted: targets[i].allow_unencrypted,
+            single_connect: targets[i].single_connect,
+        })
+        conns.push(.None)
+    }
+    PooledClient {
+        pool: net.pool.EndpointPool.new(move redacted_targets, strategy, circuit_config),
+        secrets,
+        conns,
+        last_idx: .None,
+    }
+}
+
+/// Returns the number of configured TACACS+ server endpoints.
+pub fn PooledClient.len(pc: PooledClient) -> u64 { pc.pool.len() }
+
+/// Returns the number of endpoints whose circuit breaker is not currently `Open`.
+pub fn PooledClient.healthy_count(pc: PooledClient) -> u64 {
+    pc.pool.healthy_count(std.perf.now_ns())
+}
+
+/// Returns the circuit-breaker snapshot for endpoint `idx`.
+pub fn PooledClient.breaker(pc: PooledClient, idx: u64) -> Option<net.pool.CircuitBreaker> {
+    pc.pool.breaker(idx)
+}
+
+/// Returns the index of the endpoint that served the most recent successful operation.
+pub fn PooledClient.last_endpoint_index(pc: PooledClient) -> Option<u64> { pc.last_idx }
+
+priv fn is_failover_error(err: Error) -> bool {
+    err is .Io(_) | .ConnectionClosed | .Timeout | .BadHeader | .BadVersion | .BadBody | .ServerAuthMismatch
+}
+
+priv fn PooledClient.take_or_open(
+    mut pc: PooledClient,
+    idx: u64,
+) -> TcpClient needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let existing: Option<TcpClient> = std.mem.replace(mut pc.conns[idx], .None)
+    match move existing {
+        .Some(c) => move c,
+        .None => {
+            let eps: [ClientOptions] = pc.pool.endpoints()
+            tcp_client_open_with_secret_bytes(eps[idx], pc.secrets[idx].view_of())?
+        },
+    }
+}
+
+priv fn PooledClient.put_back(
+    mut pc: PooledClient,
+    idx: u64,
+    move client: TcpClient,
+) needs { std.sys.Net, std.sys.Poll } {
+    let prev: Option<TcpClient> = std.mem.replace(mut pc.conns[idx], .Some(move client))
+    if move prev is .Some(old) {
+        TcpClient.close(move old)
+    }
+}
+
+/// Runs PAP authentication across the server pool with circuit-breaker & `Follow` failover.
+pub fn PooledClient.authenticate_pap(
+    mut pc: PooledClient,
+    req: LoginRequest,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let r: u64 = random_u64()?
+    let candidates: Vec<u64> = pc.pool.candidate_indices(std.perf.now_ns(), r)
+    if candidates.is_empty() { fail .NoTargets }
+    let last_err: Error = .NoTargets
+    let follow_reply: Option<AuthenReply> = .None
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates[i]
+        let c: TcpClient = match try pc.take_or_open(idx) {
+            .Ok(cl) => move cl,
+            .Err(e) => {
+                if !is_failover_error(e) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+                continue
+            },
+        }
+        match try c.authenticate_pap(req) {
+            .Ok(rep) => {
+                pc.put_back(idx, move c)
+                if rep.status is .Follow {
+                    if follow_reply is .None { follow_reply = .Some(rep) }
+                    continue
+                }
+                pc.pool.mark_success(idx, std.perf.now_ns())
+                pc.last_idx = .Some(idx)
+                return rep
+            },
+            .Err(e) => {
+                TcpClient.close(move c)
+                if !is_failover_error(e) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+    match follow_reply {
+        .Some(rep) => rep,
+        .None => fail last_err,
+    }
+}
+
+/// Runs ASCII authentication across the server pool with circuit-breaker & `Follow` failover.
+pub fn PooledClient.authenticate_ascii(
+    mut pc: PooledClient,
+    req: LoginRequest,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let r: u64 = random_u64()?
+    let candidates: Vec<u64> = pc.pool.candidate_indices(std.perf.now_ns(), r)
+    if candidates.is_empty() { fail .NoTargets }
+    let last_err: Error = .NoTargets
+    let follow_reply: Option<AuthenReply> = .None
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates[i]
+        let c: TcpClient = match try pc.take_or_open(idx) {
+            .Ok(cl) => move cl,
+            .Err(e) => {
+                if !is_failover_error(e) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+                continue
+            },
+        }
+        match try c.authenticate_ascii(req) {
+            .Ok(rep) => {
+                pc.put_back(idx, move c)
+                if rep.status is .Follow {
+                    if follow_reply is .None { follow_reply = .Some(rep) }
+                    continue
+                }
+                pc.pool.mark_success(idx, std.perf.now_ns())
+                pc.last_idx = .Some(idx)
+                return rep
+            },
+            .Err(e) => {
+                TcpClient.close(move c)
+                if !is_failover_error(e) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+    match follow_reply {
+        .Some(rep) => rep,
+        .None => fail last_err,
+    }
+}
+
+/// Runs CHAP authentication across the server pool with circuit-breaker & `Follow` failover.
+pub fn PooledClient.authenticate_chap(
+    mut pc: PooledClient,
+    req: LoginRequest,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let r: u64 = random_u64()?
+    let candidates: Vec<u64> = pc.pool.candidate_indices(std.perf.now_ns(), r)
+    if candidates.is_empty() { fail .NoTargets }
+    let last_err: Error = .NoTargets
+    let follow_reply: Option<AuthenReply> = .None
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates[i]
+        let c: TcpClient = match try pc.take_or_open(idx) {
+            .Ok(cl) => move cl,
+            .Err(e) => {
+                if !is_failover_error(e) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+                continue
+            },
+        }
+        match try c.authenticate_chap(req) {
+            .Ok(rep) => {
+                pc.put_back(idx, move c)
+                if rep.status is .Follow {
+                    if follow_reply is .None { follow_reply = .Some(rep) }
+                    continue
+                }
+                pc.pool.mark_success(idx, std.perf.now_ns())
+                pc.last_idx = .Some(idx)
+                return rep
+            },
+            .Err(e) => {
+                TcpClient.close(move c)
+                if !is_failover_error(e) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+    match follow_reply {
+        .Some(rep) => rep,
+        .None => fail last_err,
+    }
+}
+
+/// Runs MS-CHAPv2 authentication across the server pool with circuit-breaker & `Follow` failover.
+pub fn PooledClient.authenticate_mschap2(
+    mut pc: PooledClient,
+    req: LoginRequest,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let r: u64 = random_u64()?
+    let candidates: Vec<u64> = pc.pool.candidate_indices(std.perf.now_ns(), r)
+    if candidates.is_empty() { fail .NoTargets }
+    let last_err: Error = .NoTargets
+    let follow_reply: Option<AuthenReply> = .None
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates[i]
+        let c: TcpClient = match try pc.take_or_open(idx) {
+            .Ok(cl) => move cl,
+            .Err(e) => {
+                if !is_failover_error(e) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+                continue
+            },
+        }
+        match try c.authenticate_mschap2(req) {
+            .Ok(rep) => {
+                pc.put_back(idx, move c)
+                if rep.status is .Follow {
+                    if follow_reply is .None { follow_reply = .Some(rep) }
+                    continue
+                }
+                pc.pool.mark_success(idx, std.perf.now_ns())
+                pc.last_idx = .Some(idx)
+                return rep
+            },
+            .Err(e) => {
+                TcpClient.close(move c)
+                if !is_failover_error(e) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+    match follow_reply {
+        .Some(rep) => rep,
+        .None => fail last_err,
+    }
+}
+
+/// Runs Authorization across the server pool with circuit-breaker & `Follow` failover.
+pub fn PooledClient.authorize(
+    mut pc: PooledClient,
+    req: AuthorRequest,
+) -> AuthorResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let r: u64 = random_u64()?
+    let candidates: Vec<u64> = pc.pool.candidate_indices(std.perf.now_ns(), r)
+    if candidates.is_empty() { fail .NoTargets }
+    let last_err: Error = .NoTargets
+    let follow_resp: Option<AuthorResponse> = .None
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates[i]
+        let c: TcpClient = match try pc.take_or_open(idx) {
+            .Ok(cl) => move cl,
+            .Err(e) => {
+                if !is_failover_error(e) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+                continue
+            },
+        }
+        match try c.authorize(req) {
+            .Ok(resp) => {
+                pc.put_back(idx, move c)
+                if resp.status is .Follow {
+                    if follow_resp is .None { follow_resp = .Some(resp) }
+                    continue
+                }
+                pc.pool.mark_success(idx, std.perf.now_ns())
+                pc.last_idx = .Some(idx)
+                return resp
+            },
+            .Err(e) => {
+                TcpClient.close(move c)
+                if !is_failover_error(e) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+    match follow_resp {
+        .Some(resp) => resp,
+        .None => fail last_err,
+    }
+}
+
+/// Runs Accounting across the server pool with circuit-breaker & `Follow` failover.
+/// Never fails over to another server once request bytes have been written on the wire
+/// (preventing duplicate accounting sessions).
+pub fn PooledClient.account(
+    mut pc: PooledClient,
+    req: AcctRequest,
+) -> AcctReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let r: u64 = random_u64()?
+    let candidates: Vec<u64> = pc.pool.candidate_indices(std.perf.now_ns(), r)
+    if candidates.is_empty() { fail .NoTargets }
+    let last_err: Error = .NoTargets
+    let follow_reply: Option<AcctReply> = .None
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates[i]
+        let c: TcpClient = match try pc.take_or_open(idx) {
+            .Ok(cl) => move cl,
+            .Err(e) => {
+                if !is_failover_error(e) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+                continue
+            },
+        }
+        let wrote_any: bool = false
+        match try tcp_client_account_with_write_flag(mut c, req, mut wrote_any) {
+            .Ok(rep) => {
+                pc.put_back(idx, move c)
+                if rep.status is .Follow {
+                    if follow_reply is .None { follow_reply = .Some(rep) }
+                    continue
+                }
+                pc.pool.mark_success(idx, std.perf.now_ns())
+                pc.last_idx = .Some(idx)
+                return rep
+            },
+            .Err(e) => {
+                TcpClient.close(move c)
+                if wrote_any {
+                    // Request bytes were already written on the wire: do NOT fail over
+                    // to another server (would risk duplicate accounting sessions).
+                    if is_failover_error(e) {
+                        pc.pool.mark_failure(idx, std.perf.now_ns())
+                    }
+                    fail e
+                }
+                if !(e is .Io(_) | .ConnectionClosed | .Timeout) { fail e }
+                pc.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+    match follow_reply {
+        .Some(rep) => rep,
+        .None => fail last_err,
+    }
+}
+
+/// Closes every cached [[TcpClient]] connection in the pool and wipes all stored shared secrets.
+pub fn PooledClient.close(move pc: PooledClient) needs { std.sys.Net, std.sys.Poll } {
+    let PooledClient { secrets, conns, .. } = move pc
+    for opt in move conns {
+        if move opt is .Some(c) {
+            TcpClient.close(move c)
+        }
+    }
+    for sec in move secrets {
+        let tmp: Vec<u8> = move sec
+        std.crypto.Wipe.wipe_in_place(mut tmp)
+    }
+}

@@ -1,0 +1,2495 @@
+/// Wave 2B comprehensive unit & live loopback tests for `net.tacacs`:
+/// - Lossless binary `AuthorResponse.data_bytes` & `AcctReply.data_bytes`
+/// - RFC 8907 §6.2/§8.2 `PassAdd` mandatory AV conflict, multi-valued AVs, strict mode
+/// - RFC 2759 §8.7 MS-CHAPv2 mutual authentication (`S=<40-hex>`, RFC 2759 §9.2 vector)
+/// - Interactive ASCII `AsciiPrompter` (OTP/MFA `GetData`, bounded `Restart`, `Abort`, >8-round error)
+/// - Non-duplicate accounting retry fix (`actually_reused` + no retry after write) & `borrow_fd()`
+/// - Complete `service Tacacs` (`Tacacs.Live` + `Tacacs.Mock`)
+/// - `SecretTable` redacted `Show` & wiping, `ServerSessionTracker`, live `TcpServer` <-> `TcpClient`
+/// - Concurrent multiplexed `SINGLE_CONNECT` (`MuxTable`, `MuxClient`, out-of-order replies, `TlsMuxClient`)
+/// - `PooledClient` failover (`net.pool.EndpointPool` circuit breaker + `Follow` failover)
+/// - Live RFC 9887 TACACS+ over TLS 1.3 (`TlsClient` <-> `TlsServer`, ALPN `"tacacs"`, forbidding MD5 obfuscation)
+namespace net.tacacs
+
+// --- 1. Binary AuthorResponse.data & AcctReply.data ---
+
+test "wave2b: binary AuthorResponse.data and AcctReply.data round-trip losslessly" {
+    let raw_bin: Vec<u8> = [0xffu8, 0x00u8, 0xfeu8, 0x80u8, 0xc3u8, 0x28u8]
+    let ar: AuthorResponse = AuthorResponse {
+        status: .PassAdd,
+        args: ["priv-lvl=15"],
+        server_msg: "authorized",
+        data_bytes: raw_bin.clone(),
+    }
+    let ar_wire: Vec<u8> = encode_author_response(ar)?
+    let ar2: AuthorResponse = decode_author_response(ar_wire.view_of())?
+    assert ar2.status is .PassAdd
+    assert ar2.server_msg == "authorized"
+    assert ar2.data == ""
+    assert ar2.data_bytes == raw_bin
+    assert ar2.raw_data() == raw_bin
+    assert ar2.data_str() is .None
+
+    let ar_utf8: AuthorResponse = AuthorResponse {
+        status: .PassAdd,
+        server_msg: "ok",
+        data: "audit-ref-42",
+    }
+    let ar_utf8_wire: Vec<u8> = encode_author_response(ar_utf8)?
+    let ar_utf8_2: AuthorResponse = decode_author_response(ar_utf8_wire.view_of())?
+    assert ar_utf8_2 == ar_utf8
+    assert ar_utf8_2.data == "audit-ref-42"
+    assert ar_utf8_2.data_bytes.is_empty()
+    assert ar_utf8_2.raw_data() == std.bytes.of_str("audit-ref-42")
+    assert ar_utf8_2.data_str() == .Some("audit-ref-42")
+    // Mutating `.data` on a decoded UTF-8 response takes effect on re-encode.
+    ar_utf8_2.data = "audit-ref-99"
+    let ar_utf8_3: AuthorResponse = decode_author_response(encode_author_response(ar_utf8_2)?.view_of())?
+    assert ar_utf8_3.data == "audit-ref-99" && ar_utf8_3.data_bytes.is_empty()
+
+    let acr: AcctReply = AcctReply {
+        status: .Success,
+        server_msg: "logged",
+        data_bytes: raw_bin.clone(),
+    }
+    let acr_wire: Vec<u8> = encode_acct_reply(acr)?
+    let acr2: AcctReply = decode_acct_reply(acr_wire.view_of())?
+    assert acr2.status is .Success
+    assert acr2.data == ""
+    assert acr2.data_bytes == raw_bin
+    assert acr2.raw_data() == raw_bin
+    assert acr2.data_str() is .None
+
+    let acr_utf8: AcctReply = AcctReply { status: .Success, data: "acct-id-9" }
+    let acr_utf8_2: AcctReply = decode_acct_reply(encode_acct_reply(acr_utf8)?.view_of())?
+    assert acr_utf8_2 == acr_utf8
+    assert acr_utf8_2.data == "acct-id-9"
+    assert acr_utf8_2.data_bytes.is_empty()
+    assert acr_utf8_2.raw_data() == std.bytes.of_str("acct-id-9")
+    assert acr_utf8_2.data_str() == .Some("acct-id-9")
+    acr_utf8_2.data = "acct-id-10"
+    let acr_utf8_3: AcctReply = decode_acct_reply(encode_acct_reply(acr_utf8_2)?.view_of())?
+    assert acr_utf8_3.data == "acct-id-10" && acr_utf8_3.data_bytes.is_empty()
+}
+
+// --- 2. RFC 8907 §6.2/§8.2 PassAdd mandatory preservation, multi-valued AVs & strict mode ---
+
+test "wave2b: apply_author_response enforces mandatory client attrs, multi-valued attrs, and strict unknown rejection" {
+    let mand_req: Vec<AvPair> = parse_av_pairs(["service=shell", "priv-lvl=1"])?
+    let conflict = try apply_author_response(
+        mand_req,
+        AuthorResponse { status: .PassAdd, args: ["priv-lvl=15"] },
+    )
+    assert conflict is .Err(.MandatoryAvConflict { key: "priv-lvl" })
+
+    let agree: Vec<AvPair> = apply_author_response(
+        mand_req,
+        AuthorResponse { status: .PassAdd, args: ["priv-lvl*1", "timeout*300"] },
+    )?
+    assert find_av_pair(agree, "priv-lvl") == .Some(AvPair { key: "priv-lvl", value: "1", mandatory: true })
+    assert find_av_pair(agree, "timeout") == .Some(AvPair { key: "timeout", value: "300", mandatory: false })
+
+    let multi_req: Vec<AvPair> = parse_av_pairs(["service=shell", "cmd="])?
+    let multi_merged: Vec<AvPair> = apply_author_response(
+        multi_req,
+        AuthorResponse {
+            status: .PassAdd,
+            args: [
+                "cisco-avpair=shell:roles=network-admin",
+                "cisco-avpair=shell:priv-lvl=15",
+                "custom-tag=alpha",
+                "custom-tag=beta",
+            ],
+        },
+    )?
+    let cisco_vals: Vec<AvPair> = find_all_av_pairs(multi_merged, "cisco-avpair")
+    assert cisco_vals.len() == 2u64
+    assert cisco_vals[0].value == "shell:roles=network-admin"
+    assert cisco_vals[1].value == "shell:priv-lvl=15"
+    let custom_vals: Vec<AvPair> = find_all_av_pairs(multi_merged, "custom-tag")
+    assert custom_vals.len() == 2u64
+    assert custom_vals[0].value == "alpha" && custom_vals[1].value == "beta"
+
+    let known: Vec<str> = ["service", "cmd", "priv-lvl", "timeout"]
+    let bad_strict = try apply_author_response_strict(
+        multi_req,
+        AuthorResponse { status: .PassAdd, args: ["priv-lvl=15", "mystery-req=1"] },
+        known.view_of(),
+    )
+    assert bad_strict is .Err(.UnrecognizedMandatoryAv { key: "mystery-req" })
+
+    let ok_strict: Vec<AvPair> = apply_author_response_strict(
+        multi_req,
+        AuthorResponse { status: .PassAdd, args: ["priv-lvl=15", "mystery-opt*1"] },
+        known.view_of(),
+    )?
+    assert find_av_pair(ok_strict, "priv-lvl") == .Some(AvPair { key: "priv-lvl", value: "15", mandatory: true })
+    assert find_av_pair(ok_strict, "mystery-opt") == .Some(AvPair { key: "mystery-opt", value: "1", mandatory: false })
+}
+
+// --- 3. RFC 2759 §8.7 MS-CHAPv2 mutual authentication (RFC 2759 §9.2 vector) ---
+
+test "wave2b: rfc 2759 §8.7 mschapv2 mutual authenticator response vector and verification" {
+    let auth_ch: [u8; 16] = [
+        0x5b, 0x5d, 0x7c, 0x7d, 0x7b, 0x3f, 0x2f, 0x3e,
+        0x3c, 0x2c, 0x60, 0x21, 0x32, 0x26, 0x26, 0x28,
+    ]
+    let peer_ch: [u8; 16] = [
+        0x21, 0x40, 0x23, 0x24, 0x25, 0x5e, 0x26, 0x2a,
+        0x28, 0x29, 0x5f, 0x2b, 0x3a, 0x33, 0x7c, 0x7e,
+    ]
+    let nt_resp: [u8; 24] = [
+        0x82, 0x30, 0x9e, 0xcd, 0x8d, 0x70, 0x8b, 0x5e,
+        0xa0, 0x8f, 0xaa, 0x39, 0x81, 0xcd, 0x83, 0x54,
+        0x42, 0x33, 0x11, 0x4a, 0x3d, 0x85, 0xd6, 0xdf,
+    ]
+    let digest: [u8; 20] = mschap2_authenticator_response(auth_ch, peer_ch, nt_resp, "User", "clientPass")
+    let formatted: str = format_mschap2_authenticator_response(digest)
+    assert formatted == "S=407A5589115FD0D6209F510FE9C04566932CDA56"
+
+    let start_data: Vec<u8> = build_mschap2_data(0x01u8, auth_ch, peer_ch, "CORP\\User", "clientPass")
+    assert build_mschap2_server_response(start_data.view_of(), "CORP\\User", "clientPass")
+        == .Some("S=407A5589115FD0D6209F510FE9C04566932CDA56")
+    assert build_mschap2_server_response(start_data.view_of(), "CORP\\User", "wrongPass") is .None
+
+    assert verify_mschap2_server_response(auth_ch, peer_ch, nt_resp, "CORP\\User", "clientPass", formatted)
+    assert verify_mschap2_server_response(
+        auth_ch,
+        peer_ch,
+        nt_resp,
+        "User",
+        "clientPass",
+        b"S=407a5589115fd0d6209f510fe9c04566932cda56 M=Welcome",
+    )
+    assert !verify_mschap2_server_response(
+        auth_ch,
+        peer_ch,
+        nt_resp,
+        "User",
+        "clientPass",
+        b"S=407A5589115FD0D6209F510FE9C04566932CDA57",
+    )
+    assert !verify_mschap2_server_response(
+        auth_ch,
+        peer_ch,
+        nt_resp,
+        "User",
+        "clientPass",
+        b"X=407A5589115FD0D6209F510FE9C04566932CDA56",
+    )
+    assert !verify_mschap2_server_response(
+        auth_ch,
+        peer_ch,
+        nt_resp,
+        "User",
+        "clientPass",
+        b"S=407A5589115FD0D6209F510FE9C04566932CDA56!",
+    )
+}
+
+// --- 4. SecretTable redaction, ServerSessionTracker, and MuxTable unit checks ---
+
+test "wave2b: SecretTable redacts Show, supports lookup/wipe, and ServerSessionTracker/MuxTable enforce seq_no" {
+    let entry: ClientSecret = ClientSecret.new("10.0.0.1", "super-secret-key-999")
+    let entry_shown: str = std.text.show(entry)
+    assert entry_shown.contains("10.0.0.1")
+    assert entry_shown.contains("<redacted>")
+    assert !entry_shown.contains("super-secret-key-999")
+    entry.wipe()
+    assert entry.bytes().len() == 0u64
+
+    let table: SecretTable = SecretTable.with_default("default-key-123", false)
+    table.insert("nas-1", "nas1-secret-abc")
+    table.insert("nas-2", "nas2-secret-xyz")
+    assert table.len() == 2u64
+    let table_shown: str = std.text.show(table)
+    assert table_shown.contains("<redacted>")
+    assert !table_shown.contains("default-key-123")
+    assert !table_shown.contains("nas1-secret-abc")
+    assert table.lookup("nas-1") == .Some(std.bytes.of_str("nas1-secret-abc"))
+    assert table.lookup("unknown-nas") == .Some(std.bytes.of_str("default-key-123"))
+    assert table.remove("nas-1")
+    assert table.lookup("nas-1") == .Some(std.bytes.of_str("default-key-123"))
+    table.wipe()
+    assert table.len() == 0u64
+    assert table.lookup("nas-2") is .None
+
+    let tr: ServerSessionTracker = ServerSessionTracker.with_max_sessions(2u64)
+    let ha1: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1u8, session_id: 10u32 }
+    let hb1: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1u8, session_id: 20u32 }
+    let hc1: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1u8, session_id: 30u32 }
+    tr.validate_inbound(ha1)?
+    tr.validate_inbound(hb1)?
+    assert tr.active_count() == 2u64
+    assert (try tr.validate_inbound(hc1)) is .Err(.SessionLimitReached)
+    let ha5: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 5u8, session_id: 10u32 }
+    assert (try tr.validate_inbound(ha5)) is .Err(.BadSeq { expected: 3u8, got: 5u8 })
+    let ha2: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 2u8, session_id: 10u32 }
+    assert (try tr.validate_inbound(ha2)) is .Err(.BadSeq { expected: 1u8, got: 2u8 })
+    let ha3: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 3u8, session_id: 10u32 }
+    tr.validate_inbound(ha3)?
+    tr.finish_turn(10u32, false)
+    assert tr.active_count() == 1u64
+
+    let mt: MuxTable = MuxTable.with_limits(2u64, 2u64, 2u64)
+    assert mt.open_session(100u32, .Authen)? == 1u8
+    assert mt.open_session(200u32, .Author)? == 1u8
+    assert (try mt.open_session(300u32, .Acct)) is .Err(.SessionLimitReached)
+    assert (try mt.route_inbound(
+        Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 2u8, session_id: 999u32 },
+        [],
+    )) is .Err(.SessionNotFound { session_id: 999u32 })
+    assert (try mt.route_inbound(
+        Header { version: VERSION_DEFAULT, kind: .Author, seq_no: 2u8, session_id: 100u32 },
+        [],
+    )) is .Err(.BadPacketType { expected: .Authen, got: .Author })
+    assert (try mt.route_inbound(
+        Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 4u8, session_id: 100u32 },
+        [],
+    )) is .Err(.BadSeq { expected: 2u8, got: 4u8 })
+    mt.route_inbound(
+        Header { version: VERSION_DEFAULT, kind: .Author, seq_no: 2u8, session_id: 200u32 },
+        [0xbbu8],
+    )?
+    mt.route_inbound(
+        Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 2u8, session_id: 100u32 },
+        [0xaau8],
+    )?
+    assert mt.pending_count() == 2u64
+    let r100 = mt.take_reply(100u32)
+    assert r100 is .Some(_)
+    assert mt.next_continue_seq(100u32)? == 3u8
+    mt.clear()
+    assert mt.active_count() == 0u64 && mt.pending_count() == 0u64
+}
+
+// --- 5. Interactive ASCII prompter (OTP/MFA, Restart, Abort, >8-round error) ---
+
+priv struct OtpPrompter {
+    pub user: str,
+    pub password: str,
+    pub otp: str,
+    pub abort_on_getdata: bool = false,
+    pub restart_reply: Option<AuthenStart> = .None,
+    pub restart_seen: u64 = 0u64,
+    pub prompts_seen: u64 = 0u64,
+}
+
+impl AsciiPrompter for OtpPrompter {
+    fn prompt(mut p: OtpPrompter, prompt: AsciiPrompt) -> AsciiInput {
+        p.prompts_seen += 1u64
+        match prompt.status {
+            .GetUser => .Reply(p.user.clone()),
+            .GetPass => .Reply(p.password.clone()),
+            .GetData => {
+                if p.abort_on_getdata {
+                    .Abort("user cancelled otp")
+                } else {
+                    .Reply(p.otp.clone())
+                }
+            },
+            _ => .Reply(""),
+        }
+    }
+
+    fn on_restart(mut p: OtpPrompter, _reply: AuthenReply) -> Option<AuthenStart> {
+        p.restart_seen += 1u64
+        p.restart_reply.clone()
+    }
+}
+
+priv struct InteractiveHandler {
+    pub mode: u8, // 0 = OTP flow, 1 = Restart once then Pass, 2 = Infinite Restart, 3 = Endless GetData (>8 rounds)
+    pub start_count: u64 = 0u64,
+    pub saw_abort: bool = false,
+    pub abort_msg: str = "",
+}
+
+impl ServerHandler for InteractiveHandler {
+    fn on_authen_start(mut h: InteractiveHandler, _ctx: SessionContext, req: AuthenStart) -> AuthenReply {
+        h.start_count += 1u64
+        if h.mode == 1u8 && h.start_count == 1u64 {
+            return AuthenReply { status: .Restart, server_msg: "please retry" }
+        }
+        if h.mode == 2u8 {
+            return AuthenReply { status: .Restart, server_msg: "looping restart" }
+        }
+        if h.mode == 3u8 {
+            return AuthenReply { status: .GetData, server_msg: "prompt-1" }
+        }
+        if req.user.is_empty() {
+            AuthenReply { status: .GetUser, server_msg: "Username:" }
+        } else {
+            AuthenReply { status: .GetPass, no_echo: true, server_msg: "Password:" }
+        }
+    }
+
+    fn on_authen_continue(mut h: InteractiveHandler, ctx: SessionContext, req: AuthenContinue) -> AuthenReply {
+        if req.abort {
+            h.saw_abort = true
+            h.abort_msg = req.user_msg.clone()
+            return AuthenReply { status: .Fail, server_msg: "session aborted" }
+        }
+        if h.mode == 3u8 {
+            return AuthenReply { status: .GetData, server_msg: "more-prompts" }
+        }
+        if ctx.seq_no == 3u8 && req.user_msg == "alice" {
+            return AuthenReply { status: .GetPass, no_echo: true, server_msg: "Password:" }
+        }
+        if req.user_msg == "pw123" {
+            return AuthenReply { status: .GetData, server_msg: "OTP Code:" }
+        }
+        if req.user_msg == "847291" {
+            return AuthenReply { status: .Pass, server_msg: "mfa-ok" }
+        }
+        AuthenReply { status: .Fail, server_msg: "bad-input" }
+    }
+
+    fn on_author_request(mut _h: InteractiveHandler, _ctx: SessionContext, _req: AuthorRequest) -> AuthorResponse {
+        AuthorResponse { status: .PassAdd }
+    }
+
+    fn on_acct_request(mut _h: InteractiveHandler, _ctx: SessionContext, _req: AcctRequest) -> AcctReply {
+        AcctReply { status: .Success }
+    }
+}
+
+priv fn run_interactive_client(
+    copts: ClientOptions,
+    start: AuthenStart,
+    prompter: OtpPrompter,
+) -> (Result<AuthenReply, Error>, u64, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let client: TcpClient = TcpClient.open(copts)?
+    defer TcpClient.close(move client)
+    assert client.borrow_fd() is .Some(_)
+    let p: OtpPrompter = prompter.clone()
+    let res = try client.authenticate_ascii_interactive(start, mut p)
+    (res, p.prompts_seen, p.restart_seen)
+}
+
+priv fn run_static_ascii_client(
+    copts: ClientOptions,
+    req: LoginRequest,
+) -> Result<AuthenReply, Error> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let client: TcpClient = TcpClient.open(copts)?
+    defer TcpClient.close(move client)
+    try client.authenticate_ascii(req)
+}
+
+test "wave2b: live interactive ASCII supports OTP GetData, Restart, client Abort, and >8-round TooManyRounds" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let secret: str = "interactive-key"
+        let srv: TcpServer = TcpServer.bind_with_secret(
+            TcpServerOptions { bind: std.sys.SocketAddr.localhost(0u16), single_connect: true, timeout_ms: 3000u32 },
+            secret,
+        )?
+        defer TcpServer.close(move srv)
+        let port: u16 = srv.local_port()?
+        let copts: ClientOptions = ClientOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            secret: secret.clone(),
+            timeout_ms: 3000u32,
+            single_connect: true,
+        }
+
+        // Case A: GetUser -> GetPass -> GetData (OTP) -> Pass.
+        let (r_otp, prompts_a): (AuthenReply, u64) = scope {
+            let c_task = fork {
+                run_interactive_client(
+                    copts,
+                    AuthenStart { action: .Login, authen_type: .Ascii, service: .Login, user: "" },
+                    OtpPrompter { user: "alice", password: "pw123", otp: "847291" },
+                )?
+            }
+            let h: InteractiveHandler = InteractiveHandler { mode: 0u8 }
+            let srv_res = try srv.serve_one(mut h)
+            let (rep_res, p_cnt, _r_cnt) = c_task.join()?
+            let _ = srv_res?
+            (rep_res?, p_cnt)
+        }
+        assert prompts_a == 3u64
+        assert r_otp.status is .Pass && r_otp.server_msg == "mfa-ok"
+
+        // Case B: Client sends AuthenContinue { abort: true } on OTP prompt.
+        let (r_abort, srv_saw_abort, srv_abort_msg): (AuthenReply, bool, str) = scope {
+            let c_task = fork {
+                run_interactive_client(
+                    copts,
+                    AuthenStart { action: .Login, authen_type: .Ascii, service: .Login, user: "alice" },
+                    OtpPrompter { user: "alice", password: "pw123", otp: "", abort_on_getdata: true },
+                )?
+            }
+            let h: InteractiveHandler = InteractiveHandler { mode: 0u8 }
+            let srv_res = try srv.serve_one(mut h)
+            let (rep_res, _, _) = c_task.join()?
+            let _ = srv_res?
+            (rep_res?, h.saw_abort, h.abort_msg)
+        }
+        assert r_abort.status is .Fail && r_abort.server_msg == "session aborted"
+        assert srv_saw_abort && srv_abort_msg == "user cancelled otp"
+
+        // Case C: Server sends Restart once, prompter restarts with fresh START and succeeds.
+        let (r_restart, r_seen): (AuthenReply, u64) = scope {
+            let c_task = fork {
+                run_interactive_client(
+                    copts,
+                    AuthenStart { action: .Login, authen_type: .Ascii, service: .Login, user: "alice" },
+                    OtpPrompter {
+                        user: "alice",
+                        password: "pw123",
+                        otp: "847291",
+                        restart_reply: .Some(AuthenStart { action: .Login, authen_type: .Ascii, service: .Login, user: "alice" }),
+                    },
+                )?
+            }
+            let h: InteractiveHandler = InteractiveHandler { mode: 1u8 }
+            let srv_res = try srv.serve_one(mut h)
+            let (rep_res, _, rc) = c_task.join()?
+            let _ = srv_res?
+            (rep_res?, rc)
+        }
+        assert r_seen == 1u64
+        assert r_restart.status is .Pass && r_restart.server_msg == "mfa-ok"
+
+        // Case D: Endless Restart bounded by MAX_ASCII_RESTARTS -> fails .TooManyRounds.
+        let r_restart_cap: Result<AuthenReply, Error> = scope {
+            let c_task = fork {
+                run_interactive_client(
+                    copts,
+                    AuthenStart { action: .Login, authen_type: .Ascii, service: .Login, user: "alice" },
+                    OtpPrompter {
+                        user: "alice",
+                        password: "pw123",
+                        otp: "847291",
+                        restart_reply: .Some(AuthenStart { action: .Login, authen_type: .Ascii, service: .Login, user: "alice" }),
+                    },
+                )?
+            }
+            let h: InteractiveHandler = InteractiveHandler { mode: 2u8 }
+            let srv_res = try srv.serve_one(mut h)
+            let (rep_res, _, _) = c_task.join()?
+            let _ = srv_res?
+            rep_res
+        }
+        assert r_restart_cap is .Err(.TooManyRounds)
+
+        // Case E: >8 GetData rounds fails .TooManyRounds (no silent exit returning GetData!).
+        let r_too_many: Result<AuthenReply, Error> = scope {
+            let c_task = fork {
+                run_static_ascii_client(copts, LoginRequest { user: "alice", password: "pw123" })?
+            }
+            let h: InteractiveHandler = InteractiveHandler { mode: 3u8 }
+            let _ = try srv.serve_one(mut h)
+            c_task.join()?
+        }
+        assert r_too_many is .Err(.TooManyRounds)
+    }
+}
+
+// --- 6. Non-duplicate accounting retry fix ---
+
+priv fn serve_drop_after_acct(
+    listener: std.os.Fd,
+    secret: str,
+    first_author: bool,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+    if first_author {
+        let (h1, _b1) = read_packet_from_fd(conn, secret, false, 2000u32)?
+        let rb1: Vec<u8> = encode_author_response(AuthorResponse { status: .PassAdd })?
+        let w1: Vec<u8> = encode_server_reply(h1, rb1.view_of(), secret, true)?
+        std.sys.Net.send(conn, w1.view_of()) catch { e => fail .Io(e) }
+    }
+    let (h, b) = read_packet_from_fd(conn, secret, false, 2000u32)?
+    assert h.kind is .Acct
+    let _ = decode_acct_request(b.view_of())?
+    1u64
+}
+
+test "wave2b: TcpClient never duplicates AcctRequest on fresh or reused connections after write" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let secret: str = "acct-dedup-key"
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let opts: ClientOptions = ClientOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            secret: secret.clone(),
+            timeout_ms: 2000u32,
+            single_connect: true,
+        }
+
+        // Case 1: Fresh TcpClient.open + account -> server reads 1 AcctRequest and drops socket.
+        let (acct_res_1, conns_1): (Result<AcctReply, Error>, u64) = scope {
+            let s_task = fork { serve_drop_after_acct(listener, secret, false)? }
+            let cli_res = try {
+                let client: TcpClient = TcpClient.open(opts)?
+                defer TcpClient.close(move client)
+                try client.account(AcctRequest { user: "ops", args: acct_shell_args("100", "reload") })
+            }
+            let count: u64 = s_task.join()?
+            (cli_res?, count)
+        }
+        assert acct_res_1 is .Err(.ConnectionClosed)
+        assert conns_1 == 1u64
+
+        // Case 2: Reused SINGLE_CONNECT connection -> Author succeeds, then Acct written and socket drops.
+        let (acct_res_2, saw_acct): (Result<AcctReply, Error>, u64) = scope {
+            let s_task = fork { serve_drop_after_acct(listener, secret, true)? }
+            let cli_res = try {
+                let client: TcpClient = TcpClient.open(opts)?
+                defer TcpClient.close(move client)
+                let z: AuthorResponse = client.authorize(AuthorRequest { user: "ops", args: shell_exec_args() })?
+                assert z.status is .PassAdd && client.is_single_connect()
+                try client.account(AcctRequest { user: "ops", args: acct_shell_args("101", "write mem") })
+            }
+            let count: u64 = s_task.join()?
+            (cli_res?, count)
+        }
+        assert acct_res_2 is .Err(.ConnectionClosed)
+        assert saw_acct == 1u64
+    }
+}
+
+// --- 7. Full AAA ServerHandler + Live TcpServer <-> TcpClient + MS-CHAPv2 mutual auth + Complete service Tacacs ---
+
+priv struct FullAaaHandler {
+    pub password: str,
+    pub forge_mschap2_reply: bool = false,
+    pub omit_mschap2_reply: bool = false,
+    pub return_follow: bool = false,
+    pub tag: str = "srv",
+}
+
+impl ServerHandler for FullAaaHandler {
+    fn on_authen_start(mut h: FullAaaHandler, _ctx: SessionContext, req: AuthenStart) -> AuthenReply {
+        if h.return_follow {
+            return AuthenReply { status: .Follow, server_msg: "try-backup" }
+        }
+        match req.authen_type {
+            .Pap => {
+                let ok: bool = std.bytes.eq(req.data.view_of(), h.password)
+                AuthenReply { status: if ok { .Pass } else { .Fail }, server_msg: "${h.tag}:pap" }
+            },
+            .Chap => {
+                let ok: bool = verify_chap_data(req.data.view_of(), h.password)
+                AuthenReply { status: if ok { .Pass } else { .Fail }, server_msg: "${h.tag}:chap" }
+            },
+            .MsChap => {
+                let ok: bool = verify_mschap_data(req.data.view_of(), h.password)
+                AuthenReply { status: if ok { .Pass } else { .Fail }, server_msg: "${h.tag}:mschap1" }
+            },
+            .MsChapV2 => {
+                match build_mschap2_server_response(req.data.view_of(), req.user, h.password) {
+                    .Some(s_resp) => {
+                        let data: Vec<u8> = if h.omit_mschap2_reply {
+                            []
+                        } else if h.forge_mschap2_reply {
+                            std.bytes.of_str("S=0000000000000000000000000000000000000000")
+                        } else {
+                            std.bytes.of_str(s_resp)
+                        }
+                        AuthenReply { status: .Pass, server_msg: "${h.tag}:mschap2", data }
+                    },
+                    .None => AuthenReply { status: .Fail, server_msg: "bad-mschap2" },
+                }
+            },
+            .Ascii => {
+                if req.action is .ChangePass {
+                    AuthenReply { status: .GetData, no_echo: true, server_msg: "Old:" }
+                } else {
+                    AuthenReply { status: .GetPass, no_echo: true, server_msg: "Password:" }
+                }
+            },
+            _ => AuthenReply { status: .Fail },
+        }
+    }
+
+    fn on_authen_continue(mut h: FullAaaHandler, ctx: SessionContext, req: AuthenContinue) -> AuthenReply {
+        if req.abort { return AuthenReply { status: .Fail, server_msg: "aborted" } }
+        if ctx.seq_no == 3u8 && req.user_msg == h.password {
+            return AuthenReply { status: .Pass, server_msg: "${h.tag}:ascii" }
+        }
+        AuthenReply { status: .Fail, server_msg: "denied" }
+    }
+
+    fn on_author_request(mut h: FullAaaHandler, ctx: SessionContext, req: AuthorRequest) -> AuthorResponse {
+        if h.return_follow {
+            return AuthorResponse { status: .Follow, server_msg: "follow-next" }
+        }
+        let mode_lbl: str = if ctx.is_tls { "tls" } else { "tcp" }
+        AuthorResponse {
+            status: .PassAdd,
+            args: ["priv-lvl=15", "cisco-avpair=shell:roles=${h.tag}", "cisco-avpair=shell:user=${req.user}"],
+            server_msg: "${h.tag}:${mode_lbl}",
+            data_bytes: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8],
+        }
+    }
+
+    fn on_acct_request(mut h: FullAaaHandler, _ctx: SessionContext, _req: AcctRequest) -> AcctReply {
+        if h.return_follow {
+            return AcctReply { status: .Follow, server_msg: "follow-acct" }
+        }
+        AcctReply {
+            status: .Success,
+            server_msg: "${h.tag}:acct-ok",
+            data_bytes: [0xcau8, 0xfeu8, 0x00u8, 0x01u8],
+        }
+    }
+}
+
+priv fn run_full_tcp_client(
+    opts: ClientOptions,
+    login: LoginRequest,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let c: TcpClient = TcpClient.open(opts)?
+    defer TcpClient.close(move c)
+    assert c.authenticate_pap(login)?.status is .Pass
+    assert c.is_single_connect()
+    assert c.authenticate_chap(login)?.status is .Pass
+    assert c.authenticate_mschap(login)?.status is .Pass
+    let ms2_ok: AuthenReply = c.authenticate_mschap2_mutual(login)?
+    assert ms2_ok.status is .Pass && ms2_ok.data.len() == 42u64
+    assert c.authenticate_ascii(login)?.status is .Pass
+    assert c.enable(login, 15u8)?.status is .Pass
+    let z: AuthorResponse = c.authorize(AuthorRequest { user: "alice", args: shell_exec_args() })?
+    assert z.status is .PassAdd && z.data_bytes == [0xdeu8, 0xadu8, 0xbeu8, 0xefu8] && z.data == ""
+    let ac: AcctReply = c.account(AcctRequest { user: "alice", args: acct_shell_args("1", "show ver") })?
+    assert ac.status is .Success && ac.data_bytes == [0xcau8, 0xfeu8, 0x00u8, 0x01u8]
+    0u8
+}
+
+priv fn run_mschap2_client_check(
+    opts: ClientOptions,
+    login: LoginRequest,
+    compat_first: bool,
+) -> Result<AuthenReply, Error> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let c: TcpClient = TcpClient.open(opts)?
+    defer TcpClient.close(move c)
+    if compat_first {
+        let r_compat: AuthenReply = c.authenticate_mschap2(login)?
+        assert r_compat.status is .Pass
+        return try c.authenticate_mschap2_mutual(login)
+    }
+    try c.authenticate_mschap2(login)
+}
+
+test "wave2b: live TcpServer <-> TcpClient, MS-CHAPv2 mutual auth verification, and complete service Tacacs" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, Tacacs.Live, std.tasks.PoolTasks } {
+        let secret: str = "tcp-server-key"
+        let srv: TcpServer = TcpServer.bind_with_secret(
+            TcpServerOptions { bind: std.sys.SocketAddr.localhost(0u16), single_connect: true, timeout_ms: 3000u32 },
+            secret,
+        )?
+        defer TcpServer.close(move srv)
+        let port: u16 = srv.local_port()?
+        let opts: ClientOptions = ClientOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            secret: secret.clone(),
+            timeout_ms: 3000u32,
+            single_connect: true,
+        }
+        let login: LoginRequest = LoginRequest { user: "CORP\\alice", password: "pw-secret" }
+
+        // 1. Live TcpServer serves PAP, CHAP, MS-CHAPv1, MS-CHAPv2 mutual, ASCII, Enable, Author, Acct over 1 socket.
+        let handled: u64 = scope {
+            let c_task = fork { run_full_tcp_client(opts, login)? }
+            let h: FullAaaHandler = FullAaaHandler { password: "pw-secret", tag: "primary" }
+            let srv_res = try srv.serve_one(mut h)
+            let _ = c_task.join()?
+            srv_res?
+        }
+        assert handled >= 9u64
+
+        // 2. Forged MS-CHAPv2 server response rejected with .ServerAuthMismatch.
+        let forged_res: Result<AuthenReply, Error> = scope {
+            let c_task = fork { run_mschap2_client_check(opts, login, false)? }
+            let h: FullAaaHandler = FullAaaHandler { password: "pw-secret", forge_mschap2_reply: true }
+            let srv_res = try srv.serve_one(mut h)
+            let res = c_task.join()?
+            let _ = srv_res?
+            res
+        }
+        assert forged_res is .Err(.ServerAuthMismatch)
+
+        // 3. Missing MS-CHAPv2 server response rejected by authenticate_mschap2_mutual, allowed by authenticate_mschap2.
+        let omit_mutual_res: Result<AuthenReply, Error> = scope {
+            let c_task = fork { run_mschap2_client_check(opts, login, true)? }
+            let h: FullAaaHandler = FullAaaHandler { password: "pw-secret", omit_mschap2_reply: true }
+            let srv_res = try srv.serve_one(mut h)
+            let res = c_task.join()?
+            let _ = srv_res?
+            res
+        }
+        assert omit_mutual_res is .Err(.ServerAuthMismatch)
+
+        // 4. Complete `service Tacacs` methods over Tacacs.Live (chap, mschap1, mschap2, enable).
+        let live_svc_ok: bool = scope {
+            let c_task = fork {
+                let no_sc: ClientOptions = ClientOptions {
+                    server: std.sys.SocketAddr.localhost(port),
+                    secret: secret.clone(),
+                    timeout_ms: 3000u32,
+                    single_connect: false,
+                }
+                assert Tacacs.authenticate_chap(no_sc, login)?.status is .Pass
+                assert Tacacs.authenticate_mschap1(no_sc, login)?.status is .Pass
+                assert Tacacs.authenticate_mschap2(no_sc, login)?.status is .Pass
+                assert Tacacs.enable(no_sc, login, 15u8)?.status is .Pass
+                true
+            }
+            let h: FullAaaHandler = FullAaaHandler { password: "pw-secret", tag: "svc" }
+            let srv_res = try {
+                let _ = srv.serve_one(mut h)?
+                let _ = srv.serve_one(mut h)?
+                let _ = srv.serve_one(mut h)?
+                let _ = srv.serve_one(mut h)?
+                0u8
+            }
+            let ok: bool = c_task.join()?
+            let _ = srv_res?
+            ok
+        }
+        assert live_svc_ok
+    }
+
+    // 5. Complete `service Tacacs` methods over Tacacs.Mock.
+    let mstate: MockState = MockState {
+        authen: AuthenReply { status: .Pass, server_msg: "mock-ok" },
+        author: AuthorResponse { status: .PassAdd, data_bytes: [0xffu8, 0x01u8] },
+        acct: AcctReply { status: .Success, data_bytes: [0xfeu8, 0x02u8] },
+    }
+    provide { Tacacs.Mock(mstate) } {
+        let mopts: ClientOptions = ClientOptions { server: std.sys.SocketAddr.localhost(PORT_DEFAULT), secret: "k" }
+        let mreq: LoginRequest = LoginRequest { user: "u", password: "p" }
+        assert Tacacs.authenticate_chap(mopts, mreq)?.server_msg == "mock-ok"
+        assert Tacacs.authenticate_mschap1(mopts, mreq)?.server_msg == "mock-ok"
+        assert Tacacs.authenticate_mschap2(mopts, mreq)?.server_msg == "mock-ok"
+        assert Tacacs.enable(mopts, mreq, 15u8)?.server_msg == "mock-ok"
+        assert Tacacs.change_password(mopts, mreq, "np")?.server_msg == "mock-ok"
+        assert Tacacs.authorize(mopts, AuthorRequest { user: "u" })?.data_bytes == [0xffu8, 0x01u8]
+        assert Tacacs.account(mopts, AcctRequest { user: "u" })?.data_bytes == [0xfeu8, 0x02u8]
+    }
+}
+
+// --- 8. Concurrent Multiplexed SINGLE_CONNECT (interleaved & out-of-order replies over 1 TCP connection) ---
+
+priv fn serve_out_of_order_mux(
+    listener: std.os.Fd,
+    secret: str,
+) -> u8 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+    let (h_a1, b_a1) = read_packet_from_fd(conn, secret, false, 3000u32)?
+    let (h_b1, b_b1) = read_packet_from_fd(conn, secret, false, 3000u32)?
+    assert h_a1.session_id != h_b1.session_id
+    let _sa: AuthenStart = decode_authen_start(b_a1.view_of())?
+    let _sb: AuthorRequest = decode_author_request(b_b1.view_of())?
+
+    // Reply to Session B FIRST (out of order!), echoing FLAG_SINGLE_CONNECT on first reply.
+    let rep_b: Vec<u8> = encode_author_response(AuthorResponse {
+        status: .PassAdd,
+        args: ["priv-lvl=15"],
+        server_msg: "reply-B-first",
+    })?
+    let wb: Vec<u8> = encode_packet(
+        Header {
+            version: h_b1.version,
+            kind: .Author,
+            seq_no: 2u8,
+            flags: FLAG_SINGLE_CONNECT,
+            session_id: h_b1.session_id,
+        },
+        rep_b.view_of(),
+        secret,
+    )?
+    std.sys.Net.send(conn, wb.view_of()) catch { e => fail .Io(e) }
+
+    // Reply to Session A SECOND with GetPass.
+    let rep_a1: Vec<u8> = encode_authen_reply(AuthenReply {
+        status: .GetPass,
+        no_echo: true,
+        server_msg: "reply-A-second",
+    })?
+    let wa1: Vec<u8> = encode_server_reply(h_a1, rep_a1.view_of(), secret, false)?
+    std.sys.Net.send(conn, wa1.view_of()) catch { e => fail .Io(e) }
+
+    // Receive Session A Continue (seq 3) and reply Pass (seq 4).
+    let (h_a3, b_a3) = read_packet_from_fd(conn, secret, false, 3000u32)?
+    assert h_a3.session_id == h_a1.session_id && h_a3.seq_no == 3u8
+    let cont_a: AuthenContinue = decode_authen_continue(b_a3.view_of())?
+    assert cont_a.user_msg == "mux-pw"
+    let rep_a2: Vec<u8> = encode_authen_reply(AuthenReply {
+        status: .Pass,
+        server_msg: "A-complete",
+    })?
+    let wa2: Vec<u8> = encode_server_reply(h_a3, rep_a2.view_of(), secret, false)?
+    std.sys.Net.send(conn, wa2.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+priv fn run_mux_interleaved_client(
+    opts: ClientOptions,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let mux: MuxClient = MuxClient.open(opts)?
+    defer MuxClient.close(move mux)
+    let sid_a: u32 = mux.start_authen(VERSION_DEFAULT, AuthenStart {
+        action: .Login,
+        authen_type: .Ascii,
+        service: .Login,
+        user: "alice",
+    })?
+    let r1: AuthenReply = mux.recv_authen_reply(sid_a)?
+    assert r1.status is .GetPass
+    let sid_b: u32 = mux.start_author(AuthorRequest { user: "bob", args: shell_exec_args() })?
+    let sid_c: u32 = mux.start_acct(AcctRequest { user: "bob", args: acct_shell_args("4", "show int") })?
+    assert mux.recv_author_response(sid_b)?.status is .PassAdd
+    assert mux.recv_acct_reply(sid_c)?.status is .Success
+    mux.send_authen_continue(sid_a, AuthenContinue { user_msg: "pw-secret" })?
+    assert mux.recv_authen_reply(sid_a)?.status is .Pass
+    0u8
+}
+
+test "wave2b: MuxClient multiplexes concurrent interleaved and out-of-order SINGLE_CONNECT sessions" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let secret: str = "mux-secret-key"
+
+        // Part A: Out-of-order replies over 1 TCP connection.
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions {},
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let (r_a1, r_b, r_a2, was_sc) = scope {
+            let s_task = fork { serve_out_of_order_mux(listener, secret)? }
+            let cli_res = try {
+                let mux: MuxClient = MuxClient.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(port),
+                    secret: secret.clone(),
+                    timeout_ms: 3000u32,
+                    single_connect: true,
+                })?
+                defer MuxClient.close(move mux)
+
+                let sid_a: u32 = mux.start_authen(VERSION_DEFAULT, AuthenStart {
+                    action: .Login,
+                    authen_type: .Ascii,
+                    service: .Login,
+                    user: "alice",
+                })?
+                let sid_b: u32 = mux.start_author(AuthorRequest { user: "bob", args: shell_exec_args() })?
+                assert mux.active_sessions() == 2u64
+
+                let ra1: AuthenReply = mux.recv_authen_reply(sid_a)?
+                let rb: AuthorResponse = mux.recv_author_response(sid_b)?
+                assert mux.active_sessions() == 1u64
+
+                mux.send_authen_continue(sid_a, AuthenContinue { user_msg: "mux-pw" })?
+                let ra2: AuthenReply = mux.recv_authen_reply(sid_a)?
+                assert mux.active_sessions() == 0u64
+                (ra1, rb, ra2, mux.is_single_connect())
+            }
+            let _ = s_task.join()?
+            cli_res?
+        }
+        assert was_sc
+        assert r_a1.status is .GetPass && r_a1.server_msg == "reply-A-second"
+        assert r_b.status is .PassAdd && r_b.server_msg == "reply-B-first"
+        assert r_a2.status is .Pass && r_a2.server_msg == "A-complete"
+
+        // Part B: Interleaved Session A (ASCII) + B (Author) + C (Acct) against reusable TcpServer!
+        let srv: TcpServer = TcpServer.bind_with_secret(
+            TcpServerOptions { bind: std.sys.SocketAddr.localhost(0u16), single_connect: true, timeout_ms: 3000u32 },
+            secret,
+        )?
+        defer TcpServer.close(move srv)
+        let srv_port: u16 = srv.local_port()?
+
+        let srv_handled: u64 = scope {
+            let c_task = fork {
+                run_mux_interleaved_client(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(srv_port),
+                    secret: secret.clone(),
+                    timeout_ms: 3000u32,
+                    single_connect: true,
+                })?
+            }
+            let h: FullAaaHandler = FullAaaHandler { password: "pw-secret", tag: "muxsrv" }
+            let srv_res = try srv.serve_one(mut h)
+            let _ = c_task.join()?
+            srv_res?
+        }
+        assert srv_handled == 4u64
+    }
+}
+
+// --- 9. PooledClient failover & dead-server health tracking + Follow handling ---
+
+priv fn serve_accepted_pool_node(
+    listener: std.os.Fd,
+    secret: str,
+    return_follow: bool,
+    tag: str,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    let opts: TcpServerOptions = TcpServerOptions {
+        bind: std.sys.SocketAddr.localhost(0u16),
+        single_connect: true,
+        allow_unencrypted: false,
+        timeout_ms: 3000u32,
+    }
+    let sess: TcpSession = TcpSession.from_accepted(move conn, opts, secret, tag)?
+    defer TcpSession.close(move sess)
+    let h: FullAaaHandler = FullAaaHandler { password: "pw", return_follow, tag: tag.clone() }
+    sess.serve(mut h)?
+}
+
+priv fn alloc_dead_port() -> u16 needs { std.sys.Net } fails { Error } {
+    let dead_l: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions {},
+    ) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move dead_l)
+    std.sys.Net.local_port(dead_l) catch { e => fail .Io(e) }
+}
+
+test "wave2b: PooledClient fails over across dead server, Follow referral, and healthy backup" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let secret: str = "pool-key"
+        let dead_port: u16 = alloc_dead_port()?
+
+        let follow_fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move follow_fd)
+        let follow_port: u16 = std.sys.Net.local_port(follow_fd)?
+
+        let live_fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move live_fd)
+        let live_port: u16 = std.sys.Net.local_port(live_fd)?
+
+        let empty_rejected: bool = match move (try PooledClient.new([], .Priority, net.pool.CircuitConfig {})) {
+            .Ok(p) => {
+                PooledClient.close(move p)
+                false
+            },
+            .Err(.NoTargets) => true,
+            .Err(_) => false,
+        }
+        assert empty_rejected
+
+        let (z1, z2, p1, healthy_after, dead_open, last_idx) = scope {
+            let t_follow = fork { serve_accepted_pool_node(follow_fd, secret, true, "ref")? }
+            let t_live = fork { serve_accepted_pool_node(live_fd, secret, false, "backup")? }
+            let cli_res = try {
+                let pc: PooledClient = PooledClient.new(
+                    [
+                        ClientOptions { server: std.sys.SocketAddr.localhost(dead_port), secret: secret.clone(), timeout_ms: 1000u32, single_connect: true },
+                        ClientOptions { server: std.sys.SocketAddr.localhost(follow_port), secret: secret.clone(), timeout_ms: 3000u32, single_connect: true },
+                        ClientOptions { server: std.sys.SocketAddr.localhost(live_port), secret: secret.clone(), timeout_ms: 3000u32, single_connect: true },
+                    ],
+                    .Priority,
+                    net.pool.CircuitConfig { failure_threshold: 1u32, open_duration_ns: 60_000_000_000u64, half_open_successes: 1u32 },
+                )?
+                defer PooledClient.close(move pc)
+                assert pc.len() == 3u64 && pc.healthy_count() == 3u64
+
+                let r_z1: AuthorResponse = pc.authorize(AuthorRequest { user: "alice", args: shell_exec_args() })?
+                let r_z2: AuthorResponse = pc.authorize(AuthorRequest { user: "alice", args: shell_exec_args() })?
+                let r_p1: AuthenReply = pc.authenticate_pap(LoginRequest { user: "alice", password: "pw" })?
+                let h_cnt: u64 = pc.healthy_count()
+                let b0_open: bool = match pc.breaker(0u64) {
+                    .Some(cb) => cb.state is .Open,
+                    .None => false,
+                }
+                let l_idx: Option<u64> = pc.last_endpoint_index()
+                (r_z1, r_z2, r_p1, h_cnt, b0_open, l_idx)
+            }
+            let r_follow = t_follow.join()
+            let r_live = t_live.join()
+            let _ = r_follow?
+            let _ = r_live?
+            cli_res?
+        }
+        assert z1.status is .PassAdd && z1.server_msg == "backup:tcp"
+        assert z2.status is .PassAdd && z2.server_msg == "backup:tcp"
+        assert p1.status is .Pass && p1.server_msg == "backup:pap"
+        assert dead_open
+        assert healthy_after == 2u64
+        assert last_idx == .Some(2u64)
+    }
+}
+
+// --- 10. Live Loopback RFC 9887 TACACS+ over TLS 1.3 ---
+
+priv fn make_tacacs_loopback_certs() -> (Vec<u8>, Vec<u8>) needs { std.sys.Clock } fails { Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now.ns + 86_400_000_000_000i64 },
+    }
+    let ca_key: [u8; 32] = [0x31u8; 32]
+    let leaf_key: [u8; 32] = [0x42u8; 32]
+    let ca_serial: [u8; 16] = [0x11u8; 16]
+    let leaf_serial: [u8; 16] = [0x22u8; 16]
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood-net tacacs rfc9887 test ca",
+        key: ca_key,
+        serial: ca_serial,
+        validity,
+    }) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        "127.0.0.1",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        leaf_serial,
+    ) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    (move leaf_der, move ca_der)
+}
+
+priv fn make_roots_from_der(ca_der: [u8]) -> tls.TrustStore fails { Error } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    move roots
+}
+
+priv fn make_tacacs_tls_server_cfg(leaf_der: [u8], ca_der: [u8], alpn: Vec<str>) -> tls.ServerConfig fails { Error } {
+    let leaf_key: [u8; 32] = [0x42u8; 32]
+    let skey: tls.ServerKey = tls.ServerKey.p256(leaf_key) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let id: tls.ServerIdentity = tls.ServerIdentity {
+        chain: [std.slice.to_vec(leaf_der), std.slice.to_vec(ca_der)],
+        key: move skey,
+        names: [],
+    }
+    tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+        alpn: alpn.clone(),
+    }
+}
+
+priv fn run_rfc9887_full_client(
+    copts: TlsClientOptions,
+    ca_der: [u8],
+    login: LoginRequest,
+) -> (Option<str>, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let roots: tls.TrustStore = make_roots_from_der(ca_der)?
+    let client: TlsClient = TlsClient.open_with_roots(copts, move roots)?
+    defer TlsClient.close(move client)
+    assert client.borrow_fd() is .Some(_)
+    let ca: Option<str> = client.alpn()
+    assert client.authenticate_pap(login)?.status is .Pass
+    assert client.is_single_connect()
+    assert client.authenticate_chap(login)?.status is .Pass
+    assert client.authenticate_mschap(login)?.status is .Pass
+    assert client.authenticate_mschap2_mutual(login)?.status is .Pass
+    assert client.authenticate_ascii(login)?.status is .Pass
+    let z: AuthorResponse = client.authorize(AuthorRequest { user: "alice", args: shell_exec_args() })?
+    assert z.status is .PassAdd && z.server_msg == "rfc9887:tls"
+    assert z.data_bytes == [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+    let ac: AcctReply = client.account(AcctRequest { user: "alice", args: acct_shell_args("7", "show bgp") })?
+    assert ac.status is .Success && ac.server_msg == "rfc9887:acct-ok"
+    (ca, client.is_single_connect())
+}
+
+priv fn run_rfc9887_mux_client(
+    copts: TlsClientOptions,
+    ca_der: [u8],
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let roots: tls.TrustStore = make_roots_from_der(ca_der)?
+    let tmux: TlsMuxClient = TlsMuxClient.open_with_roots(copts, move roots)?
+    defer TlsMuxClient.close(move tmux)
+    assert tmux.alpn() == .Some(ALPN_TACACS)
+    let s1: u32 = tmux.start_authen(VERSION_MINOR_ONE, AuthenStart {
+        action: .Login,
+        authen_type: .Pap,
+        service: .Login,
+        user: "alice",
+        data: std.bytes.of_str("tls-password"),
+    })?
+    let s2: u32 = tmux.start_author(AuthorRequest { user: "alice", args: shell_exec_args() })?
+    assert tmux.active_sessions() == 2u64
+    assert tmux.recv_author_response(s2)?.server_msg == "tlsmux:tls"
+    assert tmux.recv_authen_reply(s1)?.status is .Pass
+    assert tmux.is_single_connect()
+    0u8
+}
+
+priv fn send_illegal_obfuscated_over_tls(
+    port: u16,
+    ca_der: [u8],
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let roots: tls.TrustStore = make_roots_from_der(ca_der)?
+    let cfg_bad: tls.ClientConfig = tls.ClientConfig {
+        server_name: tls.ServerName.Ip4 { addr: std.sys.Ipv4Addr.LOCALHOST.addr },
+        roots: move roots,
+        alpn: [ALPN_TACACS],
+    }
+    let raw_cli: tls.Client = tls.Client.from_config(move cfg_bad)
+    defer raw_cli.close()
+    let raw_fd: std.os.Fd = connect_tacacs_nb(std.sys.SocketAddr.localhost(port), 3000u32)?
+    let raw_fp: FdPoller = match try fp_open() {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move raw_fd)
+            fail e
+        },
+    }
+    let dl: u64 = deadline_from_ms(3000u32)
+    let raw_stream: tls.io.Stream = match try drive_tls_client_handshake(raw_cli, move raw_fd, mut raw_fp, true, dl) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            fp_close_quiet(mut raw_fp)
+            fail e
+        },
+    }
+    let bad_body: Vec<u8> = match try encode_author_request(AuthorRequest { user: "evil" }) {
+        .Ok(b) => move b,
+        .Err(e) => {
+            fp_deregister(mut raw_fp, raw_stream.borrow_fd())
+            let _ = raw_stream.shutdown_write().close()
+            fp_close_quiet(mut raw_fp)
+            fail e
+        },
+    }
+    // Encode WITH MD5 obfuscation (flags = 0, missing FLAG_UNENCRYPTED)!
+    let bad_wire: Vec<u8> = match try encode_packet(
+        Header { version: VERSION_DEFAULT, kind: .Author, seq_no: 1u8, flags: 0u8, session_id: 666u32 },
+        bad_body.view_of(),
+        b"illegal-md5-secret",
+    ) {
+        .Ok(w) => move w,
+        .Err(e) => {
+            fp_deregister(mut raw_fp, raw_stream.borrow_fd())
+            let _ = raw_stream.shutdown_write().close()
+            fp_close_quiet(mut raw_fp)
+            fail e
+        },
+    }
+    let wrote: bool = false
+    let (raw_stream2, _werr) = tls_send_all_deadline(move raw_stream, mut raw_fp, bad_wire.view_of(), dl, mut wrote)
+    fp_deregister(mut raw_fp, raw_stream2.borrow_fd())
+    let _ = raw_stream2.shutdown_write().close()
+    fp_close_quiet(mut raw_fp)
+    0u8
+}
+
+priv fn try_open_tls_client_expect_fail(
+    port: u16,
+    ca_der: [u8],
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let roots: tls.TrustStore = make_roots_from_der(ca_der)?
+    let r = try TlsClient.open_with_roots(
+        TlsClientOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            server_name: "127.0.0.1",
+            timeout_ms: 3000u32,
+            require_alpn: true,
+        },
+        move roots,
+    )
+    match move r {
+        .Ok(c) => {
+            TlsClient.close(move c)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+test "wave2b: RFC 9887 pure codec forbids MD5 obfuscation and enforces FLAG_UNENCRYPTED" {
+    let body: Vec<u8> = encode_author_request(AuthorRequest { user: "tls-ops", args: shell_exec_args() })?
+    let hdr: Header = Header {
+        version: VERSION_DEFAULT,
+        kind: .Author,
+        seq_no: 1u8,
+        flags: FLAG_SINGLE_CONNECT,
+        session_id: 777u32,
+    }
+    let tls_wire: Vec<u8> = encode_tls_packet(hdr, body.view_of())?
+    let (dhdr, dbody): (Header, Vec<u8>) = decode_tls_packet(tls_wire.view_of())?
+    assert (dhdr.flags & FLAG_UNENCRYPTED) != 0u8
+    assert (dhdr.flags & FLAG_SINGLE_CONNECT) != 0u8
+    assert dbody == body
+
+    let obf_wire: Vec<u8> = encode_packet(hdr, body.view_of(), b"forbidden-md5-key")?
+    assert (try decode_tls_packet(obf_wire.view_of())) is .Err(.ObfuscationForbiddenOverTls)
+    let st: TcpStream = TcpStream.new()
+    st.push(obf_wire.view_of())?
+    assert (try st.next_tls_packet()) is .Err(.ObfuscationForbiddenOverTls)
+}
+
+test "wave2b: live loopback RFC 9887 TLS 1.3 TlsClient <-> TlsServer, ALPN tacacs, TlsMuxClient, and obfuscation rejection" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (leaf_der, ca_der): (Vec<u8>, Vec<u8>) = make_tacacs_loopback_certs()?
+        let scfg: tls.ServerConfig = make_tacacs_tls_server_cfg(leaf_der.view_of(), ca_der.view_of(), [])?
+        let tls_srv: TlsServer = TlsServer.bind(
+            TlsServerOptions {
+                bind: std.sys.SocketAddr.localhost(0u16),
+                single_connect: true,
+                require_alpn: true,
+                timeout_ms: 5000u32,
+            },
+            move scfg,
+        )?
+        defer TlsServer.close(move tls_srv)
+        let port: u16 = tls_srv.local_port()?
+
+        let copts: TlsClientOptions = TlsClientOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            server_name: "127.0.0.1",
+            timeout_ms: 5000u32,
+            single_connect: true,
+            require_alpn: true,
+        }
+        let login: LoginRequest = LoginRequest { user: "alice", password: "tls-password" }
+
+        // 1. Full AAA over RFC 9887 TLS 1.3 SINGLE_CONNECT with ALPN "tacacs" verification.
+        let (srv_alpn, cli_alpn, cli_sc, srv_handled) = scope {
+            let c_task = fork { run_rfc9887_full_client(copts, ca_der.view_of(), login)? }
+            let srv_res = try {
+                let sess: TlsSession = tls_srv.accept()?
+                defer TlsSession.close(move sess)
+                let sa: Option<str> = sess.alpn()
+                let h: FullAaaHandler = FullAaaHandler { password: "tls-password", tag: "rfc9887" }
+                let n: u64 = sess.serve(mut h)?
+                (sa, n)
+            }
+            let (ca, sc) = c_task.join()?
+            let (sa, n) = srv_res?
+            (sa, ca, sc, n)
+        }
+        assert srv_alpn == .Some(ALPN_TACACS)
+        assert cli_alpn == .Some(ALPN_TACACS)
+        assert cli_sc
+        assert srv_handled == 8u64
+
+        // 2. Concurrent multiplexed SINGLE_CONNECT over RFC 9887 TLS 1.3 via TlsMuxClient!
+        let mux_handled: u64 = scope {
+            let c_task = fork { run_rfc9887_mux_client(copts, ca_der.view_of())? }
+            let h: FullAaaHandler = FullAaaHandler { password: "tls-password", tag: "tlsmux" }
+            let srv_res = try tls_srv.serve_one(mut h)
+            let _ = c_task.join()?
+            srv_res?
+        }
+        assert mux_handled == 2u64
+
+        // 3. RFC 9887 §4.2: TlsServer MUST reject an MD5-obfuscated packet (missing FLAG_UNENCRYPTED) over TLS!
+        let srv_obf_res: Result<(Header, Vec<u8>), Error> = scope {
+            let c_task = fork { send_illegal_obfuscated_over_tls(port, ca_der.view_of())? }
+            let srv_res = try {
+                let sess: TlsSession = tls_srv.accept()?
+                defer TlsSession.close(move sess)
+                try sess.recv_packet(3000u32)
+            }
+            let _ = c_task.join()?
+            srv_res?
+        }
+        assert srv_obf_res is .Err(.ObfuscationForbiddenOverTls)
+
+        // 4. RFC 9887 §3.2: TlsClient MUST reject a server offering wrong ALPN ("http/1.1" != "tacacs").
+        let bad_alpn_cfg: tls.ServerConfig = make_tacacs_tls_server_cfg(
+            leaf_der.view_of(),
+            ca_der.view_of(),
+            ["http/1.1"],
+        )?
+        let bad_srv: TlsServer = TlsServer.bind(
+            TlsServerOptions {
+                bind: std.sys.SocketAddr.localhost(0u16),
+                require_alpn: false,
+                timeout_ms: 3000u32,
+            },
+            move bad_alpn_cfg,
+        )?
+        defer TlsServer.close(move bad_srv)
+        let bad_port: u16 = bad_srv.local_port()?
+
+        let alpn_opened: bool = scope {
+            let c_task = fork { try_open_tls_client_expect_fail(bad_port, ca_der.view_of())? }
+            let acc = try bad_srv.accept()
+            match move acc {
+                .Ok(s) => TlsSession.close(move s),
+                .Err(_) => (),
+            }
+            c_task.join()?
+        }
+        assert !alpn_opened
+
+        // 5. RFC 9887 §4.2: TlsClient MUST also reject an MD5-obfuscated reply from a rogue TLS server!
+        let rogue_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move rogue_l)
+        let rogue_port: u16 = std.sys.Net.local_port(rogue_l)?
+        let rogue_scfg: tls.ServerConfig = make_tacacs_tls_server_cfg(leaf_der.view_of(), ca_der.view_of(), [ALPN_TACACS])?
+        let rogue_tls_srv: tls.Server = tls.Tls.open_server(move rogue_scfg) catch {
+            _ => fail Error.TlsError { detail: "open_server failed" },
+        }
+        defer tls.Tls.close_server(move rogue_tls_srv)
+
+        let cli_obf_res: Result<AuthorResponse, Error> = scope {
+            let c_task = fork {
+                let roots_r: tls.TrustStore = make_roots_from_der(ca_der.view_of())?
+                let tc: TlsClient = TlsClient.open_with_roots(
+                    TlsClientOptions {
+                        server: std.sys.SocketAddr.localhost(rogue_port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 3000u32,
+                        require_alpn: true,
+                    },
+                    move roots_r,
+                )?
+                defer TlsClient.close(move tc)
+                try tc.authorize(AuthorRequest { user: "alice", args: shell_exec_args() })
+            }
+            let srv_err = try {
+                let rfd: std.os.Fd = std.sys.Net.accept_nonblocking(rogue_l) catch { e => fail Error.Io(e) }
+                let rfp: FdPoller = match try fp_open() {
+                    .Ok(p) => p,
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move rfd)
+                        fail e
+                    },
+                }
+                let dl: u64 = deadline_from_ms(3000u32)
+                let st: tls.io.Stream = match try drive_tls_server_handshake(rogue_tls_srv, move rfd, mut rfp, true, dl) {
+                    .Ok(s) => move s,
+                    .Err(e) => {
+                        fp_close_quiet(mut rfp)
+                        fail e
+                    },
+                }
+                let fr: TcpStream = TcpStream.new()
+                let (st2, req_pkt) = tls_recv_packet_deadline(move st, mut rfp, mut fr, dl)
+                let (req_hdr, _): (Header, Vec<u8>) = match move req_pkt {
+                    .Ok(p) => move p,
+                    .Err(e) => {
+                        fp_deregister(mut rfp, st2.borrow_fd())
+                        let _ = st2.shutdown_write().close()
+                        fp_close_quiet(mut rfp)
+                        fail e
+                    },
+                }
+                // Send back an illegal MD5-obfuscated AuthorResponse (flags = 0, missing FLAG_UNENCRYPTED)!
+                let rb: Vec<u8> = match try encode_author_response(AuthorResponse { status: .PassAdd }) {
+                    .Ok(b) => move b,
+                    .Err(e) => {
+                        fp_deregister(mut rfp, st2.borrow_fd())
+                        let _ = st2.shutdown_write().close()
+                        fp_close_quiet(mut rfp)
+                        fail e
+                    },
+                }
+                let bad_reply: Vec<u8> = match try encode_packet(
+                    Header { version: req_hdr.version, kind: .Author, seq_no: 2u8, flags: 0u8, session_id: req_hdr.session_id },
+                    rb.view_of(),
+                    b"rogue-md5-secret",
+                ) {
+                    .Ok(w) => move w,
+                    .Err(e) => {
+                        fp_deregister(mut rfp, st2.borrow_fd())
+                        let _ = st2.shutdown_write().close()
+                        fp_close_quiet(mut rfp)
+                        fail e
+                    },
+                }
+                let w_any: bool = false
+                let (st3, _werr) = tls_send_all_deadline(move st2, mut rfp, bad_reply.view_of(), dl, mut w_any)
+                fp_deregister(mut rfp, st3.borrow_fd())
+                let _ = st3.shutdown_write().close()
+                fp_close_quiet(mut rfp)
+                0u8
+            }
+            let cli_res = c_task.join()?
+            let _ = srv_err?
+            cli_res
+        }
+        assert cli_obf_res is .Err(.ObfuscationForbiddenOverTls)
+    }
+}
+
+// --- 11. Adversarial Review Regression Tests (Findings 1-10) ---
+
+test "review-fix 1: PassAdd blocks duplicate-server-key mandatory AV conflict bypass and single-valued inacl/outacl" {
+    let mand_req: Vec<AvPair> = parse_av_pairs(["service=shell", "priv-lvl=1", "inacl=100", "outacl=200"])?
+    // Repeated server key MUST NOT bypass MandatoryAvConflict on a mandatory client key.
+    let dup_bypass = try apply_author_response(
+        mand_req,
+        AuthorResponse { status: .PassAdd, args: ["priv-lvl=15", "priv-lvl=15"] },
+    )
+    assert dup_bypass is .Err(.MandatoryAvConflict { key: "priv-lvl" })
+
+    // Single-valued inacl / outacl MUST enforce MandatoryAvConflict rather than appending.
+    let inacl_conflict = try apply_author_response(
+        mand_req,
+        AuthorResponse { status: .PassAdd, args: ["inacl=999"] },
+    )
+    assert inacl_conflict is .Err(.MandatoryAvConflict { key: "inacl" })
+
+    let outacl_conflict = try apply_author_response(
+        mand_req,
+        AuthorResponse { status: .PassAdd, args: ["outacl=999"] },
+    )
+    assert outacl_conflict is .Err(.MandatoryAvConflict { key: "outacl" })
+
+    // Repeated optional server keys override an optional client key instead of leaving stale value.
+    let opt_req: Vec<AvPair> = parse_av_pairs(["service=shell", "timeout*60"])?
+    let opt_merged: Vec<AvPair> = apply_author_response(
+        opt_req,
+        AuthorResponse { status: .PassAdd, args: ["timeout*300", "timeout*600"] },
+    )?
+    let timeouts: Vec<AvPair> = find_all_av_pairs(opt_merged, "timeout")
+    assert timeouts.len() == 1u64
+    assert timeouts[0] == AvPair { key: "timeout", value: "600", mandatory: false }
+
+    // Server-only repeated keys not present in req_pairs still append in order.
+    let srv_only: Vec<AvPair> = apply_author_response(
+        opt_req,
+        AuthorResponse { status: .PassAdd, args: ["tag=first", "tag=second"] },
+    )?
+    let tags: Vec<AvPair> = find_all_av_pairs(srv_only, "tag")
+    assert tags.len() == 2u64 && tags[0].value == "first" && tags[1].value == "second"
+}
+
+priv fn send_non_sc_second_session_tcp(
+    port: u16,
+    secret: str,
+    second_sid: u32,
+    second_seq: u8,
+) -> u8 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = connect_tacacs_nb(std.sys.SocketAddr.localhost(port), 3000u32)?
+    defer std.sys.Net.close_quiet(move fd)
+    let fp: FdPoller = fp_open()?
+    defer fp_close_quiet(mut fp)
+    let dl: u64 = deadline_from_ms(3000u32)
+
+    // Packet 1: ASCII AuthenStart WITHOUT FLAG_SINGLE_CONNECT (session_id = 100).
+    let b1: Vec<u8> = encode_authen_start(AuthenStart {
+        action: .Login,
+        authen_type: .Ascii,
+        service: .Login,
+        user: "alice",
+    })?
+    let w1: Vec<u8> = encode_packet(
+        Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1u8, flags: 0u8, session_id: 100u32 },
+        b1.view_of(),
+        secret,
+    )?
+    let wrote1: bool = false
+    send_all_deadline(fd, mut fp, w1.view_of(), dl, mut wrote1)?
+    let (rh1, rb1) = read_packet_nb_deadline(fd, mut fp, secret, false, dl)?
+    assert rh1.seq_no == 2u8 && (rh1.flags & FLAG_SINGLE_CONNECT) == 0u8
+    assert decode_authen_reply(rb1.view_of())?.status is .GetPass
+
+    // Packet 2: illegal second session (or restart seq=1) on a non-SINGLE_CONNECT connection!
+    let b2: Vec<u8> = if second_seq == 1u8 {
+        encode_author_request(AuthorRequest { user: "alice", args: shell_exec_args() })?
+    } else {
+        encode_authen_continue(AuthenContinue { user_msg: "pw" })?
+    }
+    let kind2: PacketType = if second_seq == 1u8 { .Author } else { .Authen }
+    let w2: Vec<u8> = encode_packet(
+        Header { version: VERSION_DEFAULT, kind: kind2, seq_no: second_seq, flags: 0u8, session_id: second_sid },
+        b2.view_of(),
+        secret,
+    )?
+    let wrote2: bool = false
+    send_all_deadline(fd, mut fp, w2.view_of(), dl, mut wrote2)?
+    0u8
+}
+
+priv fn send_non_sc_second_session_tls(
+    port: u16,
+    ca_der: [u8],
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let roots: tls.TrustStore = make_roots_from_der(ca_der)?
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: tls.ServerName.Ip4 { addr: std.sys.Ipv4Addr.LOCALHOST.addr },
+        roots: move roots,
+        alpn: [ALPN_TACACS],
+    }
+    let cli: tls.Client = tls.Client.from_config(move cfg)
+    defer cli.close()
+    let fd: std.os.Fd = connect_tacacs_nb(std.sys.SocketAddr.localhost(port), 3000u32)?
+    let fp: FdPoller = match try fp_open() {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let dl: u64 = deadline_from_ms(3000u32)
+    let st: tls.io.Stream = match try drive_tls_client_handshake(cli, move fd, mut fp, true, dl) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            fp_close_quiet(mut fp)
+            fail e
+        },
+    }
+    let b1: Vec<u8> = encode_authen_start(AuthenStart {
+        action: .Login,
+        authen_type: .Ascii,
+        service: .Login,
+        user: "alice",
+    }) catch {
+        e => {
+            fp_deregister(mut fp, st.borrow_fd())
+            let _ = st.shutdown_write().close()
+            fp_close_quiet(mut fp)
+            fail e
+        }
+    }
+    let w1: Vec<u8> = encode_tls_packet(
+        Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1u8, flags: FLAG_UNENCRYPTED, session_id: 300u32 },
+        b1.view_of(),
+    ) catch {
+        e => {
+            fp_deregister(mut fp, st.borrow_fd())
+            let _ = st.shutdown_write().close()
+            fp_close_quiet(mut fp)
+            fail e
+        }
+    }
+    let wrote1: bool = false
+    let (st2, err1) = tls_send_all_deadline(move st, mut fp, w1.view_of(), dl, mut wrote1)
+    if err1 is .Some(e) {
+        fp_deregister(mut fp, st2.borrow_fd())
+        let _ = st2.shutdown_write().close()
+        fp_close_quiet(mut fp)
+        fail e
+    }
+    let fr: TcpStream = TcpStream.new()
+    let (st3, r1) = tls_recv_packet_deadline(move st2, mut fp, mut fr, dl)
+    if r1 is .Err(e) {
+        fp_deregister(mut fp, st3.borrow_fd())
+        let _ = st3.shutdown_write().close()
+        fp_close_quiet(mut fp)
+        fail e
+    }
+    // Send illegal second session (sid = 400, seq_no = 1) while non-SC session 300 is open!
+    let b2: Vec<u8> = encode_author_request(AuthorRequest { user: "alice", args: shell_exec_args() }) catch {
+        e => {
+            fp_deregister(mut fp, st3.borrow_fd())
+            let _ = st3.shutdown_write().close()
+            fp_close_quiet(mut fp)
+            fail e
+        }
+    }
+    let w2: Vec<u8> = encode_tls_packet(
+        Header { version: VERSION_DEFAULT, kind: .Author, seq_no: 1u8, flags: FLAG_UNENCRYPTED, session_id: 400u32 },
+        b2.view_of(),
+    ) catch {
+        e => {
+            fp_deregister(mut fp, st3.borrow_fd())
+            let _ = st3.shutdown_write().close()
+            fp_close_quiet(mut fp)
+            fail e
+        }
+    }
+    let wrote2: bool = false
+    let (st4, _err2) = tls_send_all_deadline(move st3, mut fp, w2.view_of(), dl, mut wrote2)
+    fp_deregister(mut fp, st4.borrow_fd())
+    let _ = st4.shutdown_write().close()
+    fp_close_quiet(mut fp)
+    0u8
+}
+
+test "review-fix 2: TcpSession.serve and TlsSession.serve reject multi-session when SINGLE_CONNECT is inactive" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let secret: str = "no-sc-key"
+        let srv: TcpServer = TcpServer.bind_with_secret(
+            TcpServerOptions { bind: std.sys.SocketAddr.localhost(0u16), single_connect: false, timeout_ms: 3000u32 },
+            secret,
+        )?
+        defer TcpServer.close(move srv)
+        let port: u16 = srv.local_port()?
+
+        // TCP: new session_id = 200 while non-SC session 100 is open -> UnexpectedSession { expected: 100, got: 200 }.
+        let tcp_err_1: Result<u64, Error> = scope {
+            let c_task = fork { send_non_sc_second_session_tcp(port, secret, 200u32, 1u8)? }
+            let h: FullAaaHandler = FullAaaHandler { password: "pw" }
+            let srv_res = try srv.serve_one(mut h)
+            let _ = c_task.join()?
+            srv_res
+        }
+        assert tcp_err_1 is .Err(.UnexpectedSession { expected: 100u32, got: 200u32 })
+
+        // TCP: same session_id = 100 trying to restart with seq_no = 1 -> UnexpectedSession.
+        let tcp_err_2: Result<u64, Error> = scope {
+            let c_task = fork { send_non_sc_second_session_tcp(port, secret, 100u32, 1u8)? }
+            let h: FullAaaHandler = FullAaaHandler { password: "pw" }
+            let srv_res = try srv.serve_one(mut h)
+            let _ = c_task.join()?
+            srv_res
+        }
+        assert tcp_err_2 is .Err(.UnexpectedSession { expected: 100u32, got: 100u32 })
+
+        // TLS: new session_id = 400 while non-SC session 300 is open -> UnexpectedSession { expected: 300, got: 400 }.
+        let (leaf_der, ca_der): (Vec<u8>, Vec<u8>) = make_tacacs_loopback_certs()?
+        let scfg: tls.ServerConfig = make_tacacs_tls_server_cfg(leaf_der.view_of(), ca_der.view_of(), [])?
+        let tls_srv: TlsServer = TlsServer.bind(
+            TlsServerOptions {
+                bind: std.sys.SocketAddr.localhost(0u16),
+                single_connect: false,
+                require_alpn: true,
+                timeout_ms: 3000u32,
+            },
+            move scfg,
+        )?
+        defer TlsServer.close(move tls_srv)
+        let tls_port: u16 = tls_srv.local_port()?
+
+        let tls_err: Result<u64, Error> = scope {
+            let c_task = fork { send_non_sc_second_session_tls(tls_port, ca_der.view_of())? }
+            let h: FullAaaHandler = FullAaaHandler { password: "pw" }
+            let srv_res = try tls_srv.serve_one(mut h)
+            let _ = c_task.join()?
+            srv_res
+        }
+        assert tls_err is .Err(.UnexpectedSession { expected: 300u32, got: 400u32 })
+    }
+}
+
+priv fn serve_bad_acct_reply_after_read(
+    listener: std.os.Fd,
+    secret: str,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+    let (h, b) = read_packet_from_fd(conn, secret, false, 2000u32)?
+    assert h.kind is .Acct
+    let _ = decode_acct_request(b.view_of())?
+    // Send a truncated/corrupted AcctReply body (1 byte instead of >= 5 bytes).
+    let w: Vec<u8> = encode_server_reply(h, [0x01u8], secret, false)?
+    std.sys.Net.send(conn, w.view_of()) catch { e => fail .Io(e) }
+    1u64
+}
+
+priv fn has_no_pending_conn(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    match move (try std.sys.Net.accept_nonblocking(listener)) {
+        .Ok(conn) => {
+            std.sys.Net.close_quiet(move conn)
+            false
+        },
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => true,
+        .Err(_) => false,
+    }
+}
+
+test "review-fix 3: PooledClient.account never fails over after write, but still fails over on connect failure and Follow" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let secret: str = "acct-pool-key"
+
+        // Case 1: Server 0 reads AcctRequest and drops socket -> MUST NOT fail over to Server 1.
+        let s0_fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move s0_fd)
+        let s0_port: u16 = std.sys.Net.local_port(s0_fd)?
+
+        let s1_fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move s1_fd)
+        std.sys.Net.set_nonblocking(s1_fd, true)?
+        let s1_port: u16 = std.sys.Net.local_port(s1_fd)?
+
+        let (res1, s0_hits1): (Result<AcctReply, Error>, u64) = scope {
+            let t0 = fork { serve_drop_after_acct(s0_fd, secret, false)? }
+            let cli_res = try {
+                let pc: PooledClient = PooledClient.new(
+                    [
+                        ClientOptions { server: std.sys.SocketAddr.localhost(s0_port), secret: secret.clone(), timeout_ms: 2000u32 },
+                        ClientOptions { server: std.sys.SocketAddr.localhost(s1_port), secret: secret.clone(), timeout_ms: 2000u32 },
+                    ],
+                    .Priority,
+                    net.pool.CircuitConfig { failure_threshold: 1u32, open_duration_ns: 60_000_000_000u64, half_open_successes: 1u32 },
+                )?
+                defer PooledClient.close(move pc)
+                try pc.account(AcctRequest { user: "ops", args: acct_shell_args("500", "reload") })
+            }
+            let hits: u64 = t0.join()?
+            (cli_res?, hits)
+        }
+        assert res1 is .Err(.ConnectionClosed)
+        assert s0_hits1 == 1u64
+        // Server 1 MUST NOT have received any connection!
+        assert has_no_pending_conn(s1_fd)
+
+        // Case 2: Server 0 reads AcctRequest and sends malformed AcctReply -> MUST NOT fail over to Server 1.
+        let (res2, s0_hits2): (Result<AcctReply, Error>, u64) = scope {
+            let t0 = fork { serve_bad_acct_reply_after_read(s0_fd, secret)? }
+            let cli_res = try {
+                let pc: PooledClient = PooledClient.new(
+                    [
+                        ClientOptions { server: std.sys.SocketAddr.localhost(s0_port), secret: secret.clone(), timeout_ms: 2000u32 },
+                        ClientOptions { server: std.sys.SocketAddr.localhost(s1_port), secret: secret.clone(), timeout_ms: 2000u32 },
+                    ],
+                    .Priority,
+                    net.pool.CircuitConfig { failure_threshold: 1u32, open_duration_ns: 60_000_000_000u64, half_open_successes: 1u32 },
+                )?
+                defer PooledClient.close(move pc)
+                try pc.account(AcctRequest { user: "ops", args: acct_shell_args("501", "reload") })
+            }
+            let hits: u64 = t0.join()?
+            (cli_res?, hits)
+        }
+        assert res2 is .Err(.Truncated)
+        assert s0_hits2 == 1u64
+        assert has_no_pending_conn(s1_fd)
+
+        // Case 3: Dead Server 0 (0 bytes written) + Follow Server 1 -> DOES fail over to healthy Server 2!
+        let dead_port: u16 = alloc_dead_port()?
+        let follow_fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move follow_fd)
+        let follow_port: u16 = std.sys.Net.local_port(follow_fd)?
+        let ok_fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move ok_fd)
+        let ok_port: u16 = std.sys.Net.local_port(ok_fd)?
+
+        let rep3: AcctReply = scope {
+            let tf = fork { serve_accepted_pool_node(follow_fd, secret, true, "f")? }
+            let tok = fork { serve_accepted_pool_node(ok_fd, secret, false, "ok")? }
+            let cli_res = try {
+                let pc: PooledClient = PooledClient.new(
+                    [
+                        ClientOptions { server: std.sys.SocketAddr.localhost(dead_port), secret: secret.clone(), timeout_ms: 1000u32 },
+                        ClientOptions { server: std.sys.SocketAddr.localhost(follow_port), secret: secret.clone(), timeout_ms: 2000u32 },
+                        ClientOptions { server: std.sys.SocketAddr.localhost(ok_port), secret: secret.clone(), timeout_ms: 2000u32 },
+                    ],
+                    .Priority,
+                    net.pool.CircuitConfig { failure_threshold: 1u32, open_duration_ns: 60_000_000_000u64, half_open_successes: 1u32 },
+                )?
+                defer PooledClient.close(move pc)
+                pc.account(AcctRequest { user: "ops", args: acct_shell_args("502", "show ver") })?
+            }
+            let r_f = tf.join()
+            let r_ok = tok.join()
+            let _ = r_f?
+            let _ = r_ok?
+            cli_res?
+        }
+        assert rep3.status is .Success && rep3.server_msg == "ok:acct-ok"
+    }
+}
+
+priv fn serve_mux_version_and_malformed_tcp(
+    listener: std.os.Fd,
+    secret: str,
+) -> u8 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+
+    // Session 1: Authen with VERSION_MINOR_ONE -> GetPass -> Continue (assert VERSION_MINOR_ONE & seq 3!) -> Pass.
+    let (h1, _b1) = read_packet_from_fd(conn, secret, false, 3000u32)?
+    assert h1.version == VERSION_MINOR_ONE && h1.seq_no == 1u8
+    let r1: Vec<u8> = encode_authen_reply(AuthenReply { status: .GetPass, no_echo: true, server_msg: "pw:" })?
+    let w1: Vec<u8> = encode_server_reply(h1, r1.view_of(), secret, true)?
+    std.sys.Net.send(conn, w1.view_of()) catch { e => fail .Io(e) }
+
+    let (h2, b2) = read_packet_from_fd(conn, secret, false, 3000u32)?
+    assert h2.session_id == h1.session_id && h2.version == VERSION_MINOR_ONE && h2.seq_no == 3u8
+    assert decode_authen_continue(b2.view_of())?.user_msg == "good-pw"
+    let r2: Vec<u8> = encode_authen_reply(AuthenReply { status: .Pass, server_msg: "v1-ok" })?
+    let w2: Vec<u8> = encode_server_reply(h2, r2.view_of(), secret, false)?
+    std.sys.Net.send(conn, w2.view_of()) catch { e => fail .Io(e) }
+
+    // Session 2: Authen -> reply with malformed 2-byte AuthenReply body (must not leak session in MuxClient!).
+    let (h3, _b3) = read_packet_from_fd(conn, secret, false, 3000u32)?
+    let w3: Vec<u8> = encode_server_reply(h3, [0x01u8, 0x00u8], secret, false)?
+    std.sys.Net.send(conn, w3.view_of()) catch { e => fail .Io(e) }
+
+    // Session 3: Author -> send corrupted header (bad version 0x99) so MuxClient marks connection broken.
+    let (_h4, _b4) = read_packet_from_fd(conn, secret, false, 3000u32)?
+    let bad_hdr: [u8; 12] = [0x99u8, 2u8, 2u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8]
+    std.sys.Net.send(conn, bad_hdr) catch { e => fail .Io(e) }
+    0u8
+}
+
+priv fn make_long_str(n: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n { b.push_byte(0x61u8) }
+    b.to_str_ascii() ?? ""
+}
+
+test "review-fix 4 & 5: MuxTable/MuxClient/TlsMuxClient version, encode-before-mutate, broken state, TlsMuxClient methods & RFC 9887 drop" {
+    // Pure MuxTable version mismatch check.
+    let mt: MuxTable = MuxTable.new()
+    assert mt.open_session_with_version(100u32, .Authen, VERSION_MINOR_ONE)? == 1u8
+    assert (try mt.route_inbound(
+        Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 2u8, session_id: 100u32 },
+        [0x01u8],
+    )) is .Err(.BadVersion)
+    mt.route_inbound(
+        Header { version: VERSION_MINOR_ONE, kind: .Authen, seq_no: 2u8, session_id: 100u32 },
+        [0x01u8],
+    )?
+    assert mt.take_reply(100u32) is .Some(_)
+
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let secret: str = "mux-fix-key"
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let too_big: str = make_long_str(65_536u64)
+
+        // Part A: MuxClient version reuse, encode-before-mutate on AuthenContinue, no session leak on bad reply, broken state.
+        let ok_tcp: bool = scope {
+            let s_task = fork { serve_mux_version_and_malformed_tcp(listener, secret)? }
+            let cli_res = try {
+                let mux: MuxClient = MuxClient.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(port),
+                    secret: secret.clone(),
+                    timeout_ms: 3000u32,
+                })?
+                defer MuxClient.close(move mux)
+
+                let s1: u32 = mux.start_authen(VERSION_MINOR_ONE, AuthenStart {
+                    action: .Login,
+                    authen_type: .Ascii,
+                    service: .Login,
+                    user: "alice",
+                })?
+                assert mux.recv_authen_reply(s1)?.status is .GetPass
+                // Oversized AuthenContinue fails .FieldTooLong BEFORE mutating seq_no / awaiting_reply!
+                assert (try mux.send_authen_continue(s1, AuthenContinue { user_msg: too_big.clone() })) is .Err(.FieldTooLong)
+                // Retry immediately with valid password -> succeeds with seq_no=3 and VERSION_MINOR_ONE!
+                mux.send_authen_continue(s1, AuthenContinue { user_msg: "good-pw" })?
+                let rep1: AuthenReply = mux.recv_authen_reply(s1)?
+                assert rep1.status is .Pass && rep1.server_msg == "v1-ok"
+                assert mux.active_sessions() == 0u64
+
+                // Malformed AuthenReply closes session (no leak!).
+                let s2: u32 = mux.start_authen(VERSION_DEFAULT, AuthenStart { user: "bob" })?
+                assert (try mux.recv_authen_reply(s2)) is .Err(.Truncated)
+                assert mux.active_sessions() == 0u64
+
+                // Fatal framing error marks MuxClient broken -> subsequent ops fail .ConnectionClosed.
+                let s3: u32 = mux.start_author(AuthorRequest { user: "carol" })?
+                assert (try mux.recv_author_response(s3)) is .Err(.BadVersion)
+                assert (try mux.start_author(AuthorRequest { user: "carol" })) is .Err(.ConnectionClosed)
+                true
+            }
+            let _ = s_task.join()?
+            cli_res?
+        }
+        assert ok_tcp
+
+        // Part B: TlsMuxClient full methods (borrow_fd, send_authen_continue, start_acct, recv_acct_reply, finish_session)
+        // + RFC 9887 disconnect on ObfuscationForbiddenOverTls (both TlsMuxClient and TlsSession).
+        let (leaf_der, ca_der): (Vec<u8>, Vec<u8>) = make_tacacs_loopback_certs()?
+        let scfg: tls.ServerConfig = make_tacacs_tls_server_cfg(leaf_der.view_of(), ca_der.view_of(), [])?
+        let tls_srv: TlsServer = TlsServer.bind(
+            TlsServerOptions {
+                bind: std.sys.SocketAddr.localhost(0u16),
+                single_connect: true,
+                require_alpn: true,
+                timeout_ms: 5000u32,
+            },
+            move scfg,
+        )?
+        defer TlsServer.close(move tls_srv)
+        let tls_port: u16 = tls_srv.local_port()?
+
+        let tls_mux_ok: bool = scope {
+            let c_task = fork {
+                let roots: tls.TrustStore = make_roots_from_der(ca_der.view_of())?
+                let tmux: TlsMuxClient = TlsMuxClient.open_with_roots(
+                    TlsClientOptions {
+                        server: std.sys.SocketAddr.localhost(tls_port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 5000u32,
+                        require_alpn: true,
+                    },
+                    move roots,
+                )?
+                defer TlsMuxClient.close(move tmux)
+                assert tmux.borrow_fd() is .Some(_)
+
+                let sid_a: u32 = tmux.start_authen(VERSION_DEFAULT, AuthenStart {
+                    action: .Login,
+                    authen_type: .Ascii,
+                    service: .Login,
+                    user: "alice",
+                })?
+                assert tmux.recv_authen_reply(sid_a)?.status is .GetPass
+                assert (try tmux.send_authen_continue(sid_a, AuthenContinue { user_msg: too_big.clone() })) is .Err(.FieldTooLong)
+                let sid_acct: u32 = tmux.start_acct(AcctRequest { user: "alice", args: acct_shell_args("77", "show bgp") })?
+                assert tmux.recv_acct_reply(sid_acct)?.status is .Success
+                tmux.send_authen_continue(sid_a, AuthenContinue { user_msg: "tls-pw" })?
+                assert tmux.recv_authen_reply(sid_a)?.status is .Pass
+
+                let sid_cancel: u32 = tmux.start_authen(VERSION_DEFAULT, AuthenStart { user: "alice" })?
+                assert tmux.recv_authen_reply(sid_cancel)?.status is .GetPass
+                tmux.finish_session(sid_cancel)
+                assert tmux.active_sessions() == 0u64
+                true
+            }
+            let h: FullAaaHandler = FullAaaHandler { password: "tls-pw", tag: "tmux2" }
+            let srv_res = try tls_srv.serve_one(mut h)
+            let ok: bool = c_task.join()?
+            let _ = srv_res
+            ok
+        }
+        assert tls_mux_ok
+
+        // Part C: TlsSession.recv_packet immediately drops TLS connection on ObfuscationForbiddenOverTls.
+        let (sess_obf_err, sess_fd_dropped, sess_second_err): (Result<(Header, Vec<u8>), Error>, bool, Result<(Header, Vec<u8>), Error>) = scope {
+            let c_task = fork { send_illegal_obfuscated_over_tls(tls_port, ca_der.view_of())? }
+            let srv_res = try {
+                let sess: TlsSession = tls_srv.accept()?
+                defer TlsSession.close(move sess)
+                let r1 = try sess.recv_packet(3000u32)
+                let dropped: bool = sess.borrow_fd() is .None
+                let r2 = try sess.recv_packet(1000u32)
+                (r1, dropped, r2)
+            }
+            let _ = c_task.join()?
+            srv_res?
+        }
+        assert sess_obf_err is .Err(.ObfuscationForbiddenOverTls)
+        assert sess_fd_dropped
+        assert sess_second_err is .Err(.ConnectionClosed)
+
+        // Part D: TlsMuxClient drops TLS connection on ObfuscationForbiddenOverTls & closes session on malformed AuthenReply.
+        let rogue_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move rogue_l)
+        let rogue_port: u16 = std.sys.Net.local_port(rogue_l)?
+        let rogue_scfg: tls.ServerConfig = make_tacacs_tls_server_cfg(leaf_der.view_of(), ca_der.view_of(), [ALPN_TACACS])?
+        let rogue_tls_srv: tls.Server = tls.Tls.open_server(move rogue_scfg) catch {
+            _ => fail Error.TlsError { detail: "open_server failed" },
+        }
+        defer tls.Tls.close_server(move rogue_tls_srv)
+
+        let (tm_bad_dec, tm_active_after_dec, tm_obf_err, tm_fd_dropped, tm_after_drop) = scope {
+            let c_task = fork {
+                let roots_r: tls.TrustStore = make_roots_from_der(ca_der.view_of())?
+                let tmux: TlsMuxClient = TlsMuxClient.open_with_roots(
+                    TlsClientOptions {
+                        server: std.sys.SocketAddr.localhost(rogue_port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 3000u32,
+                        require_alpn: true,
+                    },
+                    move roots_r,
+                )?
+                defer TlsMuxClient.close(move tmux)
+                let s1: u32 = tmux.start_authen(VERSION_DEFAULT, AuthenStart { user: "alice" })?
+                let r_dec = try tmux.recv_authen_reply(s1)
+                let act: u64 = tmux.active_sessions()
+                let s2: u32 = tmux.start_author(AuthorRequest { user: "alice" })?
+                let r_obf = try tmux.recv_author_response(s2)
+                let dropped: bool = tmux.borrow_fd() is .None
+                let r_after = try tmux.start_author(AuthorRequest { user: "alice" })
+                (r_dec, act, r_obf, dropped, r_after)
+            }
+            let srv_err = try {
+                let rfd: std.os.Fd = std.sys.Net.accept_nonblocking(rogue_l) catch { e => fail Error.Io(e) }
+                let rfp: FdPoller = match try fp_open() {
+                    .Ok(p) => p,
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move rfd)
+                        fail e
+                    },
+                }
+                let dl: u64 = deadline_from_ms(3000u32)
+                let st: tls.io.Stream = match try drive_tls_server_handshake(rogue_tls_srv, move rfd, mut rfp, true, dl) {
+                    .Ok(s) => move s,
+                    .Err(e) => {
+                        fp_close_quiet(mut rfp)
+                        fail e
+                    },
+                }
+                let fr: TcpStream = TcpStream.new()
+                // Reply 1: valid TLS flag, malformed 1-byte AuthenReply body.
+                let (st2, req1_res) = tls_recv_packet_deadline(move st, mut rfp, mut fr, dl)
+                let (h1, _): (Header, Vec<u8>) = match move req1_res {
+                    .Ok(p) => move p,
+                    .Err(e) => {
+                        fp_deregister(mut rfp, st2.borrow_fd())
+                        let _ = st2.shutdown_write().close()
+                        fp_close_quiet(mut rfp)
+                        fail e
+                    },
+                }
+                let w1: Vec<u8> = encode_tls_server_reply(h1, [0x01u8], true) catch {
+                    e => {
+                        fp_deregister(mut rfp, st2.borrow_fd())
+                        let _ = st2.shutdown_write().close()
+                        fp_close_quiet(mut rfp)
+                        fail e
+                    }
+                }
+                let wa1: bool = false
+                let (st3, _) = tls_send_all_deadline(move st2, mut rfp, w1.view_of(), dl, mut wa1)
+
+                // Reply 2: illegal MD5-obfuscated packet over TLS (missing FLAG_UNENCRYPTED)!
+                let (st4, req2_res) = tls_recv_packet_deadline(move st3, mut rfp, mut fr, dl)
+                let (h2, _): (Header, Vec<u8>) = match move req2_res {
+                    .Ok(p) => move p,
+                    .Err(e) => {
+                        fp_deregister(mut rfp, st4.borrow_fd())
+                        let _ = st4.shutdown_write().close()
+                        fp_close_quiet(mut rfp)
+                        fail e
+                    },
+                }
+                let rb2: Vec<u8> = encode_author_response(AuthorResponse { status: .PassAdd }) catch {
+                    e => {
+                        fp_deregister(mut rfp, st4.borrow_fd())
+                        let _ = st4.shutdown_write().close()
+                        fp_close_quiet(mut rfp)
+                        fail e
+                    }
+                }
+                let bad_w2: Vec<u8> = encode_packet(
+                    Header { version: h2.version, kind: .Author, seq_no: 2u8, flags: 0u8, session_id: h2.session_id },
+                    rb2.view_of(),
+                    b"rogue-md5",
+                ) catch {
+                    e => {
+                        fp_deregister(mut rfp, st4.borrow_fd())
+                        let _ = st4.shutdown_write().close()
+                        fp_close_quiet(mut rfp)
+                        fail e
+                    }
+                }
+                let wa2: bool = false
+                let (st5, _) = tls_send_all_deadline(move st4, mut rfp, bad_w2.view_of(), dl, mut wa2)
+                fp_deregister(mut rfp, st5.borrow_fd())
+                let _ = st5.shutdown_write().close()
+                fp_close_quiet(mut rfp)
+                0u8
+            }
+            let cli_out = c_task.join()?
+            let _ = srv_err?
+            cli_out
+        }
+        assert tm_bad_dec is .Err(.Truncated)
+        assert tm_active_after_dec == 0u64
+        assert tm_obf_err is .Err(.ObfuscationForbiddenOverTls)
+        assert tm_fd_dropped
+        assert tm_after_drop is .Err(.ConnectionClosed)
+    }
+}
+
+test "review-fix 6: ServerSessionTracker idle eviction, Authen/version validation, and seq_no >= 253 closure" {
+    let tr: ServerSessionTracker = ServerSessionTracker.with_limits(2u64, 1_000_000u64)
+    let h1: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1u8, session_id: 10u32 }
+    let h2: Header = Header { version: VERSION_MINOR_ONE, kind: .Authen, seq_no: 1u8, session_id: 20u32 }
+    let h3: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1u8, session_id: 30u32 }
+    tr.validate_inbound_at(h1, 100u64)?
+    tr.validate_inbound_at(h2, 500u64)?
+    // Both active and fresh -> third session rejected.
+    assert (try tr.validate_inbound_at(h3, 900u64)) is .Err(.SessionLimitReached)
+    // Version mismatch on active Authen session -> .BadVersion.
+    assert (try tr.validate_inbound_at(
+        Header { version: VERSION_MINOR_ONE, kind: .Authen, seq_no: 3u8, session_id: 10u32 },
+        900u64,
+    )) is .Err(.BadVersion)
+    // Advance past idle TTL for session 10 (1_000_200 - 100 >= 1_000_000), while session 20 (diff 999_700) stays live.
+    tr.validate_inbound_at(h3, 1_000_200u64)?
+    assert tr.active_count() == 2u64
+    // Explicit evict_idle clears remaining stale entries.
+    assert tr.evict_idle(3_000_000u64, 500_000u64) == 2u64
+    assert tr.active_count() == 0u64
+
+    // Non-Authen continuation (seq_no >= 3) rejected with .BadPacketType.
+    tr.validate_inbound_at(Header { version: VERSION_DEFAULT, kind: .Author, seq_no: 1u8, session_id: 40u32 }, 10u64)?
+    assert (try tr.validate_inbound_at(
+        Header { version: VERSION_DEFAULT, kind: .Author, seq_no: 3u8, session_id: 40u32 },
+        20u64,
+    )) is .Err(.BadPacketType { expected: .Authen, got: .Author })
+    tr.finish_turn(40u32, false)
+
+    tr.validate_inbound_at(Header { version: VERSION_DEFAULT, kind: .Acct, seq_no: 1u8, session_id: 41u32 }, 10u64)?
+    assert (try tr.validate_inbound_at(
+        Header { version: VERSION_DEFAULT, kind: .Acct, seq_no: 3u8, session_id: 41u32 },
+        20u64,
+    )) is .Err(.BadPacketType { expected: .Authen, got: .Acct })
+    tr.finish_turn(41u32, false)
+
+    // dispatch_client_packet forces keep = false at hdr.seq_no == 253 even if handler returns GetData.
+    let tr253: ServerSessionTracker = ServerSessionTracker.new()
+    let seq: u8 = 1u8
+    while seq <= 251u8 {
+        tr253.validate_inbound(
+            Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: seq, session_id: 777u32 },
+        )?
+        seq += 2u8
+    }
+    assert tr253.active_count() == 1u64
+    let cont_body: Vec<u8> = encode_authen_continue(AuthenContinue { user_msg: "final" })?
+    let h253: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 253u8, session_id: 777u32 }
+    let h_endless: InteractiveHandler = InteractiveHandler { mode: 3u8 }
+    let rep_bytes: Vec<u8> = dispatch_client_packet(
+        h253,
+        cont_body.view_of(),
+        false,
+        true,
+        "peer",
+        mut tr253,
+        mut h_endless,
+    )?
+    assert decode_authen_reply(rep_bytes.view_of())?.status is .GetData
+    assert tr253.active_count() == 0u64
+}
+
+test "review-fix 7, 8 & 10: ClientOptions redacted Show, DEFAULT_STREAM_MAX_BUF, immediate header cap, SecretTable empty guard, decode_tls_packet order" {
+    // Finding 7: ClientOptions.Show redacts secret.
+    let opts: ClientOptions = ClientOptions {
+        server: std.sys.SocketAddr.localhost(PORT_DEFAULT),
+        secret: "ultra-secret-tacacs-key-999",
+        timeout_ms: 4000u32,
+        single_connect: true,
+    }
+    let shown: str = std.text.show(opts)
+    assert shown.contains("<redacted>")
+    assert !shown.contains("ultra-secret-tacacs-key-999")
+
+    // Finding 7: TcpStream handles coalesced packets while zeroizing consumed bytes cleanly.
+    let p1_body: Vec<u8> = encode_authen_start(AuthenStart {
+        authen_type: .Pap,
+        user: "alice",
+        data: std.bytes.of_str("secret-pap-1"),
+    })?
+    let p2_body: Vec<u8> = encode_authen_start(AuthenStart {
+        authen_type: .Pap,
+        user: "bob",
+        data: std.bytes.of_str("secret-pap-2"),
+    })?
+    let w1: Vec<u8> = encode_tls_packet(
+        Header { version: VERSION_MINOR_ONE, kind: .Authen, seq_no: 1u8, flags: FLAG_UNENCRYPTED, session_id: 1u32 },
+        p1_body.view_of(),
+    )?
+    let w2: Vec<u8> = encode_tls_packet(
+        Header { version: VERSION_MINOR_ONE, kind: .Authen, seq_no: 1u8, flags: FLAG_UNENCRYPTED, session_id: 2u32 },
+        p2_body.view_of(),
+    )?
+    let coal: TcpStream = TcpStream.new()
+    coal.push(w1.view_of())?
+    coal.push(w2.view_of())?
+    let .Some((ch1, cb1)) = coal.next_tls_packet()? else { assert false; return }
+    let .Some((ch2, cb2)) = coal.next_tls_packet()? else { assert false; return }
+    assert ch1.session_id == 1u32 && ch2.session_id == 2u32
+    assert std.bytes.eq(cb1.view_of(), p1_body.view_of())
+    assert std.bytes.eq(cb2.view_of(), p2_body.view_of())
+    assert coal.buffered_len() == 0u64
+
+    // Finding 8: DEFAULT_STREAM_MAX_BUF headroom & immediate header cap check on 12-byte header.
+    assert DEFAULT_STREAM_MAX_BUF == HEADER_LEN + MAX_BODY_LEN + 16_384u64
+    assert DEFAULT_STREAM_MAX_BUF == 1_064_972u64
+    let oversized_hdr: [u8; 12] = [
+        VERSION_DEFAULT, 2u8, 1u8, FLAG_UNENCRYPTED,
+        0u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 100u8, // body_len = 100 -> total = 112 > 64!
+    ]
+    let st_tcp: TcpStream = TcpStream.with_max_buffer(64u64)
+    st_tcp.push(oversized_hdr)?
+    assert (try st_tcp.next_packet(b"k", true)) is .Err(.BufferOverflow)
+
+    let st_tls: TcpStream = TcpStream.with_max_buffer(64u64)
+    st_tls.push(oversized_hdr)?
+    assert (try st_tls.next_tls_packet()) is .Err(.BufferOverflow)
+
+    let st_raw: TcpStream = TcpStream.with_max_buffer(64u64)
+    st_raw.push(oversized_hdr)?
+    assert (try st_raw.next_raw_packet()) is .Err(.BufferOverflow)
+
+    // Finding 10: decode_tls_packet checks FLAG_UNENCRYPTED immediately after header (before Truncated).
+    let trunc_obf_hdr: [u8; 12] = [
+        VERSION_DEFAULT, 2u8, 1u8, 0u8, // missing FLAG_UNENCRYPTED!
+        0u8, 0u8, 0u8, 5u8,
+        0u8, 0u8, 0u8, 20u8, // body_len = 20, but 0 body bytes present (truncated)
+    ]
+    assert (try decode_tls_packet(trunc_obf_hdr)) is .Err(.ObfuscationForbiddenOverTls)
+    let trunc_ok_hdr: [u8; 12] = [
+        VERSION_DEFAULT, 2u8, 1u8, FLAG_UNENCRYPTED,
+        0u8, 0u8, 0u8, 5u8,
+        0u8, 0u8, 0u8, 20u8,
+    ]
+    assert (try decode_tls_packet(trunc_ok_hdr)) is .Err(.Truncated)
+
+    // Finding 10: SecretTable.insert treats empty secret consistently (does not store empty secret).
+    let stbl: SecretTable = SecretTable.new(false)
+    stbl.insert("nas-empty", "")
+    assert stbl.len() == 0u64
+    assert stbl.lookup("nas-empty") is .None
+    stbl.insert("nas-1", "real-key")
+    assert stbl.len() == 1u64
+    stbl.insert("nas-1", "")
+    assert stbl.len() == 0u64
+    assert stbl.lookup("nas-1") is .None
+
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let srv: TcpServer = TcpServer.bind(
+            TcpServerOptions { bind: std.sys.SocketAddr.localhost(0u16), allow_unencrypted: false },
+            move stbl,
+        )?
+        defer TcpServer.close(move srv)
+        let acc_res = try srv.accept_for("nas-empty")
+        let rejected: bool = match move acc_res {
+            .Ok(sess) => {
+                TcpSession.close(move sess)
+                false
+            },
+            .Err(.InvalidSecret) => true,
+            .Err(_) => false,
+        }
+        assert rejected
+    }
+}
+
+priv struct SlowPromptPrompter {
+    pub delay_ms: u64,
+    pub reply_msg: str,
+}
+
+impl AsciiPrompter for SlowPromptPrompter {
+    fn prompt(mut p: SlowPromptPrompter, _prompt: AsciiPrompt) -> AsciiInput {
+        let until_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), p.delay_ms * 1_000_000u64)
+        while std.perf.now_ns() < until_ns {
+            // Simulate human prompt typing time exceeding Round-1 timeout.
+        }
+        .Reply(p.reply_msg.clone())
+    }
+
+    fn on_restart(mut _p: SlowPromptPrompter, _reply: AuthenReply) -> Option<AuthenStart> {
+        .None
+    }
+}
+
+@derive(Copy)
+priv struct VersionCaptureHandler {
+    pub seen_version: u8 = 0u8,
+}
+
+impl ServerHandler for VersionCaptureHandler {
+    fn on_authen_start(mut h: VersionCaptureHandler, ctx: SessionContext, _req: AuthenStart) -> AuthenReply {
+        h.seen_version = ctx.version
+        AuthenReply { status: .GetPass, no_echo: true, server_msg: "Password:" }
+    }
+
+    fn on_authen_continue(mut h: VersionCaptureHandler, ctx: SessionContext, req: AuthenContinue) -> AuthenReply {
+        if ctx.version == h.seen_version && req.user_msg == "slow-pw" {
+            AuthenReply { status: .Pass, server_msg: "slow-ok" }
+        } else {
+            AuthenReply { status: .Fail, server_msg: "bad" }
+        }
+    }
+
+    fn on_author_request(mut _h: VersionCaptureHandler, _ctx: SessionContext, _req: AuthorRequest) -> AuthorResponse {
+        AuthorResponse { status: .PassAdd }
+    }
+
+    fn on_acct_request(mut _h: VersionCaptureHandler, _ctx: SessionContext, _req: AcctRequest) -> AcctReply {
+        AcctReply { status: .Success }
+    }
+}
+
+priv fn serve_bad_round1_authen_reply(
+    listener: std.os.Fd,
+    secret: str,
+) -> u8 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { e => fail .Io(e) }
+    defer std.sys.Net.close_quiet(move conn)
+    let (h1, _b1) = read_packet_from_fd(conn, secret, false, 2000u32)?
+    let w1: Vec<u8> = encode_server_reply(h1, [0x01u8], secret, true)?
+    std.sys.Net.send(conn, w1.view_of()) catch { e => fail .Io(e) }
+    0u8
+}
+
+test "review-fix 9: run_one_ascii_session uses fresh per-round deadline, authen_type version, and drops socket on decode/encode errors" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let secret: str = "ascii-fix-key"
+        let srv: TcpServer = TcpServer.bind_with_secret(
+            TcpServerOptions { bind: std.sys.SocketAddr.localhost(0u16), single_connect: true, timeout_ms: 3000u32 },
+            secret,
+        )?
+        defer TcpServer.close(move srv)
+        let port: u16 = srv.local_port()?
+
+        // Case 1 (TCP): Prompter takes 180ms with timeout_ms = 120ms -> succeeds thanks to fresh per-round deadline,
+        // and AuthenStart { authen_type: .Pap } uses VERSION_MINOR_ONE!
+        let (rep_tcp, seen_ver_tcp): (AuthenReply, u8) = scope {
+            let c_task = fork {
+                let c: TcpClient = TcpClient.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(port),
+                    secret: secret.clone(),
+                    timeout_ms: 120u32,
+                    single_connect: true,
+                })?
+                defer TcpClient.close(move c)
+                let p: SlowPromptPrompter = SlowPromptPrompter { delay_ms: 180u64, reply_msg: "slow-pw" }
+                c.authenticate_ascii_interactive(
+                    AuthenStart { action: .Login, authen_type: .Pap, service: .Login, user: "alice" },
+                    mut p,
+                )?
+            }
+            let h: VersionCaptureHandler = VersionCaptureHandler {}
+            let srv_res = try srv.serve_one(mut h)
+            let rep = c_task.join()?
+            let _ = srv_res?
+            (rep, h.seen_version)
+        }
+        assert rep_tcp.status is .Pass && rep_tcp.server_msg == "slow-ok"
+        assert seen_ver_tcp == VERSION_MINOR_ONE
+
+        // Case 2 (TCP): encode_authen_continue error drops socket!
+        let too_big: str = make_long_str(65_536u64)
+        let (cont_err, cont_fd_dropped): (Result<AuthenReply, Error>, bool) = scope {
+            let c_task = fork {
+                let c: TcpClient = TcpClient.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(port),
+                    secret: secret.clone(),
+                    timeout_ms: 2000u32,
+                    single_connect: true,
+                })?
+                defer TcpClient.close(move c)
+                let p: SlowPromptPrompter = SlowPromptPrompter { delay_ms: 0u64, reply_msg: too_big.clone() }
+                let r = try c.authenticate_ascii_interactive(
+                    AuthenStart { action: .Login, authen_type: .Ascii, service: .Login, user: "alice" },
+                    mut p,
+                )
+                let dropped: bool = c.borrow_fd() is .None
+                (r, dropped)
+            }
+            let h: VersionCaptureHandler = VersionCaptureHandler {}
+            let _ = try srv.serve_one(mut h)
+            c_task.join()?
+        }
+        assert cont_err is .Err(.FieldTooLong)
+        assert cont_fd_dropped
+
+        // Case 3 (TCP): Round-1 malformed reply decode error drops socket!
+        let bad_l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move bad_l)
+        let bad_port: u16 = std.sys.Net.local_port(bad_l)?
+        let (r1_err, r1_fd_dropped): (Result<AuthenReply, Error>, bool) = scope {
+            let s_task = fork { serve_bad_round1_authen_reply(bad_l, secret)? }
+            let cli_res = try {
+                let c: TcpClient = TcpClient.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(bad_port),
+                    secret: secret.clone(),
+                    timeout_ms: 2000u32,
+                    single_connect: true,
+                })?
+                defer TcpClient.close(move c)
+                let p: SlowPromptPrompter = SlowPromptPrompter { delay_ms: 0u64, reply_msg: "pw" }
+                let r = try c.authenticate_ascii_interactive(
+                    AuthenStart { action: .Login, authen_type: .Ascii, service: .Login, user: "alice" },
+                    mut p,
+                )
+                let dropped: bool = c.borrow_fd() is .None
+                (r, dropped)
+            }
+            let _ = s_task.join()?
+            cli_res?
+        }
+        assert r1_err is .Err(.Truncated)
+        assert r1_fd_dropped
+
+        // Case 4 (TLS): Prompter takes 180ms with timeout_ms = 120ms + authen_type .Chap -> VERSION_MINOR_ONE & Pass,
+        // and encode_authen_continue error drops TLS connection!
+        let (leaf_der, ca_der): (Vec<u8>, Vec<u8>) = make_tacacs_loopback_certs()?
+        let scfg: tls.ServerConfig = make_tacacs_tls_server_cfg(leaf_der.view_of(), ca_der.view_of(), [])?
+        let tls_srv: TlsServer = TlsServer.bind(
+            TlsServerOptions {
+                bind: std.sys.SocketAddr.localhost(0u16),
+                single_connect: true,
+                require_alpn: true,
+                timeout_ms: 3000u32,
+            },
+            move scfg,
+        )?
+        defer TlsServer.close(move tls_srv)
+        let tls_port: u16 = tls_srv.local_port()?
+
+        let (rep_tls, seen_ver_tls): (AuthenReply, u8) = scope {
+            let c_task = fork {
+                let roots: tls.TrustStore = make_roots_from_der(ca_der.view_of())?
+                let tc: TlsClient = TlsClient.open_with_roots(
+                    TlsClientOptions {
+                        server: std.sys.SocketAddr.localhost(tls_port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 120u32,
+                        single_connect: true,
+                        require_alpn: true,
+                    },
+                    move roots,
+                )?
+                defer TlsClient.close(move tc)
+                let p: SlowPromptPrompter = SlowPromptPrompter { delay_ms: 180u64, reply_msg: "slow-pw" }
+                tc.authenticate_ascii_interactive(
+                    AuthenStart { action: .Login, authen_type: .Chap, service: .Login, user: "alice" },
+                    mut p,
+                )?
+            }
+            let h: VersionCaptureHandler = VersionCaptureHandler {}
+            let srv_res = try tls_srv.serve_one(mut h)
+            let rep = c_task.join()?
+            let _ = srv_res?
+            (rep, h.seen_version)
+        }
+        assert rep_tls.status is .Pass && rep_tls.server_msg == "slow-ok"
+        assert seen_ver_tls == VERSION_MINOR_ONE
+
+        let (tls_cont_err, tls_cont_dropped): (Result<AuthenReply, Error>, bool) = scope {
+            let c_task = fork {
+                let roots: tls.TrustStore = make_roots_from_der(ca_der.view_of())?
+                let tc: TlsClient = TlsClient.open_with_roots(
+                    TlsClientOptions {
+                        server: std.sys.SocketAddr.localhost(tls_port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 2000u32,
+                        single_connect: true,
+                        require_alpn: true,
+                    },
+                    move roots,
+                )?
+                defer TlsClient.close(move tc)
+                let p: SlowPromptPrompter = SlowPromptPrompter { delay_ms: 0u64, reply_msg: too_big.clone() }
+                let r = try tc.authenticate_ascii_interactive(
+                    AuthenStart { action: .Login, authen_type: .Ascii, service: .Login, user: "alice" },
+                    mut p,
+                )
+                let dropped: bool = tc.borrow_fd() is .None
+                (r, dropped)
+            }
+            let h: VersionCaptureHandler = VersionCaptureHandler {}
+            let _ = try tls_srv.serve_one(mut h)
+            c_task.join()?
+        }
+        assert tls_cont_err is .Err(.FieldTooLong)
+        assert tls_cont_dropped
+    }
+}

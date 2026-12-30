@@ -1,8 +1,8 @@
-/// UDP RADIUS client service, reusable pooled [[UdpClient]], live `std.sys.Net` layer, and deterministic mock layer.
+/// UDP RADIUS client service, reusable [[UdpClient]], multi-round `Access-Challenge`/`State`
+/// correlation, live `std.sys.Net` layer, and deterministic mock layer (`namespace net.radius`).
 namespace net.radius
 
 /// Configuration for a RADIUS UDP exchange.
-@derive(std.Eq, std.Show)
 pub struct ClientOptions {
     pub server: std.sys.SocketAddr,
     pub secret: str,
@@ -12,6 +12,74 @@ pub struct ClientOptions {
     pub attempts: u8 = 3,
     /// Send and require RFC 2869 `Message-Authenticator` (recommended against Blast-RADIUS).
     pub require_message_authenticator: bool = true,
+    /// Strict Blast-RADIUS check: when `Message-Authenticator` is present, require it to be the
+    /// very first attribute (offset 20). Defaults to `false` for compatibility with legacy servers;
+    /// use [[ClientOptions.strict_blast_radius]] to enforce strict ordering.
+    pub require_ma_first: bool = false,
+}
+
+pub impl std.Eq for ClientOptions {
+    fn eq(a: ClientOptions, b: ClientOptions) -> bool {
+        a.server == b.server
+            && std.crypto.ct_eq(a.secret, b.secret)
+            && a.timeout_ms == b.timeout_ms
+            && a.attempts == b.attempts
+            && a.require_message_authenticator == b.require_message_authenticator
+            && a.require_ma_first == b.require_ma_first
+    }
+}
+
+pub impl std.Show for ClientOptions {
+    fn show(o: ClientOptions, mut out: str) {
+        out.push("ClientOptions { server: ")
+        std.Show.show(o.server, mut out)
+        out.push(", secret: <redacted>, timeout_ms: ")
+        std.Show.show(o.timeout_ms, mut out)
+        out.push(", attempts: ")
+        std.Show.show(o.attempts, mut out)
+        out.push(", require_message_authenticator: ")
+        std.Show.show(o.require_message_authenticator, mut out)
+        out.push(", require_ma_first: ")
+        std.Show.show(o.require_ma_first, mut out)
+        out.push(" }")
+    }
+}
+
+/// Builds [[ClientOptions]] enforcing strict Blast-RADIUS (CVE-2024-3596) verification:
+/// `Message-Authenticator` required and must appear at attribute offset 20.
+pub fn ClientOptions.strict_blast_radius(
+    server: std.sys.SocketAddr,
+    secret: str,
+) -> ClientOptions {
+    ClientOptions {
+        server,
+        secret: secret.clone(),
+        require_message_authenticator: true,
+        require_ma_first: true,
+    }
+}
+
+/// Builds the effective [[DecodePolicy]] for responses received under `options`.
+///
+/// Per RFC 2869 §5.19, accounting responses (`is_acct == true`) omit `Message-Authenticator`.
+pub fn ClientOptions.decode_policy(
+    options: ClientOptions,
+    is_acct: bool,
+    max_packet_len: u64,
+) -> DecodePolicy {
+    if is_acct {
+        DecodePolicy {
+            require_message_authenticator: false,
+            require_ma_first: false,
+            max_packet_len,
+        }
+    } else {
+        DecodePolicy {
+            require_message_authenticator: options.require_message_authenticator,
+            require_ma_first: options.require_ma_first,
+            max_packet_len,
+        }
+    }
 }
 
 /// Generates a 16-byte random Request Authenticator via `std.sys.Random`.
@@ -23,30 +91,27 @@ pub fn random_authenticator() -> [u8; 16] needs { std.sys.Random } fails { Error
     out
 }
 
+/// Waits on `poller` until at least one event is ready or monotonic `deadline_ns` expires,
+/// transparently retrying when the kernel wait is interrupted by a signal (`EINTR`).
 priv fn wait_on_poller(
     mut poller: std.sys.Poller,
-    timeout_ns: u64,
+    deadline_ns: u64,
 ) -> bool needs { std.sys.Poll } fails { Error } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
-        e => fail .Io(e)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            e => fail .Io(e)
+        }
+        if ready > 0 { return true }
+        if !poller.was_interrupted() { return false }
     }
-    ready > 0
 }
 
-/// Executes one RADIUS UDP request/response exchange on an already-bound non-blocking socket and
-/// registered poller, ignoring stray/mismatched/unauthenticated datagrams until each attempt's
-/// deadline expires.
-priv fn exchange_on_socket(
-    fd: std.os.Fd,
-    mut poller: std.sys.Poller,
-    options: ClientOptions,
-    pkt: Packet,
-) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
-    let secret: [u8] = options.secret
-    if secret.len() == 0 { fail .InvalidSecret }
-
-    let req: Packet = pkt
+priv fn ensure_request_authenticator(mut req: Packet) needs { std.sys.Random } fails { Error } {
     if !req.code.uses_md5_request_auth() {
         let all_zero: bool = true
         for i in 0..16u64 {
@@ -56,26 +121,49 @@ priv fn exchange_on_socket(
             req.authenticator = random_authenticator()?
         }
     }
+}
+
+priv fn should_send_request_ma(req: Packet, require_ma: bool) -> bool {
+    if req.code is .AccountingRequest {
+        false
+    } else {
+        require_ma
+            || (req.code is .StatusServer)
+            || (req.find_attr(ATTR_EAP_MESSAGE) is .Some(_))
+    }
+}
+
+/// Executes one RADIUS UDP request/response exchange on an already-bound non-blocking socket and
+/// registered poller, ignoring stray/mismatched/unauthenticated datagrams until each attempt's
+/// deadline expires, and enforcing RFC response-code pairing on authenticated matching replies.
+priv fn exchange_on_socket(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    options: ClientOptions,
+    secret: [u8],
+    pkt: Packet,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if secret.len() == 0 { fail .InvalidSecret }
+
+    let req: Packet = Packet {
+        code: pkt.code,
+        id: pkt.id,
+        authenticator: pkt.authenticator,
+        attrs: clone_attrs(pkt.attrs),
+    }
+    ensure_request_authenticator(mut req)?
 
     // RFC 2869 §5.19 / RFC 3579 §3.2: Message-Authenticator MUST NOT be auto-injected into
     // Accounting-Request, and standard accounting servers omit it from Accounting-Response.
     let is_acct: bool = req.code is .AccountingRequest
-    let send_ma: bool = if is_acct {
-        false
-    } else {
-        options.require_message_authenticator
-            || (req.code is .StatusServer)
-            || (req.find_attr(ATTR_EAP_MESSAGE) is .Some(_))
-    }
-    let require_resp_ma: bool = if is_acct {
-        false
-    } else {
-        options.require_message_authenticator
-    }
+    let send_ma: bool = should_send_request_ma(req, options.require_message_authenticator)
+    let resp_policy: DecodePolicy = options.decode_policy(is_acct, MAX_PACKET_LEN)
+
     let wire: Vec<u8> = encode_request(req, secret, send_ma)?
     let req_auth: [u8; 16] = [0u8; 16]
     for i in 0..16u64 { req_auth[i] = wire[4 + i] }
     let want_id: u8 = wire[1]
+    let req_code: Code = req.code
 
     let max_tries: u64 = if options.attempts == 0 { 1 } else { options.attempts.to_u64() }
     let eff_ms: u64 = if options.timeout_ms == 0 { 1 } else { options.timeout_ms.to_u64() }
@@ -87,10 +175,8 @@ priv fn exchange_on_socket(
         let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), attempt_ns)
 
         loop {
-            let now: u64 = std.perf.now_ns()
-            if now >= deadline_ns { break }
-            let rem_ns: u64 = deadline_ns - now
-            let got_ready: bool = wait_on_poller(mut poller, rem_ns)?
+            if std.perf.now_ns() >= deadline_ns { break }
+            let got_ready: bool = wait_on_poller(mut poller, deadline_ns)?
             if !got_ready { break }
 
             // Drain queued datagrams, ignoring stray/spoofed/stale packets while enforcing the
@@ -107,15 +193,18 @@ priv fn exchange_on_socket(
                 if info.addr != options.server {
                     continue
                 }
-                let dec_res = try decode_response(
+                let dec_res = try decode_response_with(
                     rx.view_of(),
                     req_auth,
                     secret,
-                    require_resp_ma,
+                    resp_policy,
                 )
                 match dec_res {
                     .Ok(resp) => {
                         if resp.id == want_id {
+                            if !resp.code.is_valid_response_for(req_code) {
+                                fail .UnexpectedCode { expected_for: req_code, got: resp.code }
+                            }
                             return resp
                         }
                     },
@@ -126,6 +215,49 @@ priv fn exchange_on_socket(
     }
 
     fail .Timeout
+}
+
+/// Correlation state for multi-round `Access-Request` / `Access-Challenge` dialogues (EAP,
+/// OTP/MFA, challenge-response), propagating `State` (Type 24) across rounds per RFC 2865 §5.24.
+@derive(std.Eq, std.Show)
+pub struct ChallengeSession {
+    /// Latest opaque `State` (Type 24) received from the server, if present.
+    pub state: Option<Vec<u8>> = .None,
+    /// Number of `Access-Challenge` rounds observed so far.
+    pub rounds: u32 = 0u32,
+    /// Maximum `Access-Challenge` rounds permitted before failing `.MaxChallengeRounds`.
+    pub max_rounds: u32 = 32u32,
+}
+
+/// Creates a fresh [[ChallengeSession]] allowing up to `max_rounds` challenges (minimum `1`).
+pub fn ChallengeSession.new(max_rounds: u32) -> ChallengeSession {
+    let eff: u32 = if max_rounds == 0u32 { 1u32 } else { max_rounds }
+    ChallengeSession { max_rounds: eff }
+}
+
+/// Records an incoming `Access-Challenge`, updating `s.state` from `State` (Type 24) and
+/// enforcing `s.max_rounds`.
+pub fn ChallengeSession.record_challenge(mut s: ChallengeSession, challenge: Packet) fails { Error } {
+    s.rounds = s.rounds.saturating_add(1u32)
+    if s.rounds > s.max_rounds { fail .MaxChallengeRounds }
+    s.state = match challenge.find_attr(ATTR_STATE) {
+        .Some(a) => .Some(a.value.clone()),
+        .None => .None,
+    }
+}
+
+/// Attaches the currently tracked `State` (Type 24) attribute (if any) to `pkt`.
+pub fn ChallengeSession.attach_state(s: ChallengeSession, mut pkt: Packet) {
+    if s.state is .Some(st) {
+        pkt.replace_attr(Attribute.bytes(ATTR_STATE, st.view_of()))
+    }
+}
+
+/// Callback trait for driving multi-round `Access-Challenge` exchanges on [[UdpClient.exchange_challenge_loop]].
+pub trait ChallengeHandler {
+    /// Builds the attribute list for the next `Access-Request` in response to `challenge`.
+    /// Any server `State` (Type 24) is attached automatically by [[ChallengeSession]].
+    fn on_challenge(mut h: Self, challenge: Packet) -> Vec<Attribute> fails { Error }
 }
 
 priv linear struct ClientGuard {}
@@ -140,6 +272,7 @@ pub struct UdpClient {
     pub options: ClientOptions,
     priv fd: std.os.Fd,
     priv poller: std.sys.Poller,
+    priv secret_bytes: Vec<u8>,
     priv next_pkt_id: u8,
 }
 
@@ -178,13 +311,21 @@ pub fn UdpClient.open(
         if close_res is .Err(ce) { fail .Io(ce) }
         fail .Io(e)
     }
+    let stored_opts: ClientOptions = options.clone()
+    stored_opts.secret = ""
     UdpClient {
         guard: ClientGuard {},
-        options: options.clone(),
+        options: stored_opts,
         fd,
         poller,
+        secret_bytes: std.bytes.of_str(options.secret),
         next_pkt_id: 0u8,
     }
+}
+
+/// Borrows `c`'s underlying UDP socket descriptor for external poller integration or inspection.
+pub fn UdpClient.borrow_fd(c: UdpClient) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
 }
 
 /// Allocates the next wrapping 8-bit RADIUS packet Identifier (`0..=255`).
@@ -200,12 +341,53 @@ pub fn UdpClient.exchange(
     mut c: UdpClient,
     pkt: Packet,
 ) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
-    exchange_on_socket(c.fd, mut c.poller, c.options, pkt)?
+    exchange_on_socket(c.fd, mut c.poller, c.options, c.secret_bytes.view_of(), pkt)?
 }
 
-/// Closes `c`'s underlying poller and UDP socket.
+/// Executes one `Access-Request` step in a multi-round `Access-Challenge` session, automatically
+/// allocating a fresh packet ID and Request-Authenticator, echoing `session.state`, and recording
+/// any returned `Access-Challenge` `State` attribute.
+pub fn UdpClient.challenge_step(
+    mut c: UdpClient,
+    mut session: ChallengeSession,
+    move attrs: Vec<Attribute>,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let id: u8 = c.next_id()
+    let req_auth: [u8; 16] = random_authenticator()?
+    let req: Packet = Packet { code: .AccessRequest, id, authenticator: req_auth, attrs }
+    session.attach_state(mut req)
+    let resp: Packet = c.exchange(req)?
+    if resp.code is .AccessChallenge {
+        session.record_challenge(resp)?
+    }
+    resp
+}
+
+/// Drives a complete multi-round `Access-Request` / `Access-Challenge` exchange until the server
+/// replies with `Access-Accept` or `Access-Reject` (or `max_rounds` is exceeded), automatically
+/// correlating `State` (Type 24) across every round.
+pub fn UdpClient.exchange_challenge_loop<H: ChallengeHandler>(
+    mut c: UdpClient,
+    mut handler: H,
+    move initial_attrs: Vec<Attribute>,
+    max_rounds: u32,
+) -> Packet needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let session: ChallengeSession = ChallengeSession.new(max_rounds)
+    let cur_attrs: Vec<Attribute> = initial_attrs
+    loop {
+        let resp: Packet = c.challenge_step(mut session, move cur_attrs)?
+        if resp.code is .AccessChallenge {
+            cur_attrs = handler.on_challenge(resp)?
+            continue
+        }
+        return resp
+    }
+}
+
+/// Wipes the shared secret buffer and closes `c`'s underlying poller and UDP socket.
 pub fn UdpClient.close(move c: UdpClient) needs { std.sys.Net, std.sys.Poll } {
-    let UdpClient { guard, options: _, fd, poller, next_pkt_id: _ } = move c
+    let UdpClient { guard, options: _, fd, poller, secret_bytes, next_pkt_id: _ } = move c
+    std.crypto.Wipe.wipe_in_place(mut secret_bytes)
     match (try std.sys.Poll.close(mut poller)) {
         .Ok(_) => (),
         .Err(_) => (),
@@ -313,6 +495,93 @@ pub fn access_request_chap(
     }
     let pkt: Packet = Packet { code: .AccessRequest, id, authenticator: req_auth, attrs }
     Radius.exchange(options, pkt)?
+}
+
+/// Builds and sends an RFC 2548 / RFC 2759 MS-CHAPv2 `Access-Request` with explicit
+/// `auth_challenge` and `peer_challenge` (useful for deterministic mutual-auth verification via
+/// [[mschap2_verify_accept]]).
+pub fn access_request_mschap2_with_challenges(
+    options: ClientOptions,
+    id: u8,
+    username: str,
+    password: str,
+    auth_challenge: [u8; 16],
+    peer_challenge: [u8; 16],
+    extra_attrs: Vec<Attribute>,
+) -> Packet needs { Radius, std.sys.Random } fails { Error } {
+    let req_auth: [u8; 16] = random_authenticator()?
+    let nt_hash: [u8; 16] = nt_password_hash(password)
+    let nt_resp: [u8; 24] = mschap2_nt_response(auth_challenge, peer_challenge, username, nt_hash)
+    std.crypto.Wipe.wipe_in_place(mut nt_hash)
+
+    let ms_resp: Mschap2Response = Mschap2Response {
+        ident: id,
+        flags: 0u8,
+        peer_challenge,
+        nt_response: nt_resp,
+    }
+    let ch_vsa: Attribute = Attribute.vsa(VENDOR_MICROSOFT, MS_ATTR_CHAP_CHALLENGE, auth_challenge)?
+    let resp_vsa: Attribute = Attribute.vsa(VENDOR_MICROSOFT, MS_ATTR_CHAP2_RESPONSE, ms_resp.to_bytes())?
+
+    let attrs: Vec<Attribute> = Vec.with_capacity(extra_attrs.len() + 3)
+    attrs.push(Attribute.text(ATTR_USER_NAME, username))
+    attrs.push(move ch_vsa)
+    attrs.push(move resp_vsa)
+    for i in 0..extra_attrs.len() {
+        attrs.push(Attribute { kind: extra_attrs[i].kind, value: extra_attrs[i].value.clone() })
+    }
+    let pkt: Packet = Packet { code: .AccessRequest, id, authenticator: req_auth, attrs }
+    Radius.exchange(options, pkt)?
+}
+
+/// Builds and sends an RFC 2548 / RFC 2759 MS-CHAPv2 `Access-Request` through the active
+/// [[Radius]] layer using fresh random authenticator and peer challenges.
+pub fn access_request_mschap2(
+    options: ClientOptions,
+    id: u8,
+    username: str,
+    password: str,
+    extra_attrs: Vec<Attribute>,
+) -> Packet needs { Radius, std.sys.Random } fails { Error } {
+    let auth_challenge: [u8; 16] = random_authenticator()?
+    let peer_challenge: [u8; 16] = random_authenticator()?
+    access_request_mschap2_with_challenges(
+        options,
+        id,
+        username,
+        password,
+        auth_challenge,
+        peer_challenge,
+        extra_attrs,
+    )?
+}
+
+/// Verifies the server's RFC 2548 §2.3.3 `MS-CHAP2-Success` VSA (`S=<40 hex>`) in an
+/// `Access-Accept` packet in constant time for MS-CHAPv2 mutual authentication.
+pub fn mschap2_verify_accept(
+    resp: Packet,
+    ident: u8,
+    username: str,
+    password: str,
+    auth_challenge: [u8; 16],
+    peer_challenge: [u8; 16],
+) -> bool {
+    if !(resp.code is .AccessAccept) { return false }
+    let .Some(succ) = resp.find_vsa(VENDOR_MICROSOFT, MS_ATTR_CHAP2_SUCCESS) else { return false }
+    if succ.value.len() != 43 || succ.value[0] != ident { return false }
+
+    let nt_hash: [u8; 16] = nt_password_hash(password)
+    let nt_resp: [u8; 24] = mschap2_nt_response(auth_challenge, peer_challenge, username, nt_hash)
+    let expected_digest: [u8; 20] = mschap2_authenticator_response(
+        nt_hash,
+        nt_resp,
+        peer_challenge,
+        auth_challenge,
+        username,
+    )
+    std.crypto.Wipe.wipe_in_place(mut nt_hash)
+    let expected_str: str = mschap2_format_success(expected_digest)
+    std.crypto.ct_eq(succ.value.view_of()[1..43], expected_str)
 }
 
 /// Sends an RFC 2866 `Accounting-Request` through the active [[Radius]] layer.

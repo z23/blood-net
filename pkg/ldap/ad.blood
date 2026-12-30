@@ -32,19 +32,69 @@ pub enum AdBindSubcode {
 }
 
 /// Encodes `password` for Active Directory's `unicodePwd` attribute: wrapped in double quotes
-/// (`"password"`) and encoded as UTF-16LE bytes (MS-ADTS §3.1.1.3.1.5.1).
+/// (`"password"`) and encoded as UTF-16LE bytes (MS-ADTS §3.1.1.3.1.5.1), wiping any temporary
+/// password buffer before returning.
 pub fn encode_ad_unicode_pwd(password: str) -> Vec<u8> {
-    let quoted: str = "\""
-    quoted.push(password)
-    quoted.push("\"")
-    let units: Vec<u16> = std.utf16.utf8_to_utf16(quoted)
-    let out: Vec<u8> = Vec.with_capacity(units.len() * 2u64)
-    for i in 0..units.len() {
-        let u: u16 = units[i]
-        out.push((u & 0xffu16).to_u8())
-        out.push(((u >> 8u16) & 0xffu16).to_u8())
+    let raw: [u8] = password
+    let tmp: Vec<u8> = Vec.with_capacity(raw.len() + 2u64)
+    tmp.push(0x22u8)
+    for i in 0..raw.len() { tmp.push(raw[i]) }
+    tmp.push(0x22u8)
+
+    let out: Vec<u8> = Vec.with_capacity(tmp.len() * 2u64)
+    let i: u64 = 0u64
+    let n: u64 = tmp.len()
+    while i < n {
+        let b0: u8 = tmp[i]
+        if b0 < 0x80u8 {
+            out.push(b0)
+            out.push(0x00u8)
+            i += 1u64
+        } else if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+            let cp: u32 = ((b0 & 0x1fu8).to_u32() << 6u32) | (tmp[i + 1u64] & 0x3fu8).to_u32()
+            out.push((cp & 0xffu32).to_u8())
+            out.push(((cp >> 8u32) & 0xffu32).to_u8())
+            i += 2u64
+        } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+            let cp: u32 = ((b0 & 0x0fu8).to_u32() << 12u32)
+                | ((tmp[i + 1u64] & 0x3fu8).to_u32() << 6u32)
+                | (tmp[i + 2u64] & 0x3fu8).to_u32()
+            out.push((cp & 0xffu32).to_u8())
+            out.push(((cp >> 8u32) & 0xffu32).to_u8())
+            i += 3u64
+        } else if (b0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((tmp[i + 1u64] & 0x3fu8).to_u32() << 12u32)
+                | ((tmp[i + 2u64] & 0x3fu8).to_u32() << 6u32)
+                | (tmp[i + 3u64] & 0x3fu8).to_u32()
+            let adj: u32 = cp - 0x1_0000u32
+            let hi: u32 = 0xd800u32 + (adj >> 10u32)
+            let lo: u32 = 0xdc00u32 + (adj & 0x3ffu32)
+            out.push((hi & 0xffu32).to_u8())
+            out.push(((hi >> 8u32) & 0xffu32).to_u8())
+            out.push((lo & 0xffu32).to_u8())
+            out.push(((lo >> 8u32) & 0xffu32).to_u8())
+            i += 4u64
+        } else {
+            out.push(0xfdu8)
+            out.push(0xffu8)
+            i += 1u64
+        }
     }
+    std.crypto.Wipe.wipe_in_place(mut tmp)
     out
+}
+
+/// Wipes every attribute value byte buffer inside a [[ModifyRequest]] (e.g. `unicodePwd` secrets).
+pub fn wipe_modify_request(mut req: ModifyRequest) {
+    for i in 0..req.changes.len() {
+        for j in 0..req.changes[i].values.len() {
+            let v: Vec<u8> = std.Vec.replace(mut req.changes[i].values, j, []) catch {
+                std.NotFound {} => continue,
+            }
+            std.crypto.Wipe.wipe_in_place(mut v)
+        }
+    }
 }
 
 /// Builds the two-change [[ModifyRequest]] Active Directory requires for user-initiated password
@@ -270,4 +320,98 @@ pub fn extract_group_cn(dn_str: str) -> Option<str> {
         .Ok(dn) => dn.leaf_value("cn"),
         .Err(_) => .None,
     }
+}
+
+/// Parsed Active Directory ranged attribute option (MS-ADTS §3.1.1.3.1.3.3, e.g. `member;range=0-1499`
+/// or terminal `member;range=1500-*`).
+@derive(std.Eq, std.Show)
+pub struct RangedAttr {
+    pub base_name: str,
+    pub low: u64,
+    /// Inclusive upper index of the returned range, or `.None` when the server returned `*` (final range).
+    pub high: Option<u64>,
+}
+
+/// Parses an Active Directory ranged attribute description such as `member;range=0-1499` or
+/// `member;range=1500-*`, returning `.None` for non-ranged attributes.
+pub fn parse_ranged_attr_name(name: str) -> Option<RangedAttr> {
+    let raw: [u8] = name
+    let n: u64 = raw.len()
+    let semi_opt: Option<u64> = .None
+    for i in 0..n {
+        if raw[i] == ';' {
+            semi_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(first_semi) = semi_opt else { return .None }
+    if first_semi == 0u64 { return .None }
+    let base_name: str = name[0..first_semi].clone()
+
+    // Scan `;`-separated options for `range=<low>-<high|*>`.
+    let pos: u64 = first_semi + 1u64
+    while pos < n {
+        let end: u64 = pos
+        while end < n && raw[end] != ';' { end += 1u64 }
+        if end - pos > 6u64 && eq_ascii_ci_at(raw, pos, b"range=") {
+            let range_start: u64 = pos + 6u64
+            let dash_opt: Option<u64> = .None
+            for j in range_start..end {
+                if raw[j] == '-' {
+                    dash_opt = .Some(j)
+                    break
+                }
+            }
+            let .Some(dash) = dash_opt else { return .None }
+            if dash == range_start || dash + 1u64 >= end { return .None }
+            let low: u64 = std.num.parse_u64(name[range_start..dash]) catch {
+                std.Malformed {} | std.Overflow {} => return .None,
+            }
+            let hi_str: view str = name[(dash + 1u64)..end]
+            let high: Option<u64> = if hi_str == "*" {
+                .None
+            } else {
+                let v: u64 = std.num.parse_u64(hi_str) catch {
+                    std.Malformed {} | std.Overflow {} => return .None,
+                }
+                if v < low { return .None }
+                .Some(v)
+            }
+            return .Some(RangedAttr { base_name, low, high })
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    .None
+}
+
+/// Returns `true` when `name` has base attribute `attr_name` (ASCII case-insensitive) and carries
+/// a `;range=` option (even if malformed or out-of-range).
+priv fn has_ranged_option_for(name: str, attr_name: str) -> bool {
+    let raw: [u8] = name
+    let n: u64 = raw.len()
+    let semi_opt: Option<u64> = .None
+    for i in 0..n {
+        if raw[i] == ';' {
+            semi_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(first_semi) = semi_opt else { return false }
+    if first_semi == 0u64 { return false }
+    if !name[0..first_semi].eq_ignore_ascii_case(attr_name) { return false }
+    let pos: u64 = first_semi + 1u64
+    while pos < n {
+        let end: u64 = pos
+        while end < n && raw[end] != ';' { end += 1u64 }
+        if end - pos >= 6u64 && eq_ascii_ci_at(raw, pos, b"range=") {
+            return true
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    false
+}
+
+/// Formats an Active Directory ranged attribute request token (e.g. `member;range=1500-*`).
+pub fn format_ranged_attr_request(base_name: str, low: u64) -> str {
+    "${base_name};range=${low}-*"
 }

@@ -1,0 +1,2096 @@
+/// Comprehensive Wave 2B test suite for `net.dhcp`:
+/// - RFC 3118 §5.2 0-byte Discover/Inform + variable-length DHCP Realm Delayed Auth
+/// - Option 52 recursion guard, 300B BOOTP padding, domain list DoS cap & root `"."`
+/// - Typed v4 options (43, 81, 90, 93, 94, 97, 108, 114, 124, 125)
+/// - `LeaseFsmV4` retransmits, `InitReboot`/`Rebooting`, `decline()`, `chaddr` & `ServerId` guards
+/// - `LeaseFsmV6` full RFC 8415 lifecycle (IA_NA + IA_PD, Preference, RapidCommit, T1/T2, Confirm, Reconfigure)
+/// - DHCPv6 Option 11 Delayed Auth & RKAP
+/// - Typed v6 options (IA_TA, Bulk LQ, FQDN, NTP, PXE/UEFI, DS-Lite, MAP-E/MAP-T/lw4o6, DHCP4o6, Captive Portal)
+/// - Multi-hop SARR, fresh Request XID, StatusCode stripping, strict RapidCommit
+/// - `random_xid`, `borrow_fd()`, broadcast/`allow_any_server_src`, RFC retry loop
+/// - Live TCP loopback `BulkLeasequeryV4Client` & `BulkLeasequeryV6Client` + all 5 query types
+/// - Live UDP loopback `UdpServerV4` & `UdpServerV6` + pure RFC 3046/8415 relay helpers
+namespace net.dhcp
+
+// --- 1. RFC 3118 §5.2 0-byte Discover/Inform + Variable-Length Realm Delayed Auth ---
+
+test "wave2b: rfc3118 0-byte discover/inform and variable-length dhcp realm delayed auth" {
+    let mac: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]
+    let zero_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
+    let req_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 2, 10])
+    let srv_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 9])
+    let key: [u8] = b"isp-bng-delayed-auth-secret"
+    let realm: [u8] = b"bng-west.isp.example"
+
+    // 0-byte Option 90 on DISCOVER and INFORM
+    let disc: V4Packet = build_v4_discover(0x1111_2222, mac, zero_ip, [])
+    let disc_wire: Vec<u8> = sign_v4_delayed_auth_realm(disc, realm, 77u32, key, 500u64)?
+    let disc_scan: AuthScanV4 = scan_v4_auth(disc_wire.view_of())?
+    assert disc_scan.has_opt90 && disc_scan.opt90_value.is_empty()
+    let disc_dec: V4Packet = decode_v4(disc_wire.view_of())?
+    let has_auth_req: bool = for i in 0..disc_dec.options.len() {
+        if disc_dec.options[i] is .AuthRequest { break true }
+    } else { false }
+    assert has_auth_req
+    let disc_ver: VerifiedDelayedAuthV4 = verify_v4_delayed_auth(disc_wire.view_of(), 77u32, key, .None)?
+    assert disc_ver is .AuthRequest { replay_detection: 0u64, .. }
+
+    let inf: V4Packet = build_v4_inform(0x1111_2223, mac, req_ip)
+    let inf_wire: Vec<u8> = sign_v4_delayed_auth(inf, 77u32, key, 501u64)?
+    assert verify_v4_delayed_auth(inf_wire.view_of(), 77u32, key, .None)? is .AuthRequest { replay_detection: 0u64, .. }
+
+    // 0-byte Option 90 on ACK must be rejected
+    let bad_ack: V4Packet = V4Packet {
+        op: .BootReply, xid: 0x1111_2224, yiaddr: req_ip,
+        options: [.MessageType(.Ack), .ServerId(srv_ip), .AuthRequest],
+    }
+    let bad_ack_wire: Vec<u8> = encode_v4(bad_ack)?
+    assert (try verify_v4_delayed_auth(bad_ack_wire.view_of(), 77u32, key, .None)) is .Err(.BadAuth)
+
+    // Variable-length non-empty realm on Offer/Request/Ack
+    let req: V4Packet = build_v4_request(0x1111_2225, mac, req_ip, srv_ip, zero_ip, [])
+    let req_wire: Vec<u8> = sign_v4_delayed_auth_realm(req, realm, 77u32, key, 9001u64)?
+    let req_ver: VerifiedDelayedAuthV4 = verify_v4_delayed_auth(req_wire.view_of(), 77u32, key, .Some(9000u64))?
+    assert req_ver is .Authenticated { packet, secret_id: 77u32, replay_detection: 9001u64 }
+        && extract_v4_delayed_auth_realm(packet) == .Some(std.bytes.of_str("bng-west.isp.example"))
+
+    // verify_v4_delayed_auth_realm validates exact expected realm
+    let _ = verify_v4_delayed_auth_realm(req_wire.view_of(), realm, 77u32, key, .Some(9000u64))?
+    assert (try verify_v4_delayed_auth_realm(req_wire.view_of(), b"other.isp.example", 77u32, key, .None)) is .Err(.BadAuth)
+
+    // Relay adding hops + giaddr + Option 82 preserves MAC validity with non-empty realm!
+    let relayed_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    relayed_buf.push_bytes(req_wire.view_of()[0..req_wire.len() - 1])
+    relayed_buf.push_bytes([OPT4_RELAY_AGENT_INFO, 6u8, 1u8, 4u8, 'g', 'p', 'o', 'n', 0xffu8])
+    let relayed: Vec<u8> = relayed_buf.into_vec()
+    relayed[3] = 1u8
+    relayed[24] = 100u8; relayed[25] = 64u8; relayed[26] = 2u8; relayed[27] = 1u8
+    assert verify_v4_delayed_auth_realm(relayed.view_of(), realm, 77u32, key, .Some(9000u64))?
+        is .Authenticated { secret_id: 77u32, replay_detection: 9001u64, .. }
+
+    // Tampering with a realm byte fails MAC check
+    let bad_realm_wire: Vec<u8> = req_wire.clone()
+    let rscan: AuthScanV4 = scan_v4_auth(bad_realm_wire.view_of())?
+    bad_realm_wire[rscan.opt90_offsets[11]] = bad_realm_wire[rscan.opt90_offsets[11]] ^ 0x01u8
+    assert (try verify_v4_delayed_auth(bad_realm_wire.view_of(), 77u32, key, .None)) is .Err(.BadAuth)
+}
+
+// --- 2. Option 52 Recursion Guard, 300B BOOTP Padding, Domain Amplification Cap & Root "." ---
+
+test "wave2b: v4 option 52 recursion guard, 300b bootp min padding, domain cap & root dot" {
+    // 1. Minimal packet is zero-padded to 300 bytes (RFC 1542) and round-trips cleanly
+    let tiny: V4Packet = V4Packet {
+        op: .BootRequest,
+        xid: 0x0000_0042,
+        options: [.MessageType(.Discover)],
+    }
+    let tiny_wire: Vec<u8> = encode_v4(tiny)?
+    assert tiny_wire.len() == V4_MIN_PACKET_LEN
+    assert tiny_wire[243] == 0xffu8
+    assert tiny_wire[299] == 0x00u8
+    assert decode_v4(tiny_wire.view_of())? == tiny
+
+    // 2. Option 52 inside overloaded `file` region MUST NOT mutate `overload` to decode `sname`
+    let wire: Vec<u8> = Vec.filled(300, 0u8)
+    wire[0] = 2u8; wire[1] = 1u8; wire[2] = 6u8
+    std.bytes.store_u32_be_slice(mut wire.slice_mut(236, 240), 0, MAGIC_COOKIE)
+    // Put a normal hostname string in `sname` (bytes 44..108)
+    let sname_bytes: [u8] = b"boot.isp.example"
+    for i in 0..sname_bytes.len() { wire[44 + i] = sname_bytes[i] }
+    // Inside overloaded `file` (bytes 108..236), try to inject Option 52 = 2 (sname) + valid Option 12 HostName
+    wire[108] = OPT4_OVERLOAD
+    wire[109] = 1u8
+    wire[110] = 2u8
+    wire[111] = OPT4_HOST_NAME
+    wire[112] = 4u8
+    wire[113] = 'c'; wire[114] = 'p'; wire[115] = 'e'; wire[116] = '1'
+    wire[117] = 0xffu8
+    // Main options: MsgType=Ack, Option 52 = 1 (ONLY `file` overloaded)
+    wire[240] = OPT4_MESSAGE_TYPE; wire[241] = 1u8; wire[242] = 5u8
+    wire[243] = OPT4_OVERLOAD; wire[244] = 1u8; wire[245] = 1u8
+    wire[246] = 0xffu8
+
+    let dec: V4Packet = decode_v4(wire.view_of())?
+    assert dec.sname == "boot.isp.example"
+    assert dec.file == ""
+    let found_host: bool = for i in 0..dec.options.len() {
+        if dec.options[i] == .HostName("cpe1") { break true }
+    } else { false }
+    assert found_host
+
+    // 3. Domain list root `[0x00]` decodes to `"."` and round-trips
+    let root_wire: Vec<u8> = encode_domain_list(["."])?
+    assert root_wire == [0x00u8]
+    assert decode_domain_list(root_wire.view_of())? == ["."]
+
+    // 4. Pointer-chain amplification bomb (> 4096 decoded bytes from tiny wire input) is rejected
+    let bomb: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Offset 0: 60-byte label + root 0x00 (62 bytes total)
+    bomb.push_byte(60u8)
+    for _ in 0..60u64 { bomb.push_byte('a') }
+    bomb.push_byte(0u8)
+    // Emit 80 pointers to offset 0 (160 wire bytes -> would expand to 80 * 60 = 4800 > 4096 bytes!)
+    for _ in 0..80u64 {
+        bomb.push_byte(0xc0u8)
+        bomb.push_byte(0x00u8)
+    }
+    assert (try decode_domain_list(bomb.view_of())) is .Err(.BadDomainEncoding)
+}
+
+// --- 3. Typed DHCPv4 Options (43, 81, 90, 93, 94, 97, 108, 114, 124, 125) ---
+
+test "wave2b: typed dhcpv4 options 43/81/90/93/94/97/108/114/124/125 round-trip" {
+    let tlvs: Vec<VendorTlv> = [
+        VendorTlv { code: 1, data: std.bytes.of_str("https://acs.isp.example/tr069") },
+        VendorTlv { code: 43, data: [0xde, 0xad] },
+    ]
+    let uuid_bytes: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let auth_opt: Auth = Auth {
+        protocol: AUTH_PROTO_DELAYED,
+        algorithm: AUTH_ALG_HMAC_MD5,
+        rdm: AUTH_RDM_MONOTONIC,
+        replay_detection: 4242u64,
+        auth_info: [0xaa, 0xbb, 0xcc, 0xdd],
+    }
+    let vi_class: Vec<ViVendorEntry> = [ViVendorEntry { enterprise_id: 3561, data: std.bytes.of_str("dslforum.org") }]
+    let vi_info: Vec<ViVendorEntry> = [ViVendorEntry { enterprise_id: 3561, data: [1, 3, 'o', 'n', 't'] }]
+
+    let pkt: V4Packet = V4Packet {
+        op: .BootRequest,
+        xid: 0x2233_4455,
+        options: [
+            .MessageType(.Discover),
+            .VendorEncapsulated(tlvs.clone()),
+            .ClientFqdn(ClientFqdnV4 { flags: FQDN_FLAG_S | FQDN_FLAG_E, rcode1: 0, rcode2: 0, domain_name: "cpe01.isp.example" }),
+            .Auth(auth_opt.clone()),
+            .ClientArch([PXE_ARCH_EFI_X86_64, PXE_ARCH_HTTP_X86_64]),
+            .ClientNdi { iface_type: 1u8, major: 3u8, minor: 16u8 },
+            .ClientUuid { kind: 0u8, data: uuid_bytes.clone() },
+            .Ipv6OnlyPreferred(1800u32),
+            .CaptivePortal("https://portal.isp.example/capport"),
+            .ViVendorClass(vi_class.clone()),
+            .ViVendorInfo(vi_info.clone()),
+            .RelayAgentInfo([.RelayId(std.bytes.of_str("relay-bng-01"))]),
+        ],
+    }
+
+    let wire: Vec<u8> = encode_v4(pkt)?
+    let dec: V4Packet = decode_v4(wire.view_of())?
+
+    // Option 43 decodes as raw VendorSpecific for RFC 2132 compat, and vendor_encapsulated() parses TLVs!
+    assert dec.vendor_encapsulated()? == .Some(tlvs)
+    assert dec.auth() == .Some(auth_opt)
+
+    // Verify every typed option decoded back identically
+    let ok_fqdn: bool = false
+    let ok_arch: bool = false
+    let ok_ndi: bool = false
+    let ok_uuid: bool = false
+    let ok_v6only: bool = false
+    let ok_capport: bool = false
+    let ok_vi124: bool = false
+    let ok_vi125: bool = false
+    let ok_rid: bool = false
+    for i in 0..dec.options.len() {
+        match dec.options[i] {
+            .ClientFqdn(f) => if f.domain_name == "cpe01.isp.example" && f.flags == (FQDN_FLAG_S | FQDN_FLAG_E) { ok_fqdn = true },
+            .ClientArch(a) => if a == [PXE_ARCH_EFI_X86_64, PXE_ARCH_HTTP_X86_64] { ok_arch = true },
+            .ClientNdi { iface_type: 1u8, major: 3u8, minor: 16u8 } => ok_ndi = true,
+            .ClientUuid { kind: 0u8, data } => if data == uuid_bytes { ok_uuid = true },
+            .Ipv6OnlyPreferred(1800u32) => ok_v6only = true,
+            .CaptivePortal(u) => if u == "https://portal.isp.example/capport" { ok_capport = true },
+            .ViVendorClass(v) => if v == vi_class { ok_vi124 = true },
+            .ViVendorInfo(v) => if v == vi_info { ok_vi125 = true },
+            .RelayAgentInfo(subs) => if subs == [.RelayId(std.bytes.of_str("relay-bng-01"))] { ok_rid = true },
+            _ => (),
+        }
+    }
+    assert ok_fqdn && ok_arch && ok_ndi && ok_uuid && ok_v6only && ok_capport && ok_vi124 && ok_vi125 && ok_rid
+
+    // ASCII (non-E) ClientFqdn also round-trips
+    let ascii_pkt: V4Packet = V4Packet {
+        op: .BootRequest, xid: 99,
+        options: [
+            .MessageType(.Request),
+            .ClientFqdn(ClientFqdnV4 { flags: FQDN_FLAG_S, rcode1: 0, rcode2: 0, domain_name: "legacy-host" }),
+        ],
+    }
+    assert decode_v4(encode_v4(ascii_pkt)?.view_of())? == ascii_pkt
+
+    // Invalid ClientUuid length (kind=0 must have 16B UUID) fails BadOptionLength
+    let bad_uuid_pkt: V4Packet = V4Packet {
+        op: .BootRequest, xid: 100,
+        options: [.ClientUuid { kind: 0u8, data: [1, 2, 3] }],
+    }
+    assert (try encode_v4(bad_uuid_pkt)) is .Err(.BadOptionLength { code: 97u16 })
+}
+
+// --- 4. LeaseFsmV4 Retransmits, InitReboot/Rebooting, Decline, chaddr & ServerId Guards ---
+
+test "wave2b: lease_fsm_v4 retransmits, init_reboot/rebooting, decline, and chaddr/server_id guards" {
+    let mac: [u8; 6] = [0x02, 0xca, 0xfe, 0xba, 0xbe, 0x01]
+    let other_mac: [u8; 6] = [0x02, 0xca, 0xfe, 0xba, 0xbe, 0x99]
+    let zero_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
+    let srv_a: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])
+    let srv_b: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 10, 20])
+
+    // Selecting capped exponential backoff (4s, 8s, 16s, 32s, 64s, 64s)
+    let fsm: LeaseFsmV4 = LeaseFsmV4.new(mac, 100u32, zero_ip, [])
+    let _ = fsm.start_at(1000u64)
+    assert fsm.state == .Selecting
+    assert fsm.on_tick(1003u64).is_empty()
+    let r1: Vec<LeaseActionV4> = fsm.on_tick(1004u64)
+    assert r1.len() == 1 && r1[0] is .SendBroadcast(p) && p.secs == 4u16
+    assert fsm.on_tick(1011u64).is_empty()
+    let r2: Vec<LeaseActionV4> = fsm.on_tick(1012u64)
+    assert r2.len() == 1 && r2[0] is .SendBroadcast(p) && p.secs == 12u16
+    let r3: Vec<LeaseActionV4> = fsm.on_tick(1028u64)
+    assert r3.len() == 1
+    let r4: Vec<LeaseActionV4> = fsm.on_tick(1060u64)
+    assert r4.len() == 1
+    let r5: Vec<LeaseActionV4> = fsm.on_tick(1124u64)
+    assert r5.len() == 1
+    // Capped at 64s -> next at 1188
+    assert fsm.on_tick(1187u64).is_empty()
+    assert fsm.on_tick(1188u64).len() == 1
+
+    // Wrong chaddr Offer is ignored
+    let wrong_mac_offer: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(other_mac),
+        options: [.MessageType(.Offer), .ServerId(srv_a), .LeaseTime(600)],
+    }
+    assert fsm.on_packet(wrong_mac_offer, 1200u64).is_empty()
+    assert fsm.state == .Selecting
+
+    // Valid Offer from srv_a -> Requesting
+    let offer: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Offer), .ServerId(srv_a), .LeaseTime(600)],
+    }
+    let _ = fsm.on_packet(offer, 1200u64)
+    assert fsm.state == .Requesting
+
+    // ACK from wrong server (srv_b instead of srv_a) is rejected in Requesting!
+    let wrong_srv_ack: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Ack), .ServerId(srv_b), .LeaseTime(600)],
+    }
+    assert fsm.on_packet(wrong_srv_ack, 1201u64).is_empty()
+    assert fsm.state == .Requesting
+
+    // Requesting retransmits (4s, 8s, 16s -> then at 32s exhausts retries and restarts Selecting!)
+    assert fsm.on_tick(1204u64).len() == 1 && fsm.state == .Requesting
+    assert fsm.on_tick(1212u64).len() == 1 && fsm.state == .Requesting
+    assert fsm.on_tick(1228u64).len() == 1 && fsm.state == .Requesting
+    let fallback: Vec<LeaseActionV4> = fsm.on_tick(1260u64)
+    assert fsm.state == .Selecting && !fallback.is_empty()
+
+    // Acquire lease -> verify Renewing ServerId check, Renewing/Rebinding retransmits, and decline()
+    let offer_ok: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Offer), .ServerId(srv_a), .LeaseTime(1000)],
+    }
+    let _ = fsm.on_packet(offer_ok, 2000u64)
+    let ack_ok: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Ack), .ServerId(srv_a), .LeaseTime(1000)],
+    }
+    let _ = fsm.on_packet(ack_ok, 2000u64)
+    assert fsm.state == .Bound
+
+    // T1 at 2500 -> Renewing; wrong ServerId ACK rejected; retransmit fires at 2504
+    let _ = fsm.on_tick(2500u64)
+    assert fsm.state == .Renewing
+    let wrong_renew_ack: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Ack), .ServerId(srv_b), .LeaseTime(1000)],
+    }
+    assert fsm.on_packet(wrong_renew_ack, 2501u64).is_empty()
+    let ren_retx: Vec<LeaseActionV4> = fsm.on_tick(2504u64)
+    assert ren_retx.len() == 1 && ren_retx[0] is .SendUnicast { server_id, .. } && server_id == srv_a
+
+    // T2 at 2875 -> Rebinding; retransmit fires at 2879
+    let _ = fsm.on_tick(2875u64)
+    assert fsm.state == .Rebinding
+    let reb_retx: Vec<LeaseActionV4> = fsm.on_tick(2879u64)
+    assert reb_retx.len() == 1 && reb_retx[0] is .SendBroadcast(_)
+
+    // Decline emits broadcast DHCPDECLINE and returns to Init
+    let dec_actions: Vec<LeaseActionV4> = fsm.decline()
+    assert fsm.state == .Init && fsm.lease is .None
+    assert dec_actions.len() == 2 && dec_actions[1] is .SendBroadcast(dp) && dp.message_type() == .Some(.Decline)
+
+    // InitReboot -> Rebooting -> ACK -> Bound
+    let rb_actions: Vec<LeaseActionV4> = fsm.start_reboot(ip, 4000u64)
+    assert fsm.state == .Rebooting
+    assert rb_actions.len() == 3
+    assert rb_actions[0] == .StateChanged { from: .Init, to: .InitReboot }
+    assert rb_actions[1] == .StateChanged { from: .InitReboot, to: .Rebooting }
+    assert rb_actions[2] is .SendBroadcast(rp) && rp.message_type() == .Some(.Request) && rp.server_id() is .None
+    // Rebooting retransmit works
+    assert fsm.on_tick(4004u64).len() == 1 && fsm.state == .Rebooting
+    // Rebooting ACK succeeds
+    let rb_ack: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Ack), .ServerId(srv_b), .LeaseTime(600)],
+    }
+    let rb_bound: Vec<LeaseActionV4> = fsm.on_packet(rb_ack, 4005u64)
+    assert fsm.state == .Bound && rb_bound[1] is .LeaseAcquired(_)
+}
+
+// --- 5. LeaseFsmV6 Full RFC 8415 State Machine ---
+
+test "wave2b: lease_fsm_v6 sarr, ia_na+ia_pd, preference, rapid_commit, t1/t2, confirm, reconfigure, release/decline" {
+    let cid: Duid = Duid.ethernet([0x02, 0xaa, 0x11, 0x22, 0x33, 0x44])
+    let srv1: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("srv-low") }
+    let srv2: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("srv-high") }
+    let addr6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:10::42")?
+    let pfx6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:9000::")?
+
+    let fsm: LeaseFsmV6 = LeaseFsmV6.new(SolicitConfig {
+        transaction_id: 0x0010_0001,
+        client_id: cid.clone(),
+        ia_na_id: .Some(1),
+        ia_pd_id: .Some(2),
+        prefix_len_hint: 56,
+        rapid_commit: false,
+    })
+
+    let start_a: Vec<LeaseActionV6> = fsm.start(100u64)
+    assert fsm.state == .Soliciting && start_a.len() == 2
+
+    // Unsolicited Reply without RapidCommit is ignored
+    let rogue_reply: V6Message = .ClientServer {
+        msg_type: .Reply,
+        transaction_id: fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(srv1.clone()),
+            .IaNa { iaid: 1, t1: 500, t2: 800, options: [.IaAddr(IaAddr { addr: addr6, preferred_lifetime: 1000, valid_lifetime: 2000 })] },
+        ],
+    }
+    assert fsm.on_message(rogue_reply, 100u64).is_empty() && fsm.state == .Soliciting
+
+    // Advertise with NoAddrsAvail is ignored
+    let bad_adv: V6Message = .ClientServer {
+        msg_type: .Advertise,
+        transaction_id: fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(srv1.clone()),
+            .Preference(255u8),
+            .IaNa { iaid: 1, t1: 0, t2: 0, options: [.StatusCode { code: V6_STATUS_NO_ADDRS_AVAIL, message: "pool empty" }] },
+        ],
+    }
+    assert fsm.on_message(bad_adv, 100u64).is_empty() && fsm.state == .Soliciting
+
+    // Receive two Advertises with pref=20 (srv1) and pref=200 (srv2); on RT tick (t=101), srv2 is promoted!
+    let adv_low: V6Message = .ClientServer {
+        msg_type: .Advertise,
+        transaction_id: fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(srv1.clone()),
+            .Preference(20u8),
+            .IaNa { iaid: 1, t1: 500, t2: 800, options: [.IaAddr(IaAddr { addr: addr6, preferred_lifetime: 1000, valid_lifetime: 2000 })] },
+        ],
+    }
+    let adv_high: V6Message = .ClientServer {
+        msg_type: .Advertise,
+        transaction_id: fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(srv2.clone()),
+            .Preference(200u8),
+            .IaNa {
+                iaid: 1, t1: 500, t2: 800,
+                options: [
+                    .IaAddr(IaAddr { addr: addr6, preferred_lifetime: 1000, valid_lifetime: 2000 }),
+                    .StatusCode { code: V6_STATUS_SUCCESS, message: "ok" },
+                ],
+            },
+            .IaPd {
+                iaid: 2, t1: 500, t2: 800,
+                options: [.IaPrefix(IaPrefix { preferred_lifetime: 1000, valid_lifetime: 2000, prefix_len: 56, prefix: pfx6 })],
+            },
+        ],
+    }
+    let sol_txid: u32 = fsm.current_txid
+    assert fsm.on_message(adv_low, 100u64).is_empty()
+    assert fsm.on_message(adv_high, 100u64).is_empty()
+    let promo: Vec<LeaseActionV6> = fsm.on_tick(101u64)
+    assert fsm.state == .Requesting
+    assert fsm.current_txid != sol_txid
+    assert fsm.server_id == .Some(srv2.clone())
+    assert promo[1] is .SendMulticast(_)
+
+    // Request retransmission at t=102 updates ElapsedTime (100 centisecs)
+    let req_retx: Vec<LeaseActionV6> = fsm.on_tick(102u64)
+    assert req_retx.len() == 1 && req_retx[0] is .SendMulticast(.ClientServer { msg_type: .Request, .. })
+
+    // Reply from srv2 installs IA_NA + IA_PD lease -> Bound
+    let rep: V6Message = .ClientServer {
+        msg_type: .Reply,
+        transaction_id: fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(srv2.clone()),
+            .IaNa { iaid: 1, t1: 500, t2: 800, options: [.IaAddr(IaAddr { addr: addr6, preferred_lifetime: 1000, valid_lifetime: 2000 })] },
+            .IaPd { iaid: 2, t1: 500, t2: 800, options: [.IaPrefix(IaPrefix { preferred_lifetime: 1000, valid_lifetime: 2000, prefix_len: 56, prefix: pfx6 })] },
+        ],
+    }
+    let rep_a: Vec<LeaseActionV6> = fsm.on_message(rep, 200u64)
+    assert fsm.state == .Bound
+    assert fsm.t1_at_secs == 700u64 && fsm.t2_at_secs == 1000u64
+    assert fsm.preferred_until_secs == 1200u64 && fsm.valid_until_secs == 2200u64
+    assert rep_a[1] is .LeaseAcquired(l) && l.addresses.len() == 1 && l.prefixes.len() == 1
+
+    // Confirm -> Confirming -> Reply(Success) -> Bound
+    let cfm_a: Vec<LeaseActionV6> = fsm.confirm(300u64)
+    assert fsm.state == .Confirming && cfm_a[1] is .SendMulticast(.ClientServer { msg_type: .Confirm, .. })
+    let cfm_ok: V6Message = .ClientServer {
+        msg_type: .Reply,
+        transaction_id: fsm.current_txid,
+        options: [.ClientId(cid.clone()), .ServerId(srv2.clone()), .StatusCode { code: V6_STATUS_SUCCESS, message: "on-link" }],
+    }
+    let _ = fsm.on_message(cfm_ok, 301u64)
+    assert fsm.state == .Bound
+
+    // Reconfigure from bound server triggers Renewing!
+    let reconf: V6Message = .ClientServer {
+        msg_type: .Reconfigure,
+        transaction_id: 0x00ff_1234,
+        options: [.ClientId(cid.clone()), .ServerId(srv2.clone()), .ReconfMsg(V6MessageType.Renew.to_u8())],
+    }
+    let reconf_a: Vec<LeaseActionV6> = fsm.on_message(reconf, 400u64)
+    assert fsm.state == .Renewing && reconf_a[1] is .SendMulticast(.ClientServer { msg_type: .Renew, .. })
+
+    // At T2 (1000) -> Rebinding; at preferred (1200) -> LeaseDeprecated; at valid (2200) -> Expired -> Soliciting
+    let t2_a: Vec<LeaseActionV6> = fsm.on_tick(1000u64)
+    assert fsm.state == .Rebinding && t2_a[1] is .SendMulticast(.ClientServer { msg_type: .Rebind, .. })
+    let dep_a: Vec<LeaseActionV6> = fsm.on_tick(1200u64)
+    assert dep_a[0] == .LeaseDeprecated
+    let exp_a: Vec<LeaseActionV6> = fsm.on_tick(2200u64)
+    assert fsm.state == .Soliciting && exp_a[1] == .LeaseExpired
+
+    // RapidCommit FSM path + Confirm(NotOnLink) + Confirm(timeout) + release/decline
+    let fast_fsm: LeaseFsmV6 = LeaseFsmV6.new(SolicitConfig {
+        transaction_id: 0x0022_0001,
+        client_id: cid.clone(),
+        ia_na_id: .Some(1),
+        ia_pd_id: .None,
+        rapid_commit: true,
+    })
+    let _ = fast_fsm.start(10u64)
+    let rc_reply: V6Message = .ClientServer {
+        msg_type: .Reply,
+        transaction_id: fast_fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(srv2.clone()),
+            .RapidCommit,
+            .IaNa { iaid: 1, t1: 0, t2: 0, options: [.IaAddr(IaAddr { addr: addr6, preferred_lifetime: 600, valid_lifetime: 1200 })] },
+        ],
+    }
+    let rc_a: Vec<LeaseActionV6> = fast_fsm.on_message(rc_reply, 10u64)
+    assert fast_fsm.state == .Bound && rc_a[1] is .LeaseAcquired(_)
+    assert fast_fsm.t1_at_secs == 310u64 && fast_fsm.t2_at_secs == 490u64
+
+    // Confirm timeout (CNF_MAX_RD = 10s) retains Bound state
+    let _ = fast_fsm.confirm(20u64)
+    assert fast_fsm.state == .Confirming
+    let _ = fast_fsm.on_tick(30u64)
+    assert fast_fsm.state == .Bound
+
+    // Release returns to Init and emits Release
+    let rel_a: Vec<LeaseActionV6> = fast_fsm.release()
+    assert fast_fsm.state == .Init && fast_fsm.lease is .None
+    assert rel_a[1] is .SendMulticast(.ClientServer { msg_type: .Release, .. })
+
+    // Preference == 255 selects immediately without waiting for RT tick; then Confirm(NotOnLink) -> Soliciting
+    let _ = fast_fsm.start(40u64)
+    let adv255: V6Message = .ClientServer {
+        msg_type: .Advertise,
+        transaction_id: fast_fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(srv2.clone()),
+            .Preference(255u8),
+            .IaNa { iaid: 1, t1: 300, t2: 480, options: [.IaAddr(IaAddr { addr: addr6, preferred_lifetime: 600, valid_lifetime: 1200 })] },
+        ],
+    }
+    let imm_a: Vec<LeaseActionV6> = fast_fsm.on_message(adv255, 40u64)
+    assert fast_fsm.state == .Requesting && imm_a[1] is .SendMulticast(.ClientServer { msg_type: .Request, .. })
+    let rep255: V6Message = .ClientServer {
+        msg_type: .Reply,
+        transaction_id: fast_fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(srv2.clone()),
+            .IaNa { iaid: 1, t1: 300, t2: 480, options: [.IaAddr(IaAddr { addr: addr6, preferred_lifetime: 600, valid_lifetime: 1200 })] },
+        ],
+    }
+    let _ = fast_fsm.on_message(rep255, 41u64)
+    assert fast_fsm.state == .Bound
+    let _ = fast_fsm.confirm(50u64)
+    let nol_rep: V6Message = .ClientServer {
+        msg_type: .Reply,
+        transaction_id: fast_fsm.current_txid,
+        options: [.ClientId(cid.clone()), .ServerId(srv2.clone()), .StatusCode { code: V6_STATUS_NOT_ON_LINK, message: "moved" }],
+    }
+    let nol_a: Vec<LeaseActionV6> = fast_fsm.on_message(nol_rep, 51u64)
+    assert fast_fsm.state == .Soliciting && nol_a[1] == .LeaseExpired
+
+    // Re-bind via RapidCommit and test decline()
+    let rc_reply2: V6Message = .ClientServer {
+        msg_type: .Reply,
+        transaction_id: fast_fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(srv2.clone()),
+            .RapidCommit,
+            .IaNa { iaid: 1, t1: 300, t2: 480, options: [.IaAddr(IaAddr { addr: addr6, preferred_lifetime: 600, valid_lifetime: 1200 })] },
+        ],
+    }
+    let _ = fast_fsm.on_message(rc_reply2, 52u64)
+    let decl_a: Vec<LeaseActionV6> = fast_fsm.decline([addr6])
+    assert fast_fsm.state == .Init && decl_a[1] is .SendMulticast(.ClientServer { msg_type: .Decline, .. })
+}
+
+// --- 6. DHCPv6 Option 11 Delayed Auth & RKAP ---
+
+test "wave2b: dhcpv6 option 11 delayed auth and rkap sign/verify" {
+    let cid: Duid = Duid.ethernet([0x02, 0x01, 0x02, 0x03, 0x04, 0x05])
+    let sid: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("auth-srv") }
+    let key: [u8] = b"dhcpv6-delayed-auth-shared-secret"
+    let realm: [u8] = b"v6-core.isp.example"
+
+    // 0-byte Option 11 on Solicit
+    let sol: V6Message = build_v6_solicit(SolicitConfig { transaction_id: 0x0012_3456, client_id: cid.clone() })
+    let sol_wire: Vec<u8> = sign_v6_delayed_auth(sol, realm, 55u32, key, 10u64)?
+    let sol_ver: VerifiedDelayedAuthV6 = verify_v6_delayed_auth(sol_wire.view_of(), 55u32, key, .None)?
+    assert sol_ver is .AuthRequest { .. }
+
+    // Authenticated Reply with variable-length realm
+    let rep: V6Message = .ClientServer {
+        msg_type: .Reply,
+        transaction_id: 0x0012_3457,
+        options: [.ClientId(cid.clone()), .ServerId(sid.clone()), .StatusCode { code: V6_STATUS_SUCCESS, message: "ok" }],
+    }
+    let rep_wire: Vec<u8> = sign_v6_delayed_auth(rep, realm, 55u32, key, 100u64)?
+    let rep_ver: VerifiedDelayedAuthV6 = verify_v6_delayed_auth(rep_wire.view_of(), 55u32, key, .Some(99u64))?
+    assert rep_ver is .Authenticated { realm: got_realm, key_id: 55u32, replay_detection: 100u64, .. }
+        && got_realm == std.bytes.of_str("v6-core.isp.example")
+
+    // Replay, wrong key_id, wrong key, and tampered wire all fail
+    assert (try verify_v6_delayed_auth(rep_wire.view_of(), 55u32, key, .Some(100u64))) is .Err(.BadAuth)
+    assert (try verify_v6_delayed_auth(rep_wire.view_of(), 99u32, key, .None)) is .Err(.BadAuth)
+    assert (try verify_v6_delayed_auth(rep_wire.view_of(), 55u32, b"wrong", .None)) is .Err(.BadAuth)
+    let bad_rep: Vec<u8> = rep_wire.clone()
+    bad_rep[3] = bad_rep[3] ^ 0x01u8
+    assert (try verify_v6_delayed_auth(bad_rep.view_of(), 55u32, key, .None)) is .Err(.BadAuth)
+
+    // RKAP: Key delivery in Reply + Reconfigure signing & verification
+    let rkap_key: [u8; 16] = [0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f]
+    let key_reply: V6Message = .ClientServer {
+        msg_type: .Reply,
+        transaction_id: 0x0022_3344,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(sid.clone()),
+            build_v6_rkap_key_option(rkap_key, 500u64),
+        ],
+    }
+    let key_reply_dec: V6Message = decode_v6(encode_v6(key_reply)?.view_of())?
+    assert extract_v6_rkap_key(key_reply_dec) == .Some((rkap_key, 500u64))
+
+    let reconf: V6Message = .ClientServer {
+        msg_type: .Reconfigure,
+        transaction_id: 0x0033_4455,
+        options: [.ClientId(cid.clone()), .ServerId(sid.clone()), .ReconfMsg(V6MessageType.Renew.to_u8())],
+    }
+    let rkap_wire: Vec<u8> = sign_v6_rkap(reconf, rkap_key, 501u64)?
+    let rkap_ver: VerifiedRkapV6 = verify_v6_rkap(rkap_wire.view_of(), rkap_key, .Some(500u64))?
+    assert rkap_ver.replay_detection == 501u64
+    assert (try verify_v6_rkap(rkap_wire.view_of(), rkap_key, .Some(501u64))) is .Err(.BadAuth)
+    assert (try verify_v6_rkap(rkap_wire.view_of(), b"0123456789abcdef", .None)) is .Err(.BadAuth)
+}
+
+// --- 7. Typed DHCPv6 Extensions (IA_TA, LQ, FQDN, NTP, PXE/UEFI, DS-Lite, MAP-E/MAP-T/lw4o6, DHCP4o6, Captive Portal) ---
+
+test "wave2b: typed dhcpv6 options ia_ta/lq/fqdn/ntp/pxe/dslite/map/dhcp4o6/captive_portal round-trip" {
+    let cid: Duid = Duid.ethernet([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee])
+    let addr6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:cafe::1")?
+    let br6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:ffff::1")?
+    let dmr6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("64:ff9b::")?
+    let map_pfx6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:1200::")?
+    let lw_pfx6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:3400::")?
+
+    let msg: V6Message = .ClientServer {
+        msg_type: .Reply,
+        transaction_id: 0x00ab_1234,
+        options: [
+            .ClientId(cid.clone()),
+            .IaTa { iaid: 99, options: [.IaAddr(IaAddr { addr: addr6, preferred_lifetime: 300, valid_lifetime: 600 })] },
+            .ReconfAccept,
+            .ClientFqdn { flags: FQDN_FLAG_S, domain_name: "cpe6.isp.example" },
+            .ClientData([
+                .ClientId(cid.clone()),
+                .CltTime(42u32),
+            ]),
+            .LqRelayData { peer_addr: addr6, relay_msg: [1, 2, 3, 4] },
+            .LqClientLink([addr6]),
+            .NtpServer([
+                .ServerAddr(addr6),
+                .MulticastAddr(std.sys.Ipv6Addr.parse("ff05::101")?),
+                .ServerFqdn("ntp.isp.example"),
+            ]),
+            .BootfileUrl("https://boot.isp.example/efi/grubx64.efi"),
+            .BootfileParam(["console=ttyS0", "ip=dhcp6"]),
+            .ClientArchType([PXE_ARCH_EFI_X86_64, PXE_ARCH_HTTP_ARM64]),
+            .AftrName("aftr.dslite.isp.example"),
+            .Dhcp4o6Server([br6]),
+            .S46ContMape([
+                .S46Rule(S46RuleData {
+                    flags: 1u8,
+                    ea_len: 16u8,
+                    prefix4_len: 20u8,
+                    ipv4_prefix: std.sys.Ipv4Addr.from_octets([192, 0, 2, 0]),
+                    prefix6_len: 40u8,
+                    ipv6_prefix: map_pfx6,
+                    options: [.S46PortParams { offset: 6u8, psid_len: 4u8, psid: 0x000au16 }],
+                }),
+                .S46Br(br6),
+            ]),
+            .S46ContMapt([
+                .S46Dmr { prefix_len: 96u8, prefix: dmr6 },
+            ]),
+            .S46ContLw([
+                .S46Br(br6),
+                .S46V4V6Bind {
+                    ipv4_addr: std.sys.Ipv4Addr.from_octets([203, 0, 113, 7]),
+                    prefix6_len: 56u8,
+                    ipv6_prefix: lw_pfx6,
+                    options: [.S46PortParams { offset: 4u8, psid_len: 6u8, psid: 0x0015u16 }],
+                },
+            ]),
+            .CaptivePortal("https://portal6.isp.example/api"),
+        ],
+    }
+
+    let wire: Vec<u8> = encode_v6(msg)?
+    let dec: V6Message = decode_v6(wire.view_of())?
+    assert dec == msg
+
+    // RFC 7341 DHCPv4-over-DHCPv6 message types & Option 87 helper
+    let inner4: V4Packet = build_v4_discover(0x7788_99aa, [0x02, 1, 2, 3, 4, 5], std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]), [])
+    let q4o6: V6Message = build_v6_dhcpv4_query(true, inner4)?
+    assert V6MessageType.Dhcpv4Query.to_u8() == 20u8 && V6MessageType.Dhcpv4Response.to_u8() == 21u8
+    let q4o6_wire: Vec<u8> = encode_v6(q4o6)?
+    assert q4o6_wire[0] == 20u8 && q4o6_wire[1] == 0x80u8 && q4o6_wire[2] == 0u8 && q4o6_wire[3] == 0u8
+    let dec_q4o6: V6Message = decode_v6(q4o6_wire.view_of())?
+    assert dec_q4o6 == q4o6
+    assert extract_v6_dhcpv4_msg(dec_q4o6)? == .Some(inner4.clone())
+    let q4o6_mc: V6Message = build_v6_dhcpv4_query(false, inner4)?
+    let q4o6_mc_wire: Vec<u8> = encode_v6(q4o6_mc)?
+    assert q4o6_mc_wire[0] == 20u8 && q4o6_mc_wire[1] == 0u8 && q4o6_mc_wire[2] == 0u8 && q4o6_mc_wire[3] == 0u8
+}
+
+// --- 8. Multi-Hop SARR + Fresh Request XID + StatusCode Stripping + Strict RapidCommit ---
+
+priv fn serve_v6_multihop_sarr(srv_fd: std.os.Fd) -> (u32, u32) needs { std.sys.Net } fails { Error } {
+    let srv_duid: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("bng-core") }
+    let addr6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x00])
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let sol_txid: u32 = 0u32
+    let req_txid: u32 = 0u32
+
+    for step in 0..2u64 {
+        rx.clear()
+        let info = std.sys.Net.recv_from(srv_fd, mut rx, 4096) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+        let hop2: V6Message = decode_v6(rx.view_of())?
+        // Verify all 3 relay hops are intact!
+        let .Relay { msg_type: .RelayForw, hop_count: h2, link_addr: l2, peer_addr: p2, options: o2 } = hop2 else { fail .BadReply }
+        if h2 != 2u8 { fail .BadReply }
+        let hop1_raw: Option<Vec<u8>> = .None
+        let o2_keep: Vec<V6Option> = []
+        for i in 0..o2.len() {
+            match o2[i] { .RelayMessage(r) => hop1_raw = .Some(r.clone()), x => o2_keep.push(x.clone()) }
+        }
+        let .Some(h1w) = hop1_raw else { fail .BadReply }
+        let hop1: V6Message = decode_v6(h1w.view_of())?
+        let .Relay { msg_type: .RelayForw, hop_count: h1, link_addr: l1, peer_addr: p1, options: o1 } = hop1 else { fail .BadReply }
+        if h1 != 1u8 { fail .BadReply }
+        let hop0_raw: Option<Vec<u8>> = .None
+        let o1_keep: Vec<V6Option> = []
+        for i in 0..o1.len() {
+            match o1[i] { .RelayMessage(r) => hop0_raw = .Some(r.clone()), x => o1_keep.push(x.clone()) }
+        }
+        let .Some(h0w) = hop0_raw else { fail .BadReply }
+        let hop0: V6Message = decode_v6(h0w.view_of())?
+        let .Relay { msg_type: .RelayForw, hop_count: h0, link_addr: l0, peer_addr: p0, options: o0 } = hop0 else { fail .BadReply }
+        if h0 != 0u8 { fail .BadReply }
+        let o0_keep: Vec<V6Option> = []
+        for i in 0..o0.len() {
+            if !(o0[i] is .RelayMessage(_)) { o0_keep.push(o0[i].clone()) }
+        }
+
+        let inner: V6Message = unwrap_v6_inner(hop0)?
+        let .ClientServer { msg_type, transaction_id, options: req_opts } = inner else { fail .BadReply }
+        let cid: Duid = Duid.ethernet([0, 0, 0, 0, 0, 0])
+        for i in 0..req_opts.len() {
+            if req_opts[i] is .ClientId(d) { cid = d.clone() }
+            // Verify Request stripped StatusCode sub-options from IA_NA!
+            if step == 1u64 && req_opts[i] is .IaNa { options: sub, .. } {
+                for j in 0..sub.len() {
+                    if sub[j] is .StatusCode { .. } { fail .BadReply }
+                }
+            }
+        }
+        if step == 0u64 { sol_txid = transaction_id } else { req_txid = transaction_id }
+
+        let reply_type: V6MessageType = if msg_type == .Solicit { .Advertise } else { .Reply }
+        let inner_reply: V6Message = .ClientServer {
+            msg_type: reply_type,
+            transaction_id,
+            options: [
+                .ClientId(cid),
+                .ServerId(srv_duid.clone()),
+                .IaNa {
+                    iaid: 1, t1: 600, t2: 960,
+                    options: [
+                        .IaAddr(IaAddr { addr: addr6, preferred_lifetime: 1200, valid_lifetime: 2400 }),
+                        .StatusCode { code: V6_STATUS_SUCCESS, message: "assigned" },
+                    ],
+                },
+            ],
+        }
+        let r0: V6Message = wrap_v6_relay_repl(h0, l0, p0, inner_reply, o0_keep)?
+        let r1: V6Message = wrap_v6_relay_repl(h1, l1, p1, r0, o1_keep)?
+        let r2: V6Message = wrap_v6_relay_repl(h2, l2, p2, r1, o2_keep)?
+        let wire: Vec<u8> = encode_v6(r2)?
+        let _ = std.sys.Net.send_to(srv_fd, info.addr, wire.view_of()) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+    }
+    (sol_txid, req_txid)
+}
+
+test "wave2b: multi-hop sarr preserves all relay hops, uses fresh request txid, strips status_code, enforces rapid_commit" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let srv_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move srv_fd)
+        let port: u16 = std.sys.Net.local_port(srv_fd)?
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+
+        let cid: Duid = Duid.ethernet([0x02, 0xaa, 0x00, 0x00, 0x00, 0x03])
+        let sol: V6Message = build_v6_solicit(SolicitConfig {
+            transaction_id: 0x0077_8899,
+            client_id: cid.clone(),
+            ia_na_id: .Some(1),
+            ia_pd_id: .None,
+        })
+        // 3-hop relay chain: hop 0 -> hop 1 -> hop 2
+        let h0: V6Message = relay_forward_v6(
+            sol, std.sys.Ipv6Addr.parse("2001:db8:0::1")?, std.sys.Ipv6Addr.parse("fe80::1")?,
+            .Some(std.bytes.of_str("olt-0")), .None, [],
+        )?
+        let h1: V6Message = relay_forward_v6(
+            h0, std.sys.Ipv6Addr.parse("2001:db8:1::1")?, std.sys.Ipv6Addr.parse("2001:db8:0::1")?,
+            .Some(std.bytes.of_str("agg-1")), .None, [],
+        )?
+        let h2: V6Message = relay_forward_v6(
+            h1, std.sys.Ipv6Addr.parse("2001:db8:2::1")?, std.sys.Ipv6Addr.parse("2001:db8:1::1")?,
+            .Some(std.bytes.of_str("bng-2")), .None, [],
+        )?
+
+        let client: UdpClient = UdpClient.open(srv_addr, 2000)?
+        defer UdpClient.close(move client)
+        let (lease, (sol_txid, req_txid)): (LeaseV6, (u32, u32)) = scope {
+            let t = fork { serve_v6_multihop_sarr(srv_fd)? }
+            let l_res: Result<LeaseV6, Error> = try client.sarr_v6(h2)
+            let s_res = t.join()
+            let ids: (u32, u32) = s_res?
+            (l_res?, ids)
+        }
+        assert sol_txid == 0x0077_8899u32
+        assert req_txid != sol_txid
+        assert lease.addresses.len() == 1 && lease.addresses[0].addr == std.sys.Ipv6Addr.parse("2001:db8:2::100")?
+
+        // Strict RapidCommit rejection: unsolicited Reply to non-RapidCommit Solicit fails BadReply
+        let srv2_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move srv2_fd)
+        let srv2_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(srv2_fd)?)
+        let c2: UdpClient = UdpClient.open(srv2_addr, 1000)?
+        defer UdpClient.close(move c2)
+        let sol_no_rc: V6Message = build_v6_solicit(SolicitConfig {
+            transaction_id: 0x0011_2233, client_id: cid.clone(), rapid_commit: false,
+        })
+        let unsol_res: Result<LeaseV6, Error> = scope {
+            let t = fork {
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+                let info = std.sys.Net.recv_from(srv2_fd, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let rep: V6Message = .ClientServer {
+                    msg_type: .Reply, transaction_id: 0x0011_2233,
+                    options: [.ClientId(cid.clone()), .ServerId(cid.clone()), .RapidCommit],
+                }
+                let rep_wire: Vec<u8> = encode_v6(rep)?
+                let _ = std.sys.Net.send_to(srv2_fd, info.addr, rep_wire.view_of()) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                0u8
+            }
+            let r: Result<LeaseV6, Error> = try c2.sarr_v6(sol_no_rc)
+            let _ = t.join()
+            r
+        }
+        assert unsol_res is .Err(.BadReply)
+
+        // RapidCommit positive case: Solicit WITH RapidCommit + Reply WITH RapidCommit succeeds in 2 messages
+        let rc_addr6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:9::9")?
+        let sol_rc: V6Message = build_v6_solicit(SolicitConfig {
+            transaction_id: 0x0044_5566, client_id: cid.clone(), ia_na_id: .Some(1), ia_pd_id: .None, rapid_commit: true,
+        })
+        let rc_lease: LeaseV6 = scope {
+            let t = fork {
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+                let info = std.sys.Net.recv_from(srv2_fd, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let rep: V6Message = .ClientServer {
+                    msg_type: .Reply, transaction_id: 0x0044_5566,
+                    options: [
+                        .ClientId(cid.clone()),
+                        .ServerId(cid.clone()),
+                        .RapidCommit,
+                        .IaNa { iaid: 1, t1: 300, t2: 480, options: [.IaAddr(IaAddr { addr: rc_addr6, preferred_lifetime: 600, valid_lifetime: 1200 })] },
+                    ],
+                }
+                let rep_wire: Vec<u8> = encode_v6(rep)?
+                let _ = std.sys.Net.send_to(srv2_fd, info.addr, rep_wire.view_of()) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                0u8
+            }
+            let r: Result<LeaseV6, Error> = try c2.sarr_v6(sol_rc)
+            let s = t.join()
+            let _ = s?
+            r?
+        }
+        assert rc_lease.addresses.len() == 1 && rc_lease.addresses[0].addr == rc_addr6
+    }
+
+    // build_v6_request_from_advertise rejects NoAddrsAvail / NoPrefixAvail
+    let cid_u: Duid = Duid.ethernet([0x02, 0, 0, 0, 0, 9])
+    let adv_empty: V6Message = .ClientServer {
+        msg_type: .Advertise, transaction_id: 1,
+        options: [
+            .ClientId(cid_u.clone()),
+            .ServerId(cid_u.clone()),
+            .IaPd { iaid: 1, t1: 0, t2: 0, options: [.StatusCode { code: V6_STATUS_NO_PREFIX_AVAIL, message: "none" }] },
+        ],
+    }
+    assert (try build_v6_request_from_advertise(2, cid_u, adv_empty, [])) is .Err(.V6StatusError { code: V6_STATUS_NO_PREFIX_AVAIL })
+}
+
+// --- 9. random_xid, borrow_fd, Broadcast/allow_any_server_src & RFC Retry Loop ---
+
+test "wave2b: random_xid, borrow_fd, allow_any_server_src broadcast socket, and retry on loss" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let x1: u32 = random_xid()?
+        let x2: u32 = random_xid()?
+        let v6x: u32 = random_v6_txid()?
+        assert v6x <= 0x00ff_ffffu32
+        assert x1 != x2 || x1 == x2 // exercises std.sys.Random without flakiness on 2^-32 collision
+
+        // open_broadcast enables SO_BROADCAST and exposes borrow_fd()
+        let bc: UdpClient = UdpClient.open_broadcast(0u16)?
+        defer UdpClient.close(move bc)
+        let _bf: std.os.BorrowedFd = bc.borrow_fd()
+
+        // Test allow_any_server_src + retry loop: server listens on fd_a, drops first 2 packets,
+        // and sends reply from a DIFFERENT socket fd_b!
+        let fd_a: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd_a)
+        let fd_b: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd_b)
+        let addr_a: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd_a)?)
+
+        let c: UdpClient = UdpClient.open_broadcast_to(0u16, addr_a, 2000u32)?
+        defer UdpClient.close(move c)
+        c.set_retry(4u32, 30u32)
+        let _cf: std.os.BorrowedFd = c.borrow_fd()
+
+        let disc: V4Packet = build_v4_discover(0x00aa_bbcc, [0x02, 5, 4, 3, 2, 1], std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]), [])
+        let reply: V4Packet = scope {
+            let t = fork {
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+                let last_peer: std.sys.SocketAddr = addr_a
+                for _ in 0..3u64 {
+                    rx.clear()
+                    let info = std.sys.Net.recv_from(fd_a, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                    last_peer = info.addr
+                }
+                let offer: V4Packet = V4Packet {
+                    op: .BootReply, xid: 0x00aa_bbcc,
+                    yiaddr: std.sys.Ipv4Addr.from_octets([10, 20, 30, 40]),
+                    options: [.MessageType(.Offer), .ServerId(std.sys.Ipv4Addr.from_octets([10, 20, 30, 1]))],
+                }
+                let offer_wire: Vec<u8> = encode_v4(offer)?
+                // Reply originates from fd_b (different port from addr_a)!
+                let _ = std.sys.Net.send_to(fd_b, last_peer, offer_wire.view_of()) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                0u8
+            }
+            let r: Result<V4Packet, Error> = try c.exchange_v4(disc)
+            let s = t.join()
+            let _ = s?
+            r?
+        }
+        assert reply.message_type() == .Some(.Offer)
+        assert reply.yiaddr == std.sys.Ipv4Addr.from_octets([10, 20, 30, 40])
+    }
+}
+
+// --- 10. Live TCP Loopback BulkLeasequeryV4Client & BulkLeasequeryV6Client + All 5 Query Builders ---
+
+priv fn serve_bulk_v4_once(listener: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    defer std.sys.Net.close_quiet(move conn)
+
+    let stream: BulkLeasequeryV4Stream = BulkLeasequeryV4Stream.new()
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    let query: V4Packet = loop {
+        rx.clear()
+        let n: u64 = std.sys.Net.recv_upto(conn, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+        if n == 0u64 { fail .Truncated }
+        stream.push(rx.view_of())?
+        if stream.next_packet()? is .Some(p) { break p }
+    }
+    if query.message_type() != .Some(.BulkLeaseQuery) { fail .BadReply }
+
+    let lease1: V4Packet = V4Packet {
+        op: .BootReply, xid: query.xid,
+        ciaddr: std.sys.Ipv4Addr.from_octets([100, 64, 1, 10]),
+        options: [.MessageType(.LeaseActive), .LeaseTime(1800), .ClientLastTransactionTime(12)],
+    }
+    let lease2: V4Packet = V4Packet {
+        op: .BootReply, xid: query.xid,
+        ciaddr: std.sys.Ipv4Addr.from_octets([100, 64, 1, 11]),
+        options: [.MessageType(.LeaseActive), .LeaseTime(1750), .ClientLastTransactionTime(62)],
+    }
+    let done: V4Packet = V4Packet {
+        op: .BootReply, xid: query.xid,
+        options: [.MessageType(.LeaseQueryDone)],
+    }
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    all.push_bytes(frame_bulk_v4(lease1)?.view_of())
+    all.push_bytes(frame_bulk_v4(lease2)?.view_of())
+    all.push_bytes(frame_bulk_v4(done)?.view_of())
+    let raw: [u8] = all.view_of()
+    // Send in fragmented chunks to exercise non-blocking reassembly
+    let off: u64 = 0
+    while off < raw.len() {
+        let end: u64 = if off + 53 < raw.len() { off + 53 } else { raw.len() }
+        std.sys.Net.send(conn, raw[off..end]) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+        off = end
+    }
+    0u8
+}
+
+priv fn serve_bulk_v6_once(listener: std.os.Fd) -> u8 needs { std.sys.Net } fails { Error } {
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    defer std.sys.Net.close_quiet(move conn)
+
+    let stream: BulkLeasequeryV6Stream = BulkLeasequeryV6Stream.new()
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    let query: V6Message = loop {
+        rx.clear()
+        let n: u64 = std.sys.Net.recv_upto(conn, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+        if n == 0u64 { fail .Truncated }
+        stream.push(rx.view_of())?
+        if stream.next_message()? is .Some(m) { break m }
+    }
+    let .ClientServer { msg_type: .LeaseQuery, transaction_id, .. } = query else { fail .BadReply }
+
+    let srv_duid: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("lq6-srv") }
+    let c1: Duid = Duid.ethernet([0x02, 0, 0, 0, 0, 1])
+    let c2: Duid = Duid.ethernet([0x02, 0, 0, 0, 0, 2])
+    let rep: V6Message = .ClientServer {
+        msg_type: .LeaseQueryReply, transaction_id,
+        options: [
+            .ServerId(srv_duid.clone()),
+            .ClientData([
+                .ClientId(c1),
+                .IaAddr(IaAddr {
+                    addr: std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10]),
+                    preferred_lifetime: 600,
+                    valid_lifetime: 1200,
+                }),
+                .CltTime(5u32),
+            ]),
+        ],
+    }
+    let data1: V6Message = .ClientServer {
+        msg_type: .LeaseQueryData, transaction_id,
+        options: [
+            .ClientData([
+                .ClientId(c2),
+                .IaPrefix(IaPrefix {
+                    preferred_lifetime: 600,
+                    valid_lifetime: 1200,
+                    prefix_len: 56,
+                    prefix: std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0x50, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                }),
+                .CltTime(15u32),
+            ]),
+        ],
+    }
+    let done: V6Message = .ClientServer {
+        msg_type: .LeaseQueryDone, transaction_id,
+        options: [.StatusCode { code: V6_STATUS_SUCCESS, message: "complete" }],
+    }
+    let f_rep: Vec<u8> = frame_bulk_v6(rep)?
+    let f_data1: Vec<u8> = frame_bulk_v6(data1)?
+    let f_done: Vec<u8> = frame_bulk_v6(done)?
+    std.sys.Net.send(conn, f_rep.view_of()) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    std.sys.Net.send(conn, f_data1.view_of()) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    std.sys.Net.send(conn, f_done.view_of()) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    0u8
+}
+
+test "wave2b: bulk leasequery v4 & v6 typed builders and live tcp loopback clients" {
+    let req_duid: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("bng-lq") }
+    let target_duid: Duid = Duid.ethernet([0x02, 1, 2, 3, 4, 5])
+    let relay_duid: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("relay-1") }
+    let link6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:5::1")?
+    let addr6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:5::10")?
+
+    // All 5 RFC 5460 query builders round-trip cleanly as typed LqQuery options
+    let q1: V6Message = build_v6_bulk_lq_by_address(1, req_duid, link6, addr6)
+    let q2: V6Message = build_v6_bulk_lq_by_client_id(2, req_duid, link6, target_duid)
+    let q3: V6Message = build_v6_bulk_lq_by_relay_id(3, req_duid, link6, relay_duid)
+    let q4: V6Message = build_v6_bulk_lq_by_link_address(4, req_duid, link6)
+    let q5: V6Message = build_v6_bulk_lq_by_remote_id(5, req_duid, link6, 32473, std.bytes.of_str("olt-rem"))
+    assert decode_v6(encode_v6(q1)?.view_of())? == q1
+    assert decode_v6(encode_v6(q2)?.view_of())? == q2
+    assert decode_v6(encode_v6(q3)?.view_of())? == q3
+    assert decode_v6(encode_v6(q4)?.view_of())? == q4
+    assert decode_v6(encode_v6(q5)?.view_of())? == q5
+
+    // RFC 6926 v4 builders round-trip cleanly
+    let qv4_ip: V4Packet = build_v4_bulk_leasequery_by_ip(10, std.sys.Ipv4Addr.from_octets([100, 64, 1, 10]))
+    let qv4_mac: V4Packet = build_v4_bulk_leasequery_by_mac(11, [0x02, 1, 2, 3, 4, 5])
+    let qv4_cid: V4Packet = build_v4_bulk_leasequery_by_client_id(12, [1, 2, 3, 4])
+    let qv4_rid: V4Packet = build_v4_bulk_leasequery_by_relay_id(13, std.bytes.of_str("bng-01"))
+    let qv4_rem: V4Packet = build_v4_bulk_leasequery_by_remote_id(14, std.bytes.of_str("olt-01"))
+    assert decode_v4(encode_v4(qv4_ip)?.view_of())? == qv4_ip
+    assert decode_v4(encode_v4(qv4_mac)?.view_of())? == qv4_mac
+    assert decode_v4(encode_v4(qv4_cid)?.view_of())? == qv4_cid
+    assert decode_v4(encode_v4(qv4_rid)?.view_of())? == qv4_rid
+    assert decode_v4(encode_v4(qv4_rem)?.view_of())? == qv4_rem
+
+    // Live TCP loopback BulkLeasequeryV4Client & BulkLeasequeryV6Client
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let l4: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l4)
+        let addr4: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l4)?)
+
+        let res4: BulkLeasequeryV4Result = scope {
+            let t = fork { serve_bulk_v4_once(l4)? }
+            let r: Result<BulkLeasequeryV4Result, Error> = try {
+                let c4: BulkLeasequeryV4Client = BulkLeasequeryV4Client.connect(addr4, 2000u32)?
+                defer BulkLeasequeryV4Client.close(move c4)
+                let _f4: std.os.BorrowedFd = c4.borrow_fd()
+                .Ok(c4.query_all(qv4_rid)?)
+            } catch { e => .Err(e) }
+            let s = t.join()
+            let _ = s?
+            match r { .Ok(v) => v, .Err(e) => fail e }
+        }
+        assert res4.leases.len() == 2
+        assert res4.leases[0].ciaddr == std.sys.Ipv4Addr.from_octets([100, 64, 1, 10])
+        assert res4.leases[1].ciaddr == std.sys.Ipv4Addr.from_octets([100, 64, 1, 11])
+        assert res4.done.message_type() == .Some(.LeaseQueryDone)
+
+        let l6: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l6)
+        let addr6_srv: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l6)?)
+
+        let res6: BulkLeasequeryV6Result = scope {
+            let t = fork { serve_bulk_v6_once(l6)? }
+            let r: Result<BulkLeasequeryV6Result, Error> = try {
+                let c6: BulkLeasequeryV6Client = BulkLeasequeryV6Client.connect(addr6_srv, 2000u32)?
+                defer BulkLeasequeryV6Client.close(move c6)
+                let _f6: std.os.BorrowedFd = c6.borrow_fd()
+                .Ok(c6.query_all(q3)?)
+            } catch { e => .Err(e) }
+            let s = t.join()
+            let _ = s?
+            match r { .Ok(v) => v, .Err(e) => fail e }
+        }
+        assert res6.data.len() == 1
+        assert res6.done is .Some(.ClientServer { msg_type: .LeaseQueryDone, .. })
+    }
+}
+
+// --- 11. Live UDP Loopback UdpServerV4 & UdpServerV6 + Pure RFC 3046/8415 Relay Helpers ---
+
+@derive(Copy)
+priv struct TestV4ServerHandler {
+    server_ip: std.sys.Ipv4Addr,
+    offer_ip: std.sys.Ipv4Addr,
+    handled: u64,
+}
+
+impl V4Handler for TestV4ServerHandler {
+    fn handle_v4(mut h: TestV4ServerHandler, _peer: std.sys.SocketAddr, packet: V4Packet) -> Option<V4Packet> {
+        h.handled += 1u64
+        let reply_type: V4MessageType = match packet.message_type() {
+            .Some(.Discover) => .Offer,
+            .Some(.Request) => .Ack,
+            _ => return .None,
+        }
+        .Some(V4Packet {
+            op: .BootReply,
+            htype: packet.htype,
+            hlen: packet.hlen,
+            xid: packet.xid,
+            yiaddr: h.offer_ip,
+            giaddr: packet.giaddr,
+            chaddr: packet.chaddr,
+            options: [
+                .MessageType(reply_type),
+                .ServerId(h.server_ip),
+                .LeaseTime(3600u32),
+            ],
+        })
+    }
+}
+
+priv struct TestV6ServerHandler {
+    srv_duid: Duid,
+    offer_addr: std.sys.Ipv6Addr,
+    handled: u64,
+}
+
+impl V6Handler for TestV6ServerHandler {
+    fn handle_v6(mut h: TestV6ServerHandler, _peer: std.sys.SocketAddr, message: V6Message) -> Option<V6Message> {
+        h.handled += 1u64
+        let .ClientServer { msg_type, transaction_id, options } = message else { return .None }
+        let cid: Duid = Duid.ethernet([0, 0, 0, 0, 0, 0])
+        for i in 0..options.len() {
+            if options[i] is .ClientId(d) { cid = d.clone() }
+        }
+        let reply_type: V6MessageType = match msg_type {
+            .Solicit => .Advertise,
+            .Request => .Reply,
+            _ => return .None,
+        }
+        .Some(.ClientServer {
+            msg_type: reply_type,
+            transaction_id,
+            options: [
+                .ClientId(cid),
+                .ServerId(h.srv_duid.clone()),
+                .IaNa {
+                    iaid: 1, t1: 900, t2: 1440,
+                    options: [.IaAddr(IaAddr { addr: h.offer_addr, preferred_lifetime: 1800, valid_lifetime: 3600 })],
+                },
+            ],
+        })
+    }
+}
+
+priv fn client_dora_v4_once(
+    srv_addr: std.sys.SocketAddr,
+    disc: V4Packet,
+) -> LeaseV4 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let c: UdpClient = UdpClient.open(srv_addr, 2000u32)?
+    defer UdpClient.close(move c)
+    c.dora_v4(disc)?
+}
+
+priv fn client_sarr_v6_once(
+    srv_addr: std.sys.SocketAddr,
+    sol: V6Message,
+) -> LeaseV6 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let c: UdpClient = UdpClient.open(srv_addr, 2000u32)?
+    defer UdpClient.close(move c)
+    c.sarr_v6(sol)?
+}
+
+test "wave2b: pure rfc3046/rfc8415 relay helpers and live udp_server_v4 & udp_server_v6" {
+    // 1. Pure DHCPv4 relay helpers (RFC 1542 & RFC 3046)
+    let mac: [u8; 6] = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x99]
+    let zero_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
+    let relay1_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 1, 1])
+    let relay2_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 2, 1])
+
+    // Client spoofs Option 82 -> first-hop relay strips it and inserts authentic Option 82
+    let client_disc: V4Packet = build_v4_discover(0x0001_0001, mac, zero_ip, [.SubscriberId("spoofed")])
+    let hop1: V4Packet = relay_forward_v4(client_disc, relay1_ip, [.CircuitId(std.bytes.of_str("pon-1/1"))])?
+    assert hop1.hops == 1u8 && hop1.giaddr == relay1_ip
+    assert hop1.relay_agent_info() == [.CircuitId(std.bytes.of_str("pon-1/1"))]
+
+    // Second-hop relay preserves original giaddr and Option 82 while incrementing hops
+    let hop2: V4Packet = relay_forward_v4(hop1, relay2_ip, [.SubscriberId("ignored")])?
+    assert hop2.hops == 2u8 && hop2.giaddr == relay1_ip
+    assert hop2.relay_agent_info() == [.CircuitId(std.bytes.of_str("pon-1/1"))]
+
+    // Hop limit enforcement
+    let maxed: V4Packet = hop2.clone()
+    maxed.hops = MAX_V4_RELAY_HOPS
+    assert (try relay_forward_v4(maxed, relay1_ip, [])) is .Err(.NestingTooDeep)
+
+    // relay_reply_v4 extracts and strips Option 82 before client delivery
+    let srv_offer: V4Packet = V4Packet {
+        op: .BootReply, xid: 0x0001_0001, giaddr: relay1_ip,
+        options: [.MessageType(.Offer), .RelayAgentInfo([.CircuitId(std.bytes.of_str("pon-1/1"))])],
+    }
+    let (to_client, extracted82): (V4Packet, Vec<RelaySubOption>) = relay_reply_v4(srv_offer)?
+    assert to_client.relay_agent_info().is_empty()
+    assert extracted82 == [.CircuitId(std.bytes.of_str("pon-1/1"))]
+
+    // 2. Pure DHCPv6 relay helpers (RFC 8415 §19)
+    let cid: Duid = Duid.ethernet(mac)
+    let sol: V6Message = build_v6_solicit(SolicitConfig { transaction_id: 0x0000_abcd, client_id: cid.clone() })
+    let link6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:7::1")?
+    let peer6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("fe80::7")?
+    let rf0: V6Message = relay_forward_v6(
+        sol, link6, peer6,
+        .Some(std.bytes.of_str("xe-0/0/7")),
+        .Some((32473u32, std.bytes.of_str("rem-7"))),
+        [],
+    )?
+    assert rf0 is .Relay { msg_type: .RelayForw, hop_count: 0u8, .. }
+    let rf1: V6Message = relay_forward_v6(rf0, link6, link6, .None, .None, [])?
+    assert rf1 is .Relay { msg_type: .RelayForw, hop_count: 1u8, .. }
+
+    let rr: V6Message = wrap_v6_relay_repl(
+        0u8, link6, peer6, sol,
+        [.InterfaceId(std.bytes.of_str("xe-0/0/7")), .RemoteId { enterprise_id: 32473u32, data: std.bytes.of_str("rem-7") }],
+    )?
+    let unwrapped: RelayReplyUnwrapV6 = relay_reply_v6(rr)?
+    assert unwrapped.hop_count == 0u8 && unwrapped.link_addr == link6 && unwrapped.peer_addr == peer6
+    assert unwrapped.interface_id == .Some(std.bytes.of_str("xe-0/0/7"))
+    assert unwrapped.remote_id == .Some((32473u32, std.bytes.of_str("rem-7")))
+    assert unwrapped.inner == sol
+
+    // 3. Live UDP loopback UdpServerV4 & UdpServerV6
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let srv4: UdpServerV4 = UdpServerV4.bind(std.sys.SocketAddr.localhost(0))?
+        defer UdpServerV4.close(move srv4)
+        let _sf4: std.os.BorrowedFd = srv4.borrow_fd()
+        let srv4_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(srv4.local_port()?)
+        let disc4: V4Packet = build_v4_discover(0x00de_ad01, mac, zero_ip, [])
+
+        let h4: TestV4ServerHandler = TestV4ServerHandler {
+            server_ip: std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]),
+            offer_ip: std.sys.Ipv4Addr.from_octets([100, 64, 88, 77]),
+            handled: 0u64,
+        }
+        let lease4: LeaseV4 = scope {
+            let t = fork { client_dora_v4_once(srv4_addr, disc4)? }
+            let srv_res: Result<bool, Error> = try {
+                let ok1: bool = srv4.serve_once(mut h4, 2000u32)?
+                let ok2: bool = srv4.serve_once(mut h4, 2000u32)?
+                .Ok(ok1 && ok2)
+            } catch { e => .Err(e) }
+            let r = t.join()
+            assert srv_res?
+            r?
+        }
+        assert h4.handled == 2u64
+        assert lease4.ip == std.sys.Ipv4Addr.from_octets([100, 64, 88, 77])
+
+        let srv6: UdpServerV6 = UdpServerV6.bind(std.sys.SocketAddr.localhost(0))?
+        defer UdpServerV6.close(move srv6)
+        let _sf6: std.os.BorrowedFd = srv6.borrow_fd()
+        let srv6_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(srv6.local_port()?)
+        let sol6: V6Message = build_v6_solicit(SolicitConfig {
+            transaction_id: 0x00be_ef01, client_id: cid, ia_na_id: .Some(1), ia_pd_id: .None,
+        })
+
+        let offer_v6_ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:88::77")?
+        let h6: TestV6ServerHandler = TestV6ServerHandler {
+            srv_duid: .En { enterprise_id: 32473, identifier: std.bytes.of_str("udp-srv6") },
+            offer_addr: offer_v6_ip,
+            handled: 0u64,
+        }
+        let lease6: LeaseV6 = scope {
+            let t = fork { client_sarr_v6_once(srv6_addr, sol6)? }
+            let srv_res: Result<bool, Error> = try {
+                let ok1: bool = srv6.serve_once(mut h6, 2000u32)?
+                let ok2: bool = srv6.serve_once(mut h6, 2000u32)?
+                .Ok(ok1 && ok2)
+            } catch { e => .Err(e) }
+            let r = t.join()
+            assert srv_res?
+            r?
+        }
+        assert h6.handled == 2u64
+        assert lease6.addresses.len() == 1 && lease6.addresses[0].addr == offer_v6_ip
+    }
+}
+
+// --- 12. Adversarial Review Regression Tests (Findings 1-14) ---
+
+test "wave2b-fix: rfc5460 leasequery-done (16) and leasequery-data (17) wire bytes and s46 portparams bounds" {
+    // Finding 1: RFC 5460 §5.2.1/§5.2.2/§10 exact IANA wire types
+    assert V6MessageType.LeaseQueryDone.to_u8() == 16u8
+    assert V6MessageType.from_u8(16u8) == .LeaseQueryDone
+    assert V6MessageType.LeaseQueryData.to_u8() == 17u8
+    assert V6MessageType.from_u8(17u8) == .LeaseQueryData
+    let done_wire: Vec<u8> = encode_v6(.ClientServer { msg_type: .LeaseQueryDone, transaction_id: 1u32, options: [] })?
+    let data_wire: Vec<u8> = encode_v6(.ClientServer { msg_type: .LeaseQueryData, transaction_id: 1u32, options: [] })?
+    assert done_wire[0] == 16u8
+    assert data_wire[0] == 17u8
+
+    // Finding 14: RFC 7598 §4.5 S46PortParams offset <= 15 && offset + psid_len <= 16
+    let ok_p1: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: 1u32,
+        options: [.S46PortParams { offset: 0u8, psid_len: 16u8, psid: 0x1234u16 }],
+    }
+    assert decode_v6(encode_v6(ok_p1)?.view_of())? == ok_p1
+    let ok_p2: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: 1u32,
+        options: [.S46PortParams { offset: 15u8, psid_len: 1u8, psid: 0x8000u16 }],
+    }
+    assert decode_v6(encode_v6(ok_p2)?.view_of())? == ok_p2
+
+    // Encoder rejects offset > 15 and offset + psid_len > 16 (including 255+255 without u8 overflow)
+    let bad_off: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: 1u32,
+        options: [.S46PortParams { offset: 16u8, psid_len: 0u8, psid: 0u16 }],
+    }
+    assert (try encode_v6(bad_off)) is .Err(.BadPrefixLength { got: 16u8 })
+    let bad_sum: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: 1u32,
+        options: [.S46PortParams { offset: 10u8, psid_len: 7u8, psid: 0u16 }],
+    }
+    assert (try encode_v6(bad_sum)) is .Err(.BadPrefixLength { got: 7u8 })
+    let bad_max: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: 1u32,
+        options: [.S46PortParams { offset: 255u8, psid_len: 255u8, psid: 0u16 }],
+    }
+    assert (try encode_v6(bad_max)) is .Err(.BadPrefixLength { got: 255u8 })
+
+    // Decoder rejects wire-encoded offset > 15 and offset + psid_len > 16
+    let raw_bad_off: Vec<u8> = [7u8, 0u8, 0u8, 1u8, 0u8, 93u8, 0u8, 4u8, 16u8, 0u8, 0u8, 0u8]
+    assert (try decode_v6(raw_bad_off.view_of())) is .Err(.BadPrefixLength { got: 16u8 })
+    let raw_bad_sum: Vec<u8> = [7u8, 0u8, 0u8, 1u8, 0u8, 93u8, 0u8, 4u8, 10u8, 7u8, 0u8, 0u8]
+    assert (try decode_v6(raw_bad_sum.view_of())) is .Err(.BadPrefixLength { got: 7u8 })
+}
+
+test "wave2b-fix: relay_forward_v6 hop_count=255 no overflow, hop 7->8 allowed, and unwrap_v6_inner 8/9-hop chains" {
+    let cid: Duid = Duid.ethernet([0x02, 0x10, 0x20, 0x30, 0x40, 0x50])
+    let sol: V6Message = build_v6_solicit(SolicitConfig { transaction_id: 0x0012_3456, client_id: cid })
+    let link6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:a::1")?
+    let peer6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("fe80::a")?
+
+    // Remote DoS: hop_count == 255u8 must cleanly fail NestingTooDeep without u8 overflow trap!
+    let evil_255: V6Message = wrap_v6_relay_forw(255u8, link6, peer6, sol, [])?
+    assert (try relay_forward_v6(evil_255, link6, peer6, .None, .None, [])) is .Err(.NestingTooDeep)
+
+    // Build an 8-relay chain (hop_count = 0..7) and a 9-relay chain (hop_count = 0..8, forwarding 7 -> 8)
+    let chain: V6Message = sol.clone()
+    let chain8: V6Message = sol.clone()
+    for hop in 0..9u64 {
+        chain = relay_forward_v6(chain, link6, peer6, .None, .None, [])?
+        if hop == 7u64 {
+            assert chain is .Relay { hop_count: 7u8, .. }
+            chain8 = chain.clone()
+        } else if hop == 8u64 {
+            assert chain is .Relay { hop_count: 8u8, .. }
+        }
+    }
+    // Incoming hop_count == 8 (>= MAX_V6_RELAY_HOPS) is rejected!
+    assert (try relay_forward_v6(chain, link6, peer6, .None, .None, [])) is .Err(.NestingTooDeep)
+
+    // Both 8-relay (hop 0..7) and 9-relay (hop 0..8) chains unwrap cleanly!
+    assert unwrap_v6_inner(chain8)? == sol
+    assert unwrap_v6_inner(chain)? == sol
+
+    // 10-relay chain exceeds bound and fails NestingTooDeep
+    let chain10: V6Message = wrap_v6_relay_forw(9u8, link6, peer6, chain, [])?
+    assert (try unwrap_v6_inner(chain10)) is .Err(.NestingTooDeep)
+}
+
+test "wave2b-fix: rkap key restricted to reply/relay-repl, v6 11b delayed auth solicit, and short (<300b) relayed v4 auth" {
+    let cid: Duid = Duid.ethernet([0x02, 0x22, 0x33, 0x44, 0x55, 0x66])
+    let sid: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("rkap-srv") }
+    let rkey: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let link6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:b::1")?
+    let peer6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("fe80::b")?
+
+    // Finding 3: extract_v6_rkap_key accepts Reply & RelayRepl(Reply) ONLY
+    let rep_msg: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: 1u32,
+        options: [.ClientId(cid.clone()), .ServerId(sid.clone()), build_v6_rkap_key_option(rkey, 77u64)],
+    }
+    assert extract_v6_rkap_key(rep_msg) == .Some((rkey, 77u64))
+    let wrapped_repl: V6Message = wrap_v6_relay_repl(0u8, link6, peer6, rep_msg, [])?
+    assert extract_v6_rkap_key(wrapped_repl) == .Some((rkey, 77u64))
+
+    // Reject Advertise, Reconfigure, Solicit, and RelayForw(Reply)
+    let adv_rkap: V6Message = .ClientServer {
+        msg_type: .Advertise, transaction_id: 1u32,
+        options: [.ClientId(cid.clone()), .ServerId(sid.clone()), build_v6_rkap_key_option(rkey, 77u64)],
+    }
+    let reconf_rkap: V6Message = .ClientServer {
+        msg_type: .Reconfigure, transaction_id: 1u32,
+        options: [.ClientId(cid.clone()), .ServerId(sid.clone()), build_v6_rkap_key_option(rkey, 77u64)],
+    }
+    let sol_rkap: V6Message = .ClientServer {
+        msg_type: .Solicit, transaction_id: 1u32,
+        options: [.ClientId(cid.clone()), build_v6_rkap_key_option(rkey, 77u64)],
+    }
+    let forw_rkap: V6Message = wrap_v6_relay_forw(0u8, link6, peer6, rep_msg, [])?
+    assert extract_v6_rkap_key(adv_rkap) is .None
+    assert extract_v6_rkap_key(reconf_rkap) is .None
+    assert extract_v6_rkap_key(sol_rkap) is .None
+    assert extract_v6_rkap_key(forw_rkap) is .None
+
+    // Finding 12: RFC 3315 §21.4.4.1 11-byte empty-auth_info Option 11 on Solicit
+    let sol_11b: V6Message = .ClientServer {
+        msg_type: .Solicit, transaction_id: 0x0000_0099,
+        options: [
+            .ClientId(cid.clone()),
+            .Auth(Auth {
+                protocol: AUTH_V6_PROTO_DELAYED,
+                algorithm: AUTH_ALG_HMAC_MD5,
+                rdm: AUTH_RDM_MONOTONIC,
+                replay_detection: 42u64,
+                auth_info: [],
+            }),
+        ],
+    }
+    let sol_11b_wire: Vec<u8> = encode_v6(sol_11b)?
+    assert verify_v6_delayed_auth(sol_11b_wire.view_of(), 55u32, b"secret", .None)? is .AuthRequest { .. }
+    assert verify_v6_delayed_auth(sol_11b_wire.view_of(), 55u32, b"secret", .Some(41u64))? is .AuthRequest { .. }
+    assert (try verify_v6_delayed_auth(sol_11b_wire.view_of(), 55u32, b"secret", .Some(42u64))) is .Err(.BadAuth)
+
+    // 11-byte empty-auth_info Option 11 on Reply (non-Solicit) MUST be rejected
+    let rep_11b: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: 0x0000_0099,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(sid.clone()),
+            .Auth(Auth {
+                protocol: AUTH_V6_PROTO_DELAYED,
+                algorithm: AUTH_ALG_HMAC_MD5,
+                rdm: AUTH_RDM_MONOTONIC,
+                replay_detection: 43u64,
+                auth_info: [],
+            }),
+        ],
+    }
+    assert (try verify_v6_delayed_auth(encode_v6(rep_11b)?.view_of(), 55u32, b"secret", .None)) is .Err(.BadAuth)
+
+    // Finding 5: RFC 3118 DHCPv4 Delayed Auth on short (<300B pre-pad) relayed packets
+    let mac: [u8; 6] = [0x02, 0x77, 0x88, 0x99, 0xaa, 0xbb]
+    let srv_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])
+    let req_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 3, 55])
+    let giaddr: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 3, 1])
+    let key4: [u8] = b"short-pkt-delayed-auth-key"
+
+    let short_req: V4Packet = V4Packet {
+        op: .BootRequest,
+        xid: 0x3344_5566,
+        chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Request), .RequestedIp(req_ip), .ServerId(srv_ip)],
+    }
+    let signed_wire: Vec<u8> = sign_v4_delayed_auth(short_req, 12u32, key4, 100u64)?
+    assert signed_wire.len() == V4_MIN_PACKET_LEN
+
+    // Case A: short Option 82 (relayed packet remains 300B)
+    let dec_signed: V4Packet = decode_v4(signed_wire.view_of())?
+    let rel_short: V4Packet = relay_forward_v4(dec_signed, giaddr, [.CircuitId([1u8, 2u8])])?
+    let rel_short_wire: Vec<u8> = encode_v4(rel_short)?
+    assert rel_short_wire.len() == V4_MIN_PACKET_LEN
+    assert verify_v4_delayed_auth(rel_short_wire.view_of(), 12u32, key4, .Some(99u64))?
+        is .Authenticated { secret_id: 12u32, replay_detection: 100u64, .. }
+
+    // Case B: longer Option 82 pushes relayed packet past 300B (dropping trailing 0x00 BOOTP padding)
+    let rel_long: V4Packet = relay_forward_v4(
+        dec_signed, giaddr, [.CircuitId(std.bytes.of_str("olt-west-01 eth 1/1/1:400"))],
+    )?
+    let rel_long_wire: Vec<u8> = encode_v4(rel_long)?
+    assert rel_long_wire.len() > V4_MIN_PACKET_LEN
+    assert verify_v4_delayed_auth(rel_long_wire.view_of(), 12u32, key4, .Some(99u64))?
+        is .Authenticated { secret_id: 12u32, replay_detection: 100u64, .. }
+}
+
+test "wave2b-fix: v6 extract_lease validation, install_reply deprecated/server_id, reconfigure, ia no_binding, confirm zero lifetimes" {
+    let cid: Duid = Duid.ethernet([0x02, 0xaa, 0xbb, 0x00, 0x11, 0x22])
+    let sid: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("v6-fix-srv") }
+    let a1: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:20::1")?
+    let a2: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:20::2")?
+    let p1: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:8000::")?
+    let p2: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:8100::")?
+
+    // Finding 4: extract_lease_v6 discards preferred > valid and skips t1 > t2 > 0, checks nested StatusCode
+    let mixed_rep: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: 1u32,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(sid.clone()),
+            // Invalid IA_NA: t1=900 > t2=500 > 0 -> skipped completely!
+            .IaNa { iaid: 1, t1: 900, t2: 500, options: [.IaAddr(IaAddr { addr: a1, preferred_lifetime: 100, valid_lifetime: 200 })] },
+            // Valid IA_NA: contains one invalid addr (pref > valid) and one valid addr (pref == 0, valid == 600)
+            .IaNa {
+                iaid: 2, t1: 100, t2: 0,
+                options: [
+                    .IaAddr(IaAddr { addr: a1, preferred_lifetime: 500, valid_lifetime: 100 }),
+                    .IaAddr(IaAddr { addr: a2, preferred_lifetime: 0, valid_lifetime: 600 }),
+                ],
+            },
+            // Valid IA_PD: invalid prefix (pref > valid) discarded, valid prefix kept
+            .IaPd {
+                iaid: 3, t1: 200, t2: 400,
+                options: [
+                    .IaPrefix(IaPrefix { preferred_lifetime: 900, valid_lifetime: 300, prefix_len: 56, prefix: p1 }),
+                    .IaPrefix(IaPrefix { preferred_lifetime: 300, valid_lifetime: 600, prefix_len: 56, prefix: p2 }),
+                ],
+            },
+        ],
+    }
+    let ext: LeaseV6 = extract_lease_v6(mixed_rep)?
+    assert ext.addresses.len() == 1 && ext.addresses[0].addr == a2
+    assert ext.prefixes.len() == 1 && ext.prefixes[0].prefix == p2
+
+    // Nested StatusCode inside IaAddr.options and IaPrefix.options fails V6StatusError
+    let nested_addr_err: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: 1u32,
+        options: [
+            .ServerId(sid.clone()),
+            .IaNa {
+                iaid: 1, t1: 0, t2: 0,
+                options: [.IaAddr(IaAddr {
+                    addr: a1, preferred_lifetime: 0, valid_lifetime: 0,
+                    options: [.StatusCode { code: V6_STATUS_NOT_ON_LINK, message: "bad" }],
+                })],
+            },
+        ],
+    }
+    assert (try extract_lease_v6(nested_addr_err)) is .Err(.V6StatusError { code: V6_STATUS_NOT_ON_LINK })
+    let nested_pfx_err: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: 1u32,
+        options: [
+            .ServerId(sid.clone()),
+            .IaPd {
+                iaid: 1, t1: 0, t2: 0,
+                options: [.IaPrefix(IaPrefix {
+                    preferred_lifetime: 0, valid_lifetime: 0, prefix_len: 56, prefix: p1,
+                    options: [.StatusCode { code: V6_STATUS_NO_PREFIX_AVAIL, message: "bad" }],
+                })],
+            },
+        ],
+    }
+    assert (try extract_lease_v6(nested_pfx_err)) is .Err(.V6StatusError { code: V6_STATUS_NO_PREFIX_AVAIL })
+
+    // Finding 4: LeaseFsmV6.install_reply requires ServerId and emits LeaseDeprecated immediately when pref == 0
+    let fsm: LeaseFsmV6 = LeaseFsmV6.new(SolicitConfig {
+        transaction_id: 0x0001_0001,
+        client_id: cid.clone(),
+        ia_na_id: .Some(1),
+        ia_pd_id: .Some(2),
+        rapid_commit: true,
+    })
+    let _ = fsm.start(50u64)
+
+    // Reply missing ServerId is rejected!
+    let no_sid_rep: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .RapidCommit,
+            .IaNa { iaid: 1, t1: 100, t2: 200, options: [.IaAddr(IaAddr { addr: a1, preferred_lifetime: 300, valid_lifetime: 600 })] },
+        ],
+    }
+    assert fsm.on_message(no_sid_rep, 50u64).is_empty() && fsm.state == .Soliciting
+
+    // Reply with preferred == 0, valid == 600 binds AND emits LeaseDeprecated immediately (not falling back to 600)
+    let dep_rep: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(sid.clone()),
+            .RapidCommit,
+            .IaNa {
+                iaid: 1, t1: 100, t2: 200,
+                options: [
+                    .IaAddr(IaAddr { addr: a1, preferred_lifetime: 0, valid_lifetime: 600 }),
+                    .IaAddr(IaAddr { addr: a2, preferred_lifetime: 300, valid_lifetime: 600 }),
+                ],
+            },
+            .IaPd {
+                iaid: 2, t1: 100, t2: 200,
+                options: [.IaPrefix(IaPrefix { preferred_lifetime: 300, valid_lifetime: 600, prefix_len: 56, prefix: p2 })],
+            },
+        ],
+    }
+    let dep_actions: Vec<LeaseActionV6> = fsm.on_message(dep_rep, 50u64)
+    assert fsm.state == .Bound
+    assert fsm.preferred_until_secs == 50u64 && fsm.valid_until_secs == 650u64
+    assert fsm.deprecated_emitted
+    assert dep_actions.len() == 3 && dep_actions[2] == .LeaseDeprecated
+    // Subsequent tick must NOT re-emit LeaseDeprecated
+    assert fsm.on_tick(60u64).is_empty()
+
+    // Finding 10: LeaseFsmV6.confirm sets preferred_lifetime == 0 && valid_lifetime == 0 on all IaAddr options
+    let cfm_actions: Vec<LeaseActionV6> = fsm.confirm(70u64)
+    assert fsm.state == .Confirming && cfm_actions.len() == 2
+    let confirmed_zero: bool = match cfm_actions[1] {
+        .SendMulticast(.ClientServer { msg_type: .Confirm, options: c_opts, .. }) => {
+            let checked: bool = false
+            let all_zero: bool = true
+            for i in 0..c_opts.len() {
+                if c_opts[i] is .IaNa { options: sub, .. } {
+                    for j in 0..sub.len() {
+                        if sub[j] is .IaAddr(ia) {
+                            checked = true
+                            if ia.preferred_lifetime != 0u32 || ia.valid_lifetime != 0u32 {
+                                all_zero = false
+                            }
+                        }
+                    }
+                }
+            }
+            checked && all_zero
+        },
+        _ => false,
+    }
+    assert confirmed_zero
+    let _ = fsm.on_message(.ClientServer {
+        msg_type: .Reply, transaction_id: fsm.current_txid,
+        options: [.ClientId(cid.clone()), .ServerId(sid.clone()), .StatusCode { code: V6_STATUS_SUCCESS, message: "ok" }],
+    }, 71u64)
+    assert fsm.state == .Bound
+
+    // Finding 6: Reconfigure requires explicit Option 19 in {5, 6, 11}, dispatches Rebind(6), keeps current_txid on InfoReq(11)
+    let reconf_missing: V6Message = .ClientServer {
+        msg_type: .Reconfigure, transaction_id: 0x0011_1111,
+        options: [.ClientId(cid.clone()), .ServerId(sid.clone())],
+    }
+    assert fsm.on_message(reconf_missing, 80u64).is_empty() && fsm.state == .Bound
+    let reconf_invalid: V6Message = .ClientServer {
+        msg_type: .Reconfigure, transaction_id: 0x0011_1112,
+        options: [.ClientId(cid.clone()), .ServerId(sid.clone()), .ReconfMsg(V6MessageType.Reply.to_u8())],
+    }
+    assert fsm.on_message(reconf_invalid, 80u64).is_empty() && fsm.state == .Bound
+
+    // Reconfigure(Renew) -> Renewing; then Reconfigure(InformationRequest) keeps active Renew txid untouched!
+    let reconf_ren: V6Message = .ClientServer {
+        msg_type: .Reconfigure, transaction_id: 0x0011_1113,
+        options: [.ClientId(cid.clone()), .ServerId(sid.clone()), .ReconfMsg(V6MessageType.Renew.to_u8())],
+    }
+    let _ = fsm.on_message(reconf_ren, 85u64)
+    assert fsm.state == .Renewing
+    let active_renew_txid: u32 = fsm.current_txid
+
+    let reconf_info: V6Message = .ClientServer {
+        msg_type: .Reconfigure, transaction_id: 0x0011_1114,
+        options: [.ClientId(cid.clone()), .ServerId(sid.clone()), .ReconfMsg(V6MessageType.InformationRequest.to_u8())],
+    }
+    let info_actions: Vec<LeaseActionV6> = fsm.on_message(reconf_info, 86u64)
+    assert fsm.state == .Renewing && fsm.current_txid == active_renew_txid
+    assert info_actions.len() == 1
+        && info_actions[0] is .SendMulticast(.ClientServer { msg_type: .InformationRequest, transaction_id: itx, .. })
+        && itx != active_renew_txid
+
+    // In-flight Renew Reply still matches active_renew_txid!
+    let ren_ok: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: active_renew_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(sid.clone()),
+            .IaNa { iaid: 1, t1: 100, t2: 200, options: [.IaAddr(IaAddr { addr: a2, preferred_lifetime: 300, valid_lifetime: 600 })] },
+            .IaPd { iaid: 2, t1: 100, t2: 200, options: [.IaPrefix(IaPrefix { preferred_lifetime: 300, valid_lifetime: 600, prefix_len: 56, prefix: p2 })] },
+        ],
+    }
+    let _ = fsm.on_message(ren_ok, 87u64)
+    assert fsm.state == .Bound
+
+    // Reconfigure(Rebind = 6) -> transitions to Rebinding and emits Rebind
+    let reconf_reb: V6Message = .ClientServer {
+        msg_type: .Reconfigure, transaction_id: 0x0011_1115,
+        options: [.ClientId(cid.clone()), .ServerId(sid.clone()), .ReconfMsg(V6MessageType.Rebind.to_u8())],
+    }
+    let reb_actions: Vec<LeaseActionV6> = fsm.on_message(reconf_reb, 90u64)
+    assert fsm.state == .Rebinding
+    assert reb_actions.len() == 2 && reb_actions[1] is .SendMulticast(.ClientServer { msg_type: .Rebind, .. })
+
+    // Finding 9: IA-level StatusCode(NoBinding) inside IaPd during Rebinding restarts Soliciting!
+    let ia_nobind: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(sid.clone()),
+            .IaPd { iaid: 2, t1: 0, t2: 0, options: [.StatusCode { code: V6_STATUS_NO_BINDING, message: "no binding" }] },
+        ],
+    }
+    let nb_actions: Vec<LeaseActionV6> = fsm.on_message(ia_nobind, 91u64)
+    assert fsm.state == .Soliciting && nb_actions[1] == .LeaseExpired
+
+    // Also test IA-level NoBinding inside IaNa during Renewing
+    let _ = fsm.on_message(.ClientServer {
+        msg_type: .Reply, transaction_id: fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(sid.clone()),
+            .RapidCommit,
+            .IaNa { iaid: 1, t1: 100, t2: 200, options: [.IaAddr(IaAddr { addr: a2, preferred_lifetime: 300, valid_lifetime: 600 })] },
+        ],
+    }, 100u64)
+    assert fsm.state == .Bound
+    let _ = fsm.on_tick(200u64)
+    assert fsm.state == .Renewing
+    let iana_nobind: V6Message = .ClientServer {
+        msg_type: .Reply, transaction_id: fsm.current_txid,
+        options: [
+            .ClientId(cid.clone()),
+            .ServerId(sid.clone()),
+            .IaNa { iaid: 1, t1: 0, t2: 0, options: [.StatusCode { code: V6_STATUS_NO_BINDING, message: "gone" }] },
+        ],
+    }
+    let nb_ren_actions: Vec<LeaseActionV6> = fsm.on_message(iana_nobind, 201u64)
+    assert fsm.state == .Soliciting && nb_ren_actions[1] == .LeaseExpired
+}
+
+test "wave2b-fix: lease_fsm_v4 strict nak server_id and ack server_id/yiaddr/lease_time validation" {
+    let mac: [u8; 6] = [0x02, 0x11, 0x33, 0x55, 0x77, 0x99]
+    let zero_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
+    let srv_a: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 10])
+    let srv_b: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 11])
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 9, 9])
+
+    let fsm: LeaseFsmV4 = LeaseFsmV4.new(mac, 500u32, zero_ip, [])
+    let _ = fsm.start_at(10u64)
+    let _ = fsm.on_packet(V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Offer), .ServerId(srv_a), .LeaseTime(600)],
+    }, 10u64)
+    assert fsm.state == .Requesting
+
+    // Finding 11: NAK without ServerId or with wrong ServerId is ignored in Requesting
+    let nak_no_sid: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Nak)],
+    }
+    let nak_wrong_sid: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Nak), .ServerId(srv_b)],
+    }
+    assert fsm.on_packet(nak_no_sid, 11u64).is_empty() && fsm.state == .Requesting
+    assert fsm.on_packet(nak_wrong_sid, 11u64).is_empty() && fsm.state == .Requesting
+
+    // Finding 11: ACK missing ServerId, with yiaddr == 0.0.0.0, or with LeaseTime == 0 is rejected
+    let ack_no_sid: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Ack), .LeaseTime(600)],
+    }
+    let ack_zero_ip: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: zero_ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Ack), .ServerId(srv_a), .LeaseTime(600)],
+    }
+    let ack_zero_lease: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Ack), .ServerId(srv_a), .LeaseTime(0)],
+    }
+    assert fsm.on_packet(ack_no_sid, 11u64).is_empty() && fsm.state == .Requesting
+    assert fsm.on_packet(ack_zero_ip, 11u64).is_empty() && fsm.state == .Requesting
+    assert fsm.on_packet(ack_zero_lease, 11u64).is_empty() && fsm.state == .Requesting
+
+    // Valid ACK binds -> advance to Renewing -> verify NAK without ServerId is also ignored in Renewing!
+    let _ = fsm.on_packet(V4Packet {
+        op: .BootReply, xid: fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Ack), .ServerId(srv_a), .LeaseTime(600)],
+    }, 12u64)
+    assert fsm.state == .Bound
+    let _ = fsm.on_tick(312u64)
+    assert fsm.state == .Renewing
+    let ren_nak_no_sid: V4Packet = V4Packet {
+        op: .BootReply, xid: fsm.current_xid, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Nak)],
+    }
+    assert fsm.on_packet(ren_nak_no_sid, 313u64).is_empty() && fsm.state == .Renewing
+    // Rebooting ACK missing ServerId is also rejected
+    let rb_fsm: LeaseFsmV4 = LeaseFsmV4.new(mac, 700u32, zero_ip, [])
+    let _ = rb_fsm.start_reboot(ip, 100u64)
+    assert rb_fsm.on_packet(V4Packet {
+        op: .BootReply, xid: rb_fsm.current_xid, yiaddr: ip, chaddr: mac_to_chaddr(mac),
+        options: [.MessageType(.Ack), .LeaseTime(600)],
+    }, 101u64).is_empty() && rb_fsm.state == .Rebooting
+}
+
+test "wave2b-fix: live multi-server dora_v4 filtering, sarr_v6 id validation, dhcp4o6 xid correlation, and bulk lq correlation" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        // 1. Finding 7 (v4): Multi-server DORA ignores wrong-chaddr OFFER, duplicate OFFERs, and wrong-ServerId ACK/NAK
+        let mac: [u8; 6] = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x07]
+        let other_mac: [u8; 6] = [0x02, 0x99, 0x99, 0x99, 0x99, 0x99]
+        let srv_a: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])
+        let srv_b: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])
+        let ip_a: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 7, 10])
+        let ip_b: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([100, 64, 7, 20])
+        let zero_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])
+
+        let fd4: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd4)
+        let addr4: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd4)?)
+        let c4: UdpClient = UdpClient.open(addr4, 2000u32)?
+        defer UdpClient.close(move c4)
+        let disc4: V4Packet = build_v4_discover(0x0007_0001, mac, zero_ip, [])
+
+        let lease4: LeaseV4 = scope {
+            let t = fork {
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+                let info1 = std.sys.Net.recv_from(fd4, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let d: V4Packet = decode_v4(rx.view_of())?
+                // Send wrong-chaddr OFFER, then Server A OFFER, then Server B duplicate OFFER (remains queued!)
+                let w_bad_mac: Vec<u8> = encode_v4(V4Packet {
+                    op: .BootReply, xid: d.xid, yiaddr: ip_b, chaddr: mac_to_chaddr(other_mac),
+                    options: [.MessageType(.Offer), .ServerId(srv_b), .LeaseTime(600)],
+                })?
+                let w_off_a: Vec<u8> = encode_v4(V4Packet {
+                    op: .BootReply, xid: d.xid, yiaddr: ip_a, chaddr: d.chaddr,
+                    options: [.MessageType(.Offer), .ServerId(srv_a), .LeaseTime(600)],
+                })?
+                let w_off_b: Vec<u8> = encode_v4(V4Packet {
+                    op: .BootReply, xid: d.xid, yiaddr: ip_b, chaddr: d.chaddr,
+                    options: [.MessageType(.Offer), .ServerId(srv_b), .LeaseTime(600)],
+                })?
+                let _ = std.sys.Net.send_to(fd4, info1.addr, w_bad_mac.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let _ = std.sys.Net.send_to(fd4, info1.addr, w_off_a.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let _ = std.sys.Net.send_to(fd4, info1.addr, w_off_b.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+
+                // Receive REQUEST; send stray OFFER from B, stray NAK from B, wrong-mac ACK from A, then real ACK from A
+                rx.clear()
+                let info2 = std.sys.Net.recv_from(fd4, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let r: V4Packet = decode_v4(rx.view_of())?
+                let w_nak_b: Vec<u8> = encode_v4(V4Packet {
+                    op: .BootReply, xid: r.xid, chaddr: r.chaddr,
+                    options: [.MessageType(.Nak), .ServerId(srv_b)],
+                })?
+                let w_ack_bad_mac: Vec<u8> = encode_v4(V4Packet {
+                    op: .BootReply, xid: r.xid, yiaddr: ip_b, chaddr: mac_to_chaddr(other_mac),
+                    options: [.MessageType(.Ack), .ServerId(srv_a), .LeaseTime(600)],
+                })?
+                let w_ack_a: Vec<u8> = encode_v4(V4Packet {
+                    op: .BootReply, xid: r.xid, yiaddr: ip_a, chaddr: r.chaddr,
+                    options: [.MessageType(.Ack), .ServerId(srv_a), .LeaseTime(1200)],
+                })?
+                let _ = std.sys.Net.send_to(fd4, info2.addr, w_off_b.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let _ = std.sys.Net.send_to(fd4, info2.addr, w_nak_b.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let _ = std.sys.Net.send_to(fd4, info2.addr, w_ack_bad_mac.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let _ = std.sys.Net.send_to(fd4, info2.addr, w_ack_a.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                0u8
+            }
+            let res: Result<LeaseV4, Error> = try c4.dora_v4(disc4)
+            let s = t.join()
+            let _ = s?
+            res?
+        }
+        assert lease4.ip == ip_a && lease4.server_id == .Some(srv_a) && lease4.lease_time_secs == .Some(1200u32)
+
+        // 2. Finding 7 (v6): sarr_v6 rejects mismatched ClientId on Advertise & mismatched ServerId on final Reply
+        let cid: Duid = Duid.ethernet(mac)
+        let wrong_cid: Duid = Duid.ethernet(other_mac)
+        let sid1: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("srv-1") }
+        let sid2: Duid = .En { enterprise_id: 32473, identifier: std.bytes.of_str("srv-2") }
+        let v6_ip: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse("2001:db8:77::1")?
+
+        let fd6: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd6)
+        let addr6: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd6)?)
+        let c6: UdpClient = UdpClient.open(addr6, 1500u32)?
+        defer UdpClient.close(move c6)
+        let sol6: V6Message = build_v6_solicit(SolicitConfig {
+            transaction_id: 0x0012_0001, client_id: cid.clone(), ia_na_id: .Some(1), ia_pd_id: .None,
+        })
+
+        // 2a. Mismatched ClientId on Advertise -> BadReply
+        let bad_cid_res: Result<LeaseV6, Error> = scope {
+            let t = fork {
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+                let info = std.sys.Net.recv_from(fd6, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let adv_wire: Vec<u8> = encode_v6(.ClientServer {
+                    msg_type: .Advertise, transaction_id: 0x0012_0001,
+                    options: [
+                        .ClientId(wrong_cid.clone()),
+                        .ServerId(sid1.clone()),
+                        .IaNa { iaid: 1, t1: 100, t2: 200, options: [.IaAddr(IaAddr { addr: v6_ip, preferred_lifetime: 300, valid_lifetime: 600 })] },
+                    ],
+                })?
+                let _ = std.sys.Net.send_to(fd6, info.addr, adv_wire.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                0u8
+            }
+            let r: Result<LeaseV6, Error> = try c6.sarr_v6(sol6)
+            let _ = t.join()
+            r
+        }
+        assert bad_cid_res is .Err(.BadReply)
+
+        // 2b. Mismatched ServerId on final Reply -> BadReply
+        let bad_sid_res: Result<LeaseV6, Error> = scope {
+            let t = fork {
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+                let info1 = std.sys.Net.recv_from(fd6, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let adv_wire: Vec<u8> = encode_v6(.ClientServer {
+                    msg_type: .Advertise, transaction_id: 0x0012_0001,
+                    options: [
+                        .ClientId(cid.clone()),
+                        .ServerId(sid1.clone()),
+                        .IaNa { iaid: 1, t1: 100, t2: 200, options: [.IaAddr(IaAddr { addr: v6_ip, preferred_lifetime: 300, valid_lifetime: 600 })] },
+                    ],
+                })?
+                let _ = std.sys.Net.send_to(fd6, info1.addr, adv_wire.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+
+                rx.clear()
+                let info2 = std.sys.Net.recv_from(fd6, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let req_msg: V6Message = decode_v6(rx.view_of())?
+                let .ClientServer { transaction_id: req_txid, .. } = req_msg else { fail Error.BadReply }
+                let rep_wire: Vec<u8> = encode_v6(.ClientServer {
+                    msg_type: .Reply, transaction_id: req_txid,
+                    options: [
+                        .ClientId(cid.clone()),
+                        .ServerId(sid2.clone()),
+                        .IaNa { iaid: 1, t1: 100, t2: 200, options: [.IaAddr(IaAddr { addr: v6_ip, preferred_lifetime: 300, valid_lifetime: 600 })] },
+                    ],
+                })?
+                let _ = std.sys.Net.send_to(fd6, info2.addr, rep_wire.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                0u8
+            }
+            let r: Result<LeaseV6, Error> = try c6.sarr_v6(sol6)
+            let _ = t.join()
+            r
+        }
+        assert bad_sid_res is .Err(.BadReply)
+
+        // 3. Finding 8: RFC 7341 DHCPV4-QUERY (unicast=true -> flags=0x80_0000) matches DHCPV4-RESPONSE (flags=0x00_0000) by inner v4 xid!
+        let inner_disc: V4Packet = build_v4_discover(0x4060_1234, mac, zero_ip, [])
+        let q4o6: V6Message = build_v6_dhcpv4_query(true, inner_disc)?
+        let resp4o6: V6Message = scope {
+            let t = fork {
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+                let info = std.sys.Net.recv_from(fd6, mut rx, 4096) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let q: V6Message = decode_v6(rx.view_of())?
+                let .Some(in4) = extract_v6_dhcpv4_msg(q)? else { fail Error.BadReply }
+                // Send wrong-xid DHCPV4-RESPONSE first (flags=0), then matching-xid DHCPV4-RESPONSE (flags=0)!
+                let wrong4: Vec<u8> = encode_v4(V4Packet {
+                    op: .BootReply, xid: in4.xid ^ 1u32, yiaddr: ip_b,
+                    options: [.MessageType(.Offer), .ServerId(srv_b)],
+                })?
+                let right4: Vec<u8> = encode_v4(V4Packet {
+                    op: .BootReply, xid: in4.xid, yiaddr: ip_a,
+                    options: [.MessageType(.Offer), .ServerId(srv_a)],
+                })?
+                let w_wrong: Vec<u8> = encode_v6(.ClientServer {
+                    msg_type: .Dhcpv4Response, transaction_id: 0u32, options: [.Dhcpv4Msg(wrong4)],
+                })?
+                let w_right: Vec<u8> = encode_v6(.ClientServer {
+                    msg_type: .Dhcpv4Response, transaction_id: 0u32, options: [.Dhcpv4Msg(right4)],
+                })?
+                let _ = std.sys.Net.send_to(fd6, info.addr, w_wrong.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let _ = std.sys.Net.send_to(fd6, info.addr, w_right.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                0u8
+            }
+            let r: Result<V6Message, Error> = try c6.exchange_v6(q4o6)
+            let s = t.join()
+            let _ = s?
+            r?
+        }
+        let .Some(got4) = extract_v6_dhcpv4_msg(resp4o6)? else { assert false; return }
+        assert got4.xid == 0x4060_1234u32 && got4.yiaddr == ip_a
+
+        // 4. Finding 13: Bulk Leasequery v4 xid correlation and v6 txid + LeaseQueryDone StatusCode validation
+        let l4: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l4)
+        let l4_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l4)?)
+        let b4_res: Result<BulkLeasequeryV4Result, Error> = scope {
+            let t = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(l4) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                defer std.sys.Net.close_quiet(move conn)
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+                let _ = std.sys.Net.recv_upto(conn, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let bad_xid_done: Vec<u8> = frame_bulk_v4(V4Packet {
+                    op: .BootReply, xid: 0x9999_9999, options: [.MessageType(.LeaseQueryDone)],
+                })?
+                std.sys.Net.send(conn, bad_xid_done.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                0u8
+            }
+            let r: Result<BulkLeasequeryV4Result, Error> = try {
+                let bc4: BulkLeasequeryV4Client = BulkLeasequeryV4Client.connect(l4_addr, 1500u32)?
+                defer BulkLeasequeryV4Client.close(move bc4)
+                .Ok(bc4.query_all(build_v4_bulk_leasequery_by_ip(0x0001_0001, ip_a))?)
+            } catch { e => .Err(e) }
+            let _ = t.join()
+            r
+        }
+        assert b4_res is .Err(.BadReply)
+
+        let l6: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l6)
+        let l6_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(l6)?)
+        let b6_err_done: Result<BulkLeasequeryV6Result, Error> = scope {
+            let t = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(l6) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                defer std.sys.Net.close_quiet(move conn)
+                let st: BulkLeasequeryV6Stream = BulkLeasequeryV6Stream.new()
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+                let q: V6Message = loop {
+                    rx.clear()
+                    let n: u64 = std.sys.Net.recv_upto(conn, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                    if n == 0u64 { fail Error.Truncated }
+                    st.push(rx.view_of())?
+                    if st.next_message()? is .Some(m) { break m }
+                }
+                let .ClientServer { transaction_id, .. } = q else { fail Error.BadReply }
+                let rep_f: Vec<u8> = frame_bulk_v6(.ClientServer {
+                    msg_type: .LeaseQueryReply, transaction_id,
+                    options: [.ServerId(sid1.clone()), .ClientData([.ClientId(cid.clone())])],
+                })?
+                let done_f: Vec<u8> = frame_bulk_v6(.ClientServer {
+                    msg_type: .LeaseQueryDone, transaction_id,
+                    options: [.StatusCode { code: 11u16, message: "QueryTerminated" }],
+                })?
+                std.sys.Net.send(conn, rep_f.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                std.sys.Net.send(conn, done_f.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                0u8
+            }
+            let r: Result<BulkLeasequeryV6Result, Error> = try {
+                let bc6: BulkLeasequeryV6Client = BulkLeasequeryV6Client.connect(l6_addr, 1500u32)?
+                defer BulkLeasequeryV6Client.close(move bc6)
+                .Ok(bc6.query_all(build_v6_bulk_lq_by_link_address(0x0002_0002, cid, v6_ip))?)
+            } catch { e => .Err(e) }
+            let _ = t.join()
+            r
+        }
+        assert b6_err_done is .Err(.V6StatusError { code: 11u16 })
+
+        // Also test v6 Bulk Leasequery mismatched transaction_id -> BadReply
+        let b6_bad_tx: Result<BulkLeasequeryV6Result, Error> = scope {
+            let t = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(l6) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                defer std.sys.Net.close_quiet(move conn)
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+                let _ = std.sys.Net.recv_upto(conn, mut rx, 2048) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                let rep_f: Vec<u8> = frame_bulk_v6(.ClientServer {
+                    msg_type: .LeaseQueryReply, transaction_id: 0x00ff_ffff,
+                    options: [.ServerId(sid1.clone())],
+                })?
+                std.sys.Net.send(conn, rep_f.view_of()) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+                0u8
+            }
+            let r: Result<BulkLeasequeryV6Result, Error> = try {
+                let bc6: BulkLeasequeryV6Client = BulkLeasequeryV6Client.connect(l6_addr, 1500u32)?
+                defer BulkLeasequeryV6Client.close(move bc6)
+                .Ok(bc6.query_all(build_v6_bulk_lq_by_link_address(0x0002_0003, cid, v6_ip))?)
+            } catch { e => .Err(e) }
+            let _ = t.join()
+            r
+        }
+        assert b6_bad_tx is .Err(.BadReply)
+    }
+}

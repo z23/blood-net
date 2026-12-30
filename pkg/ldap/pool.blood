@@ -1,0 +1,954 @@
+/// Opt-in LDAPv3 referral chasing (hop limit, normalized URI loop detection, credential policy)
+/// and `net.pool.EndpointPool`-backed multi-server failover [[ClientPool]] (`namespace net.ldap`).
+///
+/// Pure Blood, zero FFI, explicit `tls.Tls` capability on TLS paths.
+namespace net.ldap
+
+// ---------------------------------------------------------------------------
+// Opt-in Referral Chasing
+// ---------------------------------------------------------------------------
+
+/// Credential forwarding policy when chasing LDAP referrals across servers.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ReferralCredentials {
+    /// Never transmit credentials to referral targets (anonymous search).
+    Anonymous,
+    /// Transmit `bind_dn`/`bind_password` only when the referral target matches the origin
+    /// host and port (and does not downgrade TLS to plaintext).
+    SameHostOnly,
+    /// Transmit `bind_dn`/`bind_password` to every chased referral target.
+    AllowAll,
+}
+
+/// Configuration for opt-in referral chasing via [[Client.search_follow_referrals]].
+@derive(std.Eq, std.Show)
+pub struct ReferralPolicy {
+    pub max_hops: u32 = 5u32,
+    /// Hard cap on total referral sets followed across the entire search (prevents fan-out DoS).
+    pub max_referrals: u32 = 32u32,
+    pub credentials: ReferralCredentials = .Anonymous,
+    pub bind_dn: str = "",
+    pub bind_password: str = "",
+    pub tls_trust: TlsTrust = .System,
+    pub timeout_ms: u32 = 10_000u32,
+    /// Refuses chasing `ldap://` plaintext referrals when the origin connection uses TLS.
+    pub forbid_tls_downgrade: bool = true,
+}
+
+priv struct PendingReferralSet {
+    uris: Vec<str>,
+    parent_req: SearchRequest,
+    hop: u32,
+    from_root_result: bool,
+}
+
+priv fn format_socket_host(addr: std.sys.SocketAddr) -> (str, u16) {
+    match addr {
+        .V4 { ip, port } => (std.text.show(ip), port),
+        .V6 { ip, port } => (std.text.show(ip), port),
+    }
+}
+
+priv fn resolve_referral_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let trimmed: view str = host.trim()
+    if trimmed.is_empty() { return .None }
+    let owned: str = trimmed.to_owned()
+    if owned.eq_ignore_ascii_case("localhost") {
+        return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port))
+    }
+    match try std.sys.IpAddr.parse(owned) {
+        .Ok(.V4(ip)) => .Some(std.sys.SocketAddr.v4(ip, port)),
+        .Ok(.V6(ip)) => .Some(std.sys.SocketAddr.v6(ip, port)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn normalize_referral_host(host: str) -> str {
+    let trimmed: view str = host.trim()
+    let owned: str = trimmed.to_owned()
+    if owned.eq_ignore_ascii_case("localhost") {
+        return "127.0.0.1"
+    }
+    match try std.sys.IpAddr.parse(owned) {
+        .Ok(.V4(ip)) => std.text.show(ip),
+        .Ok(.V6(ip)) => "[${std.text.show(ip)}]",
+        .Err(_) => strip_trailing_dot(ascii_lower(owned)),
+    }
+}
+
+priv fn scheme_tag(s: Scheme) -> str {
+    match s {
+        .Ldap => "ldap",
+        .Ldaps => "ldaps",
+        .Ldapi => "ldapi",
+    }
+}
+
+/// Normalizes a referral target into a canonical key for cycle/loop detection.
+pub fn normalize_referral_uri(u: Url, fallback_dn: str, fallback_scope: Scope, fallback_filter: str) -> str {
+    let dn: str = if u.dn.is_empty() { fallback_dn } else { u.dn }
+    let host_norm: str = normalize_referral_host(u.host)
+    let dn_lo: str = ascii_lower(dn)
+    let filt: str = if u.has_filter || u.filter != "(objectClass=*)" { u.filter } else { fallback_filter }
+    let scope_i: i32 = if u.has_scope || !(u.scope is .Base) { u.scope.to_i32() } else { fallback_scope.to_i32() }
+    "${scheme_tag(u.scheme)}://${host_norm}:${u.port}/${dn_lo}?${scope_i}?${filt}"
+}
+
+priv fn vec_contains_str(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn url_has_unsupported_critical_ext(u: Url) -> bool {
+    for i in 0..u.extensions.len() {
+        if u.extensions[i].critical {
+            return true
+        }
+    }
+    false
+}
+
+priv fn effective_referral_scope(u: Url, parent_scope: Scope, from_root_result: bool) -> Scope {
+    if u.has_scope {
+        u.scope
+    } else if !from_root_result && (parent_scope is .SingleLevel) {
+        // RFC 4511 §4.5.3.1: continuation references for singleLevel searches use baseObject scope.
+        .Base
+    } else {
+        parent_scope
+    }
+}
+
+priv fn build_referral_search_req(
+    parent: SearchRequest,
+    u: Url,
+    from_root_result: bool,
+) -> SearchRequest fails { Error } {
+    let base_dn: str = if u.dn.is_empty() { parent.base_dn.clone() } else { u.dn.clone() }
+    let scope: Scope = effective_referral_scope(u, parent.scope, from_root_result)
+    let filter: Filter = if u.has_filter {
+        parse_filter(u.filter)?
+    } else {
+        parent.filter.clone()
+    }
+    let attributes: Vec<str> = if u.attributes.is_empty() {
+        parent.attributes.clone()
+    } else {
+        u.attributes.clone()
+    }
+    SearchRequest {
+        base_dn,
+        scope,
+        deref_aliases: parent.deref_aliases,
+        size_limit: parent.size_limit,
+        time_limit: parent.time_limit,
+        types_only: parent.types_only,
+        filter,
+        attributes,
+    }
+}
+
+priv fn enqueue_referral_sets(
+    ref_lists: [Vec<str>],
+    parent_req: SearchRequest,
+    cur_hop: u32,
+    from_root_result: bool,
+    policy: ReferralPolicy,
+    mut total_queued: u32,
+    mut queue: Vec<PendingReferralSet>,
+    mut unfollowed: Vec<Vec<str>>,
+) {
+    for i in 0..ref_lists.len() {
+        let uris: Vec<str> = ref_lists[i]
+        if uris.is_empty() { continue }
+        if cur_hop >= policy.max_hops || total_queued >= policy.max_referrals {
+            unfollowed.push(uris.clone())
+            continue
+        }
+        total_queued += 1u32
+        queue.push(PendingReferralSet {
+            uris: uris.clone(),
+            parent_req: parent_req.clone(),
+            hop: cur_hop + 1u32,
+            from_root_result,
+        })
+    }
+}
+
+/// Executes an LDAP search on `c` and chases returned referrals (`SearchResultReference` and
+/// `ResultCode.Referral`) according to `policy`, enforcing `max_hops`, `max_referrals`,
+/// normalized-URI loop detection, replica failover, critical extension rejection, TLS downgrade
+/// protection, and credential policy (`Anonymous` / `SameHostOnly` / `AllowAll`).
+pub fn Client.search_follow_referrals(
+    mut c: Client,
+    req: SearchRequest,
+    policy: ReferralPolicy,
+) -> SearchResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let origin_is_tls: bool = c.is_tls()
+    let (addr_host, origin_port): (str, u16) = format_socket_host(c.server)
+    let origin_host: str = if c.server_name.is_empty() { addr_host } else { c.server_name.clone() }
+    let origin_host_norm: str = normalize_referral_host(origin_host)
+    let origin_scheme: Scheme = if origin_is_tls { .Ldaps } else { .Ldap }
+    let req_filt_str: str = format_filter(req.filter)
+    let origin_url: Url = Url {
+        scheme: origin_scheme,
+        host: origin_host.clone(),
+        port: origin_port,
+        dn: req.base_dn.clone(),
+        scope: req.scope,
+        filter: req_filt_str.clone(),
+        has_scope: true,
+        has_filter: true,
+    }
+    let origin_key: str = normalize_referral_uri(origin_url, req.base_dn, req.scope, req_filt_str)
+
+    let first: SearchResponse = c.search(req)?
+    let all_entries: Vec<SearchEntry> = first.entries
+    let all_intermediates: Vec<IntermediateResponse> = first.intermediates
+    let unfollowed: Vec<Vec<str>> = []
+    let visited: Vec<str> = [origin_key]
+    let queue: Vec<PendingReferralSet> = []
+    let total_queued: u32 = 0u32
+    let saw_loop: bool = false
+    let root_was_referral: bool = first.result.code is .Referral
+    let chased_root: bool = false
+    let last_root_result: OpResult = first.result.clone()
+
+    if !first.referrals.is_empty() {
+        enqueue_referral_sets(
+            first.referrals.view_of(),
+            req,
+            0u32,
+            false,
+            policy,
+            mut total_queued,
+            mut queue,
+            mut unfollowed,
+        )
+    }
+    if root_was_referral && !first.result.referrals.is_empty() {
+        enqueue_referral_sets(
+            [first.result.referrals.clone()],
+            req,
+            0u32,
+            true,
+            policy,
+            mut total_queued,
+            mut queue,
+            mut unfollowed,
+        )
+    }
+
+    let qhead: u64 = 0u64
+    while qhead < queue.len() {
+        let item: PendingReferralSet = queue[qhead].clone()
+        qhead += 1u64
+        let parent_filt_str: str = format_filter(item.parent_req.filter)
+        let set_succeeded: bool = false
+        let set_saw_loop: bool = false
+        let set_had_failure: bool = false
+
+        for j in 0..item.uris.len() {
+            let u: Url = match try parse_url(item.uris[j]) {
+                .Ok(parsed) => parsed,
+                .Err(_) => {
+                    set_had_failure = true
+                    continue
+                },
+            }
+            // Never follow remote referrals to local Unix sockets.
+            if u.scheme is .Ldapi {
+                set_had_failure = true
+                continue
+            }
+            // RFC 4516 §2.1: refuse referral URLs with unrecognized critical ('!') extensions.
+            if url_has_unsupported_critical_ext(u) {
+                set_had_failure = true
+                continue
+            }
+            // Refuse plaintext downgrade when origin used TLS.
+            if policy.forbid_tls_downgrade && origin_is_tls && !(u.scheme is .Ldaps) {
+                set_had_failure = true
+                continue
+            }
+            let sub_req: SearchRequest = match try build_referral_search_req(item.parent_req, u, item.from_root_result) {
+                .Ok(sr) => sr,
+                .Err(_) => {
+                    set_had_failure = true
+                    continue
+                },
+            }
+            let eff_scope: Scope = effective_referral_scope(u, item.parent_req.scope, item.from_root_result)
+            let key: str = normalize_referral_uri(u, item.parent_req.base_dn, eff_scope, parent_filt_str)
+            if vec_contains_str(visited.view_of(), key) {
+                saw_loop = true
+                set_saw_loop = true
+                continue
+            }
+
+            let .Some(addr) = resolve_referral_addr(u.host, u.port) else {
+                set_had_failure = true
+                continue
+            }
+            visited.push(key)
+            let opts: ClientOptions = u.to_client_options(addr, policy.tls_trust)
+            opts.timeout_ms = policy.timeout_ms
+            let rc: Client = match try Client.connect(opts) {
+                .Ok(conn) => move conn,
+                .Err(_) => {
+                    set_had_failure = true
+                    continue
+                },
+            }
+
+            let should_bind: bool = match policy.credentials {
+                .Anonymous => false,
+                .SameHostOnly => !policy.bind_dn.is_empty()
+                    && addr == c.server
+                    && normalize_referral_host(u.host) == origin_host_norm
+                    && u.port == origin_port
+                    && (!origin_is_tls || u.scheme is .Ldaps),
+                .AllowAll => !policy.bind_dn.is_empty(),
+            }
+            if should_bind {
+                let bres = try rc.simple_bind(policy.bind_dn, policy.bind_password)
+                match bres {
+                    .Ok(br) => {
+                        if !br.is_ok() {
+                            rc.unbind_and_close()
+                            set_had_failure = true
+                            continue
+                        }
+                    },
+                    .Err(_) => {
+                        rc.close()
+                        set_had_failure = true
+                        continue
+                    },
+                }
+            }
+
+            let sres = try rc.search(sub_req)
+            match sres {
+                .Ok(sub) => {
+                    rc.unbind_and_close()
+                    for k in 0..sub.entries.len() {
+                        all_entries.push(sub.entries[k].clone())
+                    }
+                    for k in 0..sub.intermediates.len() {
+                        all_intermediates.push(sub.intermediates[k].clone())
+                    }
+                    if item.from_root_result {
+                        chased_root = true
+                        last_root_result = sub.result.clone()
+                    }
+                    if !sub.referrals.is_empty() {
+                        enqueue_referral_sets(
+                            sub.referrals.view_of(),
+                            sub_req,
+                            item.hop,
+                            false,
+                            policy,
+                            mut total_queued,
+                            mut queue,
+                            mut unfollowed,
+                        )
+                    }
+                    if sub.result.code is .Referral && !sub.result.referrals.is_empty() {
+                        enqueue_referral_sets(
+                            [sub.result.referrals.clone()],
+                            sub_req,
+                            item.hop,
+                            item.from_root_result,
+                            policy,
+                            mut total_queued,
+                            mut queue,
+                            mut unfollowed,
+                        )
+                    }
+                    set_succeeded = true
+                    break
+                },
+                .Err(_) => {
+                    rc.close()
+                    set_had_failure = true
+                    continue
+                },
+            }
+        }
+        if !set_succeeded && (set_had_failure || !set_saw_loop) {
+            unfollowed.push(item.uris)
+        }
+    }
+
+    let final_result: OpResult = if root_was_referral {
+        if chased_root && !(last_root_result.code is .Referral) {
+            last_root_result
+        } else if saw_loop {
+            OpResult {
+                code: .LoopDetect,
+                matched_dn: first.result.matched_dn,
+                diagnostic: "referral loop detected",
+                referrals: first.result.referrals,
+            }
+        } else {
+            last_root_result
+        }
+    } else {
+        first.result
+    }
+
+    SearchResponse {
+        entries: all_entries,
+        referrals: unfollowed,
+        intermediates: all_intermediates,
+        result: final_result,
+        controls: first.controls,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Server Failover & Reusable Connection Pool (`ClientPool`)
+// ---------------------------------------------------------------------------
+
+/// Optional automatic Simple Bind credentials applied to newly opened connections in [[ClientPool]].
+@derive(std.Eq, std.Show)
+pub struct PoolBindConfig {
+    pub dn: str = "",
+    pub password: str = "",
+}
+
+/// Configuration for [[ClientPool]] backed by `net.pool.EndpointPool`.
+@derive(std.Eq)
+pub struct ClientPoolConfig {
+    pub endpoints: Vec<ClientOptions>,
+    pub strategy: net.pool.SelectionStrategy = .Priority,
+    pub circuit: net.pool.CircuitConfig = net.pool.CircuitConfig {},
+    pub bind: Option<PoolBindConfig> = .None,
+    pub max_idle_per_endpoint: u64 = 1u64,
+}
+
+/// Multi-server LDAPv3 connection pool backed by `net.pool.EndpointPool` with per-endpoint
+/// circuit breakers, automatic failover, and reusable bound connections.
+///
+/// Must be explicitly closed via [[ClientPool.close]].
+pub linear struct ClientPool {
+    priv pool: net.pool.EndpointPool<ClientOptions>,
+    priv idle: Vec<Vec<Client>>,
+    priv bind: Option<PoolBindConfig>,
+    priv max_idle_per_endpoint: u64,
+}
+
+/// Creates a [[ClientPool]] over `config.endpoints`. Fails `NoTargets` when `endpoints` is empty.
+pub fn ClientPool.new(config: ClientPoolConfig) -> ClientPool fails { Error } {
+    let n: u64 = config.endpoints.len()
+    if n == 0u64 { fail .NoTargets }
+    let idle: Vec<Vec<Client>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        idle.push([])
+    }
+    let pool: net.pool.EndpointPool<ClientOptions> = net.pool.EndpointPool.new(
+        config.endpoints.clone(),
+        config.strategy,
+        config.circuit,
+    )
+    ClientPool {
+        pool,
+        idle,
+        bind: config.bind.clone(),
+        max_idle_per_endpoint: config.max_idle_per_endpoint,
+    }
+}
+
+/// Returns the number of configured directory endpoints in `p`.
+pub fn ClientPool.len(p: ClientPool) -> u64 { p.pool.len() }
+
+/// Returns the number of endpoints whose circuit breaker is currently `Closed` or `HalfOpen`.
+pub fn ClientPool.healthy_count(p: ClientPool) -> u64 {
+    p.pool.healthy_count(std.perf.now_ns())
+}
+
+/// Returns the circuit breaker snapshot for endpoint `idx`.
+pub fn ClientPool.breaker(p: ClientPool, idx: u64) -> Option<net.pool.CircuitBreaker> {
+    p.pool.breaker(idx)
+}
+
+/// Returns the total number of currently pooled idle connections across all endpoints.
+pub fn ClientPool.idle_count(p: ClientPool) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..p.idle.len() {
+        total += p.idle[i].len()
+    }
+    total
+}
+
+priv fn pool_rand_u64() -> u64 needs { std.sys.Random } {
+    match try std.sys.Random.bytes(8u64) {
+        .Ok(b) => {
+            if b.len() < 8u64 { return std.perf.now_ns() }
+            std.bytes.load_u64_le(b.view_of(), 0u64)
+        },
+        .Err(_) => std.perf.now_ns(),
+    }
+}
+
+/// Only clean application-level `Error.Status` responses leave the underlying LDAP stream synchronized and reusable.
+priv fn is_pool_reusable_error(e: Error) -> bool {
+    e is .Status { .. }
+}
+
+/// Errors eligible for silent stale-idle reconnect and cross-endpoint failover on idempotent reads.
+priv fn is_failover_error(e: Error) -> bool {
+    match e {
+        .ConnectionClosed | .Timeout | .Io(_) | .TlsError { .. } | .NoticeOfDisconnection { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn open_bound_client(
+    opts: ClientOptions,
+    bind: Option<PoolBindConfig>,
+) -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let c: Client = Client.connect(opts)?
+    if bind is .Some(b) && !b.dn.is_empty() {
+        let br_res = try c.simple_bind(b.dn, b.password)
+        match br_res {
+            .Ok(br) => {
+                if !br.is_ok() {
+                    c.unbind_and_close()
+                    fail .Status { code: br.code, matched_dn: br.matched_dn, diagnostic: br.diagnostic }
+                }
+            },
+            .Err(e) => {
+                c.close()
+                fail e
+            },
+        }
+    }
+    move c
+}
+
+priv fn pop_idle_client(mut p: ClientPool, idx: u64) -> Option<Client> {
+    if idx >= p.idle.len() { return .None }
+    match try p.idle[idx].pop() {
+        .Ok(c) => .Some(move c),
+        .Err(_) => .None,
+    }
+}
+
+/// Acquires a verified-live bound [[Client]] from `p`, silently discarding any stale-EOF pooled
+/// idle connections without tripping the circuit breaker before reconnecting freshly.
+pub fn ClientPool.acquire(
+    mut p: ClientPool,
+) -> (u64, Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let now: u64 = std.perf.now_ns()
+    let candidates: Vec<u64> = p.pool.candidate_indices(now, pool_rand_u64())
+    let last_err: Error = .NoTargets
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates[i]
+        while pop_idle_client(mut p, idx) is .Some(idle_c) {
+            if client_is_idle_healthy(mut idle_c) {
+                return (idx, move idle_c)
+            }
+            idle_c.close()
+        }
+        let opts: ClientOptions = p.pool.endpoints()[idx].clone()
+        match try open_bound_client(opts, p.bind) {
+            .Ok(c) => return (idx, move c),
+            .Err(e) => {
+                p.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+    fail last_err
+}
+
+/// Returns a healthy, synchronized [[Client]] back into `p` for reuse (or closes it if the
+/// per-endpoint idle cap is reached or unread stream/pending state remains) and records endpoint
+/// success on the circuit breaker.
+pub fn ClientPool.release(
+    mut p: ClientPool,
+    idx: u64,
+    move client: Client,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    p.pool.mark_success(idx, std.perf.now_ns())
+    let clean: bool = client.stream.buffered_len() == 0u64
+        && client.pending.is_empty()
+        && (!client.plain_fd.is_empty() || !client.tls_stream.is_empty())
+    if clean && idx < p.idle.len() && p.idle[idx].len() < p.max_idle_per_endpoint {
+        p.idle[idx].push(move client)
+    } else {
+        client.unbind_and_close()
+    }
+}
+
+/// Closes a failed [[Client]] without returning it to the idle pool and records endpoint failure
+/// on the circuit breaker.
+pub fn ClientPool.discard(
+    mut p: ClientPool,
+    idx: u64,
+    move client: Client,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    p.pool.mark_failure(idx, std.perf.now_ns())
+    client.close()
+}
+
+/// Executes a search across pooled endpoints with transparent stale-connection recovery and
+/// automatic failover to healthy peers.
+pub fn ClientPool.search(
+    mut p: ClientPool,
+    req: SearchRequest,
+) -> SearchResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let now: u64 = std.perf.now_ns()
+    let candidates: Vec<u64> = p.pool.candidate_indices(now, pool_rand_u64())
+    let last_err: Error = .NoTargets
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates[i]
+        while pop_idle_client(mut p, idx) is .Some(idle_c) {
+            if !client_is_idle_healthy(mut idle_c) {
+                idle_c.close()
+                continue
+            }
+            let r = try idle_c.search(req)
+            match r {
+                .Ok(sr) => {
+                    p.release(idx, move idle_c)
+                    return sr
+                },
+                .Err(e) => {
+                    if is_pool_reusable_error(e) {
+                        p.release(idx, move idle_c)
+                        fail e
+                    } else if is_failover_error(e) {
+                        idle_c.close()
+                        break
+                    } else {
+                        p.discard(idx, move idle_c)
+                        fail e
+                    }
+                },
+            }
+        }
+        let opts: ClientOptions = p.pool.endpoints()[idx].clone()
+        match try open_bound_client(opts, p.bind) {
+            .Ok(c) => {
+                let r = try c.search(req)
+                match r {
+                    .Ok(sr) => {
+                        p.release(idx, move c)
+                        return sr
+                    },
+                    .Err(e) => {
+                        if is_pool_reusable_error(e) {
+                            p.release(idx, move c)
+                            fail e
+                        } else if is_failover_error(e) {
+                            p.discard(idx, move c)
+                            last_err = e
+                        } else {
+                            p.discard(idx, move c)
+                            fail e
+                        }
+                    },
+                }
+            },
+            .Err(e) => {
+                p.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+    fail last_err
+}
+
+/// Executes RFC 2696 paged search across pooled endpoints with transparent stale-connection
+/// recovery and automatic failover to healthy peers.
+pub fn ClientPool.search_paged(
+    mut p: ClientPool,
+    req: SearchRequest,
+    page_size: i32,
+    max_entries: u64,
+) -> SearchResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let now: u64 = std.perf.now_ns()
+    let candidates: Vec<u64> = p.pool.candidate_indices(now, pool_rand_u64())
+    let last_err: Error = .NoTargets
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates[i]
+        while pop_idle_client(mut p, idx) is .Some(idle_c) {
+            if !client_is_idle_healthy(mut idle_c) {
+                idle_c.close()
+                continue
+            }
+            let r = try idle_c.search_paged(req, page_size, max_entries)
+            match r {
+                .Ok(sr) => {
+                    p.release(idx, move idle_c)
+                    return sr
+                },
+                .Err(e) => {
+                    if is_pool_reusable_error(e) {
+                        p.release(idx, move idle_c)
+                        fail e
+                    } else if is_failover_error(e) {
+                        idle_c.close()
+                        break
+                    } else {
+                        p.discard(idx, move idle_c)
+                        fail e
+                    }
+                },
+            }
+        }
+        let opts: ClientOptions = p.pool.endpoints()[idx].clone()
+        match try open_bound_client(opts, p.bind) {
+            .Ok(c) => {
+                let r = try c.search_paged(req, page_size, max_entries)
+                match r {
+                    .Ok(sr) => {
+                        p.release(idx, move c)
+                        return sr
+                    },
+                    .Err(e) => {
+                        if is_pool_reusable_error(e) {
+                            p.release(idx, move c)
+                            fail e
+                        } else if is_failover_error(e) {
+                            p.discard(idx, move c)
+                            last_err = e
+                        } else {
+                            p.discard(idx, move c)
+                            fail e
+                        }
+                    },
+                }
+            },
+            .Err(e) => {
+                p.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+    fail last_err
+}
+
+/// Executes RFC 4532 Who Am I? across pooled endpoints with transparent stale-connection
+/// recovery and automatic failover.
+pub fn ClientPool.whoami(
+    mut p: ClientPool,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let now: u64 = std.perf.now_ns()
+    let candidates: Vec<u64> = p.pool.candidate_indices(now, pool_rand_u64())
+    let last_err: Error = .NoTargets
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates[i]
+        while pop_idle_client(mut p, idx) is .Some(idle_c) {
+            if !client_is_idle_healthy(mut idle_c) {
+                idle_c.close()
+                continue
+            }
+            let r = try idle_c.whoami()
+            match r {
+                .Ok(s) => {
+                    p.release(idx, move idle_c)
+                    return s
+                },
+                .Err(e) => {
+                    if is_pool_reusable_error(e) {
+                        p.release(idx, move idle_c)
+                        fail e
+                    } else if is_failover_error(e) {
+                        idle_c.close()
+                        break
+                    } else {
+                        p.discard(idx, move idle_c)
+                        fail e
+                    }
+                },
+            }
+        }
+        let opts: ClientOptions = p.pool.endpoints()[idx].clone()
+        match try open_bound_client(opts, p.bind) {
+            .Ok(c) => {
+                let r = try c.whoami()
+                match r {
+                    .Ok(s) => {
+                        p.release(idx, move c)
+                        return s
+                    },
+                    .Err(e) => {
+                        if is_pool_reusable_error(e) {
+                            p.release(idx, move c)
+                            fail e
+                        } else if is_failover_error(e) {
+                            p.discard(idx, move c)
+                            last_err = e
+                        } else {
+                            p.discard(idx, move c)
+                            fail e
+                        }
+                    },
+                }
+            },
+            .Err(e) => {
+                p.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+    fail last_err
+}
+
+/// Executes an LDAP Compare across pooled endpoints with transparent stale-connection recovery
+/// and automatic failover.
+pub fn ClientPool.compare(
+    mut p: ClientPool,
+    dn: str,
+    attr: str,
+    value: [u8],
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let now: u64 = std.perf.now_ns()
+    let candidates: Vec<u64> = p.pool.candidate_indices(now, pool_rand_u64())
+    let last_err: Error = .NoTargets
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates[i]
+        while pop_idle_client(mut p, idx) is .Some(idle_c) {
+            if !client_is_idle_healthy(mut idle_c) {
+                idle_c.close()
+                continue
+            }
+            let r = try idle_c.compare(dn, attr, value)
+            match r {
+                .Ok(matched) => {
+                    p.release(idx, move idle_c)
+                    return matched
+                },
+                .Err(e) => {
+                    if is_pool_reusable_error(e) {
+                        p.release(idx, move idle_c)
+                        fail e
+                    } else if is_failover_error(e) {
+                        idle_c.close()
+                        break
+                    } else {
+                        p.discard(idx, move idle_c)
+                        fail e
+                    }
+                },
+            }
+        }
+        let opts: ClientOptions = p.pool.endpoints()[idx].clone()
+        match try open_bound_client(opts, p.bind) {
+            .Ok(c) => {
+                let r = try c.compare(dn, attr, value)
+                match r {
+                    .Ok(matched) => {
+                        p.release(idx, move c)
+                        return matched
+                    },
+                    .Err(e) => {
+                        if is_pool_reusable_error(e) {
+                            p.release(idx, move c)
+                            fail e
+                        } else if is_failover_error(e) {
+                            p.discard(idx, move c)
+                            last_err = e
+                        } else {
+                            p.discard(idx, move c)
+                            fail e
+                        }
+                    },
+                }
+            },
+            .Err(e) => {
+                p.pool.mark_failure(idx, std.perf.now_ns())
+                last_err = e
+            },
+        }
+    }
+    fail last_err
+}
+
+/// Executes an LDAP Modify on a verified-live pooled connection (silently reconnecting on
+/// stale-idle EOF before sending; never retries after bytes hit the wire).
+pub fn ClientPool.modify(
+    mut p: ClientPool,
+    req: ModifyRequest,
+) -> OpResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let (idx, c): (u64, Client) = p.acquire()?
+    let r = try c.modify(req)
+    match r {
+        .Ok(op_res) => {
+            p.release(idx, move c)
+            op_res
+        },
+        .Err(e) => {
+            if is_pool_reusable_error(e) {
+                p.release(idx, move c)
+            } else {
+                p.discard(idx, move c)
+            }
+            fail e
+        },
+    }
+}
+
+/// Executes an LDAP Add on a verified-live pooled connection (silently reconnecting on stale-idle
+/// EOF before sending; never retries after bytes hit the wire).
+pub fn ClientPool.add(
+    mut p: ClientPool,
+    req: AddRequest,
+) -> OpResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let (idx, c): (u64, Client) = p.acquire()?
+    let r = try c.add(req)
+    match r {
+        .Ok(op_res) => {
+            p.release(idx, move c)
+            op_res
+        },
+        .Err(e) => {
+            if is_pool_reusable_error(e) {
+                p.release(idx, move c)
+            } else {
+                p.discard(idx, move c)
+            }
+            fail e
+        },
+    }
+}
+
+/// Executes an LDAP Delete on a verified-live pooled connection (silently reconnecting on
+/// stale-idle EOF before sending; never retries after bytes hit the wire).
+pub fn ClientPool.delete(
+    mut p: ClientPool,
+    dn: str,
+) -> OpResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let (idx, c): (u64, Client) = p.acquire()?
+    let r = try c.delete(dn)
+    match r {
+        .Ok(op_res) => {
+            p.release(idx, move c)
+            op_res
+        },
+        .Err(e) => {
+            if is_pool_reusable_error(e) {
+                p.release(idx, move c)
+            } else {
+                p.discard(idx, move c)
+            }
+            fail e
+        },
+    }
+}
+
+/// Unbinds and closes every pooled idle connection cleanly.
+pub fn ClientPool.close(move p: ClientPool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let ClientPool { idle, .. } = move p
+    for bucket in move idle {
+        for c in move bucket {
+            c.unbind_and_close()
+        }
+    }
+}

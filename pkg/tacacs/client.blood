@@ -1,9 +1,11 @@
-/// TCP TACACS+ client service, linear `SINGLE_CONNECT` reusable `TcpClient`, live `std.sys.Net`
-/// layer, and deterministic mock layer (RFC 8907).
+/// TCP TACACS+ client service, linear `SINGLE_CONNECT` reusable `TcpClient` with persistent
+/// `std.sys.Poller` and non-blocking deadline writes, interactive ASCII prompter, MS-CHAPv2
+/// mutual authentication, live `std.sys.Net` layer, and deterministic mock layer (RFC 8907).
 namespace net.tacacs
 
 /// Connection and authentication options for TACACS+ TCP sessions.
-@derive(std.Eq, std.Show)
+/// Implements a custom redacted `std.Show` that hides `secret`.
+@derive(std.Eq)
 pub struct ClientOptions {
     pub server: std.sys.SocketAddr,
     pub secret: str,
@@ -11,6 +13,20 @@ pub struct ClientOptions {
     pub allow_unencrypted: bool = false,
     /// Requests RFC 8907 §4.3 `TAC_PLUS_SINGLE_CONNECT_FLAG` persistent TCP session reuse.
     pub single_connect: bool = false,
+}
+
+pub impl std.Show for ClientOptions {
+    fn show(opts: ClientOptions, mut out: str) {
+        out.push("ClientOptions { server: ")
+        std.Show.show(opts.server, mut out)
+        out.push(", secret: <redacted>, timeout_ms: ")
+        std.Show.show(opts.timeout_ms, mut out)
+        out.push(", allow_unencrypted: ")
+        std.Show.show(opts.allow_unencrypted, mut out)
+        out.push(", single_connect: ")
+        std.Show.show(opts.single_connect, mut out)
+        out.push(" }")
+    }
 }
 
 /// Credentials and client metadata for TACACS+ login authentication.
@@ -33,83 +49,247 @@ priv fn random_session_id() -> u32 needs { std.sys.Random } fails { Error } {
     std.bytes.load_u32_be(raw.view_of(), 0)
 }
 
-priv fn wait_readable_ns(fd: std.os.BorrowedFd, wait_ns: u64) -> bool needs { std.sys.Poll } fails { Error } {
+priv fn random_u64() -> u64 needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = random_bytes_exact(8)?
+    std.bytes.load_u64_be(raw.view_of(), 0)
+}
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
+    std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+}
+
+// --- Persistent Poller & non-blocking cumulative-deadline socket I/O ---
+
+priv const POLL_INTEREST_NONE: u8 = 0u8
+priv const POLL_INTEREST_READ: u8 = 1u8
+priv const POLL_INTEREST_WRITE: u8 = 2u8
+priv const POLL_INTEREST_RW: u8 = 3u8
+
+priv struct FdPoller {
+    pub poller: std.sys.Poller,
+    pub interest: u8,
+}
+
+priv fn fp_open() -> FdPoller needs { std.sys.Poll } fails { Error } {
     let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
-    let reg_res = try std.sys.Poll.register_fd(
-        mut poller,
-        fd,
-        std.sys.Token { raw: 1 },
-        std.sys.Interest.of(.Readable),
-    )
-    if reg_res is .Err(e) {
-        let close_res = try std.sys.Poll.close(mut poller)
-        if close_res is .Err(ce) { fail .Io(ce) }
-        fail .Io(e)
-    }
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
-    std.sys.Poll.close(mut poller) catch { e => fail .Io(e) }
-    match wait_res {
-        .Ok(ready) => ready > 0,
-        .Err(e) => fail .Io(e),
+    FdPoller { poller, interest: POLL_INTEREST_NONE }
+}
+
+priv fn interest_from_code(code: u8) -> std.sys.Interest {
+    match code {
+        POLL_INTEREST_WRITE => std.sys.Interest.of(.Writable),
+        POLL_INTEREST_RW => std.sys.Interest.of(.Readable).with(.Writable),
+        _ => std.sys.Interest.of(.Readable),
     }
 }
 
-/// Reads exactly `want` bytes from TCP socket `fd` within cumulative monotonic `deadline_ns`.
-priv fn read_exact_deadline(
+priv fn fp_set_interest(
+    mut fp: FdPoller,
+    fd: std.os.BorrowedFd,
+    want_read: bool,
+    want_write: bool,
+) needs { std.sys.Poll } fails { Error } {
+    let code: u8 = (if want_read { POLL_INTEREST_READ } else { 0u8 })
+        | (if want_write { POLL_INTEREST_WRITE } else { 0u8 })
+    if code == POLL_INTEREST_NONE { return }
+    if fp.interest == code { return }
+    let mask: std.sys.Interest = interest_from_code(code)
+    if fp.interest == POLL_INTEREST_NONE {
+        std.sys.Poll.register_fd(mut fp.poller, fd, std.sys.Token { raw: 1u64 }, mask) catch {
+            e => fail .Io(e)
+        }
+    } else {
+        std.sys.Poll.modify_fd(mut fp.poller, fd, std.sys.Token { raw: 1u64 }, mask) catch {
+            e => fail .Io(e)
+        }
+    }
+    fp.interest = code
+}
+
+priv fn fp_deregister(mut fp: FdPoller, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    if fp.interest != POLL_INTEREST_NONE {
+        match try std.sys.Poll.deregister_fd(mut fp.poller, fd) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        fp.interest = POLL_INTEREST_NONE
+    }
+}
+
+priv fn fp_wait_deadline(
+    mut fp: FdPoller,
+    fd: std.os.BorrowedFd,
+    want_read: bool,
+    want_write: bool,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    fp_set_interest(mut fp, fd, want_read, want_write)?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut fp.poller, mut events, .Some(rem_ns)) catch {
+            e => fail .Io(e)
+        }
+        if ready > 0u64 { return true }
+        if fp.poller.was_interrupted() { continue }
+        return false
+    }
+}
+
+priv fn fp_close_quiet(mut fp: FdPoller) needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut fp.poller) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    fp.interest = POLL_INTEREST_NONE
+}
+
+/// Non-blocking write of all bytes in `data` via `send_vectored2` with write-only
+/// `Interest.of(.Writable)` polling and cumulative `deadline_ns`. Sets `wrote_any = true`
+/// as soon as at least one byte is accepted by the socket.
+priv fn send_all_deadline(
     fd: std.os.Fd,
+    mut fp: FdPoller,
+    data: [u8],
+    deadline_ns: u64,
+    mut wrote_any: bool,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+        match try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"") {
+            .Ok(n) => {
+                if n == 0u64 { fail .ConnectionClosed }
+                wrote_any = true
+                off += n
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !fp_wait_deadline(mut fp, fd.borrow(), false, true, deadline_ns)? {
+                    fail .Timeout
+                }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+/// Non-blocking read of exactly `want` bytes from TCP socket `fd` within cumulative `deadline_ns`.
+priv fn read_exact_nb_deadline(
+    fd: std.os.Fd,
+    mut fp: FdPoller,
     want: u64,
     deadline_ns: u64,
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let target_len: u64 = out.len() + want
     while out.len() < target_len {
-        let now: u64 = std.perf.now_ns()
-        if now >= deadline_ns { fail .Timeout }
-        let rem_ns: u64 = deadline_ns - now
-        let ready: bool = wait_readable_ns(fd.borrow(), rem_ns)?
-        if !ready { fail .Timeout }
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
         let rem: u64 = target_len - out.len()
-        let n: u64 = std.sys.Net.recv_upto(fd, mut out, rem) catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => continue,
-            e => fail .Io(e),
+        match try std.sys.Net.recv_upto(fd, mut out, rem) {
+            .Ok(0u64) => fail .ConnectionClosed,
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !fp_wait_deadline(mut fp, fd.borrow(), true, false, deadline_ns)? {
+                    fail .Timeout
+                }
+            },
+            .Err(e) => fail .Io(e),
         }
-        if n == 0 { fail .ConnectionClosed }
     }
 }
 
-priv fn read_packet_deadline(
+/// Safe read of exactly `want` bytes from an arbitrary (possibly blocking) `fd` within cumulative
+/// `deadline_ns`, always polling for readability before `recv_upto`.
+priv fn read_exact_poll_first_deadline(
     fd: std.os.Fd,
+    mut fp: FdPoller,
+    want: u64,
+    deadline_ns: u64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let target_len: u64 = out.len() + want
+    while out.len() < target_len {
+        if !fp_wait_deadline(mut fp, fd.borrow(), true, false, deadline_ns)? {
+            fail .Timeout
+        }
+        let rem: u64 = target_len - out.len()
+        match try std.sys.Net.recv_upto(fd, mut out, rem) {
+            .Ok(0u64) => fail .ConnectionClosed,
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+priv fn read_packet_nb_deadline(
+    fd: std.os.Fd,
+    mut fp: FdPoller,
     secret: [u8],
     allow_unencrypted: bool,
     deadline_ns: u64,
 ) -> (Header, Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HEADER_LEN)
-    read_exact_deadline(fd, HEADER_LEN, deadline_ns, mut buf)?
-    let hdr: Header = decode_header(buf.view_of())?
-    let blen: u64 = hdr.body_len.to_u64()
-    if blen > 0 {
-        read_exact_deadline(fd, blen, deadline_ns, mut buf)?
+    let res = try {
+        read_exact_nb_deadline(fd, mut fp, HEADER_LEN, deadline_ns, mut buf)?
+        let hdr: Header = decode_header(buf.view_of())?
+        let blen: u64 = hdr.body_len.to_u64()
+        if blen > 0u64 {
+            read_exact_nb_deadline(fd, mut fp, blen, deadline_ns, mut buf)?
+        }
+        decode_packet(buf.view_of(), secret, allow_unencrypted)?
     }
-    decode_packet(buf.view_of(), secret, allow_unencrypted)?
+    std.crypto.Wipe.wipe_in_place(mut buf)
+    res?
 }
 
 /// Reads and decodes one TACACS+ packet from `fd` within cumulative `timeout_ms`.
+/// Works on both blocking and non-blocking sockets using a single poller for the whole packet.
 pub fn read_packet_from_fd(
     fd: std.os.Fd,
     secret: [u8],
     allow_unencrypted: bool,
     timeout_ms: u32,
 ) -> (Header, Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000)
-    read_packet_deadline(fd, secret, allow_unencrypted, deadline_ns)?
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let fp: FdPoller = fp_open()?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HEADER_LEN)
+    let res = try {
+        read_exact_poll_first_deadline(fd, mut fp, HEADER_LEN, deadline_ns, mut buf)?
+        let hdr: Header = decode_header(buf.view_of())?
+        let blen: u64 = hdr.body_len.to_u64()
+        if blen > 0u64 {
+            read_exact_poll_first_deadline(fd, mut fp, blen, deadline_ns, mut buf)?
+        }
+        decode_packet(buf.view_of(), secret, allow_unencrypted)?
+    }
+    fp_deregister(mut fp, fd.borrow())
+    fp_close_quiet(mut fp)
+    std.crypto.Wipe.wipe_in_place(mut buf)
+    res?
 }
 
-priv fn connect_tacacs(options: ClientOptions) -> std.os.Fd needs { std.sys.Net } fails { Error } {
-    let secs: i64 = options.timeout_ms.to_i64() / 1000
-    let nsec: i64 = (options.timeout_ms.to_i64() % 1000) * 1_000_000
+priv fn connect_tacacs_nb(addr: std.sys.SocketAddr, timeout_ms: u32) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let secs: i64 = timeout_ms.to_i64() / 1000i64
+    let nsec: i64 = (timeout_ms.to_i64() % 1000i64) * 1_000_000i64
     let timeout: std.os.Timespec = std.os.Timespec { sec: secs, nsec }
-    std.sys.Net.connect(options.server, .Some(timeout)) catch { e => fail .Io(e) }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(timeout)) catch { e => fail .Io(e) }
+    let nb_res = try std.sys.Net.set_nonblocking(fd, true)
+    if nb_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    fd
+}
+
+priv fn version_for_authen_type(t: AuthenType) -> u8 {
+    match t {
+        .Pap | .Chap | .MsChap | .MsChapV2 => VERSION_MINOR_ONE,
+        _ => VERSION_DEFAULT,
+    }
 }
 
 priv fn build_header_flags(options: ClientOptions, secret_empty: bool, send_single_connect: bool) -> u8 {
@@ -119,20 +299,23 @@ priv fn build_header_flags(options: ClientOptions, secret_empty: bool, send_sing
 
 priv fn exchange_on_fd(
     fd: std.os.Fd,
+    mut fp: FdPoller,
     secret: [u8],
     allow_unencrypted: bool,
     deadline_ns: u64,
     hdr: Header,
     body: [u8],
+    mut wrote_any: bool,
 ) -> (Header, Vec<u8>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     if hdr.seq_no == 255u8 { fail .SeqExhausted }
     let wire: Vec<u8> = encode_packet(hdr, body, secret)?
-    let send_res = try std.sys.Net.send(fd, wire.view_of())
+    let send_res = try send_all_deadline(fd, mut fp, wire.view_of(), deadline_ns, mut wrote_any)
     std.crypto.Wipe.wipe_in_place(mut wire)
-    if send_res is .Err(e) { fail .Io(e) }
+    send_res?
 
-    let (rhdr, rbody): (Header, Vec<u8>) = read_packet_deadline(
+    let (rhdr, rbody): (Header, Vec<u8>) = read_packet_nb_deadline(
         fd,
+        mut fp,
         secret,
         allow_unencrypted,
         deadline_ns,
@@ -150,75 +333,67 @@ priv fn exchange_on_fd(
     (rhdr, move rbody)
 }
 
-priv fn run_ascii_on_fd(
-    fd: std.os.Fd,
-    options: ClientOptions,
-    secret: [u8],
-    sid: u32,
-    send_single_connect_first: bool,
-    start: AuthenStart,
-    user: str,
-    password: str,
-    new_password: Option<str>,
-) -> (Header, AuthenReply) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), options.timeout_ms.to_u64() * 1_000_000)
-    // RFC 8907 §4.3: FLAG_SINGLE_CONNECT is only set on the TCP connection's first request packet.
-    let first_flags: u8 = build_header_flags(options, secret.len() == 0, send_single_connect_first)
-    let cont_flags: u8 = build_header_flags(options, secret.len() == 0, false)
-    let body: Vec<u8> = encode_authen_start(start)?
-    let hdr: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: 1, flags: first_flags, session_id: sid }
-    let first_res = try exchange_on_fd(fd, secret, options.allow_unencrypted, deadline_ns, hdr, body.view_of())
-    std.crypto.Wipe.wipe_in_place(mut body)
-    let (first_reply_hdr, rbody): (Header, Vec<u8>) = first_res?
-    let reply: AuthenReply = decode_authen_reply(rbody.view_of())?
+// --- Static prompter adapter for login / enable / change_password ---
 
-    let seq: u8 = 3
-    let rounds: u64 = 0
-    while rounds < 8 && (reply.status is .GetUser | .GetPass | .GetData) {
+priv struct StaticAsciiPrompter {
+    pub user: str,
+    pub password: str,
+    pub new_password: Option<str>,
+}
+
+impl AsciiPrompter for StaticAsciiPrompter {
+    fn prompt(mut p: StaticAsciiPrompter, prompt: AsciiPrompt) -> AsciiInput {
         // RFC 8907 §5.4.2.7: for ASCII CHPASS, GETDATA requests the old password and GETPASS
         // MUST only be used for the new password (possibly repeated for confirmation).
-        let answer: str = match reply.status {
-            .GetUser => user.clone(),
-            .GetPass => match new_password {
-                .Some(npw) => npw.clone(),
-                .None => password.clone(),
+        match prompt.status {
+            .GetUser => .Reply(p.user.clone()),
+            .GetPass => match p.new_password {
+                .Some(npw) => .Reply(npw.clone()),
+                .None => .Reply(p.password.clone()),
             },
-            .GetData => match new_password {
-                .Some(_) => password.clone(),
-                .None => "",
+            .GetData => match p.new_password {
+                .Some(_) => .Reply(p.password.clone()),
+                .None => .Reply(""),
             },
-            _ => "",
+            _ => .Reply(""),
         }
-        let cont_body: Vec<u8> = encode_authen_continue(AuthenContinue { user_msg: answer })?
-        let chdr: Header = Header { version: VERSION_DEFAULT, kind: .Authen, seq_no: seq, flags: cont_flags, session_id: sid }
-        let next_res = try exchange_on_fd(fd, secret, options.allow_unencrypted, deadline_ns, chdr, cont_body.view_of())
-        std.crypto.Wipe.wipe_in_place(mut cont_body)
-        let (_, next_body): (Header, Vec<u8>) = next_res?
-        reply = decode_authen_reply(next_body.view_of())?
-        if seq >= 253u8 { fail .SeqExhausted }
-        seq += 2u8
-        rounds += 1
     }
-    (first_reply_hdr, move reply)
+
+    fn on_restart(mut _p: StaticAsciiPrompter, _reply: AuthenReply) -> Option<AuthenStart> {
+        .None
+    }
 }
 
 /// Reusable linear TCP TACACS+ client supporting RFC 8907 §4.3 `FLAG_SINGLE_CONNECT` persistent
 /// connections across multiple authentication, authorization, and accounting sessions.
 ///
+/// Holds a persistent `std.sys.Poller` and non-blocking socket with cumulative monotonic deadlines.
 /// Must be consumed via [[TcpClient.close]]. If the server declines `FLAG_SINGLE_CONNECT` or closes
-/// an idle connection between sessions, [[TcpClient]] transparently reconnects on the next request.
+/// an idle connection between sessions, [[TcpClient]] transparently reconnects on the next request
+/// (without ever silently duplicating `AcctRequest` after bytes were written).
 pub linear struct TcpClient {
     priv fd: Option<std.os.Fd>,
+    priv fp: FdPoller,
     priv options: ClientOptions,
     priv secret_bytes: Vec<u8>,
     priv negotiated_single_connect: bool,
     priv conn_first_packet: bool,
+    priv completed_exchanges: u64,
 }
 
-/// Opens a reusable TACACS+ TCP client connected to `options.server`.
-pub fn TcpClient.open(options: ClientOptions) -> TcpClient needs { std.sys.Net } fails { Error } {
-    let fd: std.os.Fd = connect_tacacs(options)?
-    let secret_bytes: Vec<u8> = std.bytes.of_str(options.secret)
+priv fn tcp_client_open_with_secret_bytes(
+    options: ClientOptions,
+    secret: [u8],
+) -> TcpClient needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = connect_tacacs_nb(options.server, options.timeout_ms)?
+    let fp: FdPoller = match try fp_open() {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let secret_bytes: Vec<u8> = std.slice.to_vec(secret)
     let stored_opts: ClientOptions = ClientOptions {
         server: options.server,
         secret: "",
@@ -228,16 +403,36 @@ pub fn TcpClient.open(options: ClientOptions) -> TcpClient needs { std.sys.Net }
     }
     TcpClient {
         fd: .Some(move fd),
+        fp,
         options: stored_opts,
         secret_bytes,
         negotiated_single_connect: false,
         conn_first_packet: true,
+        completed_exchanges: 0u64,
     }
+}
+
+/// Opens a reusable TACACS+ TCP client connected to `options.server` with a persistent poller.
+pub fn TcpClient.open(
+    options: ClientOptions,
+) -> TcpClient needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let secret_bytes: Vec<u8> = std.bytes.of_str(options.secret)
+    let res = try tcp_client_open_with_secret_bytes(options, secret_bytes.view_of())
+    std.crypto.Wipe.wipe_in_place(mut secret_bytes)
+    res?
 }
 
 /// Returns `true` if the server has negotiated persistent `FLAG_SINGLE_CONNECT` reuse.
 pub fn TcpClient.is_single_connect(client: TcpClient) -> bool {
     client.negotiated_single_connect
+}
+
+/// Borrows the currently open TCP socket descriptor (if connected), e.g. for `net.sockopt`.
+pub fn TcpClient.borrow_fd(client: TcpClient) -> Option<std.os.BorrowedFd> from { client } {
+    match client.fd {
+        .Some(fd) => .Some(fd.borrow()),
+        .None => .None,
+    }
 }
 
 priv fn close_opt_fd(move opt: Option<std.os.Fd>) needs { std.sys.Net } {
@@ -247,24 +442,29 @@ priv fn close_opt_fd(move opt: Option<std.os.Fd>) needs { std.sys.Net } {
     }
 }
 
-priv fn TcpClient.drop_socket(mut client: TcpClient) needs { std.sys.Net } {
+priv fn TcpClient.drop_socket(mut client: TcpClient) needs { std.sys.Net, std.sys.Poll } {
+    if client.fd is .Some(fd_ref) {
+        fp_deregister(mut client.fp, fd_ref.borrow())
+    }
     let old: Option<std.os.Fd> = std.mem.replace(mut client.fd, .None)
     close_opt_fd(move old)
     client.negotiated_single_connect = false
     client.conn_first_packet = true
+    client.completed_exchanges = 0u64
 }
 
 priv fn TcpClient.ensure_connected(mut client: TcpClient) needs { std.sys.Net } fails { Error } {
     if client.fd is .None {
-        let fd: std.os.Fd = connect_tacacs(client.options)?
+        let fd: std.os.Fd = connect_tacacs_nb(client.options.server, client.options.timeout_ms)?
         let old: Option<std.os.Fd> = std.mem.replace(mut client.fd, .Some(move fd))
         close_opt_fd(move old)
         client.negotiated_single_connect = false
         client.conn_first_packet = true
+        client.completed_exchanges = 0u64
     }
 }
 
-priv fn TcpClient.after_session(mut client: TcpClient, first_reply_hdr: Header) needs { std.sys.Net } {
+priv fn TcpClient.after_session(mut client: TcpClient, first_reply_hdr: Header) needs { std.sys.Net, std.sys.Poll } {
     // RFC 8907 §4.3: latch Single Connection Mode solely from the connection's first server reply,
     // and ignore the flag on every subsequent packet of the connection.
     if client.conn_first_packet {
@@ -272,8 +472,60 @@ priv fn TcpClient.after_session(mut client: TcpClient, first_reply_hdr: Header) 
             && ((first_reply_hdr.flags & FLAG_SINGLE_CONNECT) != 0u8)
         client.conn_first_packet = false
     }
-    if !client.negotiated_single_connect {
+    if client.negotiated_single_connect {
+        client.completed_exchanges += 1u64
+    } else {
         client.drop_socket()
+    }
+}
+
+priv fn TcpClient.single_round_tracking_write(
+    mut client: TcpClient,
+    version: u8,
+    kind: PacketType,
+    body: [u8],
+    allow_retry_after_write: bool,
+    mut wrote_any_out: bool,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let attempt: u64 = 0u64
+    loop {
+        let actually_reused: bool = (client.fd is .Some(_)) && (client.completed_exchanges > 0u64)
+        client.ensure_connected()?
+        let flags: u8 = build_header_flags(client.options, client.secret_bytes.len() == 0u64, client.conn_first_packet)
+        let sid: u32 = random_session_id()?
+        let hdr: Header = Header { version, kind, seq_no: 1u8, flags, session_id: sid }
+        let deadline_ns: u64 = deadline_from_ms(client.options.timeout_ms)
+        let wrote_any: bool = false
+        let .Some(fd_ref) = client.fd else { fail .ConnectionClosed }
+        let ex_res = try exchange_on_fd(
+            fd_ref,
+            mut client.fp,
+            client.secret_bytes.view_of(),
+            client.options.allow_unencrypted,
+            deadline_ns,
+            hdr,
+            body,
+            mut wrote_any,
+        )
+        if wrote_any { wrote_any_out = true }
+        match ex_res {
+            .Ok((rhdr, rbody)) => {
+                client.after_session(rhdr)
+                return rbody
+            },
+            .Err(err) => {
+                client.drop_socket()
+                let can_retry: bool = actually_reused
+                    && attempt == 0u64
+                    && (err is .ConnectionClosed | .Io(_))
+                    && (allow_retry_after_write || !wrote_any)
+                if can_retry {
+                    attempt += 1u64
+                    continue
+                }
+                fail err
+            },
+        }
     }
 }
 
@@ -282,42 +534,10 @@ priv fn TcpClient.single_round(
     version: u8,
     kind: PacketType,
     body: [u8],
+    allow_retry_after_write: bool,
 ) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
-    let attempt: u64 = 0
-    loop {
-        let was_reused: bool = client.fd is .Some(_)
-        client.ensure_connected()?
-        let flags: u8 = build_header_flags(client.options, client.secret_bytes.len() == 0, client.conn_first_packet)
-        let sid: u32 = random_session_id()?
-        let hdr: Header = Header { version, kind, seq_no: 1, flags, session_id: sid }
-        let deadline_ns: u64 = std.u64.saturating_add(
-            std.perf.now_ns(),
-            client.options.timeout_ms.to_u64() * 1_000_000,
-        )
-        let .Some(fd_ref) = client.fd else { fail .ConnectionClosed }
-        let ex_res = try exchange_on_fd(
-            fd_ref,
-            client.secret_bytes.view_of(),
-            client.options.allow_unencrypted,
-            deadline_ns,
-            hdr,
-            body,
-        )
-        match ex_res {
-            .Ok((rhdr, rbody)) => {
-                client.after_session(rhdr)
-                return rbody
-            },
-            .Err(err) => {
-                client.drop_socket()
-                if was_reused && attempt == 0 && (err is .ConnectionClosed | .Io(_)) {
-                    attempt += 1
-                    continue
-                }
-                fail err
-            },
-        }
-    }
+    let wrote_any: bool = false
+    client.single_round_tracking_write(version, kind, body, allow_retry_after_write, mut wrote_any)?
 }
 
 /// Sends an arbitrary single-round `AuthenStart` (e.g. `AuthenAction.SendAuth` or custom data).
@@ -327,7 +547,7 @@ pub fn TcpClient.send_auth(
     start: AuthenStart,
 ) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let body: Vec<u8> = encode_authen_start(start)?
-    let res = try client.single_round(version, .Authen, body.view_of())
+    let res = try client.single_round(version, .Authen, body.view_of(), true)
     std.crypto.Wipe.wipe_in_place(mut body)
     let rbody: Vec<u8> = res?
     decode_authen_reply(rbody.view_of())?
@@ -348,7 +568,9 @@ pub fn TcpClient.authenticate_pap(
         rem_addr: req.rem_addr.clone(),
         data: std.bytes.of_str(req.password),
     }
-    client.send_auth(VERSION_MINOR_ONE, start)?
+    let res = try client.send_auth(VERSION_MINOR_ONE, start)
+    std.crypto.Wipe.wipe_in_place(mut start.data)
+    res?
 }
 
 /// Authenticates with CHAP (RFC 8907 §5.4.2.3, `VERSION_MINOR_ONE`, random 16-byte challenge).
@@ -392,10 +614,10 @@ pub fn TcpClient.authenticate_mschap(
     client.send_auth(VERSION_MINOR_ONE, start)?
 }
 
-/// Authenticates with MS-CHAPv2 (RFC 8907 §5.4.2.5, `VERSION_MINOR_ONE`, random challenges).
-pub fn TcpClient.authenticate_mschap2(
+priv fn TcpClient.authenticate_mschap2_impl(
     mut client: TcpClient,
     req: LoginRequest,
+    require_mutual: bool,
 ) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let rnd: Vec<u8> = random_bytes_exact(33)?
     let auth_ch: [u8; 16] = [0u8; 16]
@@ -405,6 +627,8 @@ pub fn TcpClient.authenticate_mschap2(
         peer_ch[i] = rnd[17 + i]
     }
     let data: Vec<u8> = build_mschap2_data(rnd[0], auth_ch, peer_ch, req.user, req.password)
+    let nt_resp: [u8; 24] = [0u8; 24]
+    for i in 0..24u64 { nt_resp[i] = data[41 + i] }
     let start: AuthenStart = AuthenStart {
         action: .Login,
         priv_lvl: 1,
@@ -415,47 +639,200 @@ pub fn TcpClient.authenticate_mschap2(
         rem_addr: req.rem_addr.clone(),
         data,
     }
-    client.send_auth(VERSION_MINOR_ONE, start)?
+    let reply: AuthenReply = client.send_auth(VERSION_MINOR_ONE, start)?
+    if reply.status is .Pass {
+        if !reply.data.is_empty() {
+            if !verify_mschap2_server_response(auth_ch, peer_ch, nt_resp, req.user, req.password, reply.data.view_of()) {
+                fail .ServerAuthMismatch
+            }
+        } else if require_mutual {
+            fail .ServerAuthMismatch
+        }
+    }
+    reply
 }
 
-priv fn TcpClient.run_interactive_ascii(
+/// Authenticates with MS-CHAPv2 (RFC 8907 §5.4.2.5, `VERSION_MINOR_ONE`, random challenges).
+/// If the server supplies RFC 2759 §8.7 mutual-authentication `S=<40-hex>` in `reply.data`,
+/// verifies it in constant time and fails [[Error.ServerAuthMismatch]] on mismatch.
+pub fn TcpClient.authenticate_mschap2(
+    mut client: TcpClient,
+    req: LoginRequest,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    client.authenticate_mschap2_impl(req, false)?
+}
+
+/// Authenticates with MS-CHAPv2 and strictly requires a valid RFC 2759 §8.7 server
+/// `AuthenticatorResponse` (`S=<40-hex>`) in `AuthenReply.data` whenever `status is .Pass`.
+pub fn TcpClient.authenticate_mschap2_mutual(
+    mut client: TcpClient,
+    req: LoginRequest,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    client.authenticate_mschap2_impl(req, true)?
+}
+
+priv fn TcpClient.run_one_ascii_session<P: AsciiPrompter>(
     mut client: TcpClient,
     start: AuthenStart,
-    user: str,
-    password: str,
-    new_password: Option<str>,
+    mut prompter: P,
 ) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
-    let attempt: u64 = 0
+    let attempt: u64 = 0u64
+    let version: u8 = version_for_authen_type(start.authen_type)
+    let first_reply_hdr: Header = Header { version, kind: .Authen, seq_no: 2u8, session_id: 0u32 }
+    let reply: AuthenReply = AuthenReply { status: .Fail }
+    let sid: u32 = 0u32
+
+    // Round 1 (`AuthenStart`, seq 1 -> seq 2): retry once only if an idle reused connection dropped.
     loop {
-        let was_reused: bool = client.fd is .Some(_)
+        let actually_reused: bool = (client.fd is .Some(_)) && (client.completed_exchanges > 0u64)
         client.ensure_connected()?
-        let sid: u32 = random_session_id()?
-        let .Some(fd_ref) = client.fd else { fail .ConnectionClosed }
-        let res = try run_ascii_on_fd(
+        sid = random_session_id()?
+        let round1_deadline_ns: u64 = deadline_from_ms(client.options.timeout_ms)
+        let first_flags: u8 = build_header_flags(client.options, client.secret_bytes.len() == 0u64, client.conn_first_packet)
+        let body: Vec<u8> = encode_authen_start(start)?
+        let hdr: Header = Header { version, kind: .Authen, seq_no: 1u8, flags: first_flags, session_id: sid }
+        let wrote_any: bool = false
+        let .Some(fd_ref) = client.fd else {
+            std.crypto.Wipe.wipe_in_place(mut body)
+            fail .ConnectionClosed
+        }
+        let ex_res = try exchange_on_fd(
             fd_ref,
-            client.options,
+            mut client.fp,
             client.secret_bytes.view_of(),
-            sid,
-            client.conn_first_packet,
-            start,
-            user,
-            password,
-            new_password,
+            client.options.allow_unencrypted,
+            round1_deadline_ns,
+            hdr,
+            body.view_of(),
+            mut wrote_any,
         )
-        match res {
-            .Ok((first_reply_hdr, reply)) => {
-                client.after_session(first_reply_hdr)
-                return reply
+        std.crypto.Wipe.wipe_in_place(mut body)
+        match ex_res {
+            .Ok((rhdr, rbody)) => {
+                first_reply_hdr = rhdr
+                reply = match try decode_authen_reply(rbody.view_of()) {
+                    .Ok(r) => r,
+                    .Err(e) => {
+                        client.drop_socket()
+                        fail e
+                    },
+                }
+                break
             },
             .Err(err) => {
                 client.drop_socket()
-                if was_reused && attempt == 0 && (err is .ConnectionClosed | .Io(_)) {
-                    attempt += 1
+                if actually_reused && attempt == 0u64 && (err is .ConnectionClosed | .Io(_)) {
+                    attempt += 1u64
                     continue
                 }
                 fail err
             },
         }
+    }
+
+    let cont_flags: u8 = build_header_flags(client.options, client.secret_bytes.len() == 0u64, false)
+    let seq: u8 = 1u8
+    let rounds: u64 = 0u64
+    while reply.status is .GetUser | .GetPass | .GetData {
+        if rounds >= MAX_ASCII_ROUNDS {
+            client.drop_socket()
+            fail .TooManyRounds
+        }
+        if seq >= 253u8 {
+            client.drop_socket()
+            fail .SeqExhausted
+        }
+        seq += 2u8
+        let prompt: AsciiPrompt = AsciiPrompt {
+            status: reply.status,
+            no_echo: reply.no_echo,
+            server_msg: reply.server_msg.clone(),
+            data: reply.data.clone(),
+        }
+        let inp: AsciiInput = prompter.prompt(prompt)
+        let (cont, was_abort): (AuthenContinue, bool) = match inp {
+            .Reply(msg) => (AuthenContinue { abort: false, user_msg: msg }, false),
+            .ReplyWithData { user_msg, data } => (AuthenContinue { abort: false, user_msg, data }, false),
+            .Abort(msg) => (AuthenContinue { abort: true, user_msg: msg }, true),
+        }
+        let cont_res = try encode_authen_continue(cont)
+        std.crypto.Wipe.wipe_in_place(mut cont.data)
+        let cont_body: Vec<u8> = match move cont_res {
+            .Ok(b) => move b,
+            .Err(e) => {
+                client.drop_socket()
+                fail e
+            },
+        }
+        // Recompute a fresh per-round network deadline after interactive prompt input returns.
+        let round_deadline_ns: u64 = deadline_from_ms(client.options.timeout_ms)
+        let chdr: Header = Header { version, kind: .Authen, seq_no: seq, flags: cont_flags, session_id: sid }
+        let wrote_cont: bool = false
+        let .Some(fd_ref) = client.fd else {
+            std.crypto.Wipe.wipe_in_place(mut cont_body)
+            client.drop_socket()
+            fail .ConnectionClosed
+        }
+        let next_res = try exchange_on_fd(
+            fd_ref,
+            mut client.fp,
+            client.secret_bytes.view_of(),
+            client.options.allow_unencrypted,
+            round_deadline_ns,
+            chdr,
+            cont_body.view_of(),
+            mut wrote_cont,
+        )
+        std.crypto.Wipe.wipe_in_place(mut cont_body)
+        let (_, next_body): (Header, Vec<u8>) = match next_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                client.drop_socket()
+                fail e
+            },
+        }
+        reply = match try decode_authen_reply(next_body.view_of()) {
+            .Ok(r) => r,
+            .Err(e) => {
+                client.drop_socket()
+                fail e
+            },
+        }
+        if was_abort { break }
+        rounds += 1u64
+    }
+
+    client.after_session(first_reply_hdr)
+    reply
+}
+
+/// Interactive multi-round ASCII authentication driven by [[AsciiPrompter]].
+/// Handles `GetUser`/`GetPass`/`GetData` (including OTP/MFA prompts), client-initiated `Abort`,
+/// bounded `AuthenStatus.Restart` (up to [[MAX_ASCII_RESTARTS]]), and fails [[Error.TooManyRounds]]
+/// if a server issues more than [[MAX_ASCII_ROUNDS]] prompts.
+pub fn TcpClient.authenticate_ascii_interactive<P: AsciiPrompter>(
+    mut client: TcpClient,
+    start: AuthenStart,
+    mut prompter: P,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let cur_start: AuthenStart = start.clone()
+    let restarts: u64 = 0u64
+    loop {
+        let reply: AuthenReply = client.run_one_ascii_session(cur_start, mut prompter)?
+        if reply.status is .Restart {
+            match prompter.on_restart(reply.clone()) {
+                .Some(next_start) => {
+                    if restarts >= MAX_ASCII_RESTARTS {
+                        fail .TooManyRounds
+                    }
+                    restarts += 1u64
+                    cur_start = next_start
+                    continue
+                },
+                .None => return reply,
+            }
+        }
+        return reply
     }
 }
 
@@ -473,7 +850,12 @@ pub fn TcpClient.authenticate_ascii(
         port: req.port.clone(),
         rem_addr: req.rem_addr.clone(),
     }
-    client.run_interactive_ascii(start, req.user, req.password, .None)?
+    let prompter: StaticAsciiPrompter = StaticAsciiPrompter {
+        user: req.user.clone(),
+        password: req.password.clone(),
+        new_password: .None,
+    }
+    client.authenticate_ascii_interactive(start, mut prompter)?
 }
 
 /// Multi-round privilege-escalation `Enable` authentication (RFC 8907 §5.4.2.1 `AuthenService.Enable`).
@@ -491,7 +873,12 @@ pub fn TcpClient.enable(
         port: req.port.clone(),
         rem_addr: req.rem_addr.clone(),
     }
-    client.run_interactive_ascii(start, req.user, req.password, .None)?
+    let prompter: StaticAsciiPrompter = StaticAsciiPrompter {
+        user: req.user.clone(),
+        password: req.password.clone(),
+        new_password: .None,
+    }
+    client.authenticate_ascii_interactive(start, mut prompter)?
 }
 
 /// Multi-round ASCII password-change flow (`AuthenAction.ChangePass`).
@@ -509,7 +896,12 @@ pub fn TcpClient.change_password(
         port: req.port.clone(),
         rem_addr: req.rem_addr.clone(),
     }
-    client.run_interactive_ascii(start, req.user, req.password, .Some(new_password.clone()))?
+    let prompter: StaticAsciiPrompter = StaticAsciiPrompter {
+        user: req.user.clone(),
+        password: req.password.clone(),
+        new_password: .Some(new_password.clone()),
+    }
+    client.authenticate_ascii_interactive(start, mut prompter)?
 }
 
 /// Sends an Authorization REQUEST and decodes the [[AuthorResponse]].
@@ -518,24 +910,45 @@ pub fn TcpClient.authorize(
     req: AuthorRequest,
 ) -> AuthorResponse needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let body: Vec<u8> = encode_author_request(req)?
-    let rbody: Vec<u8> = client.single_round(VERSION_DEFAULT, .Author, body.view_of())?
+    let rbody: Vec<u8> = client.single_round(VERSION_DEFAULT, .Author, body.view_of(), true)?
     decode_author_response(rbody.view_of())?
 }
 
+priv fn tcp_client_account_with_write_flag(
+    mut client: TcpClient,
+    req: AcctRequest,
+    mut wrote_any: bool,
+) -> AcctReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let body: Vec<u8> = encode_acct_request(req)?
+    let rbody: Vec<u8> = client.single_round_tracking_write(
+        VERSION_DEFAULT,
+        .Acct,
+        body.view_of(),
+        false,
+        mut wrote_any,
+    )?
+    decode_acct_reply(rbody.view_of())?
+}
+
 /// Sends an Accounting REQUEST and decodes the [[AcctReply]].
+/// Never silently retries after bytes have been written to the socket (preventing duplicate sessions).
 pub fn TcpClient.account(
     mut client: TcpClient,
     req: AcctRequest,
 ) -> AcctReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
-    let body: Vec<u8> = encode_acct_request(req)?
-    let rbody: Vec<u8> = client.single_round(VERSION_DEFAULT, .Acct, body.view_of())?
-    decode_acct_reply(rbody.view_of())?
+    let wrote_any: bool = false
+    tcp_client_account_with_write_flag(mut client, req, mut wrote_any)?
 }
 
-/// Closes the underlying TCP socket (if open) and wipes the cached shared-secret buffer.
-pub fn TcpClient.close(move client: TcpClient) needs { std.sys.Net } {
-    let TcpClient { fd, secret_bytes, .. } = move client
+/// Closes the underlying TCP socket (if open), closes the persistent poller, and wipes the cached
+/// shared-secret buffer.
+pub fn TcpClient.close(move client: TcpClient) needs { std.sys.Net, std.sys.Poll } {
+    let TcpClient { fd, fp, secret_bytes, .. } = move client
+    if fd is .Some(fd_ref) {
+        fp_deregister(mut fp, fd_ref.borrow())
+    }
     close_opt_fd(move fd)
+    fp_close_quiet(mut fp)
     std.crypto.Wipe.wipe_in_place(mut secret_bytes)
 }
 
@@ -557,6 +970,53 @@ priv fn live_authenticate_ascii(
     let client: TcpClient = TcpClient.open(options)?
     defer TcpClient.close(move client)
     client.authenticate_ascii(req)?
+}
+
+priv fn live_authenticate_chap(
+    options: ClientOptions,
+    req: LoginRequest,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let client: TcpClient = TcpClient.open(options)?
+    defer TcpClient.close(move client)
+    client.authenticate_chap(req)?
+}
+
+priv fn live_authenticate_mschap1(
+    options: ClientOptions,
+    req: LoginRequest,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let client: TcpClient = TcpClient.open(options)?
+    defer TcpClient.close(move client)
+    client.authenticate_mschap(req)?
+}
+
+priv fn live_authenticate_mschap2(
+    options: ClientOptions,
+    req: LoginRequest,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let client: TcpClient = TcpClient.open(options)?
+    defer TcpClient.close(move client)
+    client.authenticate_mschap2(req)?
+}
+
+priv fn live_enable(
+    options: ClientOptions,
+    req: LoginRequest,
+    priv_lvl: u8,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let client: TcpClient = TcpClient.open(options)?
+    defer TcpClient.close(move client)
+    client.enable(req, priv_lvl)?
+}
+
+priv fn live_change_password(
+    options: ClientOptions,
+    req: LoginRequest,
+    new_password: str,
+) -> AuthenReply needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let client: TcpClient = TcpClient.open(options)?
+    defer TcpClient.close(move client)
+    client.change_password(req, new_password)?
 }
 
 priv fn live_authorize(
@@ -581,6 +1041,21 @@ priv fn live_account(
 pub shareable service Tacacs {
     fn authenticate_pap(options: ClientOptions, req: LoginRequest) -> AuthenReply fails { Error }
     fn authenticate_ascii(options: ClientOptions, req: LoginRequest) -> AuthenReply fails { Error }
+    fn authenticate_chap(_options: ClientOptions, _req: LoginRequest) -> AuthenReply fails { Error } {
+        fail .BadAuthData
+    }
+    fn authenticate_mschap1(_options: ClientOptions, _req: LoginRequest) -> AuthenReply fails { Error } {
+        fail .BadAuthData
+    }
+    fn authenticate_mschap2(_options: ClientOptions, _req: LoginRequest) -> AuthenReply fails { Error } {
+        fail .BadAuthData
+    }
+    fn enable(_options: ClientOptions, _req: LoginRequest, _priv_lvl: u8) -> AuthenReply fails { Error } {
+        fail .BadAuthData
+    }
+    fn change_password(_options: ClientOptions, _req: LoginRequest, _new_password: str) -> AuthenReply fails { Error } {
+        fail .BadAuthData
+    }
     fn authorize(options: ClientOptions, req: AuthorRequest) -> AuthorResponse fails { Error }
     fn account(options: ClientOptions, req: AcctRequest) -> AcctReply fails { Error }
 }
@@ -592,6 +1067,21 @@ pub layer Tacacs.Live: Tacacs needs { std.sys.Net, std.sys.Poll, std.sys.Random 
     }
     fn authenticate_ascii(options: ClientOptions, req: LoginRequest) -> AuthenReply fails { Error } {
         live_authenticate_ascii(options, req)?
+    }
+    fn authenticate_chap(options: ClientOptions, req: LoginRequest) -> AuthenReply fails { Error } {
+        live_authenticate_chap(options, req)?
+    }
+    fn authenticate_mschap1(options: ClientOptions, req: LoginRequest) -> AuthenReply fails { Error } {
+        live_authenticate_mschap1(options, req)?
+    }
+    fn authenticate_mschap2(options: ClientOptions, req: LoginRequest) -> AuthenReply fails { Error } {
+        live_authenticate_mschap2(options, req)?
+    }
+    fn enable(options: ClientOptions, req: LoginRequest, priv_lvl: u8) -> AuthenReply fails { Error } {
+        live_enable(options, req, priv_lvl)?
+    }
+    fn change_password(options: ClientOptions, req: LoginRequest, new_password: str) -> AuthenReply fails { Error } {
+        live_change_password(options, req, new_password)?
     }
     fn authorize(options: ClientOptions, req: AuthorRequest) -> AuthorResponse fails { Error } {
         live_authorize(options, req)?
@@ -615,23 +1105,37 @@ priv fn clone_strs(xs: Vec<str>) -> Vec<str> {
     out
 }
 
+priv fn clone_mock_authen(r: AuthenReply) -> AuthenReply {
+    AuthenReply {
+        status: r.status,
+        no_echo: r.no_echo,
+        server_msg: r.server_msg.clone(),
+        data: r.data.clone(),
+    }
+}
+
 /// Deterministic in-memory [[Tacacs]] layer for pure tests (zero sockets, zero FFI).
 pub layer Tacacs.Mock(state: MockState): Tacacs {
     fn authenticate_pap(_options: ClientOptions, _req: LoginRequest) -> AuthenReply fails { Error } {
-        AuthenReply {
-            status: state.authen.status,
-            no_echo: state.authen.no_echo,
-            server_msg: state.authen.server_msg.clone(),
-            data: state.authen.data.clone(),
-        }
+        clone_mock_authen(state.authen)
     }
     fn authenticate_ascii(_options: ClientOptions, _req: LoginRequest) -> AuthenReply fails { Error } {
-        AuthenReply {
-            status: state.authen.status,
-            no_echo: state.authen.no_echo,
-            server_msg: state.authen.server_msg.clone(),
-            data: state.authen.data.clone(),
-        }
+        clone_mock_authen(state.authen)
+    }
+    fn authenticate_chap(_options: ClientOptions, _req: LoginRequest) -> AuthenReply fails { Error } {
+        clone_mock_authen(state.authen)
+    }
+    fn authenticate_mschap1(_options: ClientOptions, _req: LoginRequest) -> AuthenReply fails { Error } {
+        clone_mock_authen(state.authen)
+    }
+    fn authenticate_mschap2(_options: ClientOptions, _req: LoginRequest) -> AuthenReply fails { Error } {
+        clone_mock_authen(state.authen)
+    }
+    fn enable(_options: ClientOptions, _req: LoginRequest, _priv_lvl: u8) -> AuthenReply fails { Error } {
+        clone_mock_authen(state.authen)
+    }
+    fn change_password(_options: ClientOptions, _req: LoginRequest, _new_password: str) -> AuthenReply fails { Error } {
+        clone_mock_authen(state.authen)
     }
     fn authorize(_options: ClientOptions, _req: AuthorRequest) -> AuthorResponse fails { Error } {
         AuthorResponse {
@@ -639,6 +1143,7 @@ pub layer Tacacs.Mock(state: MockState): Tacacs {
             args: clone_strs(state.author.args),
             server_msg: state.author.server_msg.clone(),
             data: state.author.data.clone(),
+            data_bytes: state.author.data_bytes.clone(),
         }
     }
     fn account(_options: ClientOptions, _req: AcctRequest) -> AcctReply fails { Error } {
@@ -646,6 +1151,7 @@ pub layer Tacacs.Mock(state: MockState): Tacacs {
             status: state.acct.status,
             server_msg: state.acct.server_msg.clone(),
             data: state.acct.data.clone(),
+            data_bytes: state.acct.data_bytes.clone(),
         }
     }
 }
