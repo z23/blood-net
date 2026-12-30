@@ -1,17 +1,46 @@
 /// NETCONF session over `ssh -s netconf` subprocess (`std.sys.Process`) and mockable service.
 namespace net.netconf
 
-/// Builds the `ssh` command line for a NETCONF subsystem session (`ssh ... -s netconf`).
+priv const STDERR_POLL_SLICE_NS: u64 = 50_000_000u64
+priv const STDERR_FINAL_DRAIN_NS: u64 = 25_000_000u64
+
+/// Builds the `ssh` command line for a NETCONF subsystem session (`ssh ... -s -- <host> netconf`).
 pub fn build_ssh_command(options: SshOptions) -> std.sys.Command {
     let cmd: std.sys.Command = std.sys.command(options.ssh_binary)
     std.sys.arg(mut cmd, "-T")
     std.sys.arg(mut cmd, "-e")
     std.sys.arg(mut cmd, "none")
-    std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, "BatchMode=yes")
-    if !options.strict_host_key_checking {
+    if options.batch_mode {
         std.sys.arg(mut cmd, "-o")
-        std.sys.arg(mut cmd, "StrictHostKeyChecking=no")
+        std.sys.arg(mut cmd, "BatchMode=yes")
+    }
+    let policy: HostKeyPolicy = match options.host_key_policy {
+        .Some(p) => p,
+        .None => if options.strict_host_key_checking { .Strict } else { .Insecure },
+    }
+    match policy {
+        .Strict => {
+            std.sys.arg(mut cmd, "-o")
+            std.sys.arg(mut cmd, "StrictHostKeyChecking=yes")
+        },
+        .AcceptNew => {
+            std.sys.arg(mut cmd, "-o")
+            std.sys.arg(mut cmd, "StrictHostKeyChecking=accept-new")
+        },
+        .Insecure => {
+            std.sys.arg(mut cmd, "-o")
+            std.sys.arg(mut cmd, "StrictHostKeyChecking=no")
+            std.sys.arg(mut cmd, "-o")
+            std.sys.arg(mut cmd, "UserKnownHostsFile=/dev/null")
+        },
+    }
+    if options.connect_timeout_secs is .Some(secs) && secs > 0u32 {
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, "ConnectTimeout=${secs}")
+    }
+    if options.proxy_jump is .Some(jump) && !jump.is_empty() {
+        std.sys.arg(mut cmd, "-J")
+        std.sys.arg(mut cmd, jump)
     }
     std.sys.arg(mut cmd, "-p")
     std.sys.arg(mut cmd, std.text.show(options.port))
@@ -26,8 +55,9 @@ pub fn build_ssh_command(options: SshOptions) -> std.sys.Command {
     for i in 0..options.extra_args.len() {
         std.sys.arg(mut cmd, options.extra_args[i])
     }
-    std.sys.arg(mut cmd, options.host)
     std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, options.host)
     std.sys.arg(mut cmd, "netconf")
     cmd
 }
@@ -44,29 +74,125 @@ pub struct Session {
     priv peer_hello: Hello,
     priv next_id: u64,
     priv timeout_ns: u64,
+    priv max_pending_notifications: u64,
     priv pending_notifications: Vec<Notification>,
+    priv stderr_buf: std.bytes.Bytes,
+    priv max_stderr_bytes: u64,
+}
+
+priv fn append_bounded_stderr(mut stderr_buf: std.bytes.Bytes, chunk: [u8], max_bytes: u64) {
+    if stderr_buf.len() >= max_bytes || chunk.is_empty() { return }
+    let avail: u64 = max_bytes - stderr_buf.len()
+    let take: u64 = if chunk.len() > avail { avail } else { chunk.len() }
+    stderr_buf.push_bytes(chunk[0..take])
+}
+
+priv fn decode_stderr_text(stderr_buf: std.bytes.Bytes) -> str {
+    let raw: [u8] = stderr_buf.view_of()
+    if raw.is_empty() { return "" }
+    let vec: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() { vec.push(raw[i]) }
+    std.sys.decode_utf8_lossy(vec).trim()
+}
+
+/// Drains any immediately available bytes from `child`'s stderr pipe without blocking so a
+/// verbose `ssh` subprocess can never deadlock on a full OS stderr pipe buffer.
+priv fn drain_stderr_nonblocking(
+    mut child: std.sys.IoChild,
+    mut stderr_buf: std.bytes.Bytes,
+    max_bytes: u64,
+) {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    for _ in 0..64u64 {
+        tmp.clear()
+        match try child.read_stderr_within(mut tmp, 0u64) {
+            .Ok(n) if n > 0u64 => append_bounded_stderr(mut stderr_buf, tmp.view_of(), max_bytes),
+            _ => break,
+        }
+    }
+}
+
+/// Performs a brief bounded final drain of `child`'s stderr pipe (used on early EOF / write failure).
+priv fn drain_stderr_final(
+    mut child: std.sys.IoChild,
+    mut stderr_buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let now: u64 = std.perf.now_ns()
+    let budget: u64 = if now < deadline_ns {
+        let rem: u64 = deadline_ns - now
+        if rem > STDERR_FINAL_DRAIN_NS { STDERR_FINAL_DRAIN_NS } else { rem }
+    } else {
+        0u64
+    }
+    let drain_deadline: u64 = std.u64.saturating_add(now, budget)
+    for i in 0..64u64 {
+        tmp.clear()
+        let wait_ns: u64 = if i == 0u64 {
+            let cur: u64 = std.perf.now_ns()
+            if cur < drain_deadline { drain_deadline - cur } else { 0u64 }
+        } else {
+            0u64
+        }
+        match try child.read_stderr_within(mut tmp, wait_ns) {
+            .Ok(n) if n > 0u64 => append_bounded_stderr(mut stderr_buf, tmp.view_of(), max_bytes),
+            _ => break,
+        }
+    }
+}
+
+priv fn session_closed_err(stderr_buf: std.bytes.Bytes) -> Error {
+    let msg: str = decode_stderr_text(stderr_buf)
+    if !msg.is_empty() {
+        .SessionClosedWithStderr { stderr: msg }
+    } else {
+        .SessionClosed
+    }
 }
 
 priv fn read_framed_msg_deadline(
     mut child: std.sys.IoChild,
     mut dec: FrameDecoder,
+    mut stderr_buf: std.bytes.Bytes,
+    max_stderr_bytes: u64,
     deadline_ns: u64,
 ) -> str fails { Error } {
-    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
     loop {
         if dec.next_message()? is .Some(msg) {
+            drain_stderr_nonblocking(mut child, mut stderr_buf, max_stderr_bytes)
             return msg
         }
+        drain_stderr_nonblocking(mut child, mut stderr_buf, max_stderr_bytes)
         let now: u64 = std.perf.now_ns()
         if now >= deadline_ns { fail .Timeout }
         let rem_ns: u64 = deadline_ns - now
+        let slice_ns: u64 = if rem_ns > STDERR_POLL_SLICE_NS { STDERR_POLL_SLICE_NS } else { rem_ns }
         scratch.clear()
-        let n: u64 = child.read_stdout_within(mut scratch, rem_ns) catch {
-            std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout,
-            e => fail .Io(e),
+        let read_res = try child.read_stdout_within(mut scratch, slice_ns)
+        match read_res {
+            .Ok(0u64) => {
+                drain_stderr_final(mut child, mut stderr_buf, max_stderr_bytes, deadline_ns)
+                fail session_closed_err(stderr_buf)
+            },
+            .Ok(_) => {
+                dec.push(scratch.view_of())?
+            },
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+                drain_stderr_nonblocking(mut child, mut stderr_buf, max_stderr_bytes)
+                if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+            },
+            .Err(e) => {
+                drain_stderr_final(mut child, mut stderr_buf, max_stderr_bytes, deadline_ns)
+                let msg: str = decode_stderr_text(stderr_buf)
+                if !msg.is_empty() {
+                    fail .SessionClosedWithStderr { stderr: msg }
+                }
+                fail .Io(e)
+            },
         }
-        if n == 0 { fail .SessionClosed }
-        dec.push(scratch.view_of())?
     }
 }
 
@@ -78,11 +204,23 @@ priv fn close_and_fail<T: ?Discard>(move child: std.sys.IoChild, move err: Error
     fail move err
 }
 
-/// Spawns `cmd` as a NETCONF transport, exchanges `<hello>` messages, and automatically upgrades
-/// framing from NETCONF 1.0 EOM to RFC 6242 1.1 chunked framing when the peer supports `base:1.1`.
-pub fn Session.connect_command(
+priv fn client_supports_v1_1(capabilities: Vec<str>) -> bool {
+    if capabilities.is_empty() { return true }
+    for i in 0..capabilities.len() {
+        if capabilities[i] == CAP_BASE_1_1 { return true }
+    }
+    false
+}
+
+/// Spawns `cmd` as a NETCONF transport with explicit framing, notification queue, and capability
+/// configuration, exchanges `<hello>` messages, and upgrades to RFC 6242 1.1 chunked framing when
+/// both sides advertise `base:1.1`.
+pub fn Session.connect_command_with(
     cmd: std.sys.Command,
     timeout_ms: u32,
+    max_frame_bytes: u64,
+    max_pending_notifications: u64,
+    capabilities: Vec<str>,
 ) -> Session needs { std.sys.Process } fails { Error } {
     let spawn_opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
         stdin: .Pipe,
@@ -92,19 +230,29 @@ pub fn Session.connect_command(
         reset_sigpipe: false,
     }
     let child: std.sys.IoChild = std.sys.spawn_io(cmd, spawn_opts) catch { e => fail .Io(e) }
-    let timeout_ns: u64 = timeout_ms.to_u64() * 1_000_000
+    let timeout_ns: u64 = timeout_ms.to_u64() * 1_000_000u64
+    let hello_deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ns)
+    let stderr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let max_stderr_bytes: u64 = DEFAULT_MAX_STDERR_BYTES
 
-    let client_hello: str = build_hello([CAP_BASE_1_0, CAP_BASE_1_1])
+    let client_v1_1: bool = client_supports_v1_1(capabilities)
+    let client_hello: str = build_hello(capabilities)
     let hello_frame: Vec<u8> = encode_frame(client_hello, .Eom)
     let write_res = try child.write_all(hello_frame.view_of())
     if write_res is .Err(e) {
-        return close_and_fail(move child, .Io(e))?
+        drain_stderr_final(mut child, mut stderr_buf, max_stderr_bytes, hello_deadline)
+        let msg: str = decode_stderr_text(stderr_buf)
+        let err: Error = if !msg.is_empty() {
+            .SessionClosedWithStderr { stderr: msg }
+        } else {
+            .Io(e)
+        }
+        return close_and_fail(move child, move err)?
     }
 
-    let dec: FrameDecoder = FrameDecoder.new(.Eom)
-    let hello_deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ns)
+    let dec: FrameDecoder = FrameDecoder.with_max_frame_bytes(.Eom, max_frame_bytes)
     let peer_xml: str = try {
-        read_framed_msg_deadline(mut child, mut dec, hello_deadline)?
+        read_framed_msg_deadline(mut child, mut dec, mut stderr_buf, max_stderr_bytes, hello_deadline)?
     } catch {
         e => return close_and_fail(move child, move e)?
     }
@@ -113,7 +261,7 @@ pub fn Session.connect_command(
     } catch {
         e => return close_and_fail(move child, move e)?
     }
-    if peer_hello.supports_v1_1() {
+    if client_v1_1 && peer_hello.supports_v1_1() {
         dec.set_framing(.Chunked)
     }
     Session {
@@ -121,16 +269,40 @@ pub fn Session.connect_command(
         child,
         decoder: dec,
         peer_hello,
-        next_id: 1,
+        next_id: 1u64,
         timeout_ns,
+        max_pending_notifications,
         pending_notifications: [],
+        stderr_buf,
+        max_stderr_bytes,
     }
+}
+
+/// Spawns `cmd` as a NETCONF transport, exchanges `<hello>` messages, and automatically upgrades
+/// framing from NETCONF 1.0 EOM to RFC 6242 1.1 chunked framing when the peer supports `base:1.1`.
+pub fn Session.connect_command(
+    cmd: std.sys.Command,
+    timeout_ms: u32,
+) -> Session needs { std.sys.Process } fails { Error } {
+    Session.connect_command_with(
+        cmd,
+        timeout_ms,
+        DEFAULT_MAX_FRAME_BYTES,
+        DEFAULT_MAX_PENDING_NOTIFICATIONS,
+        [],
+    )?
 }
 
 /// Connects to a NETCONF peer over `ssh -s netconf` using `options`.
 pub fn Session.connect_ssh(options: SshOptions) -> Session needs { std.sys.Process } fails { Error } {
     let cmd: std.sys.Command = build_ssh_command(options)
-    Session.connect_command(cmd, options.timeout_ms)?
+    Session.connect_command_with(
+        cmd,
+        options.timeout_ms,
+        options.max_frame_bytes,
+        options.max_pending_notifications,
+        options.capabilities,
+    )?
 }
 
 /// Returns the peer's advertised `<hello>` capabilities and session ID.
@@ -139,27 +311,60 @@ pub fn Session.server_hello(s: Session) -> view Hello { s.peer_hello }
 /// Returns the negotiated RFC 6242 framing mode (`.Eom` or `.Chunked`).
 pub fn Session.framing(s: Session) -> Framing { s.decoder.framing() }
 
+/// Updates the maximum accepted NETCONF frame size in bytes on `s`.
+pub fn Session.set_max_frame_bytes(mut s: Session, max_bytes: u64) {
+    s.decoder.set_max_frame_bytes(max_bytes)
+}
+
+/// Updates the maximum buffered interleaved `<notification>` queue depth on `s`.
+pub fn Session.set_max_pending_notifications(mut s: Session, max_pending: u64) {
+    s.max_pending_notifications = max_pending
+}
+
+/// Returns any captured subprocess `stderr` diagnostics collected so far on `s`.
+pub fn Session.stderr_text(s: Session) -> str {
+    decode_stderr_text(s.stderr_buf)
+}
+
 /// Sends an RPC body XML fragment and returns the parsed [[RpcReply]].
 ///
-/// Any RFC 5277 interleaved `<notification>` frames arriving before the `<rpc-reply>` are queued
-/// internally and returned by [[Session.read_notification]] / [[Session.take_notifications]].
-/// Fails [[Error.UnexpectedMessageId]] if the peer's `message-id` does not match.
+/// Any RFC 5277 / RFC 8641 interleaved `<notification>` frames arriving before the `<rpc-reply>`
+/// are queued internally (up to `max_pending_notifications`) and returned by
+/// [[Session.read_notification]] / [[Session.take_notifications]].
+/// Enforces mandatory `message-id` matching per RFC 6241 §4.2, failing [[Error.UnexpectedMessageId]]
+/// when missing or mismatched.
 pub fn Session.rpc(mut s: Session, body_xml: str) -> RpcReply fails { Error } {
     let msg_id: str = std.text.show(s.next_id)
-    s.next_id += 1
+    s.next_id += 1u64
     let rpc_xml: str = build_rpc(msg_id, body_xml)
     let frame: Vec<u8> = encode_frame(rpc_xml, s.decoder.framing())
-    s.child.write_all(frame.view_of()) catch { e => fail .Io(e) }
     let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), s.timeout_ns)
+    if (try s.child.write_all(frame.view_of())) is .Err(e) {
+        drain_stderr_final(mut s.child, mut s.stderr_buf, s.max_stderr_bytes, deadline_ns)
+        let msg: str = decode_stderr_text(s.stderr_buf)
+        if !msg.is_empty() {
+            fail .SessionClosedWithStderr { stderr: msg }
+        }
+        fail .Io(e)
+    }
     loop {
-        let reply_xml: str = read_framed_msg_deadline(mut s.child, mut s.decoder, deadline_ns)?
+        let reply_xml: str = read_framed_msg_deadline(
+            mut s.child,
+            mut s.decoder,
+            mut s.stderr_buf,
+            s.max_stderr_bytes,
+            deadline_ns,
+        )?
         if is_notification_xml(reply_xml) {
+            if s.pending_notifications.len() >= s.max_pending_notifications {
+                fail .TooManyPendingNotifications { max: s.max_pending_notifications }
+            }
             let notif: Notification = parse_notification(reply_xml)?
             s.pending_notifications.push(move notif)
             continue
         }
         let reply: RpcReply = parse_rpc_reply(reply_xml)?
-        if !reply.message_id.is_empty() && reply.message_id != msg_id {
+        if reply.message_id != msg_id {
             fail .UnexpectedMessageId { expected: msg_id, got: reply.message_id }
         }
         return reply
@@ -171,9 +376,28 @@ pub fn Session.get(mut s: Session, filter: Filter) -> RpcReply fails { Error } {
     s.rpc(body_get(filter))?
 }
 
+/// Sends `<get>` with RFC 6243 `<with-defaults>`.
+pub fn Session.get_with_defaults(
+    mut s: Session,
+    filter: Filter,
+    with_defaults: WithDefaults,
+) -> RpcReply fails { Error } {
+    s.rpc(body_get_with_defaults(filter, with_defaults))?
+}
+
 /// Sends `<get-config>` against `source` with optional `filter`.
 pub fn Session.get_config(mut s: Session, source: Datastore, filter: Filter) -> RpcReply fails { Error } {
     s.rpc(body_get_config(source, filter))?
+}
+
+/// Sends `<get-config>` against `source` with RFC 6243 `<with-defaults>`.
+pub fn Session.get_config_with_defaults(
+    mut s: Session,
+    source: Datastore,
+    filter: Filter,
+    with_defaults: WithDefaults,
+) -> RpcReply fails { Error } {
+    s.rpc(body_get_config_with_defaults(source, filter, with_defaults))?
 }
 
 /// Sends `<edit-config>` against `target`.
@@ -185,6 +409,11 @@ pub fn Session.edit_config(
     error_opt: Option<ErrorOption>,
 ) -> RpcReply fails { Error } {
     s.rpc(body_edit_config(target, config_xml, default_op, error_opt))?
+}
+
+/// Sends `<edit-config>` with full RFC 6241 options (`<test-option>`, `<url>` target/source).
+pub fn Session.edit_config_with(mut s: Session, options: EditConfigOptions) -> RpcReply fails { Error } {
+    s.rpc(body_edit_config_with(options))?
 }
 
 /// Sends `<lock>` on `target`.
@@ -210,6 +439,11 @@ pub fn Session.discard_changes(mut s: Session) -> RpcReply fails { Error } {
 /// Sends `<validate>` against `source`.
 pub fn Session.validate(mut s: Session, source: Datastore) -> RpcReply fails { Error } {
     s.rpc(body_validate(source))?
+}
+
+/// Sends `<validate>` against any [[ConfigSource]] (datastore, `<url>`, or inline `<config>`).
+pub fn Session.validate_source(mut s: Session, source: ConfigSource) -> RpcReply fails { Error } {
+    s.rpc(body_validate_source(source))?
 }
 
 /// Sends RFC 6241 `<copy-config>`.
@@ -252,22 +486,90 @@ pub fn Session.edit_data(
     s.rpc(body_edit_data(datastore, config_xml, default_op))?
 }
 
+/// Sends RFC 8526 NMDA `<edit-data>` accepting `<config>` or `<url>` edit content.
+pub fn Session.edit_data_with(
+    mut s: Session,
+    datastore: NmdaDatastore,
+    source: ConfigSource,
+    default_op: Option<DefaultOperation>,
+) -> RpcReply fails { Error } {
+    s.rpc(body_edit_data_with(datastore, source, default_op))?
+}
+
+/// Invokes a YANG 1.1 `<action>` (RFC 7950 §7.15).
+pub fn Session.invoke_action(mut s: Session, action_xml: str) -> RpcReply fails { Error } {
+    s.rpc(body_action(action_xml))?
+}
+
+/// Retrieves a YANG schema module via RFC 6022 `<get-schema>` and returns the decoded schema text.
+pub fn Session.get_schema(
+    mut s: Session,
+    identifier: str,
+    version: Option<str>,
+    format: Option<str>,
+) -> str fails { Error } {
+    let reply: RpcReply = s.rpc(body_get_schema(identifier, version, format))?
+    decode_get_schema_reply(reply)?
+}
+
+/// Acquires an RFC 5717 `<partial-lock>` and returns its [[PartialLockResult]].
+pub fn Session.partial_lock(
+    mut s: Session,
+    selects: Vec<str>,
+    namespaces: Vec<(str, str)>,
+) -> PartialLockResult fails { Error } {
+    let reply: RpcReply = s.rpc(body_partial_lock(selects, namespaces))?
+    decode_partial_lock_reply(reply)?
+}
+
+/// Releases an RFC 5717 `<partial-lock>` via `<partial-unlock>`.
+pub fn Session.partial_unlock(mut s: Session, lock_id: u32) -> RpcReply fails { Error } {
+    s.rpc(body_partial_unlock(lock_id))?
+}
+
 /// Sends RFC 5277 `<create-subscription>` to begin streaming asynchronous `<notification>` events.
 pub fn Session.create_subscription(mut s: Session, options: SubscriptionOptions) -> RpcReply fails { Error } {
     s.rpc(body_create_subscription(options))?
 }
 
-/// Drains and returns any RFC 5277 notifications buffered during interleaved RPC calls.
+/// Sends RFC 8639 / RFC 8641 `<establish-subscription>` and returns the assigned subscription ID.
+pub fn Session.establish_subscription(
+    mut s: Session,
+    options: EstablishSubscriptionOptions,
+) -> u32 fails { Error } {
+    let reply: RpcReply = s.rpc(body_establish_subscription(options))?
+    decode_subscription_id_reply(reply)?
+}
+
+/// Sends RFC 8639 / RFC 8641 `<modify-subscription>`.
+pub fn Session.modify_subscription(
+    mut s: Session,
+    options: ModifySubscriptionOptions,
+) -> RpcReply fails { Error } {
+    s.rpc(body_modify_subscription(options))?
+}
+
+/// Sends RFC 8639 `<delete-subscription>`.
+pub fn Session.delete_subscription(mut s: Session, id: u32) -> RpcReply fails { Error } {
+    s.rpc(body_delete_subscription(id))?
+}
+
+/// Sends RFC 8639 `<kill-subscription>`.
+pub fn Session.kill_subscription(mut s: Session, id: u32) -> RpcReply fails { Error } {
+    s.rpc(body_kill_subscription(id))?
+}
+
+/// Drains and returns any RFC 5277 / RFC 8641 notifications buffered during interleaved RPC calls.
 pub fn Session.take_notifications(mut s: Session) -> Vec<Notification> {
     std.mem.take(mut s.pending_notifications)
 }
 
-/// Returns the next RFC 5277 `<notification>` (draining buffered interleaved notifications first,
-/// then reading the next framed message from the session).
+/// Returns the next RFC 5277 / RFC 8641 `<notification>` (draining buffered interleaved
+/// notifications first, then reading the next framed message from the session).
 pub fn Session.read_notification(mut s: Session) -> Notification fails { Error } {
     if !s.pending_notifications.is_empty() {
         let first: Notification = s.pending_notifications[0].clone()
-        let rest: Vec<Notification> = Vec.with_capacity(s.pending_notifications.len() - 1)
+        let rest: Vec<Notification> = Vec.with_capacity(s.pending_notifications.len() - 1u64)
         for i in 1..s.pending_notifications.len() {
             rest.push(s.pending_notifications[i].clone())
         }
@@ -275,21 +577,33 @@ pub fn Session.read_notification(mut s: Session) -> Notification fails { Error }
         return first
     }
     let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), s.timeout_ns)
-    let raw: str = read_framed_msg_deadline(mut s.child, mut s.decoder, deadline_ns)?
+    let raw: str = read_framed_msg_deadline(
+        mut s.child,
+        mut s.decoder,
+        mut s.stderr_buf,
+        s.max_stderr_bytes,
+        deadline_ns,
+    )?
     parse_notification(raw)?
 }
 
 /// Sends `<close-session/>`, closes stdin, and reaps the underlying subprocess.
 pub fn Session.close(move s: Session) needs { std.sys.Process } fails { Error } {
     match s {
-        Session { guard, child, decoder, next_id, timeout_ns, .. } => {
+        Session { guard, child, decoder, next_id, timeout_ns, stderr_buf, max_stderr_bytes, .. } => {
             SessionGuard.close(move guard)
             let msg_id: str = std.text.show(next_id)
             let frame: Vec<u8> = encode_frame(build_rpc(msg_id, body_close_session()), decoder.framing())
             let send_res = try child.write_all(frame.view_of())
             if send_res is .Ok(_) {
                 let close_deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ns)
-                let read_res = try read_framed_msg_deadline(mut child, mut decoder, close_deadline)
+                let read_res = try read_framed_msg_deadline(
+                    mut child,
+                    mut decoder,
+                    mut stderr_buf,
+                    max_stderr_bytes,
+                    close_deadline,
+                )
                 if read_res is .Err(_) { () }
             }
             child.close_stdin()
@@ -299,7 +613,7 @@ pub fn Session.close(move s: Session) needs { std.sys.Process } fails { Error } 
     }
 }
 
-/// High-level mockable NETCONF RPC service for unit-testing automation logic without SSH.
+/// High-level mockable NETCONF RPC service for unit-testing automation logic or live dispatch.
 pub shareable service Netconf {
     fn call(body_xml: str) -> RpcReply fails { Error }
 }
@@ -311,22 +625,6 @@ pub struct MockRule {
     pub reply: RpcReply,
 }
 
-priv fn clone_errors(errs: Vec<RpcError>) -> Vec<RpcError> {
-    let out: Vec<RpcError> = Vec.with_capacity(errs.len())
-    for i in 0..errs.len() {
-        out.push(RpcError {
-            error_type: errs[i].error_type.clone(),
-            error_tag: errs[i].error_tag.clone(),
-            error_severity: errs[i].error_severity.clone(),
-            error_app_tag: errs[i].error_app_tag.clone(),
-            error_path: errs[i].error_path.clone(),
-            error_message: errs[i].error_message.clone(),
-            error_info: errs[i].error_info.clone(),
-        })
-    }
-    out
-}
-
 /// Pure deterministic in-memory [[Netconf]] layer for testing router automation workflows.
 pub layer Netconf.Mock(rules: Vec<MockRule>): Netconf {
     fn call(body_xml: str) -> RpcReply fails { Error } {
@@ -336,7 +634,8 @@ pub layer Netconf.Mock(rules: Vec<MockRule>): Netconf {
                     message_id: r.reply.message_id.clone(),
                     ok: r.reply.ok,
                     data_xml: r.reply.data_xml.clone(),
-                    errors: clone_errors(r.reply.errors),
+                    custom_xml: r.reply.custom_xml.clone(),
+                    errors: clone_rpc_errors(r.reply.errors),
                     raw_xml: r.reply.raw_xml.clone(),
                 }
             }

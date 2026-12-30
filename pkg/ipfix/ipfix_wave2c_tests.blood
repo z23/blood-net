@@ -1,0 +1,771 @@
+/// Wave 2C comprehensive pure unit tests for `net.ipfix`:
+/// - NetFlow v9 Options Scope-Type namespace (`1..=5`), validation, and display names
+/// - NetFlow v5 `count` cap (`1..=30`) and 2-bit mode / 14-bit rate sampling unpack
+/// - NetFlow v9 header `count` consistency enforcement
+/// - Packed consecutive same-template Data Sets (IPFIX & NetFlow v9)
+/// - `u16` Set & Message length overflow rejection + withdrawal kind resolution
+/// - Explicit SipHash seed (`with_seed`) & LRU eviction on `TemplateCache`
+/// - 250+ IANA IPFIX Information Elements registry lookup
+/// - Rich `FieldValue` codecs (`I8`/`I16`/`I32`/`I64`, `Float32`/`Float64`, `Bool`, `DateTimeNtp`)
+/// - RFC 6313 Structured Data (`basicList`, `subTemplateList`, `subTemplateMultiList`, depth cap)
+/// - RFC 5103 Biflows (`PEN_REVERSE = 29305`, `is_reverse`, `reverse_ie`, direction helpers)
+/// - `SequenceTracker` modulo-`2^32` wraparound, gap counting, out-of-order, and domain resets
+namespace net.ipfix
+
+test "nfv9 options template decodes and displays RFC 3954 scope-type namespace 1..=5" {
+    let opt_tmpl: Template = Template {
+        id: 280,
+        scope_count: 5,
+        fields: [
+            FieldSpec { element_id: NF9_SCOPE_SYSTEM, length: 4 },
+            FieldSpec { element_id: NF9_SCOPE_INTERFACE, length: 4 },
+            FieldSpec { element_id: NF9_SCOPE_LINE_CARD, length: 4 },
+            FieldSpec { element_id: NF9_SCOPE_CACHE, length: 2 },
+            FieldSpec { element_id: NF9_SCOPE_TEMPLATE, length: 2 },
+            FieldSpec { element_id: IE_SAMPLING_INTERVAL, length: 4 },
+        ],
+    }
+    let opt_rec: DataRecord = DataRecord {
+        template_id: 280,
+        fields: [
+            DataField { element_id: NF9_SCOPE_SYSTEM, nf9_scope: .Some(.System), value: .Uint(1) },
+            DataField { element_id: NF9_SCOPE_INTERFACE, nf9_scope: .Some(.Interface), value: .Uint(42) },
+            DataField { element_id: NF9_SCOPE_LINE_CARD, nf9_scope: .Some(.LineCard), value: .Uint(3) },
+            DataField { element_id: NF9_SCOPE_CACHE, nf9_scope: .Some(.Cache), value: .Uint(7) },
+            DataField { element_id: NF9_SCOPE_TEMPLATE, nf9_scope: .Some(.Template), value: .Uint(256) },
+            DataField { element_id: IE_SAMPLING_INTERVAL, value: .Uint(1000) },
+        ],
+    }
+    let tx_cache: TemplateCache = TemplateCache.new()
+    let wire: Vec<u8> = encode_netflow_v9(
+        Message {
+            version: VERSION_NF9,
+            domain_id: 11,
+            sequence_number: 1,
+            templates: [opt_tmpl],
+            records: [opt_rec.clone()],
+        },
+        tx_cache,
+    )?
+
+    let rx_cache: TemplateCache = TemplateCache.new()
+    let dec: Packet = decode_packet(wire.view_of(), mut rx_cache)?
+    match dec {
+        .Flow(m) => {
+            assert m.records.len() == 1
+            let r: DataRecord = m.records[0]
+            assert r == opt_rec
+            assert r.fields[0].display_name() == .Some("System")
+            assert r.fields[1].display_name() == .Some("Interface")
+            assert r.fields[2].display_name() == .Some("LineCard")
+            assert r.fields[3].display_name() == .Some("Cache")
+            assert r.fields[4].display_name() == .Some("Template")
+            assert r.fields[5].display_name() == .Some("samplingInterval")
+            // Scope 1 ("System") MUST NOT match IANA IE 1 ("octetDeltaCount")!
+            assert r.find_field(IE_OCTET_DELTA_COUNT) is .None
+            assert r.find_field(IE_PACKET_DELTA_COUNT) is .None
+            assert r.find_nf9_scope(.LineCard) == .Some(r.fields[2].clone())
+            assert r.find_nf9_scope(.Template) == .Some(r.fields[4].clone())
+        },
+        _ => assert false,
+    }
+
+    assert nf9_scope_name(1) == .Some("System")
+    assert nf9_scope_name(5) == .Some("Template")
+    assert nf9_scope_name(0) is .None
+    assert nf9_scope_name(6) is .None
+
+    // Invalid NFv9 scope type (e.g. 10 = IE_INGRESS_INTERFACE) rejected on encode AND decode.
+    let bad_opt: Template = Template {
+        id: 281,
+        scope_count: 1,
+        fields: [
+            FieldSpec { element_id: IE_INGRESS_INTERFACE, length: 4 },
+            FieldSpec { element_id: IE_SAMPLING_INTERVAL, length: 4 },
+        ],
+    }
+    assert (try encode_netflow_v9(
+        Message { version: VERSION_NF9, templates: [bad_opt] },
+        tx_cache,
+    )) is .Err(.BadScopeType { scope_type: 10 })
+
+    // Hand-assembled invalid NFv9 options template with scope_type = 6 fails decode.
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_u16_be(VERSION_NF9)
+    raw.push_u16_be(1) // count=1
+    raw.push_u32_be(100)
+    raw.push_u32_be(200)
+    raw.push_u32_be(1)
+    raw.push_u32_be(9)
+    raw.push_u16_be(SET_ID_NF9_OPTIONS)
+    raw.push_u16_be(18) // 4 + 6 + 8
+    raw.push_u16_be(282)
+    raw.push_u16_be(4) // 1 scope field
+    raw.push_u16_be(4) // 1 option field
+    raw.push_u16_be(6) // invalid scope type!
+    raw.push_u16_be(4)
+    raw.push_u16_be(IE_SAMPLING_INTERVAL)
+    raw.push_u16_be(4)
+    let bad_cache: TemplateCache = TemplateCache.new()
+    assert (try decode_packet(raw.view_of(), mut bad_cache)) is .Err(.BadScopeType { scope_type: 6 })
+}
+
+test "netflow v5 validates count 1..=30 and unpacks sampling mode and rate" {
+    let base_rec: NetflowV5Record = NetflowV5Record {
+        src_addr: std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]),
+        dst_addr: std.sys.Ipv4Addr.from_octets([10, 0, 0, 2]),
+        next_hop: std.sys.Ipv4Addr.from_octets([10, 0, 0, 254]),
+        packets: 10,
+        octets: 1200,
+    }
+
+    // Sampling mode/rate pack & unpack.
+    assert pack_nf5_sampling(NF5_SAMPLING_DETERMINISTIC, 1000) == 0x43e8u16
+    assert unpack_nf5_sampling(0x43e8u16) == (NF5_SAMPLING_DETERMINISTIC, 1000u16)
+    assert pack_nf5_sampling(NF5_SAMPLING_RANDOM, 16383) == 0xbfffu16
+    assert unpack_nf5_sampling(0xbfffu16) == (NF5_SAMPLING_RANDOM, 16383u16)
+
+    let hdr: NetflowV5Header = (NetflowV5Header {
+        count: 1,
+        sys_uptime_ms: 5000,
+        unix_secs: 1_766_900_000,
+        flow_sequence: 100,
+        engine_type: 2,
+        engine_id: 5,
+    }).with_sampling(NF5_SAMPLING_RANDOM, 4096)
+    let pkt: NetflowV5Packet = NetflowV5Packet { header: hdr, records: [base_rec] }
+    let wire: Vec<u8> = encode_netflow_v5(pkt)?
+    let dec: NetflowV5Packet = decode_netflow_v5(wire.view_of())?
+    assert dec.header.sampling_mode() == NF5_SAMPLING_RANDOM
+    assert dec.header.sampling_rate() == 4096u16
+    assert dec.header.sampling() == (NF5_SAMPLING_RANDOM, 4096u16)
+
+    // Encode rejects 0 records and 31 records.
+    assert (try encode_netflow_v5(NetflowV5Packet { header: hdr, records: [] })) is .Err(.BadCount { .. })
+    let too_many: Vec<NetflowV5Record> = []
+    for _ in 0..31u64 { too_many.push(base_rec) }
+    assert (try encode_netflow_v5(NetflowV5Packet { header: hdr, records: too_many })) is .Err(.MessageTooLarge)
+
+    // Decode rejects count == 0 and count == 31 even when enough trailing bytes exist.
+    let zero_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    zero_hdr.push_u16_be(VERSION_NF5)
+    zero_hdr.push_u16_be(0u16)
+    for _ in 0..20u64 { zero_hdr.push_byte(0u8) }
+    assert (try decode_netflow_v5(zero_hdr.view_of())) is .Err(.BadCount { got: 0, .. })
+
+    let big_nf5: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24 + 31 * 48)
+    big_nf5.push_u16_be(VERSION_NF5)
+    big_nf5.push_u16_be(31u16)
+    for _ in 0..(20 + 31 * 48) { big_nf5.push_byte(0u8) }
+    assert (try decode_netflow_v5(big_nf5.view_of())) is .Err(.BadCount { got: 31, .. })
+}
+
+test "netflow v9 enforces header count consistency on decode" {
+    let tmpl: Template = Template {
+        id: 256,
+        fields: [FieldSpec { element_id: IE_OCTET_DELTA_COUNT, length: 4 }],
+    }
+    let rec: DataRecord = DataRecord {
+        template_id: 256,
+        fields: [DataField { element_id: IE_OCTET_DELTA_COUNT, value: .Uint(1234) }],
+    }
+    let tx_cache: TemplateCache = TemplateCache.new()
+    let valid_wire: Vec<u8> = encode_netflow_v9(
+        Message {
+            version: VERSION_NF9,
+            domain_id: 3,
+            templates: [tmpl],
+            records: [rec.clone(), rec.clone()],
+        },
+        tx_cache,
+    )?
+    // Valid count == 3 (1 template + 2 records).
+    assert std.bytes.load_u16_be(valid_wire.view_of(), 2) == 3u16
+
+    // Tamper count to 5 (too high) -> BadCount.
+    let too_high: Vec<u8> = valid_wire.clone()
+    too_high[2] = 0u8
+    too_high[3] = 5u8
+    let rx1: TemplateCache = TemplateCache.new()
+    assert (try decode_packet(too_high.view_of(), mut rx1)) is .Err(.BadCount { expected: 5, got: 3 })
+
+    // Tamper count to 1 (too low) -> BadCount.
+    let too_low: Vec<u8> = valid_wire.clone()
+    too_low[2] = 0u8
+    too_low[3] = 1u8
+    let rx2: TemplateCache = TemplateCache.new()
+    assert (try decode_packet(too_low.view_of(), mut rx2)) is .Err(.BadCount { expected: 1, got: 3 })
+
+    // Tamper count to 0 -> BadCount.
+    let zero_c: Vec<u8> = valid_wire.clone()
+    zero_c[2] = 0u8
+    zero_c[3] = 0u8
+    let rx3: TemplateCache = TemplateCache.new()
+    assert (try decode_packet(zero_c.view_of(), mut rx3)) is .Err(.BadCount { expected: 0, got: 3 })
+
+    // Unknown template (skipped data set): consistent count succeeds; count=0 fails.
+    tx_cache.insert_session(TransportSession.for_exporter(VERSION_NF9, .V4(std.sys.Ipv4Addr.UNSPECIFIED)), 3, Template {
+        id: 299,
+        fields: [FieldSpec { element_id: IE_OCTET_DELTA_COUNT, length: 4 }],
+    }, 0)
+    let skip_wire: Vec<u8> = encode_netflow_v9(
+        Message {
+            version: VERSION_NF9,
+            domain_id: 3,
+            records: [DataRecord {
+                template_id: 299,
+                fields: [DataField { element_id: IE_OCTET_DELTA_COUNT, value: .Uint(99) }],
+            }],
+        },
+        tx_cache,
+    )?
+    let rx4: TemplateCache = TemplateCache.new()
+    let dec_skip: Packet = decode_packet(skip_wire.view_of(), mut rx4)?
+    assert dec_skip is .Flow(Message { skipped_template_ids, .. }) && skipped_template_ids == [299u16]
+
+    let bad_skip: Vec<u8> = skip_wire.clone()
+    bad_skip[2] = 0u8
+    bad_skip[3] = 0u8
+    let rx5: TemplateCache = TemplateCache.new()
+    assert (try decode_packet(bad_skip.view_of(), mut rx5)) is .Err(.BadCount { expected: 0, .. })
+}
+
+priv fn mk_pack_256(n: u64) -> DataRecord {
+    DataRecord {
+        template_id: 256,
+        fields: [
+            DataField { element_id: IE_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([10, 0, 0, n.to_u8()])) },
+            DataField { element_id: IE_OCTET_DELTA_COUNT, value: .Uint(n * 100) },
+        ],
+    }
+}
+
+priv fn mk_pack_257(n: u64) -> DataRecord {
+    DataRecord {
+        template_id: 257,
+        fields: [DataField { element_id: IE_PACKET_DELTA_COUNT, value: .Uint(n) }],
+    }
+}
+
+test "encode_ipfix and encode_netflow_v9 pack consecutive same-template records into one Data Set" {
+    let t256: Template = Template {
+        id: 256,
+        fields: [
+            FieldSpec { element_id: IE_SOURCE_IPV4_ADDRESS, length: 4 },
+            FieldSpec { element_id: IE_OCTET_DELTA_COUNT, length: 4 },
+        ],
+    }
+    let t257: Template = Template {
+        id: 257,
+        fields: [FieldSpec { element_id: IE_PACKET_DELTA_COUNT, length: 4 }],
+    }
+
+    let recs: Vec<DataRecord> = [mk_pack_256(1), mk_pack_256(2), mk_pack_256(3), mk_pack_257(99), mk_pack_256(4)]
+    let tx_cache: TemplateCache = TemplateCache.new()
+    tx_cache.insert(1, t256)
+    tx_cache.insert(1, t257)
+
+    // IPFIX packed wire size: 16B header + Set(256, 4 + 3*8 = 28) + Set(257, 4 + 4 = 8) + Set(256, 4 + 8 = 12) = 64B!
+    // (Unpacked would have been 16 + 5*4 + 4*8 + 4 = 72B.)
+    let ipfix_wire: Vec<u8> = encode_ipfix(
+        Message { domain_id: 1, sequence_number: 10, records: recs.clone() },
+        tx_cache,
+    )?
+    assert ipfix_wire.len() == 64u64
+    assert std.bytes.load_u16_be(ipfix_wire.view_of(), 16) == 256u16
+    assert std.bytes.load_u16_be(ipfix_wire.view_of(), 18) == 28u16
+    assert std.bytes.load_u16_be(ipfix_wire.view_of(), 44) == 257u16
+    assert std.bytes.load_u16_be(ipfix_wire.view_of(), 46) == 8u16
+    assert std.bytes.load_u16_be(ipfix_wire.view_of(), 52) == 256u16
+    assert std.bytes.load_u16_be(ipfix_wire.view_of(), 54) == 12u16
+
+    let rx_ipfix: TemplateCache = TemplateCache.new()
+    rx_ipfix.insert(1, t256)
+    rx_ipfix.insert(1, t257)
+    let dec_ipfix: Packet = decode_packet(ipfix_wire.view_of(), mut rx_ipfix)?
+    assert dec_ipfix is .Flow(Message { records, .. }) && records == recs
+
+    // NetFlow v9 packed wire size: 20B header + 28 + 8 + 12 = 68B, header count == 5 records.
+    let nf9_tx: TemplateCache = TemplateCache.new()
+    let nf9_sess: TransportSession = TransportSession.for_exporter(VERSION_NF9, .V4(std.sys.Ipv4Addr.UNSPECIFIED))
+    nf9_tx.insert_session(nf9_sess, 1, t256, 0)
+    nf9_tx.insert_session(nf9_sess, 1, t257, 0)
+    let nf9_wire: Vec<u8> = encode_netflow_v9(
+        Message { version: VERSION_NF9, domain_id: 1, sequence_number: 7, records: recs.clone() },
+        nf9_tx,
+    )?
+    assert nf9_wire.len() == 68u64
+    assert std.bytes.load_u16_be(nf9_wire.view_of(), 2) == 5u16
+    assert std.bytes.load_u16_be(nf9_wire.view_of(), 20) == 256u16
+    assert std.bytes.load_u16_be(nf9_wire.view_of(), 22) == 28u16
+
+    let rx_nf9: TemplateCache = TemplateCache.new()
+    rx_nf9.insert_session(nf9_sess, 1, t256, 0)
+    rx_nf9.insert_session(nf9_sess, 1, t257, 0)
+    let dec_nf9: Packet = decode_packet(nf9_wire.view_of(), mut rx_nf9)?
+    assert dec_nf9 is .Flow(Message { records, .. }) && records == recs
+}
+
+test "u16 Set and Message overflow rejected cleanly without truncation, and withdrawal checks cache kind first" {
+    let tx_cache: TemplateCache = TemplateCache.new()
+
+    // 1. Template Set > 65535 bytes fails SetTooLarge (16,400 * 4 = 65,600 bytes > 65535).
+    let huge_fields: Vec<FieldSpec> = Vec.with_capacity(16_400)
+    for _ in 0..16_400u64 {
+        huge_fields.push(FieldSpec { element_id: IE_PROTOCOL_IDENTIFIER, length: 1 })
+    }
+    let huge_tmpl: Template = Template { id: 256, fields: huge_fields }
+    assert (try encode_ipfix(Message { templates: [huge_tmpl.clone()] }, tx_cache)) is .Err(.SetTooLarge)
+    assert (try encode_netflow_v9(Message { version: VERSION_NF9, templates: [huge_tmpl] }, tx_cache)) is .Err(.SetTooLarge)
+
+    // 2. Two valid Data Sets (~40,000B each) whose combined message > 65535B fail MessageTooLarge.
+    let big_t1: Template = Template { id: 260, fields: [FieldSpec { element_id: IE_APPLICATION_ID, length: 1000 }] }
+    let big_t2: Template = Template { id: 261, fields: [FieldSpec { element_id: IE_APPLICATION_ID, length: 1000 }] }
+    tx_cache.insert(1, big_t1)
+    tx_cache.insert(1, big_t2)
+    let blob: Vec<u8> = Vec.with_capacity(1000)
+    for _ in 0..1000u64 { blob.push(0x41u8) }
+    let recs: Vec<DataRecord> = []
+    for _ in 0..40u64 {
+        recs.push(DataRecord { template_id: 260, fields: [DataField { element_id: IE_APPLICATION_ID, value: .Bytes(blob.clone()) }] })
+    }
+    for _ in 0..40u64 {
+        recs.push(DataRecord { template_id: 261, fields: [DataField { element_id: IE_APPLICATION_ID, value: .Bytes(blob.clone()) }] })
+    }
+    assert (try encode_ipfix(Message { domain_id: 1, records: recs }, tx_cache)) is .Err(.MessageTooLarge)
+
+    // 3. Single packed Data Set > 65535B fails SetTooLarge (70 * 1000B = 70,000B).
+    let one_set: Vec<DataRecord> = []
+    for _ in 0..70u64 {
+        one_set.push(DataRecord { template_id: 260, fields: [DataField { element_id: IE_APPLICATION_ID, value: .Bytes(blob.clone()) }] })
+    }
+    assert (try encode_ipfix(Message { domain_id: 1, records: one_set }, tx_cache)) is .Err(.SetTooLarge)
+
+    // 4. Withdrawing Options template 300 while redefining 300 as a regular Data template in one message
+    // MUST put the withdrawal in Set ID 3 (old cached kind) and the new template in Set ID 2!
+    let r1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]))
+    let old_opt: Template = Template {
+        id: 300,
+        scope_count: 1,
+        fields: [
+            FieldSpec { element_id: IE_INGRESS_INTERFACE, length: 4 },
+            FieldSpec { element_id: IE_SAMPLING_INTERVAL, length: 4 },
+        ],
+    }
+    let new_data: Template = Template {
+        id: 300,
+        scope_count: 0,
+        fields: [FieldSpec { element_id: IE_OCTET_DELTA_COUNT, length: 8 }],
+    }
+    let wd_tx: TemplateCache = TemplateCache.new()
+    let wd_rx: TemplateCache = TemplateCache.new()
+    wd_tx.insert_for(r1, 9, old_opt, 100)
+    wd_rx.insert_for(r1, 9, old_opt, 100)
+    let swap_wire: Vec<u8> = encode_ipfix_for(
+        Message {
+            domain_id: 9,
+            withdrawn_template_ids: [300u16],
+            templates: [new_data],
+        },
+        wd_tx, r1, 105,
+    )?
+    // Set 1 (offset 16): Options Template Set (id=3) withdrawing old 300 BEFORE Set 2 (id=2) defines new 300!
+    assert std.bytes.load_u16_be(swap_wire.view_of(), 16) == SET_ID_IPFIX_OPTIONS
+    assert std.bytes.load_u16_be(swap_wire.view_of(), 20) == 300u16
+    assert std.bytes.load_u16_be(swap_wire.view_of(), 22) == 0u16
+    let set1_len: u64 = std.bytes.load_u16_be(swap_wire.view_of(), 18).to_u64()
+    assert std.bytes.load_u16_be(swap_wire.view_of(), 16u64 + set1_len) == SET_ID_IPFIX_TEMPLATE
+    let _ = decode_packet_from(swap_wire.view_of(), r1, 105, mut wd_rx)?
+    assert wd_rx.lookup_for(r1, 9, 300, 105) is .Some(Template { scope_count: 0, .. })
+}
+
+test "TemplateCache.with_seed uses explicit SipHash key and evicts LRU rather than FIFO" {
+    let cache: TemplateCache = TemplateCache.with_seed(0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64, 2u64)
+    let t256: Template = Template { id: 256, fields: [FieldSpec { element_id: IE_OCTET_DELTA_COUNT, length: 4 }] }
+    let t257: Template = Template { id: 257, fields: [FieldSpec { element_id: IE_PACKET_DELTA_COUNT, length: 4 }] }
+    let t258: Template = Template { id: 258, fields: [FieldSpec { element_id: IE_PROTOCOL_IDENTIFIER, length: 1 }] }
+
+    cache.insert(1, t256)
+    cache.insert(1, t257)
+    assert cache.len() == 2
+
+    // Decode a Data Set using t256 -> refreshes t256's LRU recency ahead of t257!
+    let tx: TemplateCache = TemplateCache.new()
+    tx.insert(1, t256)
+    let data_wire: Vec<u8> = encode_ipfix(
+        Message {
+            domain_id: 1,
+            records: [DataRecord {
+                template_id: 256,
+                fields: [DataField { element_id: IE_OCTET_DELTA_COUNT, value: .Uint(777) }],
+            }],
+        },
+        tx,
+    )?
+    let _ = decode_packet(data_wire.view_of(), mut cache)?
+
+    // Now insert t258 at capacity 2 -> t257 (stale LRU) MUST be evicted while active t256 survives!
+    cache.insert(1, t258)
+    assert cache.len() == 2
+    assert cache.lookup(1, 256) == .Some(t256)
+    assert cache.lookup(1, 257) is .None
+    assert cache.lookup(1, 258) == .Some(t258)
+}
+
+test "IANA IPFIX registry contains 250+ standard IEs with accurate names and data types" {
+    assert iana_ie_count() >= 250u64
+
+    assert lookup_ie(IE_FORWARDING_STATUS) == .Some(IeInfo { id: 89, name: "forwardingStatus", data_type: .Unsigned8 })
+    assert lookup_ie(IE_BGP_NEXT_ADJACENT_AS_NUMBER) == .Some(IeInfo { id: 128, name: "bgpNextAdjacentAsNumber", data_type: .Unsigned32 })
+    assert lookup_ie(IE_BGP_PREV_ADJACENT_AS_NUMBER) == .Some(IeInfo { id: 129, name: "bgpPrevAdjacentAsNumber", data_type: .Unsigned32 })
+    assert lookup_ie(IE_FLOW_START_MICROSECONDS) == .Some(IeInfo { id: 154, name: "flowStartMicroseconds", data_type: .DateTimeMicroseconds })
+    assert lookup_ie(IE_IP_TTL) == .Some(IeInfo { id: 192, name: "ipTTL", data_type: .Unsigned8 })
+    assert lookup_ie(IE_BIFLOW_DIRECTION) == .Some(IeInfo { id: 239, name: "biflowDirection", data_type: .Unsigned8 })
+    assert lookup_ie(IE_DATA_RECORDS_RELIABILITY) == .Some(IeInfo { id: 276, name: "dataRecordsReliability", data_type: .Boolean })
+    assert lookup_ie(IE_POST_NAT_SOURCE_IPV6_ADDRESS) == .Some(IeInfo { id: 281, name: "postNATSourceIPv6Address", data_type: .Ipv6Address })
+    assert lookup_ie(IE_BASIC_LIST) == .Some(IeInfo { id: 291, name: "basicList", data_type: .BasicList })
+    assert lookup_ie(IE_SUB_TEMPLATE_LIST) == .Some(IeInfo { id: 292, name: "subTemplateList", data_type: .SubTemplateList })
+    assert lookup_ie(IE_SUB_TEMPLATE_MULTI_LIST) == .Some(IeInfo { id: 293, name: "subTemplateMultiList", data_type: .SubTemplateMultiList })
+    assert lookup_ie(IE_SAMPLING_PROBABILITY) == .Some(IeInfo { id: 311, name: "samplingProbability", data_type: .Float64 })
+    assert lookup_ie(IE_MIB_OBJECT_VALUE_INTEGER) == .Some(IeInfo { id: 434, name: "mibObjectValueInteger", data_type: .Signed32 })
+    assert lookup_ie(IE_BGP_SOURCE_COMMUNITY_LIST) == .Some(IeInfo { id: 484, name: "bgpSourceCommunityList", data_type: .BasicList })
+    assert lookup_ie(IE_SRH_SEGMENT_IPV6) == .Some(IeInfo { id: 494, name: "srhSegmentIPv6", data_type: .Ipv6Address })
+    assert lookup_ie(IE_SRH_SEGMENT_IPV6_BASIC_LIST) == .Some(IeInfo { id: 496, name: "srhSegmentIPv6BasicList", data_type: .BasicList })
+    assert ie_name(507u16) == .Some("gtpuTEid")
+    assert ie_default_length(IE_SRH_SEGMENT_IPV6) == 16u16
+    assert ie_default_length(IE_DATA_RECORDS_RELIABILITY) == 1u16
+}
+
+test "rich FieldValue codecs round-trip signed ints, IEEE-754 floats, RFC 7011 bools, and NTP timestamps" {
+    let tmpl: Template = Template {
+        id: 310,
+        fields: [
+            FieldSpec { element_id: IE_MIB_OBJECT_VALUE_INTEGER, length: 1 }, // reduced-size I8
+            FieldSpec { element_id: IE_MIB_OBJECT_VALUE_INTEGER, length: 2 }, // reduced-size I16
+            FieldSpec { element_id: IE_MIB_OBJECT_VALUE_INTEGER, length: 4 }, // I32
+            FieldSpec { element_id: IE_MIB_OBJECT_VALUE_INTEGER, length: 8 }, // widened I64
+            FieldSpec { element_id: IE_SAMPLING_PROBABILITY, length: 4 },     // reduced-size Float32
+            FieldSpec { element_id: IE_ABSOLUTE_ERROR, length: 8 },           // Float64
+            FieldSpec { element_id: IE_DATA_RECORDS_RELIABILITY, length: 1 }, // Bool true (wire=1)
+            FieldSpec { element_id: IE_DOT1Q_DEI, length: 1 },                // Bool false (wire=2)
+            FieldSpec { element_id: IE_FLOW_START_MICROSECONDS, length: 8 },  // DateTimeNtp
+            FieldSpec { element_id: IE_FLOW_END_NANOSECONDS, length: 8 },     // DateTimeNtp
+        ],
+    }
+
+    let ntp_start: FieldValue = unix_to_ntp(1_766_800_000u32, 250_000_000u32)
+    let ntp_end: FieldValue = .DateTimeNtp { seconds: 3_975_788_805u32, fraction: 0x8000_0000u32 }
+    assert ntp_to_unix(3_975_788_805u32, 0x8000_0000u32) == .Some((1_766_800_005u32, 500_000_000u32))
+
+    let rec: DataRecord = DataRecord {
+        template_id: 310,
+        fields: [
+            DataField { element_id: IE_MIB_OBJECT_VALUE_INTEGER, value: .I8(-128i8) },
+            DataField { element_id: IE_MIB_OBJECT_VALUE_INTEGER, value: .I16(-12345i16) },
+            DataField { element_id: IE_MIB_OBJECT_VALUE_INTEGER, value: .I32(-2_000_000_000i32) },
+            DataField { element_id: IE_MIB_OBJECT_VALUE_INTEGER, value: .I64(-9_000_000_000_000i64) },
+            DataField { element_id: IE_SAMPLING_PROBABILITY, value: FieldValue.from_f32(0.25f32) },
+            DataField { element_id: IE_ABSOLUTE_ERROR, value: FieldValue.from_f64(-3.141592653589793f64) },
+            DataField { element_id: IE_DATA_RECORDS_RELIABILITY, value: .Bool(true) },
+            DataField { element_id: IE_DOT1Q_DEI, value: .Bool(false) },
+            DataField { element_id: IE_FLOW_START_MICROSECONDS, value: ntp_start },
+            DataField { element_id: IE_FLOW_END_NANOSECONDS, value: ntp_end },
+        ],
+    }
+
+    let tx_cache: TemplateCache = TemplateCache.new()
+    let wire: Vec<u8> = encode_ipfix(
+        Message { domain_id: 21, templates: [tmpl], records: [rec.clone()] },
+        tx_cache,
+    )?
+    let rx_cache: TemplateCache = TemplateCache.new()
+    let dec: Packet = decode_packet(wire.view_of(), mut rx_cache)?
+    match dec {
+        .Flow(m) => {
+            assert m.records.len() == 1
+            assert m.records[0] == rec
+            assert m.records[0].fields[4].value.as_f32() == .Some(0.25f32)
+            assert m.records[0].fields[5].value.as_f64() == .Some(-3.141592653589793f64)
+        },
+        _ => assert false,
+    }
+
+    // RFC 7011 §6.1.5: Bool wire value MUST be 1 (true) or 2 (false); 0 and 3 MUST be rejected!
+    let bool_tmpl: Template = Template {
+        id: 311,
+        fields: [FieldSpec { element_id: IE_DATA_RECORDS_RELIABILITY, length: 1 }],
+    }
+    let rx_b: TemplateCache = TemplateCache.new()
+    rx_b.insert(1, bool_tmpl)
+    let raw_bad_bool: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_bad_bool.push_u16_be(VERSION_IPFIX)
+    raw_bad_bool.push_u16_be(21u16) // 16 + 5
+    raw_bad_bool.push_u32_be(0u32)
+    raw_bad_bool.push_u32_be(0u32)
+    raw_bad_bool.push_u32_be(1u32)
+    raw_bad_bool.push_u16_be(311u16)
+    raw_bad_bool.push_u16_be(5u16)
+    raw_bad_bool.push_byte(0u8) // invalid bool!
+    assert (try decode_packet(raw_bad_bool.view_of(), mut rx_b)) is .Err(.InvalidBool { got: 0 })
+
+    raw_bad_bool.truncate(20u64)
+    raw_bad_bool.push_byte(3u8) // invalid bool!
+    assert (try decode_packet(raw_bad_bool.view_of(), mut rx_b)) is .Err(.InvalidBool { got: 3 })
+}
+
+test "RFC 6313 basicList, subTemplateList, and subTemplateMultiList round-trip and enforce depth cap" {
+    assert ListSemantic.from_u8(SEMANTIC_NONE_OF).name() == "noneOf"
+    assert ListSemantic.from_u8(SEMANTIC_EXACTLY_ONE_OF).name() == "exactlyOneOf"
+    assert ListSemantic.from_u8(SEMANTIC_ONE_OR_MORE_OF).name() == "oneOrMoreOf"
+    assert ListSemantic.from_u8(SEMANTIC_ALL_OF).name() == "allOf"
+    assert ListSemantic.from_u8(SEMANTIC_ORDERED).name() == "ordered"
+    assert ListSemantic.from_u8(SEMANTIC_UNDEFINED).name() == "undefined"
+
+    // Sub-templates for subTemplateList & subTemplateMultiList.
+    let sub_t_v4: Template = Template {
+        id: 401,
+        fields: [
+            FieldSpec { element_id: IE_SOURCE_IPV4_ADDRESS, length: 4 },
+            FieldSpec { element_id: IE_SOURCE_TRANSPORT_PORT, length: 2 },
+        ],
+    }
+    let sub_t_v6: Template = Template {
+        id: 402,
+        fields: [
+            FieldSpec { element_id: IE_SRH_SEGMENT_IPV6, length: 16 },
+        ],
+    }
+    // Outer template containing basicList (varlen strings), subTemplateList, and subTemplateMultiList.
+    let outer_t: Template = Template {
+        id: 400,
+        fields: [
+            FieldSpec { element_id: IE_BGP_SOURCE_COMMUNITY_LIST, length: VARLEN_INDICATOR },
+            FieldSpec { element_id: IE_BASIC_LIST, length: VARLEN_INDICATOR },
+            FieldSpec { element_id: IE_SUB_TEMPLATE_LIST, length: VARLEN_INDICATOR },
+            FieldSpec { element_id: IE_SUB_TEMPLATE_MULTI_LIST, length: VARLEN_INDICATOR },
+        ],
+    }
+
+    let comm_list: BasicListValue = BasicListValue {
+        semantic: .AllOf,
+        field: FieldSpec { element_id: IE_BGP_COMMUNITY, length: 4 },
+        elements: [.Uint(0x0001_0064u64), .Uint(0xfde8_000au64)],
+    }
+    let name_list: BasicListValue = BasicListValue {
+        semantic: .Ordered,
+        field: FieldSpec { element_id: IE_APPLICATION_NAME, length: VARLEN_INDICATOR },
+        elements: [.Text("dns"), .Text("https"), .Text("bgp")],
+    }
+    let stl: SubTemplateListValue = SubTemplateListValue {
+        semantic: .OneOrMoreOf,
+        template_id: 401,
+        records: [
+            DataRecord {
+                template_id: 401,
+                fields: [
+                    DataField { element_id: IE_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1])) },
+                    DataField { element_id: IE_SOURCE_TRANSPORT_PORT, value: .Uint(443) },
+                ],
+            },
+            DataRecord {
+                template_id: 401,
+                fields: [
+                    DataField { element_id: IE_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])) },
+                    DataField { element_id: IE_SOURCE_TRANSPORT_PORT, value: .Uint(8443) },
+                ],
+            },
+        ],
+    }
+    let sid1: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1])
+    let stml: SubTemplateMultiListValue = SubTemplateMultiListValue {
+        semantic: .ExactlyOneOf,
+        entries: [
+            SubTemplateMultiListEntry {
+                template_id: 401,
+                records: [
+                    DataRecord {
+                        template_id: 401,
+                        fields: [
+                            DataField { element_id: IE_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([203, 0, 113, 9])) },
+                            DataField { element_id: IE_SOURCE_TRANSPORT_PORT, value: .Uint(179) },
+                        ],
+                    },
+                ],
+            },
+            SubTemplateMultiListEntry {
+                template_id: 402,
+                records: [
+                    DataRecord {
+                        template_id: 402,
+                        fields: [DataField { element_id: IE_SRH_SEGMENT_IPV6, value: .Ipv6(sid1) }],
+                    },
+                ],
+            },
+        ],
+    }
+
+    let outer_rec: DataRecord = DataRecord {
+        template_id: 400,
+        fields: [
+            DataField { element_id: IE_BGP_SOURCE_COMMUNITY_LIST, value: .BasicList(comm_list) },
+            DataField { element_id: IE_BASIC_LIST, value: .BasicList(name_list) },
+            DataField { element_id: IE_SUB_TEMPLATE_LIST, value: .SubTemplateList(stl) },
+            DataField { element_id: IE_SUB_TEMPLATE_MULTI_LIST, value: .SubTemplateMultiList(stml) },
+        ],
+    }
+
+    let tx_cache: TemplateCache = TemplateCache.new()
+    let wire: Vec<u8> = encode_ipfix(
+        Message {
+            domain_id: 55,
+            sequence_number: 1,
+            templates: [sub_t_v4, sub_t_v6, outer_t],
+            records: [outer_rec.clone()],
+        },
+        tx_cache,
+    )?
+
+    let rx_cache: TemplateCache = TemplateCache.new()
+    let dec: Packet = decode_packet(wire.view_of(), mut rx_cache)?
+    assert dec is .Flow(Message { records, .. }) && records.len() == 1 && records[0] == outer_rec
+
+    // Depth cap: nesting basicList > MAX_STRUCTURED_DEPTH (9 levels) MUST fail DepthExceeded on BOTH encode & decode!
+    let deep: BasicListValue = BasicListValue {
+        semantic: .Ordered,
+        field: FieldSpec { element_id: IE_PROTOCOL_IDENTIFIER, length: 1 },
+        elements: [.Uint(6)],
+    }
+    for _ in 0..(MAX_STRUCTURED_DEPTH + 1u64) {
+        deep = BasicListValue {
+            semantic: .Ordered,
+            field: FieldSpec { element_id: IE_BASIC_LIST, length: VARLEN_INDICATOR },
+            elements: [.BasicList(deep)],
+        }
+    }
+    let sess: TransportSession = TransportSession {}
+    assert (try encode_basic_list(deep, tx_cache, sess, 1, 0)) is .Err(.DepthExceeded)
+
+    // Hand-build 10-deep nested basicList wire payload to verify decoder rejects DepthExceeded.
+    let nested_wire: Vec<u8> = [SEMANTIC_ORDERED, 0u8, 4u8, 0u8, 1u8, 6u8]
+    for _ in 0..(MAX_STRUCTURED_DEPTH + 1u64) {
+        let wrap: std.bytes.Bytes = std.bytes.Bytes.new()
+        wrap.push_byte(SEMANTIC_ORDERED)
+        wrap.push_u16_be(IE_BASIC_LIST)
+        wrap.push_u16_be(VARLEN_INDICATOR)
+        wrap.push_byte(nested_wire.len().to_u8())
+        wrap.push_bytes(nested_wire.view_of())
+        nested_wire = wrap.into_vec()
+    }
+    assert (try decode_basic_list(nested_wire.view_of(), sess, 1, 0, mut rx_cache)) is .Err(.DepthExceeded)
+}
+
+test "RFC 5103 biflows decode PEN 29305 reverse IEs with typed values and provide direction helpers" {
+    assert PEN_REVERSE == 29305u32
+    let rev_oct: FieldSpec = reverse_ie(IE_OCTET_DELTA_COUNT)
+    assert rev_oct.is_reverse() && rev_oct.length == 8u16 && rev_oct.enterprise_id == .Some(29305u32)
+
+    let tmpl: Template = Template {
+        id: 500,
+        fields: [
+            FieldSpec { element_id: IE_SOURCE_IPV4_ADDRESS, length: 4 },
+            FieldSpec { element_id: IE_OCTET_DELTA_COUNT, length: 8 },
+            reverse_ie(IE_OCTET_DELTA_COUNT),
+            reverse_ie_with_len(IE_PACKET_DELTA_COUNT, 4),
+            reverse_ie(IE_FLOW_START_MICROSECONDS),
+            FieldSpec { element_id: IE_BIFLOW_DIRECTION, length: 1 },
+            FieldSpec { element_id: 101, length: 4, enterprise_id: .Some(32473) }, // non-reverse PEN stays Bytes
+        ],
+    }
+
+    let rev_ntp: FieldValue = .DateTimeNtp { seconds: 3_975_788_810u32, fraction: 0x4000_0000u32 }
+    let rec: DataRecord = DataRecord {
+        template_id: 500,
+        fields: [
+            DataField { element_id: IE_SOURCE_IPV4_ADDRESS, value: .Ipv4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 10])) },
+            DataField { element_id: IE_OCTET_DELTA_COUNT, value: .Uint(150_000) },
+            reverse_data_field(IE_OCTET_DELTA_COUNT, .Uint(42_000)),
+            reverse_data_field(IE_PACKET_DELTA_COUNT, .Uint(85)),
+            reverse_data_field(IE_FLOW_START_MICROSECONDS, rev_ntp),
+            DataField { element_id: IE_BIFLOW_DIRECTION, value: .Uint(BiflowDirection.Initiator.to_u8().to_u64()) },
+            DataField { element_id: 101, enterprise_id: .Some(32473), value: .Bytes([1u8, 2u8, 3u8, 4u8]) },
+        ],
+    }
+
+    let tx_cache: TemplateCache = TemplateCache.new()
+    let wire: Vec<u8> = encode_ipfix(
+        Message { domain_id: 88, templates: [tmpl], records: [rec.clone()] },
+        tx_cache,
+    )?
+    let rx_cache: TemplateCache = TemplateCache.new()
+    let dec: Packet = decode_packet(wire.view_of(), mut rx_cache)?
+    match dec {
+        .Flow(m) => {
+            assert m.records.len() == 1
+            let r: DataRecord = m.records[0]
+            assert r == rec
+            assert r.is_biflow()
+            assert r.biflow_direction() == .Some(.Initiator)
+            assert r.forward_fields().len() == 4
+            assert r.reverse_fields().len() == 3
+            assert r.fields[2].display_name() == .Some("reverse:octetDeltaCount")
+            assert r.find_field(IE_OCTET_DELTA_COUNT) == .Some(r.fields[1].clone())
+            assert r.find_reverse_field(IE_OCTET_DELTA_COUNT) == .Some(r.fields[2].clone())
+            let (fwd, rev) = r.biflow_pair(IE_OCTET_DELTA_COUNT)
+            assert fwd == .Some(r.fields[1].clone()) && rev == .Some(r.fields[2].clone())
+        },
+        _ => assert false,
+    }
+}
+
+test "SequenceTracker tracks modulo-2^32 wraparound, gaps, out-of-order packets, and domain resets" {
+    let tracker: SequenceTracker = SequenceTracker.with_seed(0xaaaa_bbbb_cccc_ddddu64, 0x1111_2222_3333_4444u64, 4u64)
+    let exp1: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]))
+    let s1: TransportSession = TransportSession.for_exporter(VERSION_IPFIX, exp1)
+
+    // 1. Initial + in-order + template-only (increment 0) + gap.
+    assert tracker.observe(s1, 100, 10, 5) == SequenceEvent.Initial { seq: 10 }
+    assert tracker.observe(s1, 100, 15, 0) == SequenceEvent.InOrder
+    assert tracker.observe(s1, 100, 15, 3) == SequenceEvent.InOrder
+    // Drop 7 records (expected 18, got 25).
+    assert tracker.observe(s1, 100, 25, 4) == SequenceEvent.Gap { expected: 18, got: 25, missing: 7 }
+    // Delayed packet seq=20 (behind expected 29 by 9) -> OutOfOrder, expected stays 29!
+    assert tracker.observe(s1, 100, 20, 2) == SequenceEvent.OutOfOrder { expected: 29, got: 20, behind: 9 }
+    assert tracker.observe(s1, 100, 29, 1) == SequenceEvent.InOrder
+
+    // 2. Modulo 2^32 wraparound without gap and with gap.
+    let s2: TransportSession = TransportSession.for_exporter(VERSION_IPFIX, .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])))
+    assert tracker.observe(s2, 1, 0xffff_fffdu32, 5) == SequenceEvent.Initial { seq: 0xffff_fffdu32 }
+    // Expected wrapped to 2!
+    assert tracker.observe(s2, 1, 2, 3) == SequenceEvent.InOrder
+    assert tracker.observe(s2, 1, 5, 0xffff_fff9u32) == SequenceEvent.InOrder // wraps expected to 0xffff_fffe
+    // Wraparound gap: expected 0xffff_fffe, got 3 -> missing 5!
+    assert tracker.observe(s2, 1, 3, 2) == SequenceEvent.Gap { expected: 0xffff_fffe, got: 3, missing: 5 }
+
+    // 3. Domain reset detection (exporter reboots from seq=500_000 back to seq=0).
+    let s3: TransportSession = TransportSession.for_exporter(VERSION_IPFIX, .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 3])))
+    assert tracker.observe(s3, 7, 500_000, 10) == SequenceEvent.Initial { seq: 500_000 }
+    assert tracker.observe(s3, 7, 0, 5) == SequenceEvent.DomainReset { previous_expected: 500_010, new_seq: 0 }
+    assert tracker.observe(s3, 7, 5, 1) == SequenceEvent.InOrder
+
+    assert tracker.total_dropped() == 12u64
+    assert tracker.total_gaps() == 2u64
+    assert tracker.total_out_of_order() == 1u64
+    assert tracker.total_resets() == 1u64
+
+    let st1: Option<SequenceStats> = tracker.stats(s1, 100)
+    assert st1 is .Some(SequenceStats { expected_seq: 30, dropped_records: 7, gap_events: 1, out_of_order_packets: 1, .. })
+
+    // 4. NetFlow v9 increments by 1 packet regardless of Data Record count.
+    let nf9_s: TransportSession = TransportSession.for_exporter(VERSION_NF9, exp1)
+    let m1: Message = Message { version: VERSION_NF9, domain_id: 9, sequence_number: 50, records: [
+        DataRecord { template_id: 256, fields: [] },
+        DataRecord { template_id: 256, fields: [] },
+    ] }
+    let m2: Message = Message { version: VERSION_NF9, domain_id: 9, sequence_number: 51 }
+    assert tracker.observe_message(nf9_s, m1) == SequenceEvent.Initial { seq: 50 }
+    assert tracker.observe_message(nf9_s, m2) == SequenceEvent.InOrder
+
+    // 5. Explicit reset_domain increments total_resets.
+    assert tracker.reset_domain(s1, 100)
+    assert tracker.total_resets() == 2u64
+}

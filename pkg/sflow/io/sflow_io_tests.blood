@@ -1,0 +1,240 @@
+/// Live UDP loopback integration tests and unit tests for `net.sflow.io`
+/// (`UdpCollector`, `AgentTracker`, `SamplingScaler`).
+namespace net.sflow.io
+
+priv fn make_test_datagram(
+    agent_ip: std.sys.IpAddr,
+    sub_agent_id: u32,
+    dg_seq: u32,
+    uptime_ms: u32,
+    flow_seq: u32,
+    sampling_rate: u32,
+    frame_len: u32,
+    counter_seq: u32,
+    discard_seq: u32,
+    drops: u32,
+) -> net.sflow.Datagram {
+    net.sflow.Datagram {
+        agent_addr: agent_ip,
+        sub_agent_id,
+        sequence_number: dg_seq,
+        uptime_ms,
+        samples: [
+            .Flow {
+                sequence_number: flow_seq,
+                source_id_type: 0,
+                source_id_index: 10,
+                sampling_rate,
+                sample_pool: flow_seq * sampling_rate,
+                drops,
+                input_format: .SingleInterface,
+                input_if: 10,
+                output_format: .SingleInterface,
+                output_if: 20,
+                records: [
+                    .RawPacketHeader {
+                        header_protocol: net.sflow.HEADER_ETHERNET_ISO88023,
+                        frame_length: frame_len,
+                        stripped: 4,
+                        header: [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x08, 0x00],
+                    },
+                    .ExtendedQueue { depth: 4096 },
+                ],
+            },
+            .Counter {
+                sequence_number: counter_seq,
+                source_id_type: 0,
+                source_id_index: 10,
+                records: [
+                    .PortName { name: "etp10" },
+                    .GenericInterface(net.sflow.InterfaceCounters {
+                        if_index: 10,
+                        in_octets: 1_000_000,
+                        out_octets: 2_000_000,
+                    }),
+                ],
+            },
+            .DiscardedPacket {
+                sequence_number: discard_seq,
+                source_id: net.sflow.DataSource { source_type: 0, source_index: 10 },
+                drops,
+                input: 10,
+                output: 20,
+                drop_reason: net.sflow.DROP_REASON_ACL,
+                records: [
+                    .ExtendedAcl { number: 7, name: "deny-bogons", direction: 1 },
+                ],
+            },
+        ],
+    }
+}
+
+test "live udp loopback collects flow, counter, and discarded-packet datagrams with gap detection and scaling" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let collector: UdpCollector = UdpCollector.bind(std.sys.SocketAddr.localhost(0))?
+        defer UdpCollector.close(move collector)
+
+        // borrow_fd() exposes the socket descriptor cleanly.
+        let _borrowed: std.os.BorrowedFd = collector.borrow_fd()
+        let port: u16 = collector.local_port()?
+        let dst: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+
+        // Non-blocking try_recv returns None when idle.
+        assert collector.try_recv()? is .None
+
+        let agent: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 1]))
+        let key: AgentKey = AgentKey { agent_addr: agent, sub_agent_id: 0 }
+        let ds: net.sflow.DataSource = net.sflow.DataSource { source_type: 0, source_index: 10 }
+
+        let dg1: net.sflow.Datagram = make_test_datagram(agent, 0, 1, 10_000, 1, 1000, 1000, 1, 1, 0)
+        // Skip dg_seq 2..3 (gap of 2), skip flow_seq 2 (gap of 1), skip counter_seq 2..4 (gap of 3), skip discard_seq 2 (gap of 1)
+        let dg4: net.sflow.Datagram = make_test_datagram(agent, 0, 4, 15_000, 3, 1000, 1500, 5, 3, 4)
+
+        let tracker: AgentTracker = AgentTracker.new()
+        let scaler: SamplingScaler = SamplingScaler.new()
+
+        // Send stray garbage + two valid datagrams from a sender socket, verifying recv_valid skips garbage.
+        let tx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move tx_fd)
+        let _ = std.sys.Net.send_to(tx_fd, dst, b"not-sflow")?
+        let w1: Vec<u8> = net.sflow.encode_datagram(dg1)
+        let _ = std.sys.Net.send_to(tx_fd, dst, w1.view_of())?
+
+        let r1_opt: Option<(ReceivedDatagram, DatagramReport)> = collector.recv_tracked(mut tracker, mut scaler, 2_000)?
+        assert r1_opt is .Some((rd1, rep1))
+            && rd1.datagram == dg1
+            && rep1.datagram_seq_gap == 0
+            && rep1.flow_samples == 1
+            && rep1.counter_samples == 1
+            && rep1.discard_samples == 1
+
+        // Send second datagram via helper `send_datagram`.
+        send_datagram(dst, dg4)?
+        let r2_opt: Option<(ReceivedDatagram, DatagramReport)> = collector.recv_tracked(mut tracker, mut scaler, 2_000)?
+        assert r2_opt is .Some((rd2, rep2))
+            && rd2.datagram == dg4
+            && rep2.datagram_seq_gap == 2
+            && rep2.flow_seq_gaps == 1
+            && rep2.counter_seq_gaps == 3
+            && rep2.discard_seq_gaps == 1
+
+        // Verify AgentTracker cumulative summaries
+        assert tracker.agent_count() == 1
+        assert tracker.total_datagrams() == 2
+        assert tracker.total_datagram_gaps() == 2
+        assert tracker.total_sample_gaps() == 5
+
+        let sum_opt: Option<AgentSummary> = tracker.agent_summary(key)
+        assert sum_opt is .Some(sum)
+            && sum.datagrams_received == 2
+            && sum.datagram_seq_gaps == 2
+            && sum.total_flow_samples == 2
+            && sum.total_flow_seq_gaps == 1
+            && sum.total_counter_samples == 2
+            && sum.total_counter_seq_gaps == 3
+            && sum.total_discard_samples == 2
+            && sum.total_discard_seq_gaps == 1
+            && sum.source_count == 1
+
+        let ss_opt: Option<SourceStats> = tracker.source_stats(key, ds)
+        assert ss_opt is .Some(ss)
+            && ss.flow_agent_drops == 4
+            && ss.discard_agent_drops == 4
+
+        // Verify SamplingScaler:
+        //   dg1: 1 sample * 1000 = 1000 pkts, 1000 * 1000 = 1_000_000 bytes
+        //   dg4: 1 sample * 1000 = 1000 pkts, 1500 * 1000 = 1_500_000 bytes
+        //   total: 2 samples, 2000 scaled_packets, 2_500_000 scaled_bytes
+        assert scaler.totals() == ScaledTotals {
+            samples: 2,
+            scaled_packets: 2_000,
+            scaled_bytes: 2_500_000,
+        }
+        // Over 5000 ms (5 seconds): 400 pps, 500_000 B/s, 4_000_000 bps
+        let rates: RateEstimate = scaler.rates_for_duration_ms(5_000)
+        assert rates.pps == 400.0
+        assert rates.bytes_per_sec == 500_000.0
+        assert rates.bps == 4_000_000.0
+
+        // Timeout returns None cleanly without error.
+        assert collector.recv(20)? is .None
+    }
+}
+
+test "agent tracker handles out-of-order, 32-bit wraparound, restarts, and sampling scaler saturates safely" {
+    let agent: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.parse("2001:db8::99")?)
+    let key: AgentKey = AgentKey { agent_addr: agent, sub_agent_id: 3 }
+    let tracker: AgentTracker = AgentTracker.new()
+
+    // Wraparound across u32::MAX -> 0 -> 1 has zero gaps!
+    let r1: DatagramReport = tracker.observe(net.sflow.Datagram {
+        agent_addr: agent, sub_agent_id: 3, sequence_number: 0xffff_fffeu32, uptime_ms: 100_000, samples: [],
+    })
+    let r2: DatagramReport = tracker.observe(net.sflow.Datagram {
+        agent_addr: agent, sub_agent_id: 3, sequence_number: 0xffff_ffffu32, uptime_ms: 101_000, samples: [],
+    })
+    let r3: DatagramReport = tracker.observe(net.sflow.Datagram {
+        agent_addr: agent, sub_agent_id: 3, sequence_number: 0u32, uptime_ms: 102_000, samples: [],
+    })
+    let r4: DatagramReport = tracker.observe(net.sflow.Datagram {
+        agent_addr: agent, sub_agent_id: 3, sequence_number: 1u32, uptime_ms: 103_000, samples: [],
+    })
+    assert r1.datagram_seq_gap == 0 && r2.datagram_seq_gap == 0 && r3.datagram_seq_gap == 0 && r4.datagram_seq_gap == 0
+
+    // Duplicate / out-of-order packet (seq 0 after seq 1 with same uptime)
+    let r_ooo: DatagramReport = tracker.observe(net.sflow.Datagram {
+        agent_addr: agent, sub_agent_id: 3, sequence_number: 0u32, uptime_ms: 103_000, samples: [],
+    })
+    assert r_ooo.datagram_out_of_order && r_ooo.datagram_seq_gap == 0
+
+    // Agent reboot: uptime drops from 103_000 -> 500 and seq resets to 1
+    let r_rst: DatagramReport = tracker.observe(net.sflow.Datagram {
+        agent_addr: agent, sub_agent_id: 3, sequence_number: 1u32, uptime_ms: 500, samples: [],
+    })
+    assert r_rst.agent_restarted && r_rst.datagram_seq_gap == 0
+    assert tracker.agent_summary(key) is .Some(s) && s.agent_restarts == 1 && s.datagram_out_of_order == 1
+
+    // Distinct sub_agent_id on the same agent_addr has an independent sequence space!
+    let key_sub4: AgentKey = AgentKey { agent_addr: agent, sub_agent_id: 4 }
+    let r_sub4_a: DatagramReport = tracker.observe(net.sflow.Datagram {
+        agent_addr: agent, sub_agent_id: 4, sequence_number: 50u32, uptime_ms: 500, samples: [],
+    })
+    let r_sub4_b: DatagramReport = tracker.observe(net.sflow.Datagram {
+        agent_addr: agent, sub_agent_id: 4, sequence_number: 54u32, uptime_ms: 600, samples: [],
+    })
+    assert r_sub4_a.datagram_seq_gap == 0 && r_sub4_b.datagram_seq_gap == 3
+    assert tracker.agent_count() == 2
+    assert tracker.agent_summary(key_sub4) is .Some(s4) && s4.datagram_seq_gaps == 3
+
+    // SamplingScaler saturating overflow safety + zero-duration safety + SampledIpv4 frame extraction
+    assert SamplingScaler.scale_packets(std.u64.MAX, 1000) == std.u64.MAX
+    assert SamplingScaler.scale_bytes(std.u64.MAX, 2048) == std.u64.MAX
+    assert SamplingScaler.bps(1000, 0) == 0.0
+    assert SamplingScaler.pps(1000, 0) == 0.0
+
+    let sc: SamplingScaler = SamplingScaler.new()
+    sc.record_sample(.Flow {
+        sequence_number: 1, source_id_type: 0, source_id_index: 1,
+        sampling_rate: 500, sample_pool: 500, drops: 0,
+        input_format: .SingleInterface, input_if: 1,
+        output_format: .SingleInterface, output_if: 2,
+        records: [
+            .SampledIpv4 {
+                length: 600, protocol: 6,
+                src_ip: std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]),
+                dst_ip: std.sys.Ipv4Addr.from_octets([10, 0, 0, 2]),
+                src_port: 1234, dst_port: 443, tcp_flags: 0x10, tos: 0,
+            },
+        ],
+    })
+    assert sc.samples == 1 && sc.scaled_packets == 500 && sc.scaled_bytes == 300_000
+    assert SamplingScaler.bps(sc.scaled_bytes, 1_000) == 2_400_000.0
+    assert SamplingScaler.pps(sc.scaled_packets, 1_000) == 500.0
+
+    sc.record(std.u64.MAX, std.u64.MAX, 100)
+    assert sc.scaled_packets == std.u64.MAX && sc.scaled_bytes == std.u64.MAX
+    let r_zero: RateEstimate = sc.rates_for_duration_ns(0)
+    assert r_zero.bps == 0.0 && r_zero.pps == 0.0
+    sc.reset()
+    assert sc.samples == 0 && sc.scaled_packets == 0 && sc.scaled_bytes == 0
+}

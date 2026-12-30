@@ -113,7 +113,10 @@ priv fn encode_oid_body(oid: Oid, mut out: std.bytes.Bytes) fails { Error } {
 
 priv fn encode_value(val: Value, mut out: std.bytes.Bytes) fails { Error } {
     match val {
-        .Integer(n) => write_signed_i64(TAG_INTEGER, n, mut out),
+        .Integer(n) => {
+            if n < -2_147_483_648i64 || n > 2_147_483_647i64 { fail .BadInteger }
+            write_signed_i64(TAG_INTEGER, n, mut out)
+        },
         .OctetString(b) => write_tlv(TAG_OCTET_STRING, b.view_of(), mut out)?,
         .Null => { out.push_byte(TAG_NULL); out.push_byte(0u8) },
         .Oid(oid) => {
@@ -202,9 +205,10 @@ pub fn encode_usm_params(usm: UsmParams) -> Vec<u8> fails { Error } {
 pub fn encode_message(msg: Message) -> Vec<u8> fails { Error } {
     if msg.version is .V3 { fail .BadVersion }
     let pdu_bytes: Vec<u8> = encode_pdu(msg.pdu)?
-    let msg_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pdu_bytes.len() + msg.community.len() + 24)
+    let comm_bytes: Vec<u8> = msg.effective_community_bytes()
+    let msg_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pdu_bytes.len() + comm_bytes.len() + 24)
     write_signed_i64(TAG_INTEGER, msg.version.to_i64(), mut msg_body)
-    write_tlv(TAG_OCTET_STRING, msg.community, mut msg_body)?
+    write_tlv(TAG_OCTET_STRING, comm_bytes.view_of(), mut msg_body)?
     msg_body.push_bytes(pdu_bytes.view_of())
 
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg_body.len() + 8)
@@ -221,14 +225,20 @@ pub fn encode_trap_v1(msg: TrapV1Message) -> Vec<u8> fails { Error } {
     write_tlv(TAG_OID, ent_body.view_of(), mut trap_body)?
     let octs: [u8; 4] = msg.trap.agent_addr.octets()
     write_tlv(TAG_IP_ADDRESS, octs, mut trap_body)?
-    write_signed_i64(TAG_INTEGER, msg.trap.generic_trap.to_i64(), mut trap_body)
+    let gen_v: i64 = msg.trap.generic_trap.to_i64()
+    if gen_v < -2_147_483_648i64 || gen_v > 2_147_483_647i64 { fail .BadInteger }
+    if msg.trap.specific_trap < -2_147_483_648i64 || msg.trap.specific_trap > 2_147_483_647i64 {
+        fail .BadInteger
+    }
+    write_signed_i64(TAG_INTEGER, gen_v, mut trap_body)
     write_signed_i64(TAG_INTEGER, msg.trap.specific_trap, mut trap_body)
     write_unsigned_u64(TAG_TIME_TICKS, msg.trap.time_stamp.to_u64(), mut trap_body)
     encode_varbind_list(msg.trap.varbinds, mut trap_body)?
 
-    let msg_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trap_body.len() + msg.community.len() + 24)
+    let comm_bytes: Vec<u8> = msg.effective_community_bytes()
+    let msg_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trap_body.len() + comm_bytes.len() + 24)
     write_signed_i64(TAG_INTEGER, Version.V1.to_i64(), mut msg_body)
-    write_tlv(TAG_OCTET_STRING, msg.community, mut msg_body)?
+    write_tlv(TAG_OCTET_STRING, comm_bytes.view_of(), mut msg_body)?
     write_tlv(TAG_TRAP_V1, trap_body.view_of(), mut msg_body)?
 
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg_body.len() + 8)
@@ -254,19 +264,55 @@ priv fn read_tlv(data: [u8], at: u64, limit: u64) -> Tlv fails { Error } {
     } else {
         let octs: u64 = (len_byte & 0x7fu8).to_u64()
         if octs == 0 || octs > 4 || limit - (at + 2) < octs { fail .BadLength }
+        // Reject non-minimal leading-zero multi-byte lengths (e.g. 0x82 0x00 0x80).
+        if data[at + 2] == 0u8 { fail .BadLength }
         let acc: u64 = 0
         for i in 0..octs {
             acc = (acc << 8u64) | data[at + 2 + i].to_u64()
         }
+        // Reject non-minimal long-form lengths for values < 128 (e.g. 0x81 0x05).
+        if acc < 128 { fail .BadLength }
         (at + 2 + octs, acc)
     }
     if vlen > limit - vstart { fail .Truncated }
     Tlv { tag, val_start: vstart, val_end: vstart + vlen }
 }
 
+/// Peeks the exact total byte length of a top-level BER `SEQUENCE` message (RFC 3430 TCP framing),
+/// returning `.None` when more header bytes are required. Enforces strict minimal BER lengths.
+priv fn peek_ber_frame_len(data: [u8], max_len: u64) -> Option<u64> fails { Error } {
+    if data.len() < 2 { return .None }
+    if data[0] != TAG_SEQUENCE { fail .BadTag { expected: TAG_SEQUENCE, got: data[0] } }
+    let len_byte: u8 = data[1]
+    if len_byte == 0x80u8 { fail .IndefiniteLengthUnsupported }
+    let total: u64 = if (len_byte & 0x80u8) == 0u8 {
+        2u64 + len_byte.to_u64()
+    } else {
+        let octs: u64 = (len_byte & 0x7fu8).to_u64()
+        if octs == 0 || octs > 4 { fail .BadLength }
+        if data.len() < 2u64 + octs { return .None }
+        if data[2] == 0u8 { fail .BadLength }
+        let acc: u64 = 0
+        for i in 0..octs {
+            acc = (acc << 8u64) | data[2u64 + i].to_u64()
+        }
+        if acc < 128 { fail .BadLength }
+        2u64 + octs + acc
+    }
+    if total > max_len { fail .PacketTooLarge }
+    .Some(total)
+}
+
 @overflow(wrap)
 priv fn decode_signed_i64(bytes: [u8]) -> i64 fails { Error } {
     if bytes.len() == 0 || bytes.len() > 8 { fail .BadInteger }
+    if bytes.len() > 1 {
+        let b0: u8 = bytes[0]
+        let b1: u8 = bytes[1]
+        if (b0 == 0x00u8 && (b1 & 0x80u8) == 0u8) || (b0 == 0xffu8 && (b1 & 0x80u8) != 0u8) {
+            fail .BadInteger
+        }
+    }
     let acc: u64 = if (bytes[0] & 0x80u8) != 0u8 { std.u64.MAX } else { 0u64 }
     for i in 0..bytes.len() {
         acc = (acc << 8u64) | bytes[i].to_u64()
@@ -353,7 +399,7 @@ priv fn copy_vec(bytes: [u8]) -> Vec<u8> {
 priv fn decode_value(data: [u8], tlv: Tlv) -> Value fails { Error } {
     let body: [u8] = data[tlv.val_start..tlv.val_end]
     match tlv.tag {
-        TAG_INTEGER => .Integer(decode_signed_i64(body)?),
+        TAG_INTEGER => .Integer(decode_i32_checked(body)?.to_i64()),
         TAG_OCTET_STRING => .OctetString(copy_vec(body)),
         TAG_NULL => {
             if body.len() != 0 { fail .BadLength }
@@ -458,6 +504,15 @@ pub fn decode_scoped_pdu(data: [u8]) -> ScopedPdu fails { Error } {
     ScopedPdu { context_engine_id, context_name, context_name_raw, pdu }
 }
 
+/// Decodes a BER-encoded SNMPv3 [[ScopedPdu]] allowing up to `max_pad` trailing cipher block
+/// padding bytes (used by RFC 3414 §8 CBC-DES and `draft-reeder-snmpv3-usm-3desede` 3DES-EDE).
+priv fn decode_scoped_pdu_padded(data: [u8], max_pad: u64) -> ScopedPdu fails { Error } {
+    let seq: Tlv = read_tlv(data, 0, data.len())?
+    if seq.tag != TAG_SEQUENCE { fail .BadTag { expected: TAG_SEQUENCE, got: seq.tag } }
+    if data.len() - seq.val_end > max_pad { fail .BadLength }
+    decode_scoped_pdu(data[0..seq.val_end])?
+}
+
 /// Decodes RFC 3414 §2.4 `UsmSecurityParameters` and returns `(params, auth_val_start, auth_val_end)`
 /// with offsets relative to `data`.
 priv fn decode_usm_params_with_span(data: [u8]) -> (UsmParams, u64, u64) fails { Error } {
@@ -534,8 +589,10 @@ pub fn decode_message(data: [u8]) -> Message fails { Error } {
 
     let comm_tlv: Tlv = read_tlv(data, at, outer.val_end)?
     if comm_tlv.tag != TAG_OCTET_STRING { fail .BadTag { expected: TAG_OCTET_STRING, got: comm_tlv.tag } }
-    let community: str = std.text.from_utf8_slice(data[comm_tlv.val_start..comm_tlv.val_end]) catch {
-        std.Malformed { .. } => fail .BadLength
+    let comm_slice: [u8] = data[comm_tlv.val_start..comm_tlv.val_end]
+    let (community, community_bytes): (str, Vec<u8>) = match (try std.text.from_utf8_slice(comm_slice)) {
+        .Ok(s) => (s, []),
+        .Err(_) => (std.text.from_utf8_lossy(comm_slice), copy_vec(comm_slice)),
     }
     at = comm_tlv.val_end
 
@@ -543,7 +600,7 @@ pub fn decode_message(data: [u8]) -> Message fails { Error } {
     if pdu_tlv.val_end != outer.val_end { fail .BadLength }
     let pdu: Pdu = decode_pdu_tlv(data, pdu_tlv)?
 
-    Message { version, community, pdu }
+    Message { version, community, community_bytes, pdu }
 }
 
 priv fn decode_trap_v1_tlv(data: [u8], trap_tlv: Tlv) -> TrapV1Pdu fails { Error } {
@@ -561,11 +618,11 @@ priv fn decode_trap_v1_tlv(data: [u8], trap_tlv: Tlv) -> TrapV1Pdu fails { Error
 
     let gen_tlv: Tlv = read_tlv(data, addr_tlv.val_end, trap_tlv.val_end)?
     if gen_tlv.tag != TAG_INTEGER { fail .BadTag { expected: TAG_INTEGER, got: gen_tlv.tag } }
-    let generic_trap: GenericTrap = GenericTrap.from_i64(decode_signed_i64(data[gen_tlv.val_start..gen_tlv.val_end])?)
+    let generic_trap: GenericTrap = GenericTrap.from_i64(decode_i32_checked(data[gen_tlv.val_start..gen_tlv.val_end])?.to_i64())
 
     let spec_tlv: Tlv = read_tlv(data, gen_tlv.val_end, trap_tlv.val_end)?
     if spec_tlv.tag != TAG_INTEGER { fail .BadTag { expected: TAG_INTEGER, got: spec_tlv.tag } }
-    let specific_trap: i64 = decode_signed_i64(data[spec_tlv.val_start..spec_tlv.val_end])?
+    let specific_trap: i64 = decode_i32_checked(data[spec_tlv.val_start..spec_tlv.val_end])?.to_i64()
 
     let ts_tlv: Tlv = read_tlv(data, spec_tlv.val_end, trap_tlv.val_end)?
     if ts_tlv.tag != TAG_TIME_TICKS { fail .BadTag { expected: TAG_TIME_TICKS, got: ts_tlv.tag } }
@@ -591,14 +648,16 @@ pub fn decode_trap_v1(data: [u8]) -> TrapV1Message fails { Error } {
 
     let comm_tlv: Tlv = read_tlv(data, ver_tlv.val_end, outer.val_end)?
     if comm_tlv.tag != TAG_OCTET_STRING { fail .BadTag { expected: TAG_OCTET_STRING, got: comm_tlv.tag } }
-    let community: str = std.text.from_utf8_slice(data[comm_tlv.val_start..comm_tlv.val_end]) catch {
-        std.Malformed { .. } => fail .BadLength
+    let comm_slice: [u8] = data[comm_tlv.val_start..comm_tlv.val_end]
+    let (community, community_bytes): (str, Vec<u8>) = match (try std.text.from_utf8_slice(comm_slice)) {
+        .Ok(s) => (s, []),
+        .Err(_) => (std.text.from_utf8_lossy(comm_slice), copy_vec(comm_slice)),
     }
 
     let trap_tlv: Tlv = read_tlv(data, comm_tlv.val_end, outer.val_end)?
     if trap_tlv.val_end != outer.val_end { fail .BadLength }
     let trap: TrapV1Pdu = decode_trap_v1_tlv(data, trap_tlv)?
-    TrapV1Message { community, trap }
+    TrapV1Message { community, community_bytes, trap }
 }
 
 priv struct DecodedV3Wire {

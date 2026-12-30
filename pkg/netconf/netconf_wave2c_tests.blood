@@ -1,0 +1,720 @@
+/// Wave 2C tests for `net.netconf`: depth-aware `<rpc-reply>` parsing, mandatory `message-id` &
+/// `Error.RpcFailed`, framing fixes & bounded `pending_notifications`, SSH subprocess `stderr`
+/// draining & CLI hardening, XPath `xmlns:`, YANG 1.1 `<action>`, YANG-Push (RFC 8639/8641),
+/// `<get-schema>` (RFC 6022), `<partial-lock>`/`<partial-unlock>` (RFC 5717), `with-defaults`,
+/// `<test-option>`, `<url>`, NMDA `<origin-filter>`, server `<rpc>` dispatcher, live loopback
+/// RFC 7589 `TlsSession` <-> `TlsServer` + `Netconf.Live`, and live loopback RFC 8071 Call Home.
+namespace net.netconf
+
+// --- Helpers for TLS loopback tests ---
+
+priv fn make_netconf_test_certs() -> (Vec<u8>, Vec<u8>, tls.TrustStore, str) needs { std.sys.Clock } fails { Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now.ns + 86_400_000_000_000i64 },
+    }
+    let ca_key: [u8; 32] = [0x31u8; 32]
+    let leaf_key: [u8; 32] = [0x42u8; 32]
+    let ca_serial: [u8; 16] = [0x11u8; 16]
+    let leaf_serial: [u8; 16] = [0x12u8; 16]
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood-net netconf test ca",
+        key: ca_key,
+        serial: ca_serial,
+        validity,
+    }) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        "127.0.0.1",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        leaf_serial,
+    ) catch { e => fail .TlsError { detail: std.text.show(e) } }
+
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der.view_of()) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let ca_pem_bytes: Vec<u8> = tls.cert_pem(ca_der.view_of())
+    let ca_pem: str = std.text.from_utf8_slice(ca_pem_bytes.view_of()) catch {
+        std.Malformed { .. } => fail .TlsError { detail: "invalid CA PEM UTF-8" }
+    }
+    (move leaf_der, move ca_der, move roots, ca_pem)
+}
+
+priv fn make_test_tls_server_config(leaf_der: [u8], ca_der: [u8]) -> tls.ServerConfig fails { Error } {
+    let leaf_key: [u8; 32] = [0x42u8; 32]
+    let skey: tls.ServerKey = tls.ServerKey.p256(leaf_key) catch {
+        e => fail .TlsError { detail: std.text.show(e) }
+    }
+    let id: tls.ServerIdentity = tls.ServerIdentity {
+        chain: [std.slice.to_vec(leaf_der), std.slice.to_vec(ca_der)],
+        key: move skey,
+        names: [],
+    }
+    tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+    }
+}
+
+priv struct DemoHandler {
+    pub rpc_count: u64 = 0,
+    pub last_op: str = "",
+    pub last_body: str = "",
+}
+
+impl RpcHandler for DemoHandler {
+    fn handle_rpc(mut h: DemoHandler, req: RpcRequest) -> RpcResponse {
+        h.rpc_count += 1u64
+        h.last_op = req.operation.clone()
+        h.last_body = req.body_xml.clone()
+        if req.operation == "close-session" {
+            return .CloseSession
+        }
+        if req.operation == "get" {
+            return .Data("<system><hostname>pe1-tls</hostname></system>")
+        }
+        if req.operation == "edit-config" {
+            if req.body_xml.contains("<test-option>test-then-set</test-option>") {
+                return .Ok
+            }
+            return .Errors([RpcError {
+                error_type: "application",
+                error_tag: "invalid-value",
+                error_severity: "error",
+                error_message: "missing test-option",
+            }])
+        }
+        if req.operation == "action" {
+            return .Custom("<output xmlns=\"urn:example:srv\"><status>restarted</status><ok/><data>nested-not-top</data></output>")
+        }
+        if req.operation == "get-schema" {
+            return .Custom("<data xmlns=\"${NS_MONITORING}\"><![CDATA[module ietf-interfaces { yang-version 1.1; }]]></data>")
+        }
+        if req.operation == "partial-lock" {
+            return .Custom("<lock-id xmlns=\"${NS_PARTIAL_LOCK}\">127</lock-id><locked-node xmlns=\"${NS_PARTIAL_LOCK}\">/interfaces/interface[name='et-0/0/0']</locked-node>")
+        }
+        if req.operation == "partial-unlock" {
+            return .Ok
+        }
+        if req.operation == "establish-subscription" {
+            return .Custom("<id xmlns=\"${NS_SUBSCRIBED_NOTIFICATIONS}\">501</id>")
+        }
+        if req.operation == "delete-subscription" {
+            return .Ok
+        }
+        .Errors([RpcError {
+            error_type: "rpc",
+            error_tag: "operation-not-supported",
+            error_severity: "error",
+            error_message: "unsupported operation: ${req.operation}",
+        }])
+    }
+}
+
+// --- 1. Depth-aware <rpc-reply>, mandatory message-id, & RpcFailed ---
+
+test "depth-aware parse_rpc_reply preserves custom RPC elements without false nested matches" {
+    // Vendor RPC element containing nested <data>, <ok/>, and <rpc-error> must NOT trigger top-level fields.
+    let vendor_xml: str = "<rpc-reply message-id=\"11\" xmlns=\"${NS_BASE}\"><junos:interface-information xmlns:junos=\"urn:juniper:info\"><data>nested-data</data><ok/><rpc-error><error-tag>nested-not-real</error-tag></rpc-error></junos:interface-information></rpc-reply>"
+    let r_vendor: RpcReply = parse_rpc_reply(vendor_xml)?
+    assert r_vendor.message_id == "11"
+    assert !r_vendor.ok
+    assert r_vendor.data_xml.is_empty()
+    assert r_vendor.errors.is_empty()
+    assert r_vendor.is_ok()
+    assert r_vendor.custom_xml == "<junos:interface-information xmlns:junos=\"urn:juniper:info\"><data>nested-data</data><ok/><rpc-error><error-tag>nested-not-real</error-tag></rpc-error></junos:interface-information>"
+    assert r_vendor.payload_xml() == r_vendor.custom_xml
+    r_vendor.require_ok()?
+
+    // Multiple sibling custom elements (e.g. RFC 5717 partial-lock reply).
+    let multi_xml: str = "<rpc-reply message-id=\"12\"><lock-id>9</lock-id><locked-node>/a</locked-node><locked-node>/b</locked-node></rpc-reply>"
+    let r_multi: RpcReply = parse_rpc_reply(multi_xml)?
+    assert r_multi.custom_xml == "<lock-id>9</lock-id><locked-node>/a</locked-node><locked-node>/b</locked-node>"
+    assert r_multi.data_xml.is_empty() && !r_multi.ok
+
+    // Nested <data> and <ok/> inside <error-info> must stay inside error_info only.
+    let err_xml: str = "<rpc-reply message-id=\"13\"><rpc-error><error-type>protocol</error-type><error-tag>data-exists</error-tag><error-severity>error</error-severity><error-message>already exists</error-message><error-info><bad-element><data>inside</data><ok/></bad-element></error-info></rpc-error></rpc-reply>"
+    let r_err: RpcReply = parse_rpc_reply(err_xml)?
+    assert !r_err.ok
+    assert r_err.data_xml.is_empty()
+    assert !r_err.is_ok()
+    assert r_err.errors.len() == 1u64
+    assert r_err.errors[0].error_tag == "data-exists"
+    assert r_err.errors[0].error_info == "<bad-element><data>inside</data><ok/></bad-element>"
+
+    // require_ok() and into_ok() raise Error.RpcFailed with the parsed RpcError entries.
+    assert (try r_err.require_ok()) is .Err(.RpcFailed(errs)) && errs.len() == 1u64 && errs[0].error_tag == "data-exists"
+    assert (try RpcReply.into_ok(move r_err)) is .Err(.RpcFailed(_))
+}
+
+// --- 2. Framing fixes: with_max_frame_bytes, empty chunked payload ---
+
+test "framing handles empty chunked payload cleanly and supports configurable max_frame_bytes" {
+    let empty_chunked: Vec<u8> = encode_frame(b"", .Chunked)
+    assert std.bytes.eq(empty_chunked.view_of(), b"\n##\n")
+    let dec: FrameDecoder = FrameDecoder.with_max_frame_bytes(.Chunked, 64u64)
+    assert dec.max_frame_bytes() == 64u64
+    dec.push(empty_chunked.view_of())?
+    let first: Option<str> = dec.next_message()?
+    assert first == .Some("")
+
+    // Stream stays synchronized for subsequent chunked frames.
+    let next_wire: Vec<u8> = encode_frame("<rpc-reply message-id=\"1\"><ok/></rpc-reply>", .Chunked)
+    dec.push(next_wire.view_of())?
+    assert dec.next_message()? == .Some("<rpc-reply message-id=\"1\"><ok/></rpc-reply>")
+
+    // Oversized frame fails until max_frame_bytes is raised.
+    let small: FrameDecoder = FrameDecoder.with_max_frame_bytes(.Eom, 16u64)
+    let big_eom: Vec<u8> = encode_frame("01234567890123456789", .Eom)
+    small.push(big_eom.view_of())?
+    assert (try small.next_message()) is .Err(.FrameTooLarge)
+    small.set_max_frame_bytes(64u64)
+    assert small.next_message()? == .Some("01234567890123456789")
+}
+
+// --- 3. SSH CLI hardening & non-blocking stderr draining + mandatory message-id + notif cap ---
+
+test "ssh command builder supports batch_mode, host_key_policy, proxy_jump, connect_timeout, and -- terminator" {
+    let cmd_default: std.sys.Command = build_ssh_command(SshOptions {
+        host: "-oProxyCommand=evil",
+        port: 830,
+    })
+    assert cmd_default.args.contains("BatchMode=yes")
+    assert cmd_default.args.contains("StrictHostKeyChecking=yes")
+    // Verify `-s`, `--`, host, `netconf` ordering so leading-dash host cannot inject flags.
+    let sep_idx: Option<u64> = for i in 0..cmd_default.args.len() {
+        if cmd_default.args[i] == "--" { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(sidx) = sep_idx else { assert false; return }
+    assert sidx >= 1u64 && cmd_default.args[sidx - 1u64] == "-s"
+    assert sidx + 2u64 < cmd_default.args.len()
+    assert cmd_default.args[sidx + 1u64] == "-oProxyCommand=evil"
+    assert cmd_default.args[sidx + 2u64] == "netconf"
+
+    let cmd_custom: std.sys.Command = build_ssh_command(SshOptions {
+        host: "r1.lab.example",
+        batch_mode: false,
+        host_key_policy: .Some(.AcceptNew),
+        proxy_jump: .Some("bastion.lab.example"),
+        connect_timeout_secs: .Some(12u32),
+    })
+    assert !cmd_custom.args.contains("BatchMode=yes")
+    assert cmd_custom.args.contains("StrictHostKeyChecking=accept-new")
+    assert cmd_custom.args.contains("-J")
+    assert cmd_custom.args.contains("bastion.lab.example")
+    assert cmd_custom.args.contains("ConnectTimeout=12")
+
+    let cmd_insecure: std.sys.Command = build_ssh_command(SshOptions {
+        host: "lab.example",
+        host_key_policy: .Some(.Insecure),
+    })
+    assert cmd_insecure.args.contains("StrictHostKeyChecking=no")
+    assert cmd_insecure.args.contains("UserKnownHostsFile=/dev/null")
+}
+
+test "subprocess session enforces mandatory message-id, bounds pending_notifications, and drains stderr without deadlock" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.SystemProcess } {
+        // 1. Missing mandatory message-id attribute MUST fail UnexpectedMessageId (never silently pass).
+        let no_mid_script: str = "printf '<hello xmlns=\"urn:ietf:params:xml:ns:netconf:base:1.0\"><capabilities><capability>urn:ietf:params:netconf:base:1.0</capability><capability>urn:ietf:params:netconf:base:1.1</capability></capabilities><session-id>10</session-id></hello>]]>]]>'; dd bs=1 count=1 >/dev/null 2>&1; r1='<rpc-reply><ok/></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r1}\" \"$$r1\"; cat >/dev/null"
+        let cmd1: std.sys.Command = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd1, "-c")
+        std.sys.arg(mut cmd1, no_mid_script)
+        let s1: Session = Session.connect_command(cmd1, 3000u32)?
+        let res1 = try s1.get(.None)
+        let _ = try Session.close(move s1)
+        assert res1 is .Err(.UnexpectedMessageId { expected: "1", got: "" })
+
+        // 2. Bounded pending_notifications queue fails TooManyPendingNotifications instead of OOM.
+        let flood_script: str = "printf '<hello xmlns=\"urn:ietf:params:xml:ns:netconf:base:1.0\"><capabilities><capability>urn:ietf:params:netconf:base:1.0</capability><capability>urn:ietf:params:netconf:base:1.1</capability></capabilities><session-id>11</session-id></hello>]]>]]>'; dd bs=1 count=1 >/dev/null 2>&1; n1='<notification xmlns=\"urn:ietf:params:xml:ns:netconf:notification:1.0\"><eventTime>2026-12-30T00:00:00Z</eventTime><ping/></notification>'; for i in 1 2 3 4; do printf '\\n#%d\\n%s\\n##\\n' \"$${#n1}\" \"$$n1\"; done; r1='<rpc-reply message-id=\"1\"><ok/></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r1}\" \"$$r1\"; cat >/dev/null"
+        let cmd2: std.sys.Command = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd2, "-c")
+        std.sys.arg(mut cmd2, flood_script)
+        let s2: Session = Session.connect_command_with(cmd2, 3000u32, DEFAULT_MAX_FRAME_BYTES, 2u64, [])?
+        let res2 = try s2.get(.None)
+        let _ = try Session.close(move s2)
+        assert res2 is .Err(.TooManyPendingNotifications { max: 2u64 })
+
+        // 3. Early EOF surfaces SSH stderr diagnostic in Error.SessionClosedWithStderr.
+        let err_cmd: std.sys.Command = std.sys.command("/bin/sh")
+        std.sys.arg(mut err_cmd, "-c")
+        std.sys.arg(mut err_cmd, "echo 'Permission denied (publickey).' >&2; exit 255")
+        let err_res = try Session.connect_command(err_cmd, 3000u32)
+        match move err_res {
+            .Ok(s) => {
+                let _ = try Session.close(move s)
+                assert false
+            },
+            .Err(.SessionClosedWithStderr { stderr }) => {
+                assert stderr.contains("Permission denied (publickey).")
+            },
+            .Err(_) => assert false,
+        }
+
+        // 4. Heavy >100 KiB stderr burst before <hello> does NOT deadlock the child pipe and is bounded.
+        let big_stderr_script: str = "awk 'BEGIN { s=\"stderr-debug-line-0123456789abcdef0123456789abcdef\\n\"; for(i=0;i<2500;i++) printf \"%s\", s }' >&2; printf '<hello xmlns=\"urn:ietf:params:xml:ns:netconf:base:1.0\"><capabilities><capability>urn:ietf:params:netconf:base:1.0</capability><capability>urn:ietf:params:netconf:base:1.1</capability></capabilities><session-id>12</session-id></hello>]]>]]>'; dd bs=1 count=1 >/dev/null 2>&1; r1='<rpc-reply message-id=\"1\"><data><alive/></data></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r1}\" \"$$r1\"; r2='<rpc-reply message-id=\"2\"><ok/></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r2}\" \"$$r2\"; cat >/dev/null"
+        let cmd4: std.sys.Command = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd4, "-c")
+        std.sys.arg(mut cmd4, big_stderr_script)
+        let s4: Session = Session.connect_command(cmd4, 5000u32)?
+        let r4: RpcReply = try {
+            s4.get(.None)?
+        } catch {
+            e => {
+                let _ = try Session.close(move s4)
+                fail e
+            }
+        }
+        let captured_stderr: str = s4.stderr_text()
+        Session.close(move s4)?
+        assert r4.data_xml == "<alive/>"
+        assert captured_stderr.contains("stderr-debug-line-")
+        assert captured_stderr.len() <= DEFAULT_MAX_STDERR_BYTES
+    }
+}
+
+// --- 4. XPath xmlns:, <test-option>, <url>, with-defaults, NMDA <origin-filter> ---
+
+test "xpath xmlns bindings, test-option, url datastores, with-defaults, and nmda origin-filter builders" {
+    let xp: Filter = .XPathWithNs {
+        expr: "/if:interfaces/if:interface[if:name='et-0/0/0']",
+        namespaces: [("if", "urn:ietf:params:xml:ns:yang:ietf-interfaces")],
+    }
+    let g: str = body_get(xp)
+    assert g.contains("type=\"xpath\" xmlns:if=\"urn:ietf:params:xml:ns:yang:ietf-interfaces\" select=\"/if:interfaces/if:interface[if:name=&apos;et-0/0/0&apos;]\"")
+
+    let gc: str = body_get_config(.Url("https://cfg.example/a&b.xml"), xp)
+    assert gc.contains("<source><url>https://cfg.example/a&amp;b.xml</url></source>")
+    assert gc.contains("xmlns:if=\"urn:ietf:params:xml:ns:yang:ietf-interfaces\"")
+
+    let ec: str = body_edit_config_with(EditConfigOptions {
+        target: .Candidate,
+        source: .Url("https://cfg.example/new.xml"),
+        default_operation: .Some(.Replace),
+        test_option: .Some(.TestThenSet),
+        error_option: .Some(.RollbackOnError),
+    })
+    assert ec.contains("<target><candidate/></target>")
+    assert ec.contains("<default-operation>replace</default-operation>")
+    assert ec.contains("<test-option>test-then-set</test-option>")
+    assert ec.contains("<error-option>rollback-on-error</error-option>")
+    assert ec.contains("<url>https://cfg.example/new.xml</url>")
+
+    assert TestOption.Set.text() == "set"
+    assert TestOption.TestOnly.text() == "test-only"
+    assert body_copy_config(.Url("https://bak.example/cfg.xml"), .Datastore(.Running))
+        == "<copy-config><target><url>https://bak.example/cfg.xml</url></target><source><running/></source></copy-config>"
+    assert body_delete_config(.Url("https://bak.example/old.xml"))
+        == "<delete-config><target><url>https://bak.example/old.xml</url></target></delete-config>"
+    assert body_validate(.Url("https://cfg.example/check.xml"))
+        == "<validate><source><url>https://cfg.example/check.xml</url></source></validate>"
+    assert body_validate_source(.InlineXml("<system/>"))
+        == "<validate><source><config><system/></config></source></validate>"
+    assert body_edit_data_with(.Candidate, .Url("https://cfg.example/nmda.xml"), .Some(.Merge))
+        .contains("<url>https://cfg.example/nmda.xml</url>")
+
+    let nmda: str = body_get_data(GetDataOptions {
+        datastore: .Operational,
+        filter: xp,
+        origin_filters: [.Origin("or:learned"), .NegatedOrigin("or:system")],
+        with_origin: true,
+    })
+    assert nmda.contains("xmlns:or=\"${NS_ORIGIN}\"")
+    assert nmda.contains("<xpath-filter xmlns:if=\"urn:ietf:params:xml:ns:yang:ietf-interfaces\">/if:interfaces/if:interface[if:name='et-0/0/0']</xpath-filter>")
+    assert nmda.contains("<origin-filter>or:learned</origin-filter>")
+    assert nmda.contains("<negated-origin-filter>or:system</negated-origin-filter>")
+}
+
+// --- 5. YANG 1.1 <action>, <get-schema>, <partial-lock>/<partial-unlock>, YANG-Push ---
+
+test "rfc7950 action, rfc6022 get-schema, rfc5717 partial-lock, and rfc8639/8641 yang-push codecs" {
+    // YANG 1.1 <action> (RFC 7950 §7.15)
+    let act: str = encode_action_rpc("20", "<server xmlns=\"urn:example:srv\"><reset><reset-at>2026-12-30T12:00:00Z</reset-at></reset></server>")
+    assert act.contains("message-id=\"20\"")
+    assert act.contains("<action xmlns=\"${NS_YANG_1}\"><server xmlns=\"urn:example:srv\"><reset><reset-at>2026-12-30T12:00:00Z</reset-at></reset></server></action>")
+
+    // <get-schema> (RFC 6022)
+    let gs_rpc: str = encode_get_schema_rpc("21", "ietf-interfaces", .Some("2018-02-20"), .Some("yang"))
+    assert gs_rpc.contains("<get-schema xmlns=\"${NS_MONITORING}\"><identifier>ietf-interfaces</identifier><version>2018-02-20</version><format>yang</format></get-schema>")
+    let gs_reply_escaped: RpcReply = parse_rpc_reply(
+        "<rpc-reply message-id=\"21\"><data xmlns=\"${NS_MONITORING}\">module foo { description &quot;a &amp; b &lt; c&gt;&quot;; }</data></rpc-reply>",
+    )?
+    assert decode_get_schema_reply(gs_reply_escaped)? == "module foo { description \"a & b < c>\"; }"
+    let gs_reply_cdata: RpcReply = parse_rpc_reply(
+        "<rpc-reply message-id=\"22\"><data xmlns=\"${NS_MONITORING}\"><![CDATA[module bar { leaf x { type string; } }]]></data></rpc-reply>",
+    )?
+    assert decode_get_schema_reply(gs_reply_cdata)? == "module bar { leaf x { type string; } }"
+
+    // <partial-lock> / <partial-unlock> (RFC 5717)
+    let pl_rpc: str = encode_partial_lock_rpc(
+        "23",
+        ["/if:interfaces/if:interface[if:name='eth0']"],
+        [("if", "urn:ietf:params:xml:ns:yang:ietf-interfaces")],
+    )
+    assert pl_rpc.contains("<partial-lock xmlns=\"${NS_PARTIAL_LOCK}\" xmlns:if=\"urn:ietf:params:xml:ns:yang:ietf-interfaces\">")
+    assert pl_rpc.contains("<select>/if:interfaces/if:interface[if:name='eth0']</select>")
+    let pl_reply: RpcReply = parse_rpc_reply(
+        "<rpc-reply message-id=\"23\"><lock-id xmlns=\"${NS_PARTIAL_LOCK}\">127</lock-id><locked-node xmlns=\"${NS_PARTIAL_LOCK}\">/interfaces/interface[name='eth0']</locked-node><locked-node xmlns=\"${NS_PARTIAL_LOCK}\">/interfaces/interface[name='eth1']</locked-node></rpc-reply>",
+    )?
+    let pl: PartialLockResult = decode_partial_lock_reply(pl_reply)?
+    assert pl.lock_id == 127u32
+    assert pl.locked_nodes == ["/interfaces/interface[name='eth0']", "/interfaces/interface[name='eth1']"]
+    let pu_rpc: str = encode_partial_unlock_rpc("24", 127u32)
+    assert pu_rpc.contains("<partial-unlock xmlns=\"${NS_PARTIAL_LOCK}\"><lock-id>127</lock-id></partial-unlock>")
+
+    // YANG-Push & Subscribed Notifications (RFC 8639 / RFC 8641)
+    let est_periodic: str = encode_establish_subscription_rpc("25", EstablishSubscriptionOptions {
+        target: .Datastore {
+            datastore: .Operational,
+            trigger: .Periodic { period_centiseconds: 500u32, anchor_time: .Some("2026-12-30T00:00:00Z") },
+        },
+        filter: .XPathWithNs {
+            expr: "/if:interfaces/if:interface/if:statistics",
+            namespaces: [("if", "urn:ietf:params:xml:ns:yang:ietf-interfaces")],
+        },
+        stop_time: .Some("2026-12-31T00:00:00Z"),
+    })
+    assert est_periodic.contains("<establish-subscription xmlns=\"${NS_SUBSCRIBED_NOTIFICATIONS}\">")
+    assert est_periodic.contains("<datastore xmlns=\"${NS_YANG_PUSH}\" xmlns:ds=\"${NS_DATASTORES}\">ds:operational</datastore>")
+    assert est_periodic.contains("<datastore-xpath-filter xmlns=\"${NS_YANG_PUSH}\" xmlns:if=\"urn:ietf:params:xml:ns:yang:ietf-interfaces\">/if:interfaces/if:interface/if:statistics</datastore-xpath-filter>")
+    assert est_periodic.contains("<periodic xmlns=\"${NS_YANG_PUSH}\"><period>500</period><anchor-time>2026-12-30T00:00:00Z</anchor-time></periodic>")
+
+    let est_onchange: str = encode_establish_subscription_rpc("26", EstablishSubscriptionOptions {
+        target: .Datastore {
+            datastore: .Running,
+            trigger: .OnChange {
+                dampening_period_centiseconds: .Some(100u32),
+                sync_on_start: false,
+                excluded_changes: ["create"],
+            },
+        },
+    })
+    assert est_onchange.contains("<on-change xmlns=\"${NS_YANG_PUSH}\"><dampening-period>100</dampening-period><sync-on-start>false</sync-on-start><excluded-change>create</excluded-change></on-change>")
+
+    let sub_id_reply: RpcReply = parse_rpc_reply("<rpc-reply message-id=\"25\"><id xmlns=\"${NS_SUBSCRIBED_NOTIFICATIONS}\">42</id></rpc-reply>")?
+    assert decode_subscription_id_reply(sub_id_reply)? == 42u32
+
+    let mod_rpc: str = encode_modify_subscription_rpc("27", ModifySubscriptionOptions {
+        id: 42u32,
+        target: .Some(.Datastore {
+            datastore: .Operational,
+            trigger: .Periodic { period_centiseconds: 1000u32 },
+        }),
+        stop_time: .Some("2026-12-31T12:00:00Z"),
+    })
+    assert mod_rpc.contains("<modify-subscription xmlns=\"${NS_SUBSCRIBED_NOTIFICATIONS}\"><id>42</id>")
+    assert mod_rpc.contains("<period>1000</period>")
+    assert encode_delete_subscription_rpc("28", 42u32)
+        .contains("<delete-subscription xmlns=\"${NS_SUBSCRIBED_NOTIFICATIONS}\"><id>42</id></delete-subscription>")
+    assert encode_kill_subscription_rpc("29", 42u32)
+        .contains("<kill-subscription xmlns=\"${NS_SUBSCRIBED_NOTIFICATIONS}\"><id>42</id></kill-subscription>")
+
+    // <push-update> and <push-change-update> notification parsers
+    let pu_xml: str = "<notification xmlns=\"${NS_NOTIFICATION}\"><eventTime>2026-12-30T14:00:00Z</eventTime><push-update xmlns=\"${NS_YANG_PUSH}\"><id>42</id><datastore-contents><interfaces><interface><name>et-0/0/0</name></interface></interfaces></datastore-contents><incomplete-update/></push-update></notification>"
+    let pu: PushUpdate = parse_push_update(pu_xml)?
+    assert pu.event_time == "2026-12-30T14:00:00Z"
+    assert pu.subscription_id == 42u32
+    assert pu.datastore_contents_xml == "<interfaces><interface><name>et-0/0/0</name></interface></interfaces>"
+    assert pu.incomplete_update
+
+    let pcu_xml: str = "<notification xmlns=\"${NS_NOTIFICATION}\"><eventTime>2026-12-30T14:00:05Z</eventTime><push-change-update xmlns=\"${NS_YANG_PUSH}\"><id>42</id><datastore-changes><yang-patch><patch-id>p1</patch-id></yang-patch></datastore-changes></push-change-update></notification>"
+    let pcu: PushChangeUpdate = parse_push_change_update(pcu_xml)?
+    assert pcu.event_time == "2026-12-30T14:00:05Z"
+    assert pcu.subscription_id == 42u32
+    assert pcu.datastore_changes_xml == "<yang-patch><patch-id>p1</patch-id></yang-patch>"
+    assert !pcu.incomplete_update
+}
+
+// --- 6. Server <rpc> dispatcher ---
+
+test "server dispatch_rpc parses requests, validates mandatory message-id, and builds valid replies" {
+    let srv_hello: Hello = parse_hello(build_server_hello([], 55u64))?
+    assert srv_hello.session_id == .Some(55u64) && srv_hello.supports_v1_1()
+
+    let h: DemoHandler = DemoHandler {}
+    let reply_get_xml: str = dispatch_rpc(mut h, build_rpc("101", body_get(.None)))
+    let reply_get: RpcReply = parse_rpc_reply(reply_get_xml)?
+    assert reply_get.message_id == "101" && reply_get.data_xml == "<system><hostname>pe1-tls</hostname></system>"
+    assert h.rpc_count == 1u64 && h.last_op == "get"
+
+    // Missing mandatory message-id attribute produces RFC 6241 missing-attribute <rpc-error>.
+    let missing_mid_xml: str = dispatch_rpc(mut h, "<rpc xmlns=\"${NS_BASE}\"><get/></rpc>")
+    let missing_mid: RpcReply = parse_rpc_reply(missing_mid_xml)?
+    assert missing_mid.errors.len() == 1u64
+    assert missing_mid.errors[0].error_type == "rpc"
+    assert missing_mid.errors[0].error_tag == "missing-attribute"
+    assert missing_mid.errors[0].error_info.contains("<bad-attribute>message-id</bad-attribute>")
+
+    // Malformed XML produces malformed-message <rpc-error>.
+    let bad_xml: str = dispatch_rpc(mut h, "<rpc message-id=\"102\"><broken")
+    let bad_rep: RpcReply = parse_rpc_reply(bad_xml)?
+    assert bad_rep.errors.len() == 1u64 && bad_rep.errors[0].error_tag == "malformed-message"
+
+    // <close-session/> returns should_close == true from dispatch_rpc_ex.
+    let (close_xml, should_close): (str, bool) = dispatch_rpc_ex(mut h, build_rpc("103", body_close_session()))
+    assert should_close
+    assert parse_rpc_reply(close_xml)?.ok
+}
+
+// --- 7. Live loopback RFC 7589 TlsSession <-> TlsServer + Netconf.Live ---
+
+priv fn serve_rfc7589_loopback(
+    mut srv: TlsServer,
+) -> u8 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    // Connection 1: full interactive RPC + interleaved notification + close-session flow.
+    let .Some(conn) = srv.accept(5000u32)? else { fail .Timeout }
+    let h1: DemoHandler = DemoHandler {}
+    let c1_res: Result<(), Error> = try {
+        assert conn.client_hello().supports_v1_1()
+        assert conn.framing() is .Chunked
+        // 1. get + get_with_defaults
+        assert conn.serve_one_rpc(mut h1, 5000u32)?
+        assert conn.serve_one_rpc(mut h1, 5000u32)?
+        // 2. edit-config (with <test-option>)
+        assert conn.serve_one_rpc(mut h1, 5000u32)?
+        // 3. action
+        assert conn.serve_one_rpc(mut h1, 5000u32)?
+        // 4. get-schema
+        assert conn.serve_one_rpc(mut h1, 5000u32)?
+        // 5. Push an interleaved YANG-Push <notification> BEFORE answering partial-lock!
+        conn.send_notification(
+            "2026-12-30T15:00:00Z",
+            "<push-update xmlns=\"${NS_YANG_PUSH}\"><id>501</id><datastore-contents><cpu>12</cpu></datastore-contents></push-update>",
+            5000u32,
+        )?
+        // 6. partial-lock, partial-unlock, establish-subscription, delete-subscription, close-session loop
+        conn.serve_loop(mut h1, 5000u32)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    TlsServerConn.close(move conn)
+    c1_res?
+
+    // Connection 2: served via TlsServer.serve_once for Netconf.Live(.Tls(...)).
+    let h2: DemoHandler = DemoHandler {}
+    assert srv.serve_once(mut h2, 5000u32)?
+    0u8
+}
+
+priv fn run_call_home_device(
+    port: u16,
+    leaf_der: [u8],
+    ca_der: [u8],
+) -> u8 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let scfg: tls.ServerConfig = make_test_tls_server_config(leaf_der, ca_der)?
+    let conn: TlsServerConn = TlsServerConn.connect_call_home(
+        std.sys.SocketAddr.localhost(port),
+        move scfg,
+        TlsServerOptions {
+            capabilities: [CAP_BASE_1_0, CAP_BASE_1_1, CAP_MONITORING],
+            timeout_ms: 5000u32,
+        },
+        777u64,
+    )?
+    let h: DemoHandler = DemoHandler {}
+    let res = try conn.serve_loop(mut h, 5000u32)
+    TlsServerConn.close(move conn)
+    res?
+    0u8
+}
+
+priv fn run_rfc7589_client_suite(
+    port: u16,
+    ca_der: [u8],
+    ca_pem: str,
+) -> u8 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.TlsRoots } fails { Error } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der) catch { e => fail .TlsError { detail: std.text.show(e) } }
+
+    // Client 1: direct TlsSession over RFC 7589 TLS 1.3.
+    let sess: TlsSession = TlsSession.connect_with_roots(
+        TlsOptions {
+            server: std.sys.SocketAddr.localhost(port),
+            server_name: "127.0.0.1",
+            timeout_ms: 5000u32,
+        },
+        move roots,
+    )?
+    let _bfd: std.os.BorrowedFd = sess.borrow_fd()
+    let sess_res: Result<(), Error> = try {
+        assert sess.framing() is .Chunked
+        assert sess.server_hello().supports(CAP_YANG_PUSH)
+
+        let r_get: RpcReply = sess.get(.XPathWithNs {
+            expr: "/sys:system/sys:hostname",
+            namespaces: [("sys", "urn:ietf:params:xml:ns:yang:ietf-system")],
+        })?
+        r_get.require_ok()?
+        assert r_get.data_xml == "<system><hostname>pe1-tls</hostname></system>"
+
+        let r_wd: RpcReply = sess.get_with_defaults(.None, .ReportAllTagged)?
+        assert r_wd.data_xml == "<system><hostname>pe1-tls</hostname></system>"
+
+        let r_edit: RpcReply = sess.edit_config_with(EditConfigOptions {
+            target: .Candidate,
+            source: .InlineXml("<system/>"),
+            test_option: .Some(.TestThenSet),
+        })?
+        assert r_edit.ok
+
+        let r_act: RpcReply = sess.invoke_action("<server xmlns=\"urn:example:srv\"><reset/></server>")?
+        r_act.require_ok()?
+        assert !r_act.ok && r_act.data_xml.is_empty()
+        assert r_act.custom_xml.contains("<status>restarted</status>")
+
+        let schema: str = sess.get_schema("ietf-interfaces", .Some("2018-02-20"), .Some("yang"))?
+        assert schema == "module ietf-interfaces { yang-version 1.1; }"
+
+        // partial-lock triggers receipt of the interleaved YANG-Push notification first!
+        let pl: PartialLockResult = sess.partial_lock(["/interfaces"], [])?
+        assert pl.lock_id == 127u32
+        assert pl.locked_nodes == ["/interfaces/interface[name='et-0/0/0']"]
+
+        let notif: Notification = sess.read_notification()?
+        let pu: PushUpdate = parse_push_update(notif.raw_xml)?
+        assert pu.subscription_id == 501u32
+        assert pu.datastore_contents_xml == "<cpu>12</cpu>"
+
+        assert sess.partial_unlock(127u32)?.ok
+
+        let sub_id: u32 = sess.establish_subscription(EstablishSubscriptionOptions {
+            target: .Datastore {
+                datastore: .Operational,
+                trigger: .Periodic { period_centiseconds: 100u32 },
+            },
+        })?
+        assert sub_id == 501u32
+        assert sess.delete_subscription(sub_id)?.ok
+        .Ok(())
+    } catch { e => .Err(e) }
+    TlsSession.close(move sess)
+    sess_res?
+
+    // Client 2: Netconf.Live(.Tls(...)) using CaPem trust store.
+    let live_cfg: LiveConfig = .Tls(TlsOptions {
+        server: std.sys.SocketAddr.localhost(port),
+        server_name: "127.0.0.1",
+        trust: .CaPem { pem: ca_pem.clone() },
+        timeout_ms: 5000u32,
+    })
+    provide { Netconf.Live(live_cfg) } {
+        let rep: RpcReply = Netconf.call(body_get(.None))?
+        rep.require_ok()?
+        assert rep.data_xml == "<system><hostname>pe1-tls</hostname></system>"
+    }
+    0u8
+}
+
+test "live loopback rfc7589 TlsSession <-> TlsServer handles get, edit-config, action, get-schema, notification, close-session, and Netconf.Live" {
+    assert PORT_TLS == 6513u16
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.SystemProcess,
+        std.sys.TlsRoots.Empty,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (leaf_der, ca_der, _, ca_pem) = make_netconf_test_certs()?
+        let scfg: tls.ServerConfig = make_test_tls_server_config(leaf_der.view_of(), ca_der.view_of())?
+        let srv_opts: TlsServerOptions = TlsServerOptions {
+            capabilities: [CAP_BASE_1_0, CAP_BASE_1_1, CAP_NOTIFICATION, CAP_INTERLEAVE, CAP_MONITORING, CAP_PARTIAL_LOCK, CAP_YANG_PUSH],
+            timeout_ms: 5000u32,
+        }
+        let srv: TlsServer = TlsServer.bind(std.sys.SocketAddr.localhost(0u16), move scfg, srv_opts)?
+        defer TlsServer.close(move srv)
+        let port: u16 = srv.local_port()?
+        let _srv_fd: std.os.BorrowedFd = srv.borrow_fd()
+
+        scope {
+            let client_task = fork { run_rfc7589_client_suite(port, ca_der.view_of(), ca_pem)? }
+            let srv_res = try serve_rfc7589_loopback(mut srv)
+            let _ = client_task.join()?
+            let _ = srv_res?
+        }
+    }
+}
+
+// --- 8. Live loopback RFC 8071 NETCONF Call Home (CallHomeListener <-> TlsServerConn) ---
+
+test "live loopback rfc8071 CallHomeListener accepts device TCP and runs TLS Client handshake" {
+    assert PORT_CALL_HOME_TLS == 4335u16
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (leaf_der, ca_der, roots, _) = make_netconf_test_certs()?
+
+        // Management station listens on TCP for inbound Call Home from managed network devices.
+        let ch: CallHomeListener = CallHomeListener.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer CallHomeListener.close(move ch)
+        let port: u16 = ch.local_port()?
+        let _ch_fd: std.os.BorrowedFd = ch.borrow_fd()
+
+        scope {
+            // Managed network device initiates outbound TCP and acts as TLS Server + NETCONF Server!
+            let device_task = fork { run_call_home_device(port, leaf_der.view_of(), ca_der.view_of())? }
+
+            // Manager accepts device's TCP connection and runs TLS Client handshake -> TlsSession!
+            let mgr_res = try {
+                let sess_opt: Option<TlsSession> = ch.accept_with_roots(
+                    TlsOptions {
+                        server: std.sys.SocketAddr.localhost(port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 5000u32,
+                    },
+                    move roots,
+                )?
+                let .Some(sess) = sess_opt else { fail Error.Timeout }
+                let run_res: Result<(), Error> = try {
+                    assert sess.framing() is .Chunked
+                    assert sess.server_hello().session_id == .Some(777u64)
+                    let r1: RpcReply = sess.get(.None)?
+                    r1.require_ok()?
+                    assert r1.data_xml == "<system><hostname>pe1-tls</hostname></system>"
+                    let schema: str = sess.get_schema("ietf-interfaces", .None, .Some("yang"))?
+                    assert schema == "module ietf-interfaces { yang-version 1.1; }"
+                    .Ok(())
+                } catch { e => .Err(e) }
+                TlsSession.close(move sess)
+                run_res?
+            }
+
+            let _ = device_task.join()?
+            mgr_res?
+        }
+    }
+}
+
+test "subprocess Session wrappers execute with-defaults, action, get-schema, and partial-lock end-to-end" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let script: str = "printf '<hello xmlns=\"urn:ietf:params:xml:ns:netconf:base:1.0\"><capabilities><capability>urn:ietf:params:netconf:base:1.0</capability><capability>urn:ietf:params:netconf:base:1.1</capability></capabilities><session-id>33</session-id></hello>]]>]]>'; dd bs=1 count=1 >/dev/null 2>&1; r1='<rpc-reply message-id=\"1\"><data><wd>explicit</wd></data></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r1}\" \"$$r1\"; r2='<rpc-reply message-id=\"2\"><data><cfg>trimmed</cfg></data></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r2}\" \"$$r2\"; r3='<rpc-reply message-id=\"3\"><output><done/></output></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r3}\" \"$$r3\"; r4='<rpc-reply message-id=\"4\"><data xmlns=\"urn:ietf:params:xml:ns:yang:ietf-netconf-monitoring\">module demo { yang-version 1.1; }</data></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r4}\" \"$$r4\"; r5='<rpc-reply message-id=\"5\"><lock-id>7</lock-id><locked-node>/a</locked-node></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r5}\" \"$$r5\"; r6='<rpc-reply message-id=\"6\"><ok/></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r6}\" \"$$r6\"; r7='<rpc-reply message-id=\"7\"><ok/></rpc-reply>'; printf '\\n#%d\\n%s\\n##\\n' \"$${#r7}\" \"$$r7\"; cat >/dev/null"
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    provide { std.sys.SystemProcess } {
+        let sess: Session = Session.connect_command(cmd, 3000u32)?
+        let res: Result<(), Error> = try {
+            assert sess.get_with_defaults(.None, .Explicit)?.data_xml == "<wd>explicit</wd>"
+            assert sess.get_config_with_defaults(.Running, .None, .Trim)?.data_xml == "<cfg>trimmed</cfg>"
+            assert sess.invoke_action("<ping/>")?.custom_xml == "<output><done/></output>"
+            assert sess.get_schema("demo", .None, .Some("yang"))? == "module demo { yang-version 1.1; }"
+            let pl: PartialLockResult = sess.partial_lock(["/a"], [])?
+            assert pl.lock_id == 7u32 && pl.locked_nodes == ["/a"]
+            assert sess.partial_unlock(7u32)?.ok
+            .Ok(())
+        } catch { e => .Err(e) }
+        let close_res = try Session.close(move sess)
+        res?
+        close_res?
+    }
+}

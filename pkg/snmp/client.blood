@@ -2,20 +2,31 @@
 /// and MIB table walker (`namespace net.snmp`).
 namespace net.snmp
 
-/// Options for SNMPv1/SNMPv2c UDP polling.
+/// Options for SNMPv1/SNMPv2c UDP and TCP polling.
 @derive(std.Eq, std.Show)
 pub struct ClientOptions {
     pub agent: std.sys.SocketAddr,
     pub community: str = "public",
+    /// Optional raw binary community octets (takes precedence over `community` when non-empty).
+    pub community_bytes: Vec<u8> = [],
     pub version: Version = .V2c,
     pub timeout_ms: u32 = 2000,
     pub attempts: u8 = 2,
     /// `max-repetitions` used for SNMPv2c `GETBULK` walks.
     pub max_repetitions: u16 = 25,
+    /// When `true`, accepts UDP responses arriving from any source IP matching `agent`'s port
+    /// (for multi-homed routers replying from another egress interface). Defaults to `false`.
+    pub allow_any_source_ip: bool = false,
 }
 
-/// Options for SNMPv3 USM UDP sessions ([[V3Client]]).
-@derive(std.Eq, std.Show)
+/// Returns the exact wire octet string for `o`'s community (lossless for binary communities).
+pub fn ClientOptions.effective_community_bytes(o: ClientOptions) -> Vec<u8> {
+    if o.community_bytes.len() > 0 { o.community_bytes.clone() } else { std.bytes.of_str(o.community) }
+}
+
+/// Options for SNMPv3 USM UDP and TCP sessions ([[V3Client]] / [[TcpClient]]).
+/// Implements a redacted [[std.Show]] so credentials are never printed.
+@derive(std.Eq)
 pub struct V3Options {
     pub agent: std.sys.SocketAddr,
     pub credentials: V3Credentials,
@@ -27,6 +38,70 @@ pub struct V3Options {
     pub attempts: u8 = 2,
     pub max_repetitions: u16 = 25,
     pub max_msg_size: i32 = 65_507,
+    /// When `true`, accepts UDP responses arriving from any source IP matching `agent`'s port
+    /// (for multi-homed routers replying from another egress interface). Defaults to `false`.
+    pub allow_any_source_ip: bool = false,
+    /// Optional local authoritative engine configuration used by [[V3Client.send_trap]] (RFC 3414).
+    pub local_engine: Option<UsmEngineState> = .None,
+}
+
+pub impl std.Show for V3Options {
+    fn show(o: V3Options, mut out: str) {
+        out.push("V3Options { agent: ")
+        std.Show.show(o.agent, mut out)
+        out.push(", credentials: ")
+        std.Show.show(o.credentials, mut out)
+        out.push(", context_name: \"")
+        out.push(o.context_name)
+        out.push("\", timeout_ms: ")
+        std.text.push_u64(mut out, o.timeout_ms.to_u64())
+        out.push(", allow_any_source_ip: ")
+        std.Show.show(o.allow_any_source_ip, mut out)
+        out.push(" }")
+    }
+}
+
+priv fn socket_addr_port(addr: std.sys.SocketAddr) -> u16 {
+    match addr {
+        .V4 { port, .. } => port,
+        .V6 { port, .. } => port,
+    }
+}
+
+priv fn source_addr_matches(
+    got: std.sys.SocketAddr,
+    want: std.sys.SocketAddr,
+    allow_any_source_ip: bool,
+) -> bool {
+    if allow_any_source_ip {
+        socket_addr_port(got) == socket_addr_port(want)
+    } else {
+        got == want
+    }
+}
+
+priv fn advance_engine_state(e: UsmEngineState, sync_ns: u64) -> UsmEngineState {
+    let now_ns: u64 = std.perf.now_ns()
+    let elapsed_secs: u64 = if now_ns >= sync_ns {
+        (now_ns - sync_ns) / 1_000_000_000u64
+    } else {
+        0u64
+    }
+    let total_time: u64 = e.engine_time.to_u64() + elapsed_secs
+    let max_i32: u64 = 2_147_483_647u64
+    let (boots, time): (i32, i32) = if total_time < max_i32 {
+        (e.engine_boots, total_time.to_i32())
+    } else {
+        let wraps: u64 = total_time / max_i32
+        let rem: u64 = total_time % max_i32
+        let b_u64: u64 = std.u64.saturating_add(e.engine_boots.to_u64(), wraps)
+        if b_u64 >= max_i32 { (2_147_483_647i32, 0i32) } else { (b_u64.to_i32(), rem.to_i32()) }
+    }
+    UsmEngineState {
+        engine_id: e.engine_id.clone(),
+        engine_boots: boots,
+        engine_time: time,
+    }
 }
 
 priv fn random_positive_i32() -> i32 needs { std.sys.Random } fails { Error } {
@@ -42,15 +117,42 @@ priv fn random_u64() -> u64 needs { std.sys.Random } fails { Error } {
     std.bytes.load_u64_be(raw.view_of(), 0)
 }
 
-priv fn wait_on_poller(
+priv fn wait_on_poller_deadline(
     mut poller: std.sys.Poller,
-    timeout_ns: u64,
+    deadline_ns: u64,
 ) -> bool needs { std.sys.Poll } fails { Error } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch {
-        e => fail .Io(e)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            e => fail .Io(e)
+        }
+        if ready > 0 { return true }
+        if !poller.was_interrupted() { return false }
     }
-    ready > 0
+}
+
+priv fn open_fd_poller(
+    fd: std.os.BorrowedFd,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg_res is .Err(e) {
+        match (try std.sys.Poll.close(mut poller)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        fail .Io(e)
+    }
+    poller
 }
 
 priv fn open_udp_and_poller(
@@ -66,25 +168,13 @@ priv fn open_udp_and_poller(
         std.sys.Net.close_quiet(move fd)
         fail .Io(e)
     }
-    let poller_res = try std.sys.Poll.open()
+    let poller_res = try open_fd_poller(fd.borrow())
     let poller: std.sys.Poller = match poller_res {
         .Ok(p) => p,
         .Err(e) => {
             std.sys.Net.close_quiet(move fd)
-            fail .Io(e)
+            fail e
         },
-    }
-    let reg_res = try std.sys.Poll.register_fd(
-        mut poller,
-        fd.borrow(),
-        std.sys.Token { raw: 1 },
-        std.sys.Interest.of(.Readable),
-    )
-    if reg_res is .Err(e) {
-        let close_res = try std.sys.Poll.close(mut poller)
-        std.sys.Net.close_quiet(move fd)
-        if close_res is .Err(ce) { fail .Io(ce) }
-        fail .Io(e)
     }
     (fd, poller)
 }
@@ -98,18 +188,19 @@ priv fn close_udp_and_poller(move fd: std.os.Fd, mut poller: std.sys.Poller) nee
 }
 
 /// Sends `wire` on an existing non-blocking UDP socket + poller and returns the first valid
-/// SNMPv1/v2c response from `agent` matching `want_req_id`, enforcing per-attempt deadlines even
+/// SNMPv1/v2c response matching `want_req_id`, enforcing per-attempt cumulative deadlines even
 /// under continuous stray/spoofed datagrams.
 priv fn exchange_v12_on_socket(
     fd: std.os.Fd,
     mut poller: std.sys.Poller,
     agent: std.sys.SocketAddr,
+    allow_any_source_ip: bool,
     timeout_ms: u32,
     attempts: u8,
     wire: [u8],
     want_req_id: i32,
     want_version: Version,
-    want_community: str,
+    want_community_bytes: [u8],
 ) -> Pdu needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let max_tries: u64 = if attempts == 0 { 1 } else { attempts.to_u64() }
     let eff_ms: u64 = if timeout_ms == 0 { 1 } else { timeout_ms.to_u64() }
@@ -121,10 +212,7 @@ priv fn exchange_v12_on_socket(
         let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), attempt_ns)
 
         loop {
-            let now: u64 = std.perf.now_ns()
-            if now >= deadline_ns { break }
-            let rem_ns: u64 = deadline_ns - now
-            if !wait_on_poller(mut poller, rem_ns)? { break }
+            if !wait_on_poller_deadline(mut poller, deadline_ns)? { break }
 
             loop {
                 if std.perf.now_ns() >= deadline_ns { break }
@@ -135,10 +223,13 @@ priv fn exchange_v12_on_socket(
                     .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
                     .Err(e) => fail .Io(e),
                 }
-                if info.addr != agent { continue }
+                if !source_addr_matches(info.addr, agent, allow_any_source_ip) { continue }
                 let dec_res = try decode_message(rx.view_of())
                 let .Ok(resp) = dec_res else { continue }
-                if resp.version != want_version || resp.community != want_community { continue }
+                if resp.version != want_version { continue }
+                if !std.bytes.eq(resp.effective_community_bytes().view_of(), want_community_bytes) {
+                    continue
+                }
                 if !(resp.pdu.kind is .Response) || resp.pdu.request_id != want_req_id {
                     continue
                 }
@@ -196,6 +287,16 @@ pub fn UdpClient.open(
     }
 }
 
+/// Borrows the underlying UDP socket file descriptor (e.g. for optional `net.sockopt` tuning).
+pub fn UdpClient.borrow_fd(c: UdpClient) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+/// Returns the local ephemeral UDP port bound by `c`.
+pub fn UdpClient.local_port(c: UdpClient) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(c.fd) catch { e => fail .Io(e) }
+}
+
 /// Allocates the next positive 31-bit SNMP request identifier (`1..=2147483647`).
 pub fn UdpClient.next_request_id(mut c: UdpClient) -> i32 {
     let id: i32 = c.next_req_id
@@ -214,19 +315,22 @@ priv fn UdpClient.exchange_pdu(
     let msg: Message = Message {
         version: c.options.version,
         community: c.options.community.clone(),
+        community_bytes: c.options.community_bytes.clone(),
         pdu: Pdu { kind, request_id: req_id, error_status: err_status, error_index: err_index, varbinds },
     }
     let wire: Vec<u8> = encode_message(msg)?
+    let want_comm: Vec<u8> = c.options.effective_community_bytes()
     exchange_v12_on_socket(
         c.fd,
         mut c.poller,
         c.options.agent,
+        c.options.allow_any_source_ip,
         c.options.timeout_ms,
         c.options.attempts,
         wire.view_of(),
         req_id,
         c.options.version,
-        c.options.community,
+        want_comm.view_of(),
     )?
 }
 
@@ -246,13 +350,15 @@ pub fn UdpClient.get_next(
     c.exchange_pdu(.GetNextRequest, 0, 0, move oids_to_null_vbs(oids))?.varbinds
 }
 
-/// Sends an SNMPv2c `GetBulkRequest` over `c`.
+/// Sends an SNMPv2c `GetBulkRequest` over `c`. Fails `.UnsupportedVersion` on SNMPv1.
 pub fn UdpClient.get_bulk(
     mut c: UdpClient,
     non_repeaters: u16,
     max_repetitions: u16,
     oids: Vec<Oid>,
 ) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.options.version is .V1 { fail .UnsupportedVersion }
+    if c.options.version is .V3 { fail .BadVersion }
     c.exchange_pdu(
         .GetBulkRequest,
         non_repeaters.to_i32(),
@@ -284,6 +390,7 @@ pub fn UdpClient.send_trap(
     let msg: Message = Message {
         version: .V2c,
         community: c.options.community.clone(),
+        community_bytes: c.options.community_bytes.clone(),
         pdu: Pdu { kind: .TrapV2, request_id: req_id, varbinds: vbs },
     }
     let wire: Vec<u8> = encode_message(msg)?
@@ -295,7 +402,11 @@ pub fn UdpClient.send_v1_trap(
     c: UdpClient,
     move trap: TrapV1Pdu,
 ) needs { std.sys.Net } fails { Error } {
-    let wire: Vec<u8> = encode_trap_v1(TrapV1Message { community: c.options.community.clone(), trap })?
+    let wire: Vec<u8> = encode_trap_v1(TrapV1Message {
+        community: c.options.community.clone(),
+        community_bytes: c.options.community_bytes.clone(),
+        trap,
+    })?
     let _ = std.sys.Net.send_to(c.fd, c.options.agent, wire.view_of()) catch { e => fail .Io(e) }
 }
 
@@ -314,6 +425,11 @@ pub fn UdpClient.send_inform(
 }
 
 /// Walks every entry strictly under `root` reusing `c`'s persistent socket.
+///
+/// Uses `GETBULK` on SNMPv2c with automatic `ERR_TOO_BIG` recovery (halving `max_repetitions`
+/// down to 1 before falling back to `GETNEXT`), skips mid-table `NoSuchObject`/`NoSuchInstance`
+/// sentinels, stops cleanly on `EndOfMibView` or leaving `root`, and enforces strict OID
+/// lexicographical progression (`oid > prev_oid`) to prevent infinite loops on buggy agents.
 pub fn UdpClient.walk(
     mut c: UdpClient,
     root: Oid,
@@ -321,26 +437,66 @@ pub fn UdpClient.walk(
 ) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let out: Vec<VarBind> = []
     let cursor: Oid = root.copy_owned()
+    let cur_reps: u16 = if c.options.max_repetitions == 0 { 1u16 } else { c.options.max_repetitions }
+    let use_get_next: bool = c.options.version is .V1
+    let skipped: u64 = 0
+    let max_skipped: u64 = std.u64.saturating_add(max_entries, 1024)
     while out.len() < max_entries {
-        let batch: Vec<VarBind> = match c.options.version {
-            .V2c => c.get_bulk(0, c.options.max_repetitions, [cursor.copy_owned()])?,
-            .V1 => c.get_next([cursor.copy_owned()])?,
-            .V3 => fail .BadVersion,
+        let batch: Vec<VarBind> = if use_get_next {
+            c.get_next([cursor.copy_owned()])?
+        } else {
+            match c.options.version {
+                .V2c => c.get_bulk(0, cur_reps, [cursor.copy_owned()]) catch {
+                    Error.SnmpStatus { status: 1, .. } => {
+                        if cur_reps > 1u16 {
+                            cur_reps = cur_reps / 2u16
+                            continue
+                        }
+                        use_get_next = true
+                        continue
+                    },
+                    e => fail e,
+                },
+                .V1 => c.get_next([cursor.copy_owned()])?,
+                .V3 => fail .BadVersion,
+            }
         }
         if batch.len() == 0 { break }
         let progressed: bool = false
         for vb in move batch {
-            if vb.value.is_exception() { return out }
+            if vb.value is .EndOfMibView { return out }
             if !root.is_prefix_of(vb.oid) { return out }
             if !(Oid.compare(vb.oid, cursor) is .Greater) { return out }
             cursor = vb.oid.copy_owned()
-            out.push(move vb)
             progressed = true
+            if vb.value is .NoSuchObject | .NoSuchInstance {
+                skipped += 1
+                if skipped > max_skipped { return out }
+                continue
+            }
+            out.push(move vb)
             if out.len() >= max_entries { return out }
         }
         if !progressed { break }
     }
     out
+}
+
+/// Walks every entry strictly under `root` via SNMPv2c `GETBULK` with explicit `max_repetitions`
+/// (fails `.UnsupportedVersion` on SNMPv1). Automatically halves `max_repetitions` on `ERR_TOO_BIG`
+/// and falls back to `GETNEXT` if needed.
+pub fn UdpClient.bulk_walk(
+    mut c: UdpClient,
+    root: Oid,
+    max_repetitions: u16,
+    max_entries: u64,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.options.version is .V1 { fail .UnsupportedVersion }
+    let prev_reps: u16 = c.options.max_repetitions
+    c.options.max_repetitions = if max_repetitions == 0 { 1u16 } else { max_repetitions }
+    let res = try c.walk(root, max_entries)
+    c.options.max_repetitions = prev_reps
+    res?
 }
 
 /// Closes `c`'s poller and UDP socket.
@@ -356,6 +512,7 @@ priv fn exchange_v3_on_socket(
     fd: std.os.Fd,
     mut poller: std.sys.Poller,
     agent: std.sys.SocketAddr,
+    allow_any_source_ip: bool,
     timeout_ms: u32,
     attempts: u8,
     wire: [u8],
@@ -374,10 +531,7 @@ priv fn exchange_v3_on_socket(
         let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), attempt_ns)
 
         loop {
-            let now: u64 = std.perf.now_ns()
-            if now >= deadline_ns { break }
-            let rem_ns: u64 = deadline_ns - now
-            if !wait_on_poller(mut poller, rem_ns)? { break }
+            if !wait_on_poller_deadline(mut poller, deadline_ns)? { break }
 
             loop {
                 if std.perf.now_ns() >= deadline_ns { break }
@@ -388,7 +542,7 @@ priv fn exchange_v3_on_socket(
                     .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
                     .Err(e) => fail .Io(e),
                 }
-                if info.addr != agent { continue }
+                if !source_addr_matches(info.addr, agent, allow_any_source_ip) { continue }
                 let dec_res = try decode_v3_message(rx.view_of(), creds, known_engine, allow_unauth_report)
                 let resp: V3Message = match dec_res {
                     .Ok(m) => m,
@@ -429,7 +583,8 @@ priv fn exchange_v3_on_socket(
 }
 
 /// Reusable, structurally linear SNMPv3 USM UDP client supporting automatic RFC 3414 §4 engine
-/// discovery, localized key caching, AES-128/192/256 privacy, and automatic `NotInTimeWindows` sync.
+/// discovery, localized key caching, AES-128/192/256 (Blumenthal & Cisco/Reeder), legacy DES/3DES,
+/// authoritative `send_trap`, `send_inform`, and automatic `NotInTimeWindows` sync.
 ///
 /// Must be explicitly released via [[V3Client.close]].
 pub struct V3Client {
@@ -441,6 +596,8 @@ pub struct V3Client {
     priv salt_counter: u64,
     priv engine: Option<UsmEngineState>,
     priv engine_sync_ns: u64,
+    priv local_engine_sync_ns: u64,
+    priv bound_engine_id: Vec<u8>,
     priv auth_pw_bytes: Vec<u8>,
     priv priv_pw_bytes: Vec<u8>,
     priv base_loc_auth: Vec<u8>,
@@ -471,12 +628,14 @@ pub fn V3Client.open(
     let priv_pw_bytes: Vec<u8> = std.bytes.of_str(options.credentials.priv_password)
     let base_loc_auth: Vec<u8> = options.credentials.localized_auth_key.clone()
     let base_loc_priv: Vec<u8> = options.credentials.localized_priv_key.clone()
+    let bound_engine_id: Vec<u8> = options.credentials.localized_engine_id.clone()
     let redacted_creds: V3Credentials = V3Credentials {
         user_name: options.credentials.user_name.clone(),
         user_name_raw: options.credentials.user_name_raw.clone(),
         security_level: options.credentials.security_level,
         auth_protocol: options.credentials.auth_protocol,
         priv_protocol: options.credentials.priv_protocol,
+        localized_engine_id: options.credentials.localized_engine_id.clone(),
     }
     let stored_opts: V3Options = V3Options {
         agent: options.agent,
@@ -488,6 +647,8 @@ pub fn V3Client.open(
         attempts: options.attempts,
         max_repetitions: options.max_repetitions,
         max_msg_size: options.max_msg_size,
+        allow_any_source_ip: options.allow_any_source_ip,
+        local_engine: options.local_engine.clone(),
     }
     V3Client {
         guard: SnmpClientGuard {},
@@ -498,12 +659,24 @@ pub fn V3Client.open(
         salt_counter: salt_init,
         engine: .None,
         engine_sync_ns: 0,
+        local_engine_sync_ns: std.perf.now_ns(),
+        bound_engine_id,
         auth_pw_bytes,
         priv_pw_bytes,
         base_loc_auth,
         base_loc_priv,
         cached_creds: redacted_creds,
     }
+}
+
+/// Borrows the underlying UDP socket file descriptor (e.g. for optional `net.sockopt` tuning).
+pub fn V3Client.borrow_fd(c: V3Client) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+/// Returns the local ephemeral UDP port bound by `c`.
+pub fn V3Client.local_port(c: V3Client) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(c.fd) catch { e => fail .Io(e) }
 }
 
 priv fn V3Client.alloc_id(mut c: V3Client) -> i32 {
@@ -513,10 +686,15 @@ priv fn V3Client.alloc_id(mut c: V3Client) -> i32 {
 }
 
 @overflow(wrap)
-priv fn V3Client.next_salt(mut c: V3Client) -> [u8; 8] {
+priv fn V3Client.next_salt_for(mut c: V3Client, engine_boots: i32) -> [u8; 8] {
     c.salt_counter = c.salt_counter + 1u64
     let out: [u8; 8] = [0u8; 8]
-    std.bytes.store_u64_be_slice(mut out, 0, c.salt_counter)
+    if c.options.credentials.priv_protocol.is_legacy() {
+        std.bytes.store_u32_be_slice(mut out, 0, engine_boots.to_u32())
+        std.bytes.store_u32_be_slice(mut out, 4, (c.salt_counter & 0xffff_ffffu64).to_u32())
+    } else {
+        std.bytes.store_u64_be_slice(mut out, 0, c.salt_counter)
+    }
     out
 }
 
@@ -524,31 +702,13 @@ priv fn V3Client.next_salt(mut c: V3Client) -> [u8; 8] {
 /// monotonic elapsed seconds since last synchronization per RFC 3414 §2.3.
 pub fn V3Client.engine_state(c: V3Client) -> Option<UsmEngineState> {
     match c.engine {
-        .Some(e) => {
-            let now_ns: u64 = std.perf.now_ns()
-            let elapsed_secs: u64 = if now_ns >= c.engine_sync_ns {
-                (now_ns - c.engine_sync_ns) / 1_000_000_000u64
-            } else {
-                0u64
-            }
-            let total_time: u64 = e.engine_time.to_u64() + elapsed_secs
-            let max_i32: u64 = 2_147_483_647u64
-            let (boots, time): (i32, i32) = if total_time < max_i32 {
-                (e.engine_boots, total_time.to_i32())
-            } else {
-                let wraps: u64 = total_time / max_i32
-                let rem: u64 = total_time % max_i32
-                let b_u64: u64 = std.u64.saturating_add(e.engine_boots.to_u64(), wraps)
-                if b_u64 >= max_i32 { (2_147_483_647i32, 0i32) } else { (b_u64.to_i32(), rem.to_i32()) }
-            }
-            .Some(UsmEngineState {
-                engine_id: e.engine_id.clone(),
-                engine_boots: boots,
-                engine_time: time,
-            })
-        },
+        .Some(e) => .Some(advance_engine_state(e, c.engine_sync_ns)),
         .None => .None,
     }
+}
+
+priv fn V3Client.has_prelocalized_keys(c: V3Client) -> bool {
+    c.base_loc_auth.len() > 0 || c.base_loc_priv.len() > 0
 }
 
 priv fn is_unknown_engine_id_report(pdu: Pdu) -> bool {
@@ -561,15 +721,26 @@ priv fn is_unknown_engine_id_report(pdu: Pdu) -> bool {
     false
 }
 
-priv fn V3Client.localize_for_engine(mut c: V3Client, engine_id: [u8]) fails { Error } {
-    let base: V3Credentials = c.options.credentials
+priv fn derive_creds_for_engine(
+    base: V3Credentials,
+    auth_pw_bytes: [u8],
+    priv_pw_bytes: [u8],
+    base_loc_auth: [u8],
+    base_loc_priv: [u8],
+    bound_engine_id: [u8],
+    engine_id: [u8],
+) -> V3Credentials fails { Error } {
+    let has_preloc: bool = base_loc_auth.len() > 0 || base_loc_priv.len() > 0
+    if has_preloc && bound_engine_id.len() > 0 && !std.bytes.eq(bound_engine_id, engine_id) {
+        fail .EngineIdMismatch
+    }
     let loc_auth: Vec<u8> = if base.security_level is .NoAuthNoPriv {
         []
-    } else if c.base_loc_auth.len() > 0 {
-        if c.base_loc_auth.len() != base.auth_protocol.digest_len() { fail .BadAuthKey }
-        c.base_loc_auth.clone()
+    } else if base_loc_auth.len() > 0 {
+        if base_loc_auth.len() != base.auth_protocol.digest_len() { fail .BadAuthKey }
+        copy_vec(base_loc_auth)
     } else {
-        let ku: Vec<u8> = password_to_key(base.auth_protocol, c.auth_pw_bytes.view_of())?
+        let ku: Vec<u8> = password_to_key(base.auth_protocol, auth_pw_bytes)?
         let kul_res = try localize_key(base.auth_protocol, ku.view_of(), engine_id)
         std.crypto.Wipe.wipe_in_place(mut ku)
         let kul: Vec<u8> = kul_res?
@@ -581,14 +752,14 @@ priv fn V3Client.localize_for_engine(mut c: V3Client, engine_id: [u8]) fails { E
     }
     let loc_priv_res: Result<Vec<u8>, Error> = try {
         if base.security_level is .AuthPriv {
-            if c.base_loc_priv.len() > 0 {
-                if c.base_loc_priv.len() < base.priv_protocol.key_len() { fail .BadPrivKey }
-                c.base_loc_priv.clone()
+            if base_loc_priv.len() > 0 {
+                if base_loc_priv.len() < base.priv_protocol.key_len() { fail .BadPrivKey }
+                copy_vec(base_loc_priv)
             } else {
                 derive_localized_priv_key(
                     base.auth_protocol,
                     base.priv_protocol,
-                    c.priv_pw_bytes.view_of(),
+                    priv_pw_bytes,
                     engine_id,
                 )?
             }
@@ -603,10 +774,7 @@ priv fn V3Client.localize_for_engine(mut c: V3Client, engine_id: [u8]) fails { E
             fail e
         },
     }
-
-    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_auth_key)
-    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_priv_key)
-    c.cached_creds = V3Credentials {
+    V3Credentials {
         user_name: base.user_name.clone(),
         user_name_raw: base.user_name_raw.clone(),
         security_level: base.security_level,
@@ -614,7 +782,26 @@ priv fn V3Client.localize_for_engine(mut c: V3Client, engine_id: [u8]) fails { E
         priv_protocol: base.priv_protocol,
         localized_auth_key: move loc_auth,
         localized_priv_key: move loc_priv,
+        localized_engine_id: copy_vec(engine_id),
     }
+}
+
+priv fn V3Client.localize_for_engine(mut c: V3Client, engine_id: [u8]) fails { Error } {
+    let next_creds: V3Credentials = derive_creds_for_engine(
+        c.options.credentials,
+        c.auth_pw_bytes.view_of(),
+        c.priv_pw_bytes.view_of(),
+        c.base_loc_auth.view_of(),
+        c.base_loc_priv.view_of(),
+        c.bound_engine_id.view_of(),
+        engine_id,
+    )?
+    if c.has_prelocalized_keys() && c.bound_engine_id.len() == 0 {
+        c.bound_engine_id = copy_vec(engine_id)
+    }
+    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_auth_key)
+    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_priv_key)
+    c.cached_creds = move next_creds
 }
 
 /// Performs RFC 3414 §4 SNMPv3 engine discovery and caches localized auth/priv keys for the engine.
@@ -633,6 +820,7 @@ pub fn V3Client.discover(
         c.fd,
         mut c.poller,
         c.options.agent,
+        c.options.allow_any_source_ip,
         c.options.timeout_ms,
         c.options.attempts,
         wire.view_of(),
@@ -723,7 +911,7 @@ priv fn V3Client.exchange_pdu(
                 pdu: Pdu { kind, request_id: rid, error_status: err_status, error_index: err_index, varbinds: cloned_vbs },
             },
         }
-        let salt: [u8; 8] = c.next_salt()
+        let salt: [u8; 8] = c.next_salt_for(eng.engine_boots)
         let wire: Vec<u8> = encode_v3_message(msg, c.cached_creds, salt)?
 
         // Authenticate and decrypt inside the socket loop, then apply RFC 3414 §3.2 item 7b
@@ -732,6 +920,7 @@ priv fn V3Client.exchange_pdu(
             c.fd,
             mut c.poller,
             c.options.agent,
+            c.options.allow_any_source_ip,
             c.options.timeout_ms,
             c.options.attempts,
             wire.view_of(),
@@ -745,6 +934,7 @@ priv fn V3Client.exchange_pdu(
             if is_not_in_time_windows_report(resp.scoped.pdu) {
                 if resp.usm.engine_id.len() == 0 { fail .UnknownEngineId }
                 if !std.bytes.eq(resp.usm.engine_id.view_of(), eng.engine_id.view_of()) {
+                    if c.has_prelocalized_keys() { fail .EngineIdMismatch }
                     if did_rediscover { fail .UnknownEngineId }
                     did_rediscover = true
                     let _ = c.discover()?
@@ -763,6 +953,13 @@ priv fn V3Client.exchange_pdu(
                 continue
             }
             if is_unknown_engine_id_report(resp.scoped.pdu) {
+                if c.has_prelocalized_keys()
+                    && resp.usm.engine_id.len() > 0
+                    && c.bound_engine_id.len() > 0
+                    && !std.bytes.eq(resp.usm.engine_id.view_of(), c.bound_engine_id.view_of())
+                {
+                    fail .EngineIdMismatch
+                }
                 if did_rediscover { fail .UnknownEngineId }
                 did_rediscover = true
                 let _ = c.discover()?
@@ -774,6 +971,7 @@ priv fn V3Client.exchange_pdu(
         // RFC 3414 §3.2 item 7b non-authoritative timeliness check & LCD forward slide.
         if !(c.cached_creds.security_level is .NoAuthNoPriv) {
             if !std.bytes.eq(resp.usm.engine_id.view_of(), eng.engine_id.view_of()) {
+                if c.has_prelocalized_keys() { fail .EngineIdMismatch }
                 fail .UnknownEngineId
             }
             let cur_est: UsmEngineState = c.engine_state() ?? eng
@@ -852,7 +1050,83 @@ pub fn V3Client.set(
     c.exchange_pdu(.SetRequest, 0, 0, move varbinds)?.varbinds
 }
 
-/// Sends an acknowledged SNMPv3 `InformRequest` over `c`.
+/// Sends an unacknowledged SNMPv3 `TrapV2` (RFC 3414 / RFC 3416 §4.2.6) using an explicit
+/// local authoritative engine (`local_engine`). Keys are localized to `local_engine.engine_id`
+/// and wiped immediately after encoding.
+pub fn V3Client.send_trap_with_engine(
+    mut c: V3Client,
+    local_engine: UsmEngineState,
+    uptime_ticks: u32,
+    trap_oid: Oid,
+    move extra_varbinds: Vec<VarBind>,
+) needs { std.sys.Net } fails { Error } {
+    if local_engine.engine_id.len() == 0 { fail .UnknownEngineId }
+    let trap_creds: V3Credentials = derive_creds_for_engine(
+        c.options.credentials,
+        c.auth_pw_bytes.view_of(),
+        c.priv_pw_bytes.view_of(),
+        c.base_loc_auth.view_of(),
+        c.base_loc_priv.view_of(),
+        c.bound_engine_id.view_of(),
+        local_engine.engine_id.view_of(),
+    )?
+    let vbs: Vec<VarBind> = Vec.with_capacity(extra_varbinds.len() + 2)
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.2.1.1.3.0")?, value: .TimeTicks(uptime_ticks) })
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.6.3.1.1.4.1.0")?, value: .Oid(trap_oid.copy_owned()) })
+    for vb in move extra_varbinds { vbs.push(move vb) }
+
+    let mid: i32 = c.alloc_id()
+    let rid: i32 = c.alloc_id()
+    let ctx_eid: Vec<u8> = if c.options.context_engine_id.len() > 0 {
+        c.options.context_engine_id.clone()
+    } else {
+        local_engine.engine_id.clone()
+    }
+    let msg: V3Message = V3Message {
+        header: V3Header {
+            msg_id: mid,
+            max_size: c.options.max_msg_size,
+            auth: !(trap_creds.security_level is .NoAuthNoPriv),
+            priv_flag: trap_creds.security_level is .AuthPriv,
+            reportable: false,
+        },
+        usm: UsmParams {
+            engine_id: local_engine.engine_id.clone(),
+            engine_boots: local_engine.engine_boots,
+            engine_time: local_engine.engine_time,
+            user_name: trap_creds.user_name.clone(),
+            user_name_raw: trap_creds.user_name_raw.clone(),
+        },
+        scoped: ScopedPdu {
+            context_engine_id: ctx_eid,
+            context_name: c.options.context_name.clone(),
+            context_name_raw: c.options.context_name_raw.clone(),
+            pdu: Pdu { kind: .TrapV2, request_id: rid, varbinds: vbs },
+        },
+    }
+    let salt: [u8; 8] = c.next_salt_for(local_engine.engine_boots)
+    let wire_res = try encode_v3_message(msg, trap_creds, salt)
+    trap_creds.wipe()
+    let wire: Vec<u8> = wire_res?
+    let _ = std.sys.Net.send_to(c.fd, c.options.agent, wire.view_of()) catch { e => fail .Io(e) }
+}
+
+/// Sends an unacknowledged SNMPv3 `TrapV2` (RFC 3414 / RFC 3416 §4.2.6) using the local
+/// authoritative engine configured in `c.options.local_engine` (advancing `engine_time`
+/// monotonically). Fails `.UnknownEngineId` when `c.options.local_engine` is `.None`.
+pub fn V3Client.send_trap(
+    mut c: V3Client,
+    uptime_ticks: u32,
+    trap_oid: Oid,
+    move extra_varbinds: Vec<VarBind>,
+) needs { std.sys.Net } fails { Error } {
+    let .Some(base_local) = c.options.local_engine else { fail .UnknownEngineId }
+    let cur_local: UsmEngineState = advance_engine_state(base_local, c.local_engine_sync_ns)
+    c.send_trap_with_engine(cur_local, uptime_ticks, trap_oid, move extra_varbinds)?
+}
+
+/// Sends an acknowledged SNMPv3 `InformRequest` over `c` (with automatic RFC 3414 §4 engine
+/// discovery against the receiver).
 pub fn V3Client.send_inform(
     mut c: V3Client,
     uptime_ticks: u32,
@@ -867,6 +1141,10 @@ pub fn V3Client.send_inform(
 }
 
 /// Walks every entry strictly under `root` over SNMPv3 `GETBULK`, reusing `c`'s socket & keys.
+///
+/// Automatically handles `ERR_TOO_BIG` by halving `max_repetitions` down to 1 then falling back
+/// to `GETNEXT`, skips mid-table `NoSuchObject`/`NoSuchInstance` sentinels, stops cleanly on
+/// `EndOfMibView` or leaving `root`, and enforces strict OID progression (`oid > prev_oid`).
 pub fn V3Client.walk(
     mut c: V3Client,
     root: Oid,
@@ -874,22 +1152,59 @@ pub fn V3Client.walk(
 ) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let out: Vec<VarBind> = []
     let cursor: Oid = root.copy_owned()
+    let cur_reps: u16 = if c.options.max_repetitions == 0 { 1u16 } else { c.options.max_repetitions }
+    let use_get_next: bool = false
+    let skipped: u64 = 0
+    let max_skipped: u64 = std.u64.saturating_add(max_entries, 1024)
     while out.len() < max_entries {
-        let batch: Vec<VarBind> = c.get_bulk(0, c.options.max_repetitions, [cursor.copy_owned()])?
+        let batch: Vec<VarBind> = if use_get_next {
+            c.get_next([cursor.copy_owned()])?
+        } else {
+            c.get_bulk(0, cur_reps, [cursor.copy_owned()]) catch {
+                Error.SnmpStatus { status: 1, .. } => {
+                    if cur_reps > 1u16 {
+                        cur_reps = cur_reps / 2u16
+                        continue
+                    }
+                    use_get_next = true
+                    continue
+                },
+                e => fail e,
+            }
+        }
         if batch.len() == 0 { break }
         let progressed: bool = false
         for vb in move batch {
-            if vb.value.is_exception() { return out }
+            if vb.value is .EndOfMibView { return out }
             if !root.is_prefix_of(vb.oid) { return out }
             if !(Oid.compare(vb.oid, cursor) is .Greater) { return out }
             cursor = vb.oid.copy_owned()
-            out.push(move vb)
             progressed = true
+            if vb.value is .NoSuchObject | .NoSuchInstance {
+                skipped += 1
+                if skipped > max_skipped { return out }
+                continue
+            }
+            out.push(move vb)
             if out.len() >= max_entries { return out }
         }
         if !progressed { break }
     }
     out
+}
+
+/// Walks every entry strictly under `root` over SNMPv3 `GETBULK` with explicit `max_repetitions`.
+pub fn V3Client.bulk_walk(
+    mut c: V3Client,
+    root: Oid,
+    max_repetitions: u16,
+    max_entries: u64,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let prev_reps: u16 = c.options.max_repetitions
+    c.options.max_repetitions = if max_repetitions == 0 { 1u16 } else { max_repetitions }
+    let res = try c.walk(root, max_entries)
+    c.options.max_repetitions = prev_reps
+    res?
 }
 
 /// Wipes all cached/raw credentials and closes `c`'s poller and UDP socket.
@@ -903,6 +1218,8 @@ pub fn V3Client.close(move c: V3Client) needs { std.sys.Net, std.sys.Poll } {
         salt_counter: _,
         engine: _,
         engine_sync_ns: _,
+        local_engine_sync_ns: _,
+        bound_engine_id: _,
         auth_pw_bytes,
         priv_pw_bytes,
         base_loc_auth,
@@ -919,7 +1236,7 @@ pub fn V3Client.close(move c: V3Client) needs { std.sys.Net, std.sys.Poll } {
     SnmpClientGuard.close(move guard)
 }
 
-// --- High-level mockable Snmp service (v1/v2c backwards-compatible) ---
+// --- High-level mockable Snmp service (v1/v2c + SNMPv3 USM) ---
 
 priv fn exchange_udp(
     options: ClientOptions,
@@ -937,12 +1254,32 @@ priv fn exchange_udp(
     }
 }
 
-/// High-level, mockable SNMP client service.
+priv fn exchange_v3_udp(
+    options: V3Options,
+    kind: PduKind,
+    err_status: i32,
+    err_index: i32,
+    move varbinds: Vec<VarBind>,
+) -> Pdu needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let c: V3Client = V3Client.open(options)?
+    let res = try c.exchange_pdu(kind, err_status, err_index, move varbinds)
+    V3Client.close(move c)
+    match res {
+        .Ok(pdu) => pdu,
+        .Err(e) => fail e,
+    }
+}
+
+/// High-level, mockable SNMPv1/SNMPv2c/SNMPv3 client service.
 pub shareable service Snmp {
     fn get(options: ClientOptions, oids: Vec<Oid>) -> Vec<VarBind> fails { Error }
     fn get_next(options: ClientOptions, oids: Vec<Oid>) -> Vec<VarBind> fails { Error }
     fn get_bulk(options: ClientOptions, non_repeaters: u16, max_repetitions: u16, oids: Vec<Oid>) -> Vec<VarBind> fails { Error }
     fn set(options: ClientOptions, varbinds: Vec<VarBind>) -> Vec<VarBind> fails { Error }
+    fn v3_get(options: V3Options, oids: Vec<Oid>) -> Vec<VarBind> fails { Error }
+    fn v3_get_next(options: V3Options, oids: Vec<Oid>) -> Vec<VarBind> fails { Error }
+    fn v3_get_bulk(options: V3Options, non_repeaters: u16, max_repetitions: u16, oids: Vec<Oid>) -> Vec<VarBind> fails { Error }
+    fn v3_set(options: V3Options, varbinds: Vec<VarBind>) -> Vec<VarBind> fails { Error }
 }
 
 /// Live UDP layer for [[Snmp]] over `std.sys.Net` + `std.sys.Poll` + `std.sys.Random`.
@@ -954,6 +1291,7 @@ pub layer Snmp.Live: Snmp needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
         exchange_udp(options, .GetNextRequest, 0, 0, move oids_to_null_vbs(oids))?.varbinds
     }
     fn get_bulk(options: ClientOptions, non_repeaters: u16, max_repetitions: u16, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
+        if options.version is .V1 { fail .UnsupportedVersion }
         exchange_udp(
             options,
             .GetBulkRequest,
@@ -966,6 +1304,26 @@ pub layer Snmp.Live: Snmp needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
         let owned: Vec<VarBind> = Vec.with_capacity(varbinds.len())
         for i in 0..varbinds.len() { owned.push(clone_vb(varbinds[i])) }
         exchange_udp(options, .SetRequest, 0, 0, move owned)?.varbinds
+    }
+    fn v3_get(options: V3Options, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
+        exchange_v3_udp(options, .GetRequest, 0, 0, move oids_to_null_vbs(oids))?.varbinds
+    }
+    fn v3_get_next(options: V3Options, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
+        exchange_v3_udp(options, .GetNextRequest, 0, 0, move oids_to_null_vbs(oids))?.varbinds
+    }
+    fn v3_get_bulk(options: V3Options, non_repeaters: u16, max_repetitions: u16, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
+        exchange_v3_udp(
+            options,
+            .GetBulkRequest,
+            non_repeaters.to_i32(),
+            max_repetitions.to_i32(),
+            move oids_to_null_vbs(oids),
+        )?.varbinds
+    }
+    fn v3_set(options: V3Options, varbinds: Vec<VarBind>) -> Vec<VarBind> fails { Error } {
+        let owned: Vec<VarBind> = Vec.with_capacity(varbinds.len())
+        for i in 0..varbinds.len() { owned.push(clone_vb(varbinds[i])) }
+        exchange_v3_udp(options, .SetRequest, 0, 0, move owned)?.varbinds
     }
 }
 
@@ -1000,87 +1358,126 @@ priv fn mock_find_next(mib: Vec<VarBind>, after: Oid) -> Option<VarBind> {
     .None
 }
 
-/// Pure in-memory sorted MIB layer for [[Snmp]] (supports `get`, `get_next`, RFC 3416 `get_bulk`
-/// with `non_repeaters` and multiple repeaters, `set`, and `walk`).
+priv fn mock_get_impl(mib: Vec<VarBind>, oids: Vec<Oid>) -> Vec<VarBind> {
+    let out: Vec<VarBind> = Vec.with_capacity(oids.len())
+    for i in 0..oids.len() {
+        let found: Option<VarBind> = .None
+        for j in 0..mib.len() {
+            if mib[j].oid == oids[i] {
+                found = .Some(clone_vb(mib[j]))
+                break
+            }
+        }
+        match move found {
+            .Some(vb) => out.push(move vb),
+            .None => out.push(VarBind { oid: oids[i].copy_owned(), value: .NoSuchInstance }),
+        }
+    }
+    out
+}
+
+priv fn mock_get_next_impl(mib: Vec<VarBind>, oids: Vec<Oid>) -> Vec<VarBind> {
+    let out: Vec<VarBind> = Vec.with_capacity(oids.len())
+    for i in 0..oids.len() {
+        match mock_find_next(mib, oids[i]) {
+            .Some(vb) => out.push(move vb),
+            .None => out.push(VarBind { oid: oids[i].copy_owned(), value: .EndOfMibView }),
+        }
+    }
+    out
+}
+
+priv fn mock_get_bulk_impl(
+    mib: Vec<VarBind>,
+    non_repeaters: u16,
+    max_repetitions: u16,
+    oids: Vec<Oid>,
+) -> Vec<VarBind> {
+    let out: Vec<VarBind> = []
+    let n: u64 = if non_repeaters.to_u64() > oids.len() { oids.len() } else { non_repeaters.to_u64() }
+    for i in 0..n {
+        match mock_find_next(mib, oids[i]) {
+            .Some(vb) => out.push(move vb),
+            .None => out.push(VarBind { oid: oids[i].copy_owned(), value: .EndOfMibView }),
+        }
+    }
+    let r: u64 = oids.len() - n
+    if r == 0 || max_repetitions == 0 { return out }
+    let cursors: Vec<Oid> = Vec.with_capacity(r)
+    let exhausted: Vec<bool> = Vec.filled(r, false)
+    for i in n..oids.len() { cursors.push(oids[i].copy_owned()) }
+
+    for _ in 0..max_repetitions.to_u64() {
+        let any_live: bool = false
+        for k in 0..r {
+            if exhausted[k] {
+                out.push(VarBind { oid: cursors[k].copy_owned(), value: .EndOfMibView })
+                continue
+            }
+            match mock_find_next(mib, cursors[k]) {
+                .Some(vb) => {
+                    cursors[k] = vb.oid.copy_owned()
+                    out.push(move vb)
+                    any_live = true
+                },
+                .None => {
+                    exhausted[k] = true
+                    out.push(VarBind { oid: cursors[k].copy_owned(), value: .EndOfMibView })
+                },
+            }
+        }
+        if !any_live { break }
+    }
+    out
+}
+
+priv fn mock_set_impl(varbinds: Vec<VarBind>) -> Vec<VarBind> {
+    let out: Vec<VarBind> = Vec.with_capacity(varbinds.len())
+    for i in 0..varbinds.len() { out.push(clone_vb(varbinds[i])) }
+    out
+}
+
+/// Pure in-memory sorted MIB layer for [[Snmp]] (supports v1/v2c and v3 `get`, `get_next`,
+/// RFC 3416 `get_bulk` with `non_repeaters` and multiple repeaters, `set`, `walk`, and `walk_v3`).
 ///
 /// Provide entries sorted by ascending [[Oid.compare]] order.
 pub layer Snmp.Mock(mib: Vec<VarBind>): Snmp {
     fn get(_options: ClientOptions, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
-        let out: Vec<VarBind> = Vec.with_capacity(oids.len())
-        for i in 0..oids.len() {
-            let found: Option<VarBind> = .None
-            for j in 0..mib.len() {
-                if mib[j].oid == oids[i] {
-                    found = .Some(clone_vb(mib[j]))
-                    break
-                }
-            }
-            match move found {
-                .Some(vb) => out.push(move vb),
-                .None => out.push(VarBind { oid: oids[i].copy_owned(), value: .NoSuchInstance }),
-            }
-        }
-        out
+        mock_get_impl(mib, oids)
     }
     fn get_next(_options: ClientOptions, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
-        let out: Vec<VarBind> = Vec.with_capacity(oids.len())
-        for i in 0..oids.len() {
-            match mock_find_next(mib, oids[i]) {
-                .Some(vb) => out.push(move vb),
-                .None => out.push(VarBind { oid: oids[i].copy_owned(), value: .EndOfMibView }),
-            }
-        }
-        out
+        mock_get_next_impl(mib, oids)
     }
-    fn get_bulk(_options: ClientOptions, non_repeaters: u16, max_repetitions: u16, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
-        let out: Vec<VarBind> = []
-        let n: u64 = if non_repeaters.to_u64() > oids.len() { oids.len() } else { non_repeaters.to_u64() }
-        for i in 0..n {
-            match mock_find_next(mib, oids[i]) {
-                .Some(vb) => out.push(move vb),
-                .None => out.push(VarBind { oid: oids[i].copy_owned(), value: .EndOfMibView }),
-            }
-        }
-        let r: u64 = oids.len() - n
-        if r == 0 || max_repetitions == 0 { return out }
-        let cursors: Vec<Oid> = Vec.with_capacity(r)
-        let exhausted: Vec<bool> = Vec.filled(r, false)
-        for i in n..oids.len() { cursors.push(oids[i].copy_owned()) }
-
-        for _ in 0..max_repetitions.to_u64() {
-            let any_live: bool = false
-            for k in 0..r {
-                if exhausted[k] {
-                    out.push(VarBind { oid: cursors[k].copy_owned(), value: .EndOfMibView })
-                    continue
-                }
-                match mock_find_next(mib, cursors[k]) {
-                    .Some(vb) => {
-                        cursors[k] = vb.oid.copy_owned()
-                        out.push(move vb)
-                        any_live = true
-                    },
-                    .None => {
-                        exhausted[k] = true
-                        out.push(VarBind { oid: cursors[k].copy_owned(), value: .EndOfMibView })
-                    },
-                }
-            }
-            if !any_live { break }
-        }
-        out
+    fn get_bulk(options: ClientOptions, non_repeaters: u16, max_repetitions: u16, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
+        if options.version is .V1 { fail .UnsupportedVersion }
+        mock_get_bulk_impl(mib, non_repeaters, max_repetitions, oids)
     }
     fn set(_options: ClientOptions, varbinds: Vec<VarBind>) -> Vec<VarBind> fails { Error } {
-        let out: Vec<VarBind> = Vec.with_capacity(varbinds.len())
-        for i in 0..varbinds.len() { out.push(clone_vb(varbinds[i])) }
-        out
+        mock_set_impl(varbinds)
+    }
+    fn v3_get(options: V3Options, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
+        validate_creds(options.credentials)?
+        mock_get_impl(mib, oids)
+    }
+    fn v3_get_next(options: V3Options, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
+        validate_creds(options.credentials)?
+        mock_get_next_impl(mib, oids)
+    }
+    fn v3_get_bulk(options: V3Options, non_repeaters: u16, max_repetitions: u16, oids: Vec<Oid>) -> Vec<VarBind> fails { Error } {
+        validate_creds(options.credentials)?
+        mock_get_bulk_impl(mib, non_repeaters, max_repetitions, oids)
+    }
+    fn v3_set(options: V3Options, varbinds: Vec<VarBind>) -> Vec<VarBind> fails { Error } {
+        validate_creds(options.credentials)?
+        mock_set_impl(varbinds)
     }
 }
 
 /// Walks every entry strictly under `root`, using `GETBULK` on SNMPv2c and `GETNEXT` on SNMPv1.
 ///
-/// Stops on `EndOfMibView`, leaving `root`, reaching `max_entries`, or detecting a non-increasing
-/// OID from a buggy agent.
+/// Automatically halves `max_repetitions` on `ERR_TOO_BIG` (falling back to `GETNEXT` at 1),
+/// skips mid-table `NoSuchObject`/`NoSuchInstance` sentinels, stops cleanly on `EndOfMibView`
+/// or leaving `root`, and enforces strict OID progression (`oid > prev_oid`).
 pub fn walk(
     options: ClientOptions,
     root: Oid,
@@ -1088,21 +1485,94 @@ pub fn walk(
 ) -> Vec<VarBind> needs { Snmp } fails { Error } {
     let out: Vec<VarBind> = []
     let cursor: Oid = root.copy_owned()
+    let cur_reps: u16 = if options.max_repetitions == 0 { 1u16 } else { options.max_repetitions }
+    let use_get_next: bool = options.version is .V1
+    let skipped: u64 = 0
+    let max_skipped: u64 = std.u64.saturating_add(max_entries, 1024)
     while out.len() < max_entries {
-        let batch: Vec<VarBind> = match options.version {
-            .V2c => Snmp.get_bulk(options, 0, options.max_repetitions, [cursor.copy_owned()])?,
-            .V1 => Snmp.get_next(options, [cursor.copy_owned()])?,
-            .V3 => fail .BadVersion,
+        let batch: Vec<VarBind> = if use_get_next {
+            Snmp.get_next(options, [cursor.copy_owned()])?
+        } else {
+            match options.version {
+                .V2c => Snmp.get_bulk(options, 0, cur_reps, [cursor.copy_owned()]) catch {
+                    Error.SnmpStatus { status: 1, .. } => {
+                        if cur_reps > 1u16 {
+                            cur_reps = cur_reps / 2u16
+                            continue
+                        }
+                        use_get_next = true
+                        continue
+                    },
+                    e => fail e,
+                },
+                .V1 => Snmp.get_next(options, [cursor.copy_owned()])?,
+                .V3 => fail .BadVersion,
+            }
         }
         if batch.len() == 0 { break }
         let progressed: bool = false
         for vb in move batch {
-            if vb.value.is_exception() { return out }
+            if vb.value is .EndOfMibView { return out }
             if !root.is_prefix_of(vb.oid) { return out }
             if !(Oid.compare(vb.oid, cursor) is .Greater) { return out }
             cursor = vb.oid.copy_owned()
-            out.push(move vb)
             progressed = true
+            if vb.value is .NoSuchObject | .NoSuchInstance {
+                skipped += 1
+                if skipped > max_skipped { return out }
+                continue
+            }
+            out.push(move vb)
+            if out.len() >= max_entries { return out }
+        }
+        if !progressed { break }
+    }
+    out
+}
+
+/// Walks every entry strictly under `root` via [[Snmp]] SNMPv3 `GETBULK`, with automatic
+/// `ERR_TOO_BIG` halving and `GETNEXT` fallback.
+pub fn walk_v3(
+    options: V3Options,
+    root: Oid,
+    max_entries: u64,
+) -> Vec<VarBind> needs { Snmp } fails { Error } {
+    let out: Vec<VarBind> = []
+    let cursor: Oid = root.copy_owned()
+    let cur_reps: u16 = if options.max_repetitions == 0 { 1u16 } else { options.max_repetitions }
+    let use_get_next: bool = false
+    let skipped: u64 = 0
+    let max_skipped: u64 = std.u64.saturating_add(max_entries, 1024)
+    while out.len() < max_entries {
+        let batch: Vec<VarBind> = if use_get_next {
+            Snmp.v3_get_next(options, [cursor.copy_owned()])?
+        } else {
+            Snmp.v3_get_bulk(options, 0, cur_reps, [cursor.copy_owned()]) catch {
+                Error.SnmpStatus { status: 1, .. } => {
+                    if cur_reps > 1u16 {
+                        cur_reps = cur_reps / 2u16
+                        continue
+                    }
+                    use_get_next = true
+                    continue
+                },
+                e => fail e,
+            }
+        }
+        if batch.len() == 0 { break }
+        let progressed: bool = false
+        for vb in move batch {
+            if vb.value is .EndOfMibView { return out }
+            if !root.is_prefix_of(vb.oid) { return out }
+            if !(Oid.compare(vb.oid, cursor) is .Greater) { return out }
+            cursor = vb.oid.copy_owned()
+            progressed = true
+            if vb.value is .NoSuchObject | .NoSuchInstance {
+                skipped += 1
+                if skipped > max_skipped { return out }
+                continue
+            }
+            out.push(move vb)
             if out.len() >= max_entries { return out }
         }
         if !progressed { break }

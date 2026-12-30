@@ -1,0 +1,1256 @@
+/// RFC 7589 NETCONF-over-TLS 1.3 (`TlsSession`, `TlsServer`, `TlsServerConn`), RFC 8071 NETCONF
+/// Call Home (`CallHomeListener`), and `Netconf.Live` service layers (`namespace net.netconf`).
+/// Zero FFI; all TLS functions declare explicit `tls.Tls` capability.
+namespace net.netconf
+
+priv const TLS_WRITE_CHUNK: u64 = 16_384u64
+
+priv fn tls_deadline_from_ms(timeout_ms: u32) -> u64 {
+    std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+}
+
+priv fn netconf_server_name(server_name: str, addr: std.sys.SocketAddr) -> tls.ServerName fails { Error } {
+    let trimmed: view str = server_name.trim()
+    if !trimmed.is_empty() {
+        let owned: str = trimmed.to_owned()
+        return tls.ServerName.parse(owned) catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        }
+    }
+    match addr {
+        .V4 { ip, .. } => {
+            let o: [u8; 4] = ip.octets()
+            tls.ServerName.Ip4 { addr: std.bytes.load_u32_be(o, 0) }
+        },
+        .V6 { ip, .. } => {
+            let o: [u8; 16] = ip.octets()
+            tls.ServerName.Ip6 {
+                hi: std.bytes.load_u64_be(o, 0),
+                lo: std.bytes.load_u64_be(o, 8),
+            }
+        },
+    }
+}
+
+priv fn netconf_trust_store(trust: TlsTrust) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    match trust {
+        .System => tls.TrustStore.system() catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+        .CaPem { pem } => tls.TrustStore.from_pem(std.bytes.of_str(pem).view_of()) catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+}
+
+priv fn netconf_random_seed() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch { e => fail .RandomFailed(e) }
+    if raw.len() != 32u64 { fail .TlsError { detail: "short CSPRNG read" } }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = raw[i] }
+    seed
+}
+
+priv fn open_poller_for_fd(
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg_res = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest)
+    if reg_res is .Err(e) {
+        let close_res = try std.sys.Poll.close(mut poller)
+        if close_res is .Err(ce) { fail .Io(ce) }
+        fail .Io(e)
+    }
+    poller
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn wait_on_poller(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            e => fail .Io(e)
+        }
+        if ready > 0u64 { return true }
+        if !poller.was_interrupted() { return false }
+    }
+}
+
+priv fn restore_readable_quiet(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+) needs { std.sys.Poll } {
+    match try std.sys.Poll.modify_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    ) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn wait_poller_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    std.sys.Poll.modify_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest) catch {
+        e => fail .Io(e)
+    }
+    wait_on_poller(mut poller, deadline_ns)?
+}
+
+priv fn connect_tcp_nonblocking(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let secs: i64 = timeout_ms.to_i64() / 1000i64
+    let nsec: i64 = (timeout_ms.to_i64() % 1000i64) * 1_000_000i64
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        e => fail .Io(e)
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    fd
+}
+
+priv fn accept_tcp_deadline(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(conn) => {
+                if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(e) {
+                    std.sys.Net.close_quiet(move conn)
+                    fail .Io(e)
+                }
+                return .Some(move conn)
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_on_poller(mut poller, deadline_ns)? { return .None }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+priv fn drive_tls_client_handshake(
+    move fd: std.os.Fd,
+    server_name: str,
+    addr: std.sys.SocketAddr,
+    move roots: tls.TrustStore,
+    alpn: Vec<str>,
+    deadline_ns: u64,
+) -> (tls.io.Stream, std.sys.Poller) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let sn: tls.ServerName = match try netconf_server_name(server_name, addr) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let seed: [u8; 32] = match try netconf_random_seed() {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let poller: std.sys.Poller = match try open_poller_for_fd(
+        fd.borrow(),
+        std.sys.Interest.of(.Readable).with(.Writable),
+    ) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: sn,
+        roots,
+        alpn: alpn.clone(),
+    }
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.client_manual(move cfg, move fd, seed, now) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    loop (hs: tls.io.Handshake = move init_hs) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => {
+                restore_readable_quiet(mut poller, stream.borrow_fd())
+                break (move stream, poller)
+            },
+            .Ok(.Waiting { hs: waiting }) => {
+                let interest: std.sys.Interest = if waiting.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                match try wait_poller_interest(mut poller, waiting.borrow_fd(), interest, deadline_ns) {
+                    .Ok(true) => continue(waiting),
+                    .Ok(false) => {
+                        close_poller_quiet(mut poller)
+                        waiting.close()
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        close_poller_quiet(mut poller)
+                        waiting.close()
+                        fail e.clone()
+                    },
+                }
+            },
+            .Err(e) => {
+                close_poller_quiet(mut poller)
+                fail .TlsError { detail: std.text.show(e) }
+            },
+        }
+    }
+}
+
+priv fn drive_tls_server_handshake(
+    tls_srv: tls.Server,
+    move fd: std.os.Fd,
+    deadline_ns: u64,
+) -> (tls.io.Stream, std.sys.Poller) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let seed: [u8; 32] = match try netconf_random_seed() {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let poller: std.sys.Poller = match try open_poller_for_fd(
+        fd.borrow(),
+        std.sys.Interest.of(.Readable).with(.Writable),
+    ) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.server_manual(tls_srv, move fd, seed) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    loop (hs: tls.io.Handshake = move init_hs) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => {
+                restore_readable_quiet(mut poller, stream.borrow_fd())
+                break (move stream, poller)
+            },
+            .Ok(.Waiting { hs: waiting }) => {
+                let interest: std.sys.Interest = if waiting.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                match try wait_poller_interest(mut poller, waiting.borrow_fd(), interest, deadline_ns) {
+                    .Ok(true) => continue(waiting),
+                    .Ok(false) => {
+                        close_poller_quiet(mut poller)
+                        waiting.close()
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        close_poller_quiet(mut poller)
+                        waiting.close()
+                        fail e.clone()
+                    },
+                }
+            },
+            .Err(e) => {
+                close_poller_quiet(mut poller)
+                fail .TlsError { detail: std.text.show(e) }
+            },
+        }
+    }
+}
+
+priv fn send_tls_deadline(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    data: [u8],
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<Error>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let off: u64 = 0u64
+    let cur: tls.io.Stream = move s
+    let need_restore: bool = false
+    let err: Option<Error> = .None
+
+    while off < data.len() {
+        if std.perf.now_ns() >= deadline_ns {
+            err = .Some(.Timeout)
+            break
+        }
+        let end: u64 = if data.len() - off > TLS_WRITE_CHUNK { off + TLS_WRITE_CHUNK } else { data.len() }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[off..end])
+        cur = move next
+        match flow {
+            .Moved { n } => off += n,
+            .Blocked => {
+                if !need_restore {
+                    if (try std.sys.Poll.modify_fd(
+                        mut poller,
+                        cur.borrow_fd(),
+                        std.sys.Token { raw: 1u64 },
+                        std.sys.Interest.of(.Writable),
+                    )) is .Err(ioe) {
+                        err = .Some(.Io(ioe))
+                        break
+                    }
+                    need_restore = true
+                }
+                match try wait_on_poller(mut poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => { err = .Some(.Timeout); break },
+                    .Err(e) => { err = .Some(e.clone()); break },
+                }
+            },
+            .Ended => { err = .Some(.SessionClosed); break },
+            .Failed { error } => { err = .Some(.TlsError { detail: std.text.show(error) }); break },
+        }
+    }
+
+    while err.is_none() && cur.wants_write() {
+        if std.perf.now_ns() >= deadline_ns {
+            err = .Some(.Timeout)
+            break
+        }
+        match cur.flush() {
+            .Done => break,
+            .Pending => {
+                if !need_restore {
+                    if (try std.sys.Poll.modify_fd(
+                        mut poller,
+                        cur.borrow_fd(),
+                        std.sys.Token { raw: 1u64 },
+                        std.sys.Interest.of(.Writable),
+                    )) is .Err(ioe) {
+                        err = .Some(.Io(ioe))
+                        break
+                    }
+                    need_restore = true
+                }
+                match try wait_on_poller(mut poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => { err = .Some(.Timeout); break },
+                    .Err(e) => { err = .Some(e.clone()); break },
+                }
+            },
+            .Failed { error } => { err = .Some(.TlsError { detail: std.text.show(error) }); break },
+        }
+    }
+
+    if need_restore {
+        restore_readable_quiet(mut poller, cur.borrow_fd())
+    }
+    (move cur, err)
+}
+
+priv fn recv_some_tls_deadline(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut plain: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<Error>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let cur: tls.io.Stream = move s
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return (move cur, .Some(.Timeout)) }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        cur = move next
+        match flow {
+            .Moved { n } => if n > 0u64 { return (move cur, .None) },
+            .Blocked => {
+                let interest: std.sys.Interest = if cur.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                match try wait_poller_interest(mut poller, cur.borrow_fd(), interest, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Timeout)),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Ended => return (move cur, .Some(.SessionClosed)),
+            .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+}
+
+priv fn read_tls_framed_msg_deadline(
+    mut streams: Vec<tls.io.Stream>,
+    mut poller: std.sys.Poller,
+    mut dec: FrameDecoder,
+    deadline_ns: u64,
+) -> str needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if dec.next_message()? is .Some(msg) {
+            return msg
+        }
+        tmp.clear()
+        let cur: tls.io.Stream = streams.pop() catch { std.NotFound {} => fail .SessionClosed }
+        let (next, rerr) = recv_some_tls_deadline(move cur, mut poller, mut tmp, deadline_ns)
+        streams.push(move next)
+        if rerr is .Some(e) { fail e }
+        dec.push(tmp.view_of())?
+    }
+}
+
+priv fn send_tls_frame_deadline(
+    mut streams: Vec<tls.io.Stream>,
+    mut poller: std.sys.Poller,
+    xml_msg: str,
+    framing: Framing,
+    deadline_ns: u64,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let frame: Vec<u8> = encode_frame(xml_msg, framing)
+    let cur: tls.io.Stream = streams.pop() catch { std.NotFound {} => fail .SessionClosed }
+    let (next, werr) = send_tls_deadline(move cur, mut poller, frame.view_of(), deadline_ns)
+    streams.push(move next)
+    if werr is .Some(e) { fail e }
+}
+
+// --- RFC 7589 Client: TlsSession ---
+
+/// Linear RFC 7589 NETCONF-over-TLS 1.3 client session (port 6513 or RFC 8071 Call Home) with a
+/// persistent [[std.sys.Poller]], write-only `.Writable` polling, EINTR retries, cumulative
+/// deadlines, and RFC 6242 1.0/1.1 framing negotiated via `<hello>`.
+pub linear struct TlsSession {
+    priv streams: Vec<tls.io.Stream>,
+    priv poller: std.sys.Poller,
+    priv decoder: FrameDecoder,
+    priv peer_hello: Hello,
+    priv next_id: u64,
+    priv timeout_ns: u64,
+    priv max_pending_notifications: u64,
+    priv pending_notifications: Vec<Notification>,
+}
+
+priv fn complete_client_tls_session(
+    move fd: std.os.Fd,
+    options: TlsOptions,
+    move roots: tls.TrustStore,
+    deadline_ns: u64,
+) -> TlsSession needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let (stream, poller) = drive_tls_client_handshake(
+        move fd,
+        options.server_name,
+        options.server,
+        move roots,
+        options.alpn,
+        deadline_ns,
+    )?
+    let streams: Vec<tls.io.Stream> = [move stream]
+    let dec: FrameDecoder = FrameDecoder.with_max_frame_bytes(.Eom, options.max_frame_bytes)
+    let client_v1_1: bool = client_supports_v1_1(options.capabilities)
+    let hello_xml: str = build_hello(options.capabilities)
+
+    let hello_res: Result<Hello, Error> = try {
+        send_tls_frame_deadline(mut streams, mut poller, hello_xml, .Eom, deadline_ns)?
+        let peer_xml: str = read_tls_framed_msg_deadline(mut streams, mut poller, mut dec, deadline_ns)?
+        let peer_hello: Hello = parse_hello(peer_xml)?
+        .Ok(peer_hello)
+    } catch { e => .Err(e) }
+
+    let peer_hello: Hello = match hello_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            for st in move streams {
+                let _ = st.shutdown_write().close()
+            }
+            fail e
+        },
+    }
+
+    if client_v1_1 && peer_hello.supports_v1_1() {
+        dec.set_framing(.Chunked)
+    }
+    TlsSession {
+        streams,
+        poller,
+        decoder: dec,
+        peer_hello,
+        next_id: 1u64,
+        timeout_ns: options.timeout_ms.to_u64() * 1_000_000u64,
+        max_pending_notifications: options.max_pending_notifications,
+        pending_notifications: [],
+    }
+}
+
+/// Connects an RFC 7589 NETCONF-over-TLS 1.3 client session using an explicit [[tls.TrustStore]].
+pub fn TlsSession.connect_with_roots(
+    options: TlsOptions,
+    move roots: tls.TrustStore,
+) -> TlsSession needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = tls_deadline_from_ms(options.timeout_ms)
+    let fd: std.os.Fd = connect_tcp_nonblocking(options.server, options.timeout_ms)?
+    complete_client_tls_session(move fd, options, move roots, deadline_ns)?
+}
+
+/// Connects an RFC 7589 NETCONF-over-TLS 1.3 client session using `options.trust` (`System` or `CaPem`).
+pub fn TlsSession.connect(
+    options: TlsOptions,
+) -> TlsSession needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let roots: tls.TrustStore = netconf_trust_store(options.trust)?
+    TlsSession.connect_with_roots(options, move roots)?
+}
+
+/// Borrows the underlying OS socket descriptor (for optional `net.sockopt` tuning).
+pub fn TlsSession.borrow_fd(s: TlsSession) -> std.os.BorrowedFd from { s } {
+    s.streams[0].borrow_fd()
+}
+
+/// Returns the negotiated TLS ALPN protocol, if any.
+pub fn TlsSession.alpn(s: TlsSession) -> Option<str> {
+    if s.streams.is_empty() { return .None }
+    s.streams[0].alpn()
+}
+
+/// Returns the peer's advertised `<hello>` capabilities and session ID.
+pub fn TlsSession.server_hello(s: TlsSession) -> view Hello { s.peer_hello }
+
+/// Returns the negotiated RFC 6242 framing mode (`.Eom` or `.Chunked`).
+pub fn TlsSession.framing(s: TlsSession) -> Framing { s.decoder.framing() }
+
+/// Updates the maximum accepted frame size in bytes on `s`.
+pub fn TlsSession.set_max_frame_bytes(mut s: TlsSession, max_bytes: u64) {
+    s.decoder.set_max_frame_bytes(max_bytes)
+}
+
+/// Updates the maximum buffered interleaved `<notification>` queue depth on `s`.
+pub fn TlsSession.set_max_pending_notifications(mut s: TlsSession, max_pending: u64) {
+    s.max_pending_notifications = max_pending
+}
+
+/// Sends an RPC body XML fragment over TLS 1.3 and returns the parsed [[RpcReply]].
+/// Enforces mandatory `message-id` matching (RFC 6241 §4.2) and bounds buffered interleaved
+/// notifications by `max_pending_notifications`.
+pub fn TlsSession.rpc(
+    mut s: TlsSession,
+    body_xml: str,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let msg_id: str = std.text.show(s.next_id)
+    s.next_id += 1u64
+    let rpc_xml: str = build_rpc(msg_id, body_xml)
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), s.timeout_ns)
+    send_tls_frame_deadline(mut s.streams, mut s.poller, rpc_xml, s.decoder.framing(), deadline_ns)?
+    loop {
+        let reply_xml: str = read_tls_framed_msg_deadline(
+            mut s.streams,
+            mut s.poller,
+            mut s.decoder,
+            deadline_ns,
+        )?
+        if is_notification_xml(reply_xml) {
+            if s.pending_notifications.len() >= s.max_pending_notifications {
+                fail .TooManyPendingNotifications { max: s.max_pending_notifications }
+            }
+            let notif: Notification = parse_notification(reply_xml)?
+            s.pending_notifications.push(move notif)
+            continue
+        }
+        let reply: RpcReply = parse_rpc_reply(reply_xml)?
+        if reply.message_id != msg_id {
+            fail .UnexpectedMessageId { expected: msg_id, got: reply.message_id }
+        }
+        return reply
+    }
+}
+
+pub fn TlsSession.get(
+    mut s: TlsSession,
+    filter: Filter,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_get(filter))?
+}
+
+pub fn TlsSession.get_with_defaults(
+    mut s: TlsSession,
+    filter: Filter,
+    with_defaults: WithDefaults,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_get_with_defaults(filter, with_defaults))?
+}
+
+pub fn TlsSession.get_config(
+    mut s: TlsSession,
+    source: Datastore,
+    filter: Filter,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_get_config(source, filter))?
+}
+
+pub fn TlsSession.get_config_with_defaults(
+    mut s: TlsSession,
+    source: Datastore,
+    filter: Filter,
+    with_defaults: WithDefaults,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_get_config_with_defaults(source, filter, with_defaults))?
+}
+
+pub fn TlsSession.edit_config(
+    mut s: TlsSession,
+    target: Datastore,
+    config_xml: str,
+    default_op: Option<DefaultOperation>,
+    error_opt: Option<ErrorOption>,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_edit_config(target, config_xml, default_op, error_opt))?
+}
+
+pub fn TlsSession.edit_config_with(
+    mut s: TlsSession,
+    options: EditConfigOptions,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_edit_config_with(options))?
+}
+
+pub fn TlsSession.lock(
+    mut s: TlsSession,
+    target: Datastore,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_lock(target))?
+}
+
+pub fn TlsSession.unlock(
+    mut s: TlsSession,
+    target: Datastore,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_unlock(target))?
+}
+
+pub fn TlsSession.commit(
+    mut s: TlsSession,
+    confirmed: bool,
+    confirm_timeout_secs: u32,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_commit(confirmed, confirm_timeout_secs))?
+}
+
+pub fn TlsSession.commit_with(
+    mut s: TlsSession,
+    options: CommitOptions,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_commit_with(options))?
+}
+
+pub fn TlsSession.cancel_commit(
+    mut s: TlsSession,
+    persist_id: Option<str>,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_cancel_commit(persist_id))?
+}
+
+pub fn TlsSession.discard_changes(
+    mut s: TlsSession,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_discard_changes())?
+}
+
+pub fn TlsSession.validate(
+    mut s: TlsSession,
+    source: Datastore,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_validate(source))?
+}
+
+pub fn TlsSession.validate_source(
+    mut s: TlsSession,
+    source: ConfigSource,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_validate_source(source))?
+}
+
+pub fn TlsSession.copy_config(
+    mut s: TlsSession,
+    target: Datastore,
+    source: ConfigSource,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_copy_config(target, source))?
+}
+
+pub fn TlsSession.delete_config(
+    mut s: TlsSession,
+    target: Datastore,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_delete_config(target))?
+}
+
+pub fn TlsSession.kill_session(
+    mut s: TlsSession,
+    session_id: u64,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_kill_session(session_id))?
+}
+
+pub fn TlsSession.get_data(
+    mut s: TlsSession,
+    options: GetDataOptions,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_get_data(options))?
+}
+
+pub fn TlsSession.edit_data(
+    mut s: TlsSession,
+    datastore: NmdaDatastore,
+    config_xml: str,
+    default_op: Option<DefaultOperation>,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_edit_data(datastore, config_xml, default_op))?
+}
+
+pub fn TlsSession.edit_data_with(
+    mut s: TlsSession,
+    datastore: NmdaDatastore,
+    source: ConfigSource,
+    default_op: Option<DefaultOperation>,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_edit_data_with(datastore, source, default_op))?
+}
+
+pub fn TlsSession.invoke_action(
+    mut s: TlsSession,
+    action_xml: str,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_action(action_xml))?
+}
+
+pub fn TlsSession.get_schema(
+    mut s: TlsSession,
+    identifier: str,
+    version: Option<str>,
+    format: Option<str>,
+) -> str needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let reply: RpcReply = s.rpc(body_get_schema(identifier, version, format))?
+    decode_get_schema_reply(reply)?
+}
+
+pub fn TlsSession.partial_lock(
+    mut s: TlsSession,
+    selects: Vec<str>,
+    namespaces: Vec<(str, str)>,
+) -> PartialLockResult needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let reply: RpcReply = s.rpc(body_partial_lock(selects, namespaces))?
+    decode_partial_lock_reply(reply)?
+}
+
+pub fn TlsSession.partial_unlock(
+    mut s: TlsSession,
+    lock_id: u32,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_partial_unlock(lock_id))?
+}
+
+pub fn TlsSession.create_subscription(
+    mut s: TlsSession,
+    options: SubscriptionOptions,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_create_subscription(options))?
+}
+
+pub fn TlsSession.establish_subscription(
+    mut s: TlsSession,
+    options: EstablishSubscriptionOptions,
+) -> u32 needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let reply: RpcReply = s.rpc(body_establish_subscription(options))?
+    decode_subscription_id_reply(reply)?
+}
+
+pub fn TlsSession.modify_subscription(
+    mut s: TlsSession,
+    options: ModifySubscriptionOptions,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_modify_subscription(options))?
+}
+
+pub fn TlsSession.delete_subscription(
+    mut s: TlsSession,
+    id: u32,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_delete_subscription(id))?
+}
+
+pub fn TlsSession.kill_subscription(
+    mut s: TlsSession,
+    id: u32,
+) -> RpcReply needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    s.rpc(body_kill_subscription(id))?
+}
+
+/// Drains and returns any notifications buffered during interleaved RPC calls.
+pub fn TlsSession.take_notifications(mut s: TlsSession) -> Vec<Notification> {
+    std.mem.take(mut s.pending_notifications)
+}
+
+/// Reads the next `<notification>` (draining buffered interleaved notifications first).
+pub fn TlsSession.read_notification(
+    mut s: TlsSession,
+) -> Notification needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    if !s.pending_notifications.is_empty() {
+        let first: Notification = s.pending_notifications[0].clone()
+        let rest: Vec<Notification> = Vec.with_capacity(s.pending_notifications.len() - 1u64)
+        for i in 1..s.pending_notifications.len() {
+            rest.push(s.pending_notifications[i].clone())
+        }
+        s.pending_notifications = rest
+        return first
+    }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), s.timeout_ns)
+    let raw: str = read_tls_framed_msg_deadline(mut s.streams, mut s.poller, mut s.decoder, deadline_ns)?
+    parse_notification(raw)?
+}
+
+/// Sends `<close-session/>` best-effort, shuts down TLS (`close_notify`), and closes the poller.
+pub fn TlsSession.close(move s: TlsSession) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let TlsSession { streams, poller, decoder, next_id, timeout_ns, .. } = move s
+    let msg_id: str = std.text.show(next_id)
+    let close_deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ns)
+    let send_res = try send_tls_frame_deadline(
+        mut streams,
+        mut poller,
+        build_rpc(msg_id, body_close_session()),
+        decoder.framing(),
+        close_deadline,
+    )
+    if send_res is .Ok(_) {
+        let read_res = try read_tls_framed_msg_deadline(mut streams, mut poller, mut decoder, close_deadline)
+        if read_res is .Err(_) { () }
+    }
+    close_poller_quiet(mut poller)
+    for st in move streams {
+        let _ = st.shutdown_write().close()
+    }
+}
+
+// --- RFC 7589 Server: TlsServer & TlsServerConn ---
+
+/// Linear server-side NETCONF-over-TLS 1.3 connection (after TLS server handshake and `<hello>`).
+pub linear struct TlsServerConn {
+    priv streams: Vec<tls.io.Stream>,
+    priv poller: std.sys.Poller,
+    priv decoder: FrameDecoder,
+    priv peer_hello: Hello,
+    priv session_id: u64,
+    priv owned_servers: Vec<tls.Server>,
+}
+
+priv fn complete_server_tls_conn(
+    tls_srv: tls.Server,
+    move fd: std.os.Fd,
+    options: TlsServerOptions,
+    session_id: u64,
+    deadline_ns: u64,
+) -> TlsServerConn needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let (stream, poller): (tls.io.Stream, std.sys.Poller) =
+        drive_tls_server_handshake(tls_srv, move fd, deadline_ns)?
+    let streams: Vec<tls.io.Stream> = [move stream]
+    let dec: FrameDecoder = FrameDecoder.with_max_frame_bytes(.Eom, options.max_frame_bytes)
+    let srv_v1_1: bool = client_supports_v1_1(options.capabilities)
+    let srv_hello_xml: str = build_server_hello(options.capabilities, session_id)
+
+    let hello_res: Result<Hello, Error> = try {
+        send_tls_frame_deadline(mut streams, mut poller, srv_hello_xml, .Eom, deadline_ns)?
+        let cli_xml: str = read_tls_framed_msg_deadline(mut streams, mut poller, mut dec, deadline_ns)?
+        let cli_hello: Hello = parse_hello(cli_xml)?
+        .Ok(cli_hello)
+    } catch { e => .Err(e) }
+
+    let cli_hello: Hello = match hello_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            for st in move streams { let _ = st.shutdown_write().close() }
+            fail e
+        },
+    }
+
+    if srv_v1_1 && cli_hello.supports_v1_1() {
+        dec.set_framing(.Chunked)
+    }
+    TlsServerConn {
+        streams,
+        poller,
+        decoder: dec,
+        peer_hello: cli_hello,
+        session_id,
+        owned_servers: [],
+    }
+}
+
+/// RFC 8071 §3.2 device-side Call Home connector: initiates an outbound TCP connection to a
+/// management station's [[CallHomeListener]], runs the **TLS Server** handshake, exchanges
+/// NETCONF `<hello>`, and returns a [[TlsServerConn]] ready to serve `<rpc>` requests.
+pub fn TlsServerConn.connect_call_home(
+    manager_addr: std.sys.SocketAddr,
+    move config: tls.ServerConfig,
+    options: TlsServerOptions,
+    session_id: u64,
+) -> TlsServerConn needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = tls_deadline_from_ms(options.timeout_ms)
+    let tls_srv: tls.Server = tls.Tls.open_server(move config) catch {
+        _ => fail .TlsError { detail: "open_server failed" },
+    }
+    let fd_res = try connect_tcp_nonblocking(manager_addr, options.timeout_ms)
+    let fd: std.os.Fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(e) => {
+            tls.Tls.close_server(move tls_srv)
+            fail e
+        },
+    }
+    let conn_res = try complete_server_tls_conn(tls_srv, move fd, options, session_id, deadline_ns)
+    match move conn_res {
+        .Ok(conn) => {
+            conn.owned_servers.push(move tls_srv)
+            move conn
+        },
+        .Err(e) => {
+            tls.Tls.close_server(move tls_srv)
+            fail e
+        },
+    }
+}
+
+pub fn TlsServerConn.client_hello(c: TlsServerConn) -> view Hello { c.peer_hello }
+pub fn TlsServerConn.framing(c: TlsServerConn) -> Framing { c.decoder.framing() }
+pub fn TlsServerConn.session_id(c: TlsServerConn) -> u64 { c.session_id }
+pub fn TlsServerConn.borrow_fd(c: TlsServerConn) -> std.os.BorrowedFd from { c } {
+    c.streams[0].borrow_fd()
+}
+
+/// Sends an asynchronous RFC 5277 / RFC 8641 `<notification>` document over the TLS session.
+pub fn TlsServerConn.send_notification_xml(
+    mut c: TlsServerConn,
+    notif_xml: str,
+    timeout_ms: u32,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = tls_deadline_from_ms(timeout_ms)
+    send_tls_frame_deadline(mut c.streams, mut c.poller, notif_xml, c.decoder.framing(), deadline_ns)?
+}
+
+/// Builds and sends an asynchronous `<notification>` with `event_time` and `payload_xml`.
+pub fn TlsServerConn.send_notification(
+    mut c: TlsServerConn,
+    event_time: str,
+    payload_xml: str,
+    timeout_ms: u32,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let xml: str = build_notification(event_time, payload_xml)
+    c.send_notification_xml(xml, timeout_ms)?
+}
+
+/// Reads and dispatches one inbound `<rpc>` to `handler` and sends the `<rpc-reply>`.
+/// Returns `true` if the session remains open, or `false` on `<close-session/>` or peer EOF.
+pub fn TlsServerConn.serve_one_rpc<H: RpcHandler>(
+    mut c: TlsServerConn,
+    mut handler: H,
+    timeout_ms: u32,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = tls_deadline_from_ms(timeout_ms)
+    let rpc_res = try read_tls_framed_msg_deadline(mut c.streams, mut c.poller, mut c.decoder, deadline_ns)
+    let rpc_xml: str = match rpc_res {
+        .Ok(x) => x,
+        .Err(.SessionClosed) => return false,
+        .Err(e) => fail e,
+    }
+    let (reply_xml, should_close): (str, bool) = dispatch_rpc_ex(mut handler, rpc_xml)
+    send_tls_frame_deadline(mut c.streams, mut c.poller, reply_xml, c.decoder.framing(), deadline_ns)?
+    !should_close
+}
+
+/// Drives the RFC 6241 `<rpc>` dispatch loop until `<close-session/>` or peer EOF.
+pub fn TlsServerConn.serve_loop<H: RpcHandler>(
+    mut c: TlsServerConn,
+    mut handler: H,
+    timeout_ms: u32,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = tls_deadline_from_ms(timeout_ms)
+    loop {
+        let rpc_res = try read_tls_framed_msg_deadline(mut c.streams, mut c.poller, mut c.decoder, deadline_ns)
+        let rpc_xml: str = match rpc_res {
+            .Ok(x) => x,
+            .Err(.SessionClosed) => break,
+            .Err(e) => fail e,
+        }
+        let (reply_xml, should_close): (str, bool) = dispatch_rpc_ex(mut handler, rpc_xml)
+        send_tls_frame_deadline(mut c.streams, mut c.poller, reply_xml, c.decoder.framing(), deadline_ns)?
+        if should_close { break }
+    }
+}
+
+/// Gracefully shuts down the TLS connection and closes its poller and owned TLS server handle (if any).
+pub fn TlsServerConn.close(move c: TlsServerConn) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let TlsServerConn { streams, poller, owned_servers, .. } = move c
+    close_poller_quiet(mut poller)
+    for st in move streams {
+        let _ = st.shutdown_write().close()
+    }
+    for owned in move owned_servers {
+        tls.Tls.close_server(move owned)
+    }
+}
+
+/// Linear RFC 7589 NETCONF-over-TLS 1.3 server listener.
+pub linear struct TlsServer {
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv tls_servers: Vec<tls.Server>,
+    priv options: TlsServerOptions,
+    priv next_session_id: u64,
+}
+
+/// Binds an RFC 7589 NETCONF-over-TLS 1.3 server on `addr` (port `0` for ephemeral, `PORT_TLS` = 6513).
+pub fn TlsServer.bind(
+    addr: std.sys.SocketAddr,
+    move config: tls.ServerConfig,
+    options: TlsServerOptions,
+) -> TlsServer needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let tls_srv: tls.Server = tls.Tls.open_server(move config) catch {
+        _ => fail .TlsError { detail: "open_server failed" },
+    }
+    let listen_res = try std.sys.Net.listen(addr, std.sys.ListenOptions {})
+    let listener: std.os.Fd = match move listen_res {
+        .Ok(fd) => move fd,
+        .Err(e) => {
+            tls.Tls.close_server(move tls_srv)
+            fail .Io(e)
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        tls.Tls.close_server(move tls_srv)
+        fail .Io(e)
+    }
+    let poller_res = try open_poller_for_fd(listener.borrow(), std.sys.Interest.of(.Readable))
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            tls.Tls.close_server(move tls_srv)
+            fail e
+        },
+    }
+    TlsServer {
+        listener,
+        poller,
+        tls_servers: [move tls_srv],
+        options: options.clone(),
+        next_session_id: 1u64,
+    }
+}
+
+/// Returns the local bound TCP port of `srv`.
+pub fn TlsServer.local_port(srv: TlsServer) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(srv.listener) catch { e => fail .Io(e) }
+}
+
+/// Borrows the listening socket descriptor of `srv`.
+pub fn TlsServer.borrow_fd(srv: TlsServer) -> std.os.BorrowedFd from { srv } {
+    srv.listener.borrow()
+}
+
+/// Waits up to `timeout_ms` for an inbound RFC 7589 client, completes the TLS 1.3 server handshake
+/// and `<hello>` exchange, and returns `.Some(TlsServerConn)` (or `.None` on accept timeout).
+pub fn TlsServer.accept(
+    mut srv: TlsServer,
+    timeout_ms: u32,
+) -> Option<TlsServerConn> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = tls_deadline_from_ms(timeout_ms)
+    let .Some(fd) = accept_tcp_deadline(srv.listener, mut srv.poller, deadline_ns)? else {
+        return .None
+    }
+    let sid: u64 = srv.next_session_id
+    srv.next_session_id += 1u64
+    let conn: TlsServerConn = complete_server_tls_conn(
+        srv.tls_servers[0],
+        move fd,
+        srv.options,
+        sid,
+        deadline_ns,
+    )?
+    .Some(move conn)
+}
+
+/// Accepts one RFC 7589 client within `timeout_ms`, drives `handler` until `<close-session/>` or
+/// EOF, and closes the connection cleanly. Returns `true` if a connection was served, `false` on timeout.
+pub fn TlsServer.serve_once<H: RpcHandler>(
+    mut srv: TlsServer,
+    mut handler: H,
+    timeout_ms: u32,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let .Some(conn) = srv.accept(timeout_ms)? else { return false }
+    let res = try conn.serve_loop(mut handler, timeout_ms)
+    TlsServerConn.close(move conn)
+    res?
+    true
+}
+
+/// Closes the listening socket, persistent poller, and TLS server handle.
+pub fn TlsServer.close(move srv: TlsServer) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let TlsServer { listener, poller, tls_servers, .. } = move srv
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+    for ts in move tls_servers {
+        tls.Tls.close_server(move ts)
+    }
+}
+
+// --- RFC 8071 NETCONF Call Home Listener (Manager / NETCONF Client side) ---
+
+/// Linear RFC 8071 §3.2 NETCONF Call Home listener (port `PORT_CALL_HOME_TLS` = 4335 or ephemeral).
+///
+/// Per RFC 8071 §3.1/§3.2, the managed network device initiates the outbound TCP connection to
+/// this listener; [[CallHomeListener.accept_with_roots]] / [[CallHomeListener.accept]] then runs
+/// the **TLS Client** handshake on the accepted TCP socket and exchanges NETCONF `<hello>` to
+/// return a live [[TlsSession]].
+pub linear struct CallHomeListener {
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+}
+
+/// Binds an RFC 8071 Call Home TCP listener on `addr` (port `0` for ephemeral, or `PORT_CALL_HOME_TLS`).
+pub fn CallHomeListener.bind(
+    addr: std.sys.SocketAddr,
+) -> CallHomeListener needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { e => fail .Io(e) }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match try open_poller_for_fd(listener.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    CallHomeListener { listener, poller }
+}
+
+/// Returns the local bound TCP port of `l`.
+pub fn CallHomeListener.local_port(l: CallHomeListener) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(l.listener) catch { e => fail .Io(e) }
+}
+
+/// Borrows the listening socket descriptor of `l`.
+pub fn CallHomeListener.borrow_fd(l: CallHomeListener) -> std.os.BorrowedFd from { l } {
+    l.listener.borrow()
+}
+
+/// Accepts an outbound TCP connection from a managed device within `options.timeout_ms`, initiates
+/// the **TLS Client** handshake (`tls.io.Handshake.client_manual`) per RFC 8071 §3.2 using `roots`,
+/// exchanges NETCONF `<hello>`, and returns `.Some(TlsSession)` (or `.None` on accept timeout).
+pub fn CallHomeListener.accept_with_roots(
+    mut l: CallHomeListener,
+    options: TlsOptions,
+    move roots: tls.TrustStore,
+) -> Option<TlsSession> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = tls_deadline_from_ms(options.timeout_ms)
+    let .Some(fd) = accept_tcp_deadline(l.listener, mut l.poller, deadline_ns)? else {
+        return .None
+    }
+    let sess: TlsSession = complete_client_tls_session(move fd, options, move roots, deadline_ns)?
+    .Some(move sess)
+}
+
+/// Accepts an RFC 8071 Call Home device connection using `options.trust` (`System` or `CaPem`).
+pub fn CallHomeListener.accept(
+    mut l: CallHomeListener,
+    options: TlsOptions,
+) -> Option<TlsSession> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let roots: tls.TrustStore = netconf_trust_store(options.trust)?
+    l.accept_with_roots(options, move roots)?
+}
+
+/// Closes the Call Home listening socket and persistent poller.
+pub fn CallHomeListener.close(move l: CallHomeListener) needs { std.sys.Net, std.sys.Poll } {
+    let CallHomeListener { listener, poller } = move l
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}
+
+// --- Live Netconf Service Layers ---
+
+/// Live [[Netconf]] service layer supporting both `ssh -s netconf` subprocess (`.Ssh`) and
+/// RFC 7589 NETCONF-over-TLS 1.3 (`.Tls`) transports.
+pub layer Netconf.Live(config: LiveConfig): Netconf
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    fn call(body_xml: str) -> RpcReply fails { Error } {
+        match config {
+            .Ssh(opts) => {
+                let sess: Session = Session.connect_ssh(opts)?
+                let res = try sess.rpc(body_xml)
+                let close_res = try Session.close(move sess)
+                let reply: RpcReply = res?
+                close_res?
+                reply
+            },
+            .Tls(opts) => {
+                let sess: TlsSession = TlsSession.connect(opts)?
+                let res = try sess.rpc(body_xml)
+                TlsSession.close(move sess)
+                res?
+            },
+        }
+    }
+}
+
+/// SSH-only live [[Netconf]] service layer (requires only `std.sys.Process`).
+pub layer Netconf.LiveSsh(options: SshOptions): Netconf needs { std.sys.Process } {
+    fn call(body_xml: str) -> RpcReply fails { Error } {
+        let sess: Session = Session.connect_ssh(options)?
+        let res = try sess.rpc(body_xml)
+        let close_res = try Session.close(move sess)
+        let reply: RpcReply = res?
+        close_res?
+        reply
+    }
+}
+
+/// RFC 7589 TLS-only live [[Netconf]] service layer (does not require `std.sys.Process`).
+pub layer Netconf.LiveTls(options: TlsOptions): Netconf
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    fn call(body_xml: str) -> RpcReply fails { Error } {
+        let sess: TlsSession = TlsSession.connect(options)?
+        let res = try sess.rpc(body_xml)
+        TlsSession.close(move sess)
+        res?
+    }
+}

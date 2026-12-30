@@ -1,0 +1,1317 @@
+/// Reusable SNMPv1/v2c/v3 UDP Trap/Inform Receiver ([[TrapReceiver]]) and SNMPv1/v2c/v3
+/// Command Responder / Agent ([[Agent]], [[AgentHandler]], [[MemoryMibHandler]]) (`namespace net.snmp`).
+///
+/// Zero FFI. Uses Blood's `std.sys.Net`, `std.sys.Poll`, and `std.sys.Random` with persistent
+/// pollers, `was_interrupted()` EINTR retries, cumulative deadlines, `borrow_fd()`, redacted
+/// `Show`, and in-place wiping of USM secrets.
+namespace net.snmp
+
+priv fn community_allowed(allowed: Vec<Vec<u8>>, got: [u8]) -> bool {
+    if allowed.len() == 0 { return true }
+    for i in 0..allowed.len() {
+        if std.crypto.ct_eq(allowed[i].view_of(), got) { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn next_server_salt(mut counter: u64, proto: PrivProtocol, engine_boots: i32) -> (u64, [u8; 8]) {
+    let next_c: u64 = counter + 1u64
+    let out: [u8; 8] = [0u8; 8]
+    if proto.is_legacy() {
+        std.bytes.store_u32_be_slice(mut out, 0, engine_boots.to_u32())
+        std.bytes.store_u32_be_slice(mut out, 4, (next_c & 0xffff_ffffu64).to_u32())
+    } else {
+        std.bytes.store_u64_be_slice(mut out, 0, next_c)
+    }
+    (next_c, out)
+}
+
+priv fn clone_vbs(vbs: Vec<VarBind>) -> Vec<VarBind> {
+    let out: Vec<VarBind> = Vec.with_capacity(vbs.len())
+    for i in 0..vbs.len() { out.push(clone_vb(vbs[i])) }
+    out
+}
+
+priv fn build_usm_report_wire(
+    msg_id: i32,
+    request_id: i32,
+    report_oid_str: str,
+    counter_val: u32,
+    eng: UsmEngineState,
+) -> Vec<u8> fails { Error } {
+    let rep_oid: Oid = Oid.parse(report_oid_str)?
+    let creds: V3Credentials = V3Credentials {
+        user_name: "",
+        security_level: .NoAuthNoPriv,
+        auth_protocol: .None,
+        priv_protocol: .None,
+    }
+    let msg: V3Message = V3Message {
+        header: V3Header {
+            msg_id,
+            max_size: 65_507,
+            auth: false,
+            priv_flag: false,
+            reportable: false,
+        },
+        usm: UsmParams {
+            engine_id: eng.engine_id.clone(),
+            engine_boots: eng.engine_boots,
+            engine_time: eng.engine_time,
+        },
+        scoped: ScopedPdu {
+            context_engine_id: eng.engine_id.clone(),
+            pdu: Pdu {
+                kind: .Report,
+                request_id,
+                varbinds: [VarBind { oid: rep_oid, value: .Counter32(counter_val) }],
+            },
+        },
+    }
+    encode_v3_message(msg, creds, [])?
+}
+
+priv fn build_usm_auth_report_wire(
+    msg_id: i32,
+    request_id: i32,
+    report_oid_str: str,
+    counter_val: u32,
+    eng: UsmEngineState,
+    user: V3Credentials,
+) -> Vec<u8> fails { Error } {
+    let rep_oid: Oid = Oid.parse(report_oid_str)?
+    let creds: V3Credentials = V3Credentials {
+        user_name: user.user_name.clone(),
+        user_name_raw: user.user_name_raw.clone(),
+        security_level: .AuthNoPriv,
+        auth_protocol: user.auth_protocol,
+        priv_protocol: .None,
+        localized_auth_key: user.localized_auth_key.clone(),
+        localized_engine_id: eng.engine_id.clone(),
+    }
+    let msg: V3Message = V3Message {
+        header: V3Header {
+            msg_id,
+            max_size: 65_507,
+            auth: true,
+            priv_flag: false,
+            reportable: false,
+        },
+        usm: UsmParams {
+            engine_id: eng.engine_id.clone(),
+            engine_boots: eng.engine_boots,
+            engine_time: eng.engine_time,
+            user_name: creds.user_name.clone(),
+            user_name_raw: creds.user_name_raw.clone(),
+        },
+        scoped: ScopedPdu {
+            context_engine_id: eng.engine_id.clone(),
+            pdu: Pdu {
+                kind: .Report,
+                request_id,
+                varbinds: [VarBind { oid: rep_oid, value: .Counter32(counter_val) }],
+            },
+        },
+    }
+    let wire_res = try encode_v3_message(msg, creds, [])
+    creds.wipe()
+    wire_res?
+}
+
+priv fn send_udp_reply(
+    fd: std.os.Fd,
+    addr: std.sys.SocketAddr,
+    wire: [u8],
+) needs { std.sys.Net } fails { Error } {
+    let _ = std.sys.Net.send_to(fd, addr, wire) catch { e => fail .Io(e) }
+}
+
+priv fn bind_nonblocking_udp_server(
+    addr: std.sys.SocketAddr,
+) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = std.sys.bind_udp(addr) catch { e => fail .Io(e) }
+    let nb_res = try std.sys.Net.set_nonblocking(fd, true)
+    if nb_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let poller_res = try open_fd_poller(fd.borrow())
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    (fd, poller)
+}
+
+// ---------------------------------------------------------------------------
+// Reusable SNMPv1 / SNMPv2c / SNMPv3 Trap & Inform Receiver (`TrapReceiver`)
+// ---------------------------------------------------------------------------
+
+/// Configuration for a reusable [[TrapReceiver]].
+/// Implements a redacted [[std.Show]] so USM user credentials are never printed.
+pub struct TrapReceiverConfig {
+    /// Allowed SNMPv1/v2c community byte strings (empty = accept any community).
+    pub communities: Vec<Vec<u8>> = [],
+    /// Authoritative local engine state used for SNMPv3 `InformRequest` engine discovery,
+    /// timeliness checks, and signed `Response` ACKs.
+    pub local_engine: Option<UsmEngineState> = .None,
+    /// USM credential table for authenticating/decrypting SNMPv3 Traps and Informs.
+    pub users: UsmUserTable = UsmUserTable.new(),
+    /// Enforce RFC 3414 §3.2.7a +/-150s time window on authenticated SNMPv3 `InformRequest`s.
+    pub check_time_window: bool = true,
+}
+
+pub impl std.Show for TrapReceiverConfig {
+    fn show(c: TrapReceiverConfig, mut out: str) {
+        out.push("TrapReceiverConfig { communities: ")
+        std.text.push_u64(mut out, c.communities.len())
+        out.push(", has_local_engine: ")
+        std.Show.show(c.local_engine is .Some(_), mut out)
+        out.push(", users: ")
+        std.Show.show(c.users, mut out)
+        out.push(" }")
+    }
+}
+
+/// Decoded SNMP notification returned by [[TrapReceiver.recv_one]].
+@derive(std.Eq, std.Show)
+pub enum ReceivedNotification {
+    TrapV1 {
+        source: std.sys.SocketAddr,
+        message: TrapV1Message,
+    },
+    TrapV2 {
+        source: std.sys.SocketAddr,
+        community: str,
+        community_bytes: Vec<u8>,
+        pdu: Pdu,
+    },
+    InformV2 {
+        source: std.sys.SocketAddr,
+        community: str,
+        community_bytes: Vec<u8>,
+        pdu: Pdu,
+    },
+    TrapV3 {
+        source: std.sys.SocketAddr,
+        message: V3Message,
+    },
+    InformV3 {
+        source: std.sys.SocketAddr,
+        message: V3Message,
+    },
+}
+
+/// Reusable, structurally linear UDP SNMP Trap & Inform Receiver (UDP 162 or ephemeral port).
+///
+/// Receives SNMPv1 Traps, SNMPv2c Traps/Informs, and SNMPv3 USM Traps/Informs. Automatically
+/// handles RFC 3414 §4 engine discovery probes and `NotInTimeWindows` resync Reports for SNMPv3
+/// Informs, and automatically transmits signed/encrypted `Response` ACKs for both v2c and v3
+/// `InformRequest`s. Must be explicitly released via [[TrapReceiver.close]].
+pub linear struct TrapReceiver {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv config: TrapReceiverConfig,
+    priv start_ns: u64,
+    priv salt_counter: u64,
+    priv unknown_engine_count: u32,
+    priv not_in_window_count: u32,
+    priv unknown_user_count: u32,
+    priv unsupported_sec_level_count: u32,
+    priv wrong_digest_count: u32,
+    priv decryption_error_count: u32,
+}
+
+/// Binds a non-blocking UDP [[TrapReceiver]] on `addr` (e.g. port 162 or ephemeral port 0).
+pub fn TrapReceiver.bind(
+    addr: std.sys.SocketAddr,
+    config: TrapReceiverConfig,
+) -> TrapReceiver needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let salt_init: u64 = random_u64()?
+    let (fd, poller) = bind_nonblocking_udp_server(addr)?
+    let cloned_comms: Vec<Vec<u8>> = Vec.with_capacity(config.communities.len())
+    for i in 0..config.communities.len() { cloned_comms.push(config.communities[i].clone()) }
+    TrapReceiver {
+        fd,
+        poller,
+        config: TrapReceiverConfig {
+            communities: cloned_comms,
+            local_engine: config.local_engine.clone(),
+            users: config.users.clone_table(),
+            check_time_window: config.check_time_window,
+        },
+        start_ns: std.perf.now_ns(),
+        salt_counter: salt_init,
+        unknown_engine_count: 0u32,
+        not_in_window_count: 0u32,
+        unknown_user_count: 0u32,
+        unsupported_sec_level_count: 0u32,
+        wrong_digest_count: 0u32,
+        decryption_error_count: 0u32,
+    }
+}
+
+/// Returns the local bound UDP port of `r`.
+pub fn TrapReceiver.local_port(r: TrapReceiver) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(r.fd) catch { e => fail .Io(e) }
+}
+
+/// Borrows the underlying UDP socket file descriptor (e.g. for `net.sockopt` tuning).
+pub fn TrapReceiver.borrow_fd(r: TrapReceiver) -> std.os.BorrowedFd from { r } {
+    r.fd.borrow()
+}
+
+/// Returns `r`'s local authoritative engine state with monotonically advanced `engine_time`.
+pub fn TrapReceiver.engine_state(r: TrapReceiver) -> Option<UsmEngineState> {
+    match r.config.local_engine {
+        .Some(e) => .Some(advance_engine_state(e, r.start_ns)),
+        .None => .None,
+    }
+}
+
+/// Waits up to `timeout_ms` (cumulative deadline) for one valid SNMPv1/v2c/v3 Trap or Inform.
+///
+/// Transparently replies to RFC 3414 engine-discovery probes and out-of-window Reports while
+/// continuing to wait within the remaining deadline, and automatically sends `Response` ACKs
+/// for received v2c and v3 `InformRequest`s. Returns `.None` on timeout.
+pub fn TrapReceiver.recv_one(
+    mut r: TrapReceiver,
+    timeout_ms: u32,
+) -> Option<ReceivedNotification> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let eff_ms: u64 = if timeout_ms == 0 { 1 } else { timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        if !wait_on_poller_deadline(mut r.poller, deadline_ns)? { return .None }
+
+        loop {
+            if std.perf.now_ns() >= deadline_ns { return .None }
+            rx.clear()
+            let recv_res = try std.sys.Net.recv_from(r.fd, mut rx, MAX_PACKET_LEN)
+            let info: std.sys.DatagramInfo = match recv_res {
+                .Ok(di) => di,
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                .Err(e) => fail .Io(e),
+            }
+            let any_res = try decode_any(rx.view_of())
+            let .Ok(any_msg) = any_res else { continue }
+
+            match any_msg {
+                .TrapV1(m) => {
+                    if !community_allowed(r.config.communities, m.effective_community_bytes().view_of()) {
+                        continue
+                    }
+                    return .Some(.TrapV1 { source: info.addr, message: m })
+                },
+                .V12(m) => {
+                    if !community_allowed(r.config.communities, m.effective_community_bytes().view_of()) {
+                        continue
+                    }
+                    match m.pdu.kind {
+                        .TrapV2 => {
+                            return .Some(.TrapV2 {
+                                source: info.addr,
+                                community: m.community,
+                                community_bytes: m.community_bytes,
+                                pdu: m.pdu,
+                            })
+                        },
+                        .InformRequest => {
+                            let ack_vbs: Vec<VarBind> = Vec.with_capacity(m.pdu.varbinds.len())
+                            for i in 0..m.pdu.varbinds.len() { ack_vbs.push(clone_vb(m.pdu.varbinds[i])) }
+                            let ack: Message = Message {
+                                version: m.version,
+                                community: m.community.clone(),
+                                community_bytes: m.community_bytes.clone(),
+                                pdu: Pdu {
+                                    kind: .Response,
+                                    request_id: m.pdu.request_id,
+                                    error_status: ERR_NO_ERROR,
+                                    error_index: 0,
+                                    varbinds: ack_vbs,
+                                },
+                            }
+                            let ack_wire: Vec<u8> = encode_message(ack)?
+                            send_udp_reply(r.fd, info.addr, ack_wire.view_of())?
+                            return .Some(.InformV2 {
+                                source: info.addr,
+                                community: m.community,
+                                community_bytes: m.community_bytes,
+                                pdu: m.pdu,
+                            })
+                        },
+                        _ => continue,
+                    }
+                },
+                .V3Raw { header, usm, scoped_plaintext, encrypted_pdu: _ } => {
+                    let req_id_hint: i32 = match scoped_plaintext {
+                        .Some(sp) => sp.pdu.request_id,
+                        .None => 0i32,
+                    }
+
+                    // 1) Engine-ID discovery probe for Inform senders (empty engineID + reportable)
+                    if usm.engine_id.len() == 0 {
+                        if header.reportable {
+                            if r.engine_state() is .Some(eng) && eng.engine_id.len() > 0 {
+                                r.unknown_engine_count = std.u32.saturating_add(r.unknown_engine_count, 1u32)
+                                let rep_wire: Vec<u8> = build_usm_report_wire(
+                                    header.msg_id,
+                                    req_id_hint,
+                                    OID_USM_STATS_UNKNOWN_ENGINE_IDS,
+                                    r.unknown_engine_count,
+                                    eng,
+                                )?
+                                send_udp_reply(r.fd, info.addr, rep_wire.view_of())?
+                            }
+                        }
+                        continue
+                    }
+
+                    // 2) Resolve USM user localized for the message's authoritative engine_id
+                    let user_res = try r.config.users.find_user_for_engine(
+                        usm.user_name_bytes().view_of(),
+                        usm.engine_id.view_of(),
+                    )
+                    let user_opt: Option<V3Credentials> = match user_res {
+                        .Ok(opt) => opt,
+                        .Err(_) => continue,
+                    }
+                    let .Some(user_creds) = user_opt else {
+                        // Unknown user: if reportable and engine_id differs from local_engine,
+                        // report unknownEngineIDs first (per RFC 3414 §3.2 item 3b); otherwise
+                        // report unknownUserNames.
+                        if header.reportable {
+                            if r.engine_state() is .Some(eng) && eng.engine_id.len() > 0 {
+                                if !std.bytes.eq(usm.engine_id.view_of(), eng.engine_id.view_of()) {
+                                    r.unknown_engine_count = std.u32.saturating_add(r.unknown_engine_count, 1u32)
+                                    let rep_wire: Vec<u8> = build_usm_report_wire(
+                                        header.msg_id,
+                                        req_id_hint,
+                                        OID_USM_STATS_UNKNOWN_ENGINE_IDS,
+                                        r.unknown_engine_count,
+                                        eng,
+                                    )?
+                                    send_udp_reply(r.fd, info.addr, rep_wire.view_of())?
+                                } else {
+                                    r.unknown_user_count = std.u32.saturating_add(r.unknown_user_count, 1u32)
+                                    let rep_wire: Vec<u8> = build_usm_report_wire(
+                                        header.msg_id,
+                                        req_id_hint,
+                                        OID_USM_STATS_UNKNOWN_USER_NAMES,
+                                        r.unknown_user_count,
+                                        eng,
+                                    )?
+                                    send_udp_reply(r.fd, info.addr, rep_wire.view_of())?
+                                }
+                            }
+                        }
+                        continue
+                    }
+
+                    // 3) Check security level requirement before MAC/decryption
+                    let sec_ok: bool = match user_creds.security_level {
+                        .NoAuthNoPriv => true,
+                        .AuthNoPriv => header.auth,
+                        .AuthPriv => header.auth && header.priv_flag,
+                    }
+                    if !sec_ok {
+                        user_creds.wipe()
+                        if header.reportable {
+                            if r.engine_state() is .Some(eng) && eng.engine_id.len() > 0 {
+                                r.unsupported_sec_level_count = std.u32.saturating_add(r.unsupported_sec_level_count, 1u32)
+                                let rep_wire: Vec<u8> = build_usm_report_wire(
+                                    header.msg_id,
+                                    req_id_hint,
+                                    OID_USM_STATS_UNSUPPORTED_SEC_LEVELS,
+                                    r.unsupported_sec_level_count,
+                                    eng,
+                                )?
+                                send_udp_reply(r.fd, info.addr, rep_wire.view_of())?
+                            }
+                        }
+                        continue
+                    }
+
+                    // 4) Authenticate & decrypt
+                    let msg: V3Message = decode_v3_message(rx.view_of(), user_creds, .None, false) catch {
+                        Error.AuthenticationFailed => {
+                            user_creds.wipe()
+                            if header.reportable {
+                                if r.engine_state() is .Some(eng) && eng.engine_id.len() > 0 {
+                                    if !std.bytes.eq(usm.engine_id.view_of(), eng.engine_id.view_of()) {
+                                        r.unknown_engine_count = std.u32.saturating_add(r.unknown_engine_count, 1u32)
+                                        let rep_wire: Vec<u8> = build_usm_report_wire(
+                                            header.msg_id,
+                                            req_id_hint,
+                                            OID_USM_STATS_UNKNOWN_ENGINE_IDS,
+                                            r.unknown_engine_count,
+                                            eng,
+                                        )?
+                                        send_udp_reply(r.fd, info.addr, rep_wire.view_of())?
+                                    } else {
+                                        r.wrong_digest_count = std.u32.saturating_add(r.wrong_digest_count, 1u32)
+                                        let rep_wire: Vec<u8> = build_usm_report_wire(
+                                            header.msg_id,
+                                            req_id_hint,
+                                            OID_USM_STATS_WRONG_DIGESTS,
+                                            r.wrong_digest_count,
+                                            eng,
+                                        )?
+                                        send_udp_reply(r.fd, info.addr, rep_wire.view_of())?
+                                    }
+                                }
+                            }
+                            continue
+                        },
+                        Error.DecryptionFailed => {
+                            user_creds.wipe()
+                            if header.reportable {
+                                if r.engine_state() is .Some(eng) && eng.engine_id.len() > 0 {
+                                    r.decryption_error_count = std.u32.saturating_add(r.decryption_error_count, 1u32)
+                                    let rep_wire: Vec<u8> = build_usm_report_wire(
+                                        header.msg_id,
+                                        req_id_hint,
+                                        OID_USM_STATS_DECRYPTION_ERRORS,
+                                        r.decryption_error_count,
+                                        eng,
+                                    )?
+                                    send_udp_reply(r.fd, info.addr, rep_wire.view_of())?
+                                }
+                            }
+                            continue
+                        },
+                        Error.Truncated
+                        | Error.BadTag { .. }
+                        | Error.BadLength
+                        | Error.IndefiniteLengthUnsupported
+                        | Error.BadOid
+                        | Error.BadInteger
+                        | Error.BadVersion
+                        | Error.UnsupportedSecurityModel { .. }
+                        | Error.BadSecurityParameters
+                        | Error.EngineIdMismatch
+                        | Error.NotInTimeWindow
+                        | Error.UnknownEngineId
+                        | Error.BadAuthKey
+                        | Error.BadPrivKey => {
+                            user_creds.wipe()
+                            continue
+                        },
+                        e => {
+                            user_creds.wipe()
+                            fail e
+                        },
+                    }
+
+                    // 5) Dispatch TrapV2 vs InformRequest
+                    match msg.scoped.pdu.kind {
+                        .TrapV2 => {
+                            user_creds.wipe()
+                            return .Some(.TrapV3 { source: info.addr, message: msg })
+                        },
+                        .InformRequest => {
+                            let .Some(eng) = r.engine_state() else {
+                                user_creds.wipe()
+                                continue
+                            }
+                            if eng.engine_id.len() == 0 {
+                                user_creds.wipe()
+                                continue
+                            }
+                            if !std.bytes.eq(msg.usm.engine_id.view_of(), eng.engine_id.view_of()) {
+                                user_creds.wipe()
+                                if msg.header.reportable {
+                                    r.unknown_engine_count = std.u32.saturating_add(r.unknown_engine_count, 1u32)
+                                    let rep_wire: Vec<u8> = build_usm_report_wire(
+                                        msg.header.msg_id,
+                                        msg.scoped.pdu.request_id,
+                                        OID_USM_STATS_UNKNOWN_ENGINE_IDS,
+                                        r.unknown_engine_count,
+                                        eng,
+                                    )?
+                                    send_udp_reply(r.fd, info.addr, rep_wire.view_of())?
+                                }
+                                continue
+                            }
+                            if r.config.check_time_window
+                                && msg.header.auth
+                                && !check_time_window(
+                                    eng.engine_boots,
+                                    eng.engine_time,
+                                    msg.usm.engine_boots,
+                                    msg.usm.engine_time,
+                                )
+                            {
+                                r.not_in_window_count = std.u32.saturating_add(r.not_in_window_count, 1u32)
+                                if msg.header.reportable {
+                                    let rep_res = try build_usm_auth_report_wire(
+                                        msg.header.msg_id,
+                                        msg.scoped.pdu.request_id,
+                                        OID_USM_STATS_NOT_IN_TIME_WINDOWS,
+                                        r.not_in_window_count,
+                                        eng,
+                                        user_creds,
+                                    )
+                                    user_creds.wipe()
+                                    let rep_wire: Vec<u8> = rep_res?
+                                    send_udp_reply(r.fd, info.addr, rep_wire.view_of())?
+                                } else {
+                                    user_creds.wipe()
+                                }
+                                continue
+                            }
+
+                            // Send signed/encrypted Response ACK echoing request_id & varbinds!
+                            let ack_vbs: Vec<VarBind> = Vec.with_capacity(msg.scoped.pdu.varbinds.len())
+                            for i in 0..msg.scoped.pdu.varbinds.len() {
+                                ack_vbs.push(clone_vb(msg.scoped.pdu.varbinds[i]))
+                            }
+                            let ack_msg: V3Message = V3Message {
+                                header: V3Header {
+                                    msg_id: msg.header.msg_id,
+                                    max_size: msg.header.max_size,
+                                    auth: msg.header.auth,
+                                    priv_flag: msg.header.priv_flag,
+                                    reportable: false,
+                                },
+                                usm: UsmParams {
+                                    engine_id: eng.engine_id.clone(),
+                                    engine_boots: eng.engine_boots,
+                                    engine_time: eng.engine_time,
+                                    user_name: user_creds.user_name.clone(),
+                                    user_name_raw: user_creds.user_name_raw.clone(),
+                                },
+                                scoped: ScopedPdu {
+                                    context_engine_id: eng.engine_id.clone(),
+                                    context_name: msg.scoped.context_name.clone(),
+                                    context_name_raw: msg.scoped.context_name_raw.clone(),
+                                    pdu: Pdu {
+                                        kind: .Response,
+                                        request_id: msg.scoped.pdu.request_id,
+                                        error_status: ERR_NO_ERROR,
+                                        error_index: 0,
+                                        varbinds: ack_vbs,
+                                    },
+                                },
+                            }
+                            let (next_c, salt) = next_server_salt(
+                                mut r.salt_counter,
+                                user_creds.priv_protocol,
+                                eng.engine_boots,
+                            )
+                            r.salt_counter = next_c
+                            let enc_res = try encode_v3_message(ack_msg, user_creds, salt)
+                            user_creds.wipe()
+                            let ack_wire: Vec<u8> = enc_res?
+                            send_udp_reply(r.fd, info.addr, ack_wire.view_of())?
+                            return .Some(.InformV3 { source: info.addr, message: msg })
+                        },
+                        _ => {
+                            user_creds.wipe()
+                            continue
+                        },
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Wipes all stored USM user secrets and closes `r`'s poller and UDP socket.
+pub fn TrapReceiver.close(move r: TrapReceiver) needs { std.sys.Net, std.sys.Poll } {
+    let TrapReceiver {
+        fd,
+        poller,
+        config,
+        start_ns: _,
+        salt_counter: _,
+        unknown_engine_count: _,
+        not_in_window_count: _,
+        unknown_user_count: _,
+        unsupported_sec_level_count: _,
+        wrong_digest_count: _,
+        decryption_error_count: _,
+    } = move r
+    config.users.wipe()
+    close_udp_and_poller(move fd, mut poller)
+}
+
+// ---------------------------------------------------------------------------
+// Reusable SNMPv1 / SNMPv2c / SNMPv3 Command Responder (`Agent` & `AgentHandler`)
+// ---------------------------------------------------------------------------
+
+/// Metadata passed to [[AgentHandler.handle]] describing the authenticated SNMP request.
+@derive(std.Eq, std.Show)
+pub struct AgentRequestContext {
+    pub version: Version,
+    pub peer: Option<std.sys.SocketAddr> = .None,
+    pub community: str = "",
+    pub community_bytes: Vec<u8> = [],
+    pub user_name: str = "",
+    pub security_level: SecurityLevel = .NoAuthNoPriv,
+    pub context_name: str = "",
+}
+
+/// Reusable SNMP Command Responder handler trait implemented by callers of [[Agent]] and [[TcpAgent]].
+pub trait AgentHandler {
+    /// Processes an incoming SNMP `GetRequest`, `GetNextRequest`, `GetBulkRequest`, or `SetRequest`
+    /// PDU and returns the `Response` [[Pdu]] (preserving `req.request_id`).
+    fn handle(mut h: Self, ctx: AgentRequestContext, req: Pdu) -> Pdu;
+}
+
+/// Ready-to-use sorted in-memory MIB responder implementing [[AgentHandler]] for `Get`,
+/// `GetNext`, `GetBulk` (`non-repeaters` + `max-repetitions`), and `Set`.
+@derive(std.Eq, std.Show)
+pub struct MemoryMibHandler {
+    pub entries: Vec<VarBind> = [],
+    pub allow_set: bool = true,
+    /// Optional artificial varbind cap per response (`0` = unlimited); when exceeded on `GetBulk`,
+    /// replies with `ERR_TOO_BIG` so callers/tests can verify RFC 3416 `ERR_TOO_BIG` recovery.
+    pub max_varbinds_per_response: u64 = 0,
+}
+
+/// Builds a [[MemoryMibHandler]] sorting `entries` into ascending [[Oid.compare]] order.
+pub fn MemoryMibHandler.new(move entries: Vec<VarBind>) -> MemoryMibHandler {
+    let h: MemoryMibHandler = MemoryMibHandler {}
+    for vb in move entries { h.insert(move vb) }
+    h
+}
+
+/// Inserts or updates `vb` in `h.entries` maintaining ascending [[Oid.compare]] order.
+pub fn MemoryMibHandler.insert(mut h: MemoryMibHandler, move vb: VarBind) {
+    for i in 0..h.entries.len() {
+        match Oid.compare(h.entries[i].oid, vb.oid) {
+            .Equal => {
+                h.entries[i] = move vb
+                return
+            },
+            .Greater => {
+                let tail: Vec<VarBind> = Vec.with_capacity(h.entries.len() + 1)
+                for j in 0..i { tail.push(clone_vb(h.entries[j])) }
+                tail.push(move vb)
+                for j in i..h.entries.len() { tail.push(clone_vb(h.entries[j])) }
+                h.entries = move tail
+                return
+            },
+            .Less => (),
+        }
+    }
+    h.entries.push(move vb)
+}
+
+pub impl AgentHandler for MemoryMibHandler {
+    fn handle(mut h: MemoryMibHandler, ctx: AgentRequestContext, req: Pdu) -> Pdu {
+        match req.kind {
+            .GetRequest => {
+                let out: Vec<VarBind> = Vec.with_capacity(req.varbinds.len())
+                for i in 0..req.varbinds.len() {
+                    let found: Option<VarBind> = .None
+                    for j in 0..h.entries.len() {
+                        if h.entries[j].oid == req.varbinds[i].oid {
+                            found = .Some(clone_vb(h.entries[j]))
+                            break
+                        }
+                    }
+                    match move found {
+                        .Some(vb) => out.push(move vb),
+                        .None => {
+                            if ctx.version is .V1 {
+                                return Pdu {
+                                    kind: .Response,
+                                    request_id: req.request_id,
+                                    error_status: ERR_NO_SUCH_NAME,
+                                    error_index: (i + 1u64).to_i32(),
+                                    varbinds: clone_vbs(req.varbinds),
+                                }
+                            }
+                            out.push(VarBind { oid: req.varbinds[i].oid.copy_owned(), value: .NoSuchInstance })
+                        },
+                    }
+                }
+                Pdu { kind: .Response, request_id: req.request_id, varbinds: out }
+            },
+            .GetNextRequest => {
+                let out: Vec<VarBind> = Vec.with_capacity(req.varbinds.len())
+                for i in 0..req.varbinds.len() {
+                    match mock_find_next(h.entries, req.varbinds[i].oid) {
+                        .Some(vb) => out.push(move vb),
+                        .None => {
+                            if ctx.version is .V1 {
+                                return Pdu {
+                                    kind: .Response,
+                                    request_id: req.request_id,
+                                    error_status: ERR_NO_SUCH_NAME,
+                                    error_index: (i + 1u64).to_i32(),
+                                    varbinds: clone_vbs(req.varbinds),
+                                }
+                            }
+                            out.push(VarBind { oid: req.varbinds[i].oid.copy_owned(), value: .EndOfMibView })
+                        },
+                    }
+                }
+                Pdu { kind: .Response, request_id: req.request_id, varbinds: out }
+            },
+            .GetBulkRequest => {
+                let nr_u16: u16 = if req.error_status < 0 { 0u16 }
+                    else if req.error_status > 65_535 { 65_535u16 }
+                    else { req.error_status.to_u16() }
+                let mr_u16: u16 = if req.error_index < 0 { 0u16 }
+                    else if req.error_index > 65_535 { 65_535u16 }
+                    else { req.error_index.to_u16() }
+                let oids: Vec<Oid> = Vec.with_capacity(req.varbinds.len())
+                for i in 0..req.varbinds.len() { oids.push(req.varbinds[i].oid.copy_owned()) }
+                let out: Vec<VarBind> = mock_get_bulk_impl(h.entries, nr_u16, mr_u16, oids)
+                if h.max_varbinds_per_response > 0 && out.len() > h.max_varbinds_per_response {
+                    return Pdu {
+                        kind: .Response,
+                        request_id: req.request_id,
+                        error_status: ERR_TOO_BIG,
+                        error_index: 0,
+                        varbinds: [],
+                    }
+                }
+                Pdu { kind: .Response, request_id: req.request_id, varbinds: out }
+            },
+            .SetRequest => {
+                if !h.allow_set {
+                    return Pdu {
+                        kind: .Response,
+                        request_id: req.request_id,
+                        error_status: ERR_READ_ONLY,
+                        error_index: 1,
+                        varbinds: clone_vbs(req.varbinds),
+                    }
+                }
+                let out: Vec<VarBind> = Vec.with_capacity(req.varbinds.len())
+                for i in 0..req.varbinds.len() {
+                    let vb: VarBind = clone_vb(req.varbinds[i])
+                    h.insert(clone_vb(vb))
+                    out.push(move vb)
+                }
+                Pdu { kind: .Response, request_id: req.request_id, varbinds: out }
+            },
+            _ => Pdu {
+                kind: .Response,
+                request_id: req.request_id,
+                error_status: ERR_GEN_ERR,
+                error_index: 0,
+                varbinds: [],
+            },
+        }
+    }
+}
+
+/// Configuration for reusable UDP [[Agent]] and RFC 3430 TCP [[TcpAgent]] Command Responders.
+/// Implements a redacted [[std.Show]] so USM credentials are never printed.
+pub struct AgentConfig {
+    /// Allowed SNMPv1/v2c community byte strings (empty = allow any community).
+    pub communities: Vec<Vec<u8>> = [],
+    /// Local authoritative SNMPv3 engine state (required to respond to SNMPv3 requests).
+    pub local_engine: Option<UsmEngineState> = .None,
+    /// USM credential table for authenticating/decrypting SNMPv3 requests.
+    pub users: UsmUserTable = UsmUserTable.new(),
+    /// Enforce RFC 3414 §3.2.7a +/-150s timeliness window on authenticated SNMPv3 requests.
+    pub check_time_window: bool = true,
+    /// Maximum encoded response packet size in bytes (returns `ERR_TOO_BIG` when exceeded).
+    pub max_response_bytes: u64 = 65_507,
+}
+
+pub impl std.Show for AgentConfig {
+    fn show(c: AgentConfig, mut out: str) {
+        out.push("AgentConfig { communities: ")
+        std.text.push_u64(mut out, c.communities.len())
+        out.push(", has_local_engine: ")
+        std.Show.show(c.local_engine is .Some(_), mut out)
+        out.push(", users: ")
+        std.Show.show(c.users, mut out)
+        out.push(", max_response_bytes: ")
+        std.text.push_u64(mut out, c.max_response_bytes)
+        out.push(" }")
+    }
+}
+
+/// Shared SNMPv1/v2c/v3 Command Responder state machine used by both UDP [[Agent]] and TCP [[TcpAgent]].
+priv struct AgentCore {
+    config: AgentConfig,
+    start_ns: u64,
+    salt_counter: u64,
+    unknown_engine_count: u32,
+    not_in_window_count: u32,
+    unknown_user_count: u32,
+    unsupported_sec_level_count: u32,
+    wrong_digest_count: u32,
+    decryption_error_count: u32,
+}
+
+priv fn agent_core_new(config: AgentConfig) -> AgentCore needs { std.sys.Random } fails { Error } {
+    let salt_init: u64 = random_u64()?
+    let cloned_comms: Vec<Vec<u8>> = Vec.with_capacity(config.communities.len())
+    for i in 0..config.communities.len() { cloned_comms.push(config.communities[i].clone()) }
+    AgentCore {
+        config: AgentConfig {
+            communities: cloned_comms,
+            local_engine: config.local_engine.clone(),
+            users: config.users.clone_table(),
+            check_time_window: config.check_time_window,
+            max_response_bytes: config.max_response_bytes,
+        },
+        start_ns: std.perf.now_ns(),
+        salt_counter: salt_init,
+        unknown_engine_count: 0u32,
+        not_in_window_count: 0u32,
+        unknown_user_count: 0u32,
+        unsupported_sec_level_count: 0u32,
+        wrong_digest_count: 0u32,
+        decryption_error_count: 0u32,
+    }
+}
+
+priv fn agent_core_engine_state(core: AgentCore) -> Option<UsmEngineState> {
+    match core.config.local_engine {
+        .Some(e) => .Some(advance_engine_state(e, core.start_ns)),
+        .None => .None,
+    }
+}
+
+priv fn agent_core_wipe(mut core: AgentCore) {
+    core.config.users.wipe()
+}
+
+/// Processes one incoming BER-encoded SNMP wire packet and returns the BER-encoded response (or
+/// RFC 3414 USM `Report` PDU), or `.None` if the packet should be silently dropped.
+priv fn agent_core_process_wire<H: AgentHandler>(
+    mut core: AgentCore,
+    wire: [u8],
+    peer: Option<std.sys.SocketAddr>,
+    mut handler: H,
+) -> Option<Vec<u8>> fails { Error } {
+    let any_res = try decode_any(wire)
+    let .Ok(any_msg) = any_res else { return .None }
+
+    match move any_msg {
+        .TrapV1(_) => .None,
+        .V12(msg) => {
+            if !community_allowed(core.config.communities, msg.effective_community_bytes().view_of()) {
+                return .None
+            }
+            if !(msg.pdu.kind is .GetRequest | .GetNextRequest | .GetBulkRequest | .SetRequest) {
+                return .None
+            }
+            if msg.version is .V1 && msg.pdu.kind is .GetBulkRequest {
+                return .None
+            }
+            let req_id: i32 = msg.pdu.request_id
+            let ctx: AgentRequestContext = AgentRequestContext {
+                version: msg.version,
+                peer,
+                community: msg.community.clone(),
+                community_bytes: msg.community_bytes.clone(),
+            }
+            let resp_pdu: Pdu = handler.handle(ctx, msg.pdu)
+            resp_pdu.kind = .Response
+            resp_pdu.request_id = req_id
+            let resp_msg: Message = Message {
+                version: msg.version,
+                community: msg.community.clone(),
+                community_bytes: msg.community_bytes.clone(),
+                pdu: resp_pdu,
+            }
+            let max_bytes: u64 = if core.config.max_response_bytes == 0 {
+                MAX_PACKET_LEN
+            } else {
+                core.config.max_response_bytes
+            }
+            let out: Vec<u8> = encode_message(resp_msg) catch {
+                Error.PacketTooLarge => [],
+                e => fail e,
+            }
+            if out.len() > 0 && out.len() <= max_bytes {
+                return .Some(move out)
+            }
+            let too_big: Message = Message {
+                version: msg.version,
+                community: msg.community,
+                community_bytes: msg.community_bytes,
+                pdu: Pdu {
+                    kind: .Response,
+                    request_id: req_id,
+                    error_status: ERR_TOO_BIG,
+                    error_index: 0,
+                    varbinds: [],
+                },
+            }
+            .Some(encode_message(too_big)?)
+        },
+        .V3Raw { header, usm, scoped_plaintext, encrypted_pdu: _ } => {
+            let .Some(eng) = agent_core_engine_state(core) else { return .None }
+            if eng.engine_id.len() == 0 { return .None }
+            let req_id_hint: i32 = match scoped_plaintext {
+                .Some(sp) => sp.pdu.request_id,
+                .None => 0i32,
+            }
+
+            // RFC 3414 §3.2 item 3b & §4: unknown/empty engine ID -> usmStatsUnknownEngineIDs Report
+            if usm.engine_id.len() == 0 || !std.bytes.eq(usm.engine_id.view_of(), eng.engine_id.view_of()) {
+                core.unknown_engine_count = std.u32.saturating_add(core.unknown_engine_count, 1u32)
+                if header.reportable {
+                    return .Some(build_usm_report_wire(
+                        header.msg_id,
+                        req_id_hint,
+                        OID_USM_STATS_UNKNOWN_ENGINE_IDS,
+                        core.unknown_engine_count,
+                        eng,
+                    )?)
+                }
+                return .None
+            }
+
+            // RFC 3414 §3.2 item 3c: user lookup
+            let user_opt: Option<V3Credentials> = core.config.users.find_user_for_engine(
+                usm.user_name_bytes().view_of(),
+                eng.engine_id.view_of(),
+            )?
+            let .Some(user_creds) = user_opt else {
+                core.unknown_user_count = std.u32.saturating_add(core.unknown_user_count, 1u32)
+                if header.reportable {
+                    return .Some(build_usm_report_wire(
+                        header.msg_id,
+                        req_id_hint,
+                        OID_USM_STATS_UNKNOWN_USER_NAMES,
+                        core.unknown_user_count,
+                        eng,
+                    )?)
+                }
+                return .None
+            }
+
+            // RFC 3414 §3.2 item 5: security level check
+            let sec_ok: bool = match user_creds.security_level {
+                .NoAuthNoPriv => true,
+                .AuthNoPriv => header.auth,
+                .AuthPriv => header.auth && header.priv_flag,
+            }
+            if !sec_ok {
+                user_creds.wipe()
+                core.unsupported_sec_level_count = std.u32.saturating_add(core.unsupported_sec_level_count, 1u32)
+                if header.reportable {
+                    return .Some(build_usm_report_wire(
+                        header.msg_id,
+                        req_id_hint,
+                        OID_USM_STATS_UNSUPPORTED_SEC_LEVELS,
+                        core.unsupported_sec_level_count,
+                        eng,
+                    )?)
+                }
+                return .None
+            }
+
+            // RFC 3414 §3.2 items 6 & 8: authentication & decryption
+            let req_msg: V3Message = decode_v3_message(wire, user_creds, .None, false) catch {
+                Error.AuthenticationFailed => {
+                    user_creds.wipe()
+                    core.wrong_digest_count = std.u32.saturating_add(core.wrong_digest_count, 1u32)
+                    if header.reportable {
+                        return .Some(build_usm_report_wire(
+                            header.msg_id,
+                            req_id_hint,
+                            OID_USM_STATS_WRONG_DIGESTS,
+                            core.wrong_digest_count,
+                            eng,
+                        )?)
+                    }
+                    return .None
+                },
+                Error.DecryptionFailed => {
+                    user_creds.wipe()
+                    core.decryption_error_count = std.u32.saturating_add(core.decryption_error_count, 1u32)
+                    if header.reportable {
+                        return .Some(build_usm_report_wire(
+                            header.msg_id,
+                            req_id_hint,
+                            OID_USM_STATS_DECRYPTION_ERRORS,
+                            core.decryption_error_count,
+                            eng,
+                        )?)
+                    }
+                    return .None
+                },
+                Error.Truncated
+                | Error.BadTag { .. }
+                | Error.BadLength
+                | Error.IndefiniteLengthUnsupported
+                | Error.BadOid
+                | Error.BadInteger
+                | Error.BadVersion
+                | Error.UnsupportedSecurityModel { .. }
+                | Error.BadSecurityParameters
+                | Error.EngineIdMismatch
+                | Error.NotInTimeWindow
+                | Error.UnknownEngineId
+                | Error.BadAuthKey
+                | Error.BadPrivKey => {
+                    user_creds.wipe()
+                    return .None
+                },
+                e => {
+                    user_creds.wipe()
+                    fail e
+                },
+            }
+
+            // RFC 3414 §3.2 item 7a: authoritative timeliness check -> authenticated NotInTimeWindows Report
+            if core.config.check_time_window
+                && req_msg.header.auth
+                && !check_time_window(
+                    eng.engine_boots,
+                    eng.engine_time,
+                    req_msg.usm.engine_boots,
+                    req_msg.usm.engine_time,
+                )
+            {
+                core.not_in_window_count = std.u32.saturating_add(core.not_in_window_count, 1u32)
+                let rep_res: Result<Option<Vec<u8>>, Error> = if req_msg.header.reportable {
+                    match move (try build_usm_auth_report_wire(
+                        req_msg.header.msg_id,
+                        req_msg.scoped.pdu.request_id,
+                        OID_USM_STATS_NOT_IN_TIME_WINDOWS,
+                        core.not_in_window_count,
+                        eng,
+                        user_creds,
+                    )) {
+                        .Ok(w) => .Ok(.Some(move w)),
+                        .Err(e) => .Err(e),
+                    }
+                } else {
+                    .Ok(.None)
+                }
+                user_creds.wipe()
+                return rep_res?
+            }
+
+            if !(req_msg.scoped.pdu.kind is .GetRequest | .GetNextRequest | .GetBulkRequest | .SetRequest) {
+                user_creds.wipe()
+                return .None
+            }
+
+            let req_id: i32 = req_msg.scoped.pdu.request_id
+            let ctx: AgentRequestContext = AgentRequestContext {
+                version: .V3,
+                peer,
+                user_name: req_msg.usm.user_name.clone(),
+                security_level: user_creds.security_level,
+                context_name: req_msg.scoped.context_name.clone(),
+            }
+            let resp_pdu: Pdu = handler.handle(ctx, req_msg.scoped.pdu)
+            resp_pdu.kind = .Response
+            resp_pdu.request_id = req_id
+
+            let resp_msg: V3Message = V3Message {
+                header: V3Header {
+                    msg_id: req_msg.header.msg_id,
+                    max_size: req_msg.header.max_size,
+                    auth: req_msg.header.auth,
+                    priv_flag: req_msg.header.priv_flag,
+                    reportable: false,
+                },
+                usm: UsmParams {
+                    engine_id: eng.engine_id.clone(),
+                    engine_boots: eng.engine_boots,
+                    engine_time: eng.engine_time,
+                    user_name: user_creds.user_name.clone(),
+                    user_name_raw: user_creds.user_name_raw.clone(),
+                },
+                scoped: ScopedPdu {
+                    context_engine_id: eng.engine_id.clone(),
+                    context_name: req_msg.scoped.context_name.clone(),
+                    context_name_raw: req_msg.scoped.context_name_raw.clone(),
+                    pdu: resp_pdu,
+                },
+            }
+            let (next_c, salt) = next_server_salt(
+                mut core.salt_counter,
+                user_creds.priv_protocol,
+                eng.engine_boots,
+            )
+            core.salt_counter = next_c
+            let cfg_max: u64 = if core.config.max_response_bytes == 0 {
+                MAX_PACKET_LEN
+            } else {
+                core.config.max_response_bytes
+            }
+            let peer_max: u64 = req_msg.header.max_size.to_u64()
+            let eff_max: u64 = if peer_max < cfg_max { peer_max } else { cfg_max }
+
+            let final_out: Result<Option<Vec<u8>>, Error> = try {
+                let out: Vec<u8> = encode_v3_message(resp_msg, user_creds, salt) catch {
+                    Error.PacketTooLarge => [],
+                    e => fail e,
+                }
+                if out.len() > 0 && out.len() <= eff_max {
+                    .Some(move out)
+                } else {
+                    let (next_c2, salt2) = next_server_salt(
+                        mut core.salt_counter,
+                        user_creds.priv_protocol,
+                        eng.engine_boots,
+                    )
+                    core.salt_counter = next_c2
+                    let tb_msg: V3Message = V3Message {
+                        header: V3Header {
+                            msg_id: req_msg.header.msg_id,
+                            max_size: req_msg.header.max_size,
+                            auth: req_msg.header.auth,
+                            priv_flag: req_msg.header.priv_flag,
+                            reportable: false,
+                        },
+                        usm: UsmParams {
+                            engine_id: eng.engine_id.clone(),
+                            engine_boots: eng.engine_boots,
+                            engine_time: eng.engine_time,
+                            user_name: user_creds.user_name.clone(),
+                            user_name_raw: user_creds.user_name_raw.clone(),
+                        },
+                        scoped: ScopedPdu {
+                            context_engine_id: eng.engine_id.clone(),
+                            context_name: req_msg.scoped.context_name.clone(),
+                            context_name_raw: req_msg.scoped.context_name_raw.clone(),
+                            pdu: Pdu {
+                                kind: .Response,
+                                request_id: req_id,
+                                error_status: ERR_TOO_BIG,
+                                error_index: 0,
+                                varbinds: [],
+                            },
+                        },
+                    }
+                    let tb_wire: Vec<u8> = encode_v3_message(tb_msg, user_creds, salt2)?
+                    .Some(move tb_wire)
+                }
+            }
+            user_creds.wipe()
+            final_out?
+        },
+    }
+}
+
+/// Reusable, structurally linear SNMPv1/SNMPv2c/SNMPv3 UDP Command Responder (`Agent`).
+///
+/// Serves `Get`, `GetNext`, `GetBulk`, and `Set` via a caller-supplied [[AgentHandler]], and
+/// automatically emits RFC 3414 USM `usmStatsUnknownEngineIDs` discovery Reports and
+/// `usmStatsNotInTimeWindows` Reports. Must be explicitly released via [[Agent.close]].
+pub linear struct Agent {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv core: AgentCore,
+}
+
+/// Binds a non-blocking UDP SNMP [[Agent]] on `addr` (port `0` selects an ephemeral port).
+pub fn Agent.bind(
+    addr: std.sys.SocketAddr,
+    config: AgentConfig,
+) -> Agent needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let core: AgentCore = agent_core_new(config)?
+    let (fd, poller) = bind_nonblocking_udp_server(addr) catch {
+        e => {
+            agent_core_wipe(mut core)
+            fail e
+        }
+    }
+    Agent { fd, poller, core }
+}
+
+/// Returns the local bound UDP port of `a`.
+pub fn Agent.local_port(a: Agent) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(a.fd) catch { e => fail .Io(e) }
+}
+
+/// Borrows the underlying UDP socket file descriptor (e.g. for `net.sockopt` tuning).
+pub fn Agent.borrow_fd(a: Agent) -> std.os.BorrowedFd from { a } {
+    a.fd.borrow()
+}
+
+/// Returns `a`'s authoritative SNMPv3 engine state with monotonically advanced `engine_time`.
+pub fn Agent.engine_state(a: Agent) -> Option<UsmEngineState> {
+    agent_core_engine_state(a.core)
+}
+
+/// Waits up to `timeout_ms` for one SNMP request datagram, dispatches it (including RFC 3414 USM
+/// Reports or [[AgentHandler.handle]]), and sends the reply. Returns `true` when a response was
+/// transmitted, or `false` on timeout.
+pub fn Agent.serve_once<H: AgentHandler>(
+    mut a: Agent,
+    mut handler: H,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let eff_ms: u64 = if timeout_ms == 0 { 1 } else { timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        if !wait_on_poller_deadline(mut a.poller, deadline_ns)? { return false }
+
+        loop {
+            if std.perf.now_ns() >= deadline_ns { return false }
+            rx.clear()
+            let recv_res = try std.sys.Net.recv_from(a.fd, mut rx, MAX_PACKET_LEN)
+            let info: std.sys.DatagramInfo = match recv_res {
+                .Ok(di) => di,
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                .Err(e) => fail .Io(e),
+            }
+            if agent_core_process_wire(mut a.core, rx.view_of(), .Some(info.addr), mut handler)? is .Some(reply_wire) {
+                let _ = std.sys.Net.send_to(a.fd, info.addr, reply_wire.view_of()) catch {
+                    e => fail .Io(e)
+                }
+                return true
+            }
+        }
+    }
+}
+
+/// Serves up to `count` SNMP request datagrams within a single cumulative `timeout_ms` deadline,
+/// returning the number of responses transmitted.
+pub fn Agent.serve_n<H: AgentHandler>(
+    mut a: Agent,
+    mut handler: H,
+    count: u64,
+    timeout_ms: u32,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let eff_ms: u64 = if timeout_ms == 0 { 1 } else { timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let served: u64 = 0
+
+    while served < count {
+        if !wait_on_poller_deadline(mut a.poller, deadline_ns)? { break }
+
+        loop {
+            if served >= count || std.perf.now_ns() >= deadline_ns { break }
+            rx.clear()
+            let recv_res = try std.sys.Net.recv_from(a.fd, mut rx, MAX_PACKET_LEN)
+            let info: std.sys.DatagramInfo = match recv_res {
+                .Ok(di) => di,
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                .Err(e) => fail .Io(e),
+            }
+            if agent_core_process_wire(mut a.core, rx.view_of(), .Some(info.addr), mut handler)? is .Some(reply_wire) {
+                let _ = std.sys.Net.send_to(a.fd, info.addr, reply_wire.view_of()) catch {
+                    e => fail .Io(e)
+                }
+                served += 1
+            }
+        }
+    }
+    served
+}
+
+/// Wipes all USM secrets and closes `a`'s poller and UDP socket.
+pub fn Agent.close(move a: Agent) needs { std.sys.Net, std.sys.Poll } {
+    let Agent { fd, poller, core } = move a
+    agent_core_wipe(mut core)
+    close_udp_and_poller(move fd, mut poller)
+}

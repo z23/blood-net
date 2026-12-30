@@ -1,0 +1,1040 @@
+/// RFC 3430 SNMP over TCP transport: exact BER stream framer ([[BerStream]]), linear
+/// v1/v2c/v3 [[TcpClient]], and reusable [[TcpAgent]] (`namespace net.snmp`).
+///
+/// Zero FFI. Uses Blood's `std.sys.Net`, `std.sys.Poll`, and `std.sys.Random` with persistent
+/// pollers, write-only `Interest.of(.Writable)` waits, `was_interrupted()` EINTR retries,
+/// cumulative deadlines, `borrow_fd()`, and in-place secret wiping.
+namespace net.snmp
+
+// ---------------------------------------------------------------------------
+// RFC 3430 Incremental BER Message Framer (`BerStream`)
+// ---------------------------------------------------------------------------
+
+/// Incremental ASN.1 BER `SEQUENCE` message framer for RFC 3430 SNMP over TCP.
+///
+/// Delimits consecutive SNMP messages directly by their strict minimal BER outer `SEQUENCE`
+/// length without any extra framing header, and shifts consumed bytes using `std.bytes.Bytes.consume`.
+pub struct BerStream {
+    priv buf: std.bytes.Bytes,
+    priv max_frame_len: u64,
+    priv max_buf_len: u64,
+}
+
+/// Creates a [[BerStream]] with default `MAX_PACKET_LEN` (65,535-byte) frame limit.
+pub fn BerStream.new() -> BerStream {
+    BerStream.with_max_frame_len(MAX_PACKET_LEN)
+}
+
+/// Creates a [[BerStream]] capping individual BER frames at `max_frame_len` bytes.
+pub fn BerStream.with_max_frame_len(max_frame_len: u64) -> BerStream {
+    let eff_max: u64 = if max_frame_len < 16 { 16 } else { max_frame_len }
+    let cap_buf: u64 = std.u64.saturating_add(eff_max, eff_max)
+    BerStream {
+        buf: std.bytes.Bytes.with_capacity(if eff_max < 4096 { eff_max } else { 4096 }),
+        max_frame_len: eff_max,
+        max_buf_len: cap_buf,
+    }
+}
+
+/// Returns the number of currently buffered bytes in `s`.
+pub fn BerStream.len(s: BerStream) -> u64 {
+    s.buf.len()
+}
+
+/// Returns `true` when `s` holds no buffered bytes.
+pub fn BerStream.is_empty(s: BerStream) -> bool {
+    s.buf.len() == 0
+}
+
+/// Clears all buffered bytes in `s`.
+pub fn BerStream.clear(mut s: BerStream) {
+    s.buf.clear()
+}
+
+priv fn BerStream.remaining_buf_cap(s: BerStream) -> u64 {
+    if s.buf.len() >= s.max_buf_len { 0u64 } else { s.max_buf_len - s.buf.len() }
+}
+
+/// Appends `chunk` into `s`'s internal buffer, failing `.PacketTooLarge` if the buffer cap would
+/// be exceeded.
+pub fn BerStream.push(mut s: BerStream, chunk: [u8]) fails { Error } {
+    if chunk.len() > s.remaining_buf_cap() { fail .PacketTooLarge }
+    s.buf.push_bytes(chunk)
+}
+
+/// Extracts the next complete BER-framed SNMP message from `s`, returning `.None` if more bytes
+/// are needed. Fails on non-`SEQUENCE` tags, indefinite/non-minimal BER lengths, or oversized frames.
+pub fn BerStream.next_frame(mut s: BerStream) -> Option<Vec<u8>> fails { Error } {
+    let .Some(total) = peek_ber_frame_len(s.buf.view_of(), s.max_frame_len)? else {
+        return .None
+    }
+    if s.buf.len() < total { return .None }
+    let frame: Vec<u8> = copy_vec(s.buf.view_of()[0..total])
+    std.bytes.Bytes.consume(mut s.buf, total)
+    .Some(move frame)
+}
+
+// ---------------------------------------------------------------------------
+// Low-level Non-blocking TCP Helpers (Cumulative Deadlines + Writable-Only Waits)
+// ---------------------------------------------------------------------------
+
+priv fn restore_readable_quiet(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+) needs { std.sys.Poll } {
+    match (try std.sys.Poll.modify_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn send_all_tcp_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    bytes: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let off: u64 = 0
+    let need_restore: bool = false
+    let res: Result<(), Error> = try {
+        while off < bytes.len() {
+            if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+            let send_res = try std.sys.Net.send_vectored2(fd, bytes[off..bytes.len()], b"")
+            match send_res {
+                .Ok(0u64) => fail .ConnectionClosed,
+                .Ok(n) => { off += n },
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    if !need_restore {
+                        std.sys.Poll.modify_fd(
+                            mut poller,
+                            fd.borrow(),
+                            std.sys.Token { raw: 1 },
+                            std.sys.Interest.of(.Writable),
+                        ) catch { e => fail .Io(e) }
+                        need_restore = true
+                    }
+                    if !wait_on_poller_deadline(mut poller, deadline_ns)? { fail .Timeout }
+                },
+                .Err(e) => fail .Io(e),
+            }
+        }
+    }
+    if need_restore {
+        restore_readable_quiet(mut poller, fd.borrow())
+    }
+    res?
+}
+
+priv fn recv_ber_frame_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut stream: BerStream,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if stream.next_frame()? is .Some(frame) { return frame }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        if !wait_on_poller_deadline(mut poller, deadline_ns)? { fail .Timeout }
+
+        loop {
+            if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+            if stream.next_frame()? is .Some(frame) { return frame }
+            let cap: u64 = stream.remaining_buf_cap()
+            if cap == 0 { fail .PacketTooLarge }
+            let want: u64 = if cap > 4096 { 4096 } else { cap }
+            tmp.clear()
+            let recv_res = try std.sys.Net.recv_upto(fd, mut tmp, want)
+            match recv_res {
+                .Ok(0u64) => fail .ConnectionClosed,
+                .Ok(_) => {
+                    stream.push(tmp.view_of())?
+                    if stream.next_frame()? is .Some(frame) { return frame }
+                },
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break,
+                .Err(e) => fail .Io(e),
+            }
+        }
+    }
+}
+
+priv fn connect_tcp_nonblocking(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let eff_ms: i64 = if timeout_ms == 0 { 1i64 } else { timeout_ms.to_i64() }
+    let secs: i64 = eff_ms / 1000i64
+    let nsec: i64 = (eff_ms % 1000i64) * 1_000_000i64
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        e => fail .Io(e)
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match (try open_fd_poller(fd.borrow())) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    (fd, poller)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 3430 Linear SNMP-over-TCP Client (`TcpClient`, v1 / v2c / v3)
+// ---------------------------------------------------------------------------
+
+/// Reusable, structurally linear RFC 3430 SNMP-over-TCP client supporting SNMPv1, SNMPv2c, and
+/// SNMPv3 USM over a single persistent non-blocking TCP connection + `Poller`.
+///
+/// Uses exact ASN.1 BER `SEQUENCE` message length framing (`BerStream`), write-only
+/// `Interest.of(.Writable)` waits, `was_interrupted()` EINTR retries, and cumulative deadlines.
+/// Must be explicitly released via [[TcpClient.close]].
+pub linear struct TcpClient {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv stream: BerStream,
+    priv is_v3: bool,
+    priv v12_options: Option<ClientOptions>,
+    priv v3_options: Option<V3Options>,
+    priv next_id: i32,
+    priv salt_counter: u64,
+    priv engine: Option<UsmEngineState>,
+    priv engine_sync_ns: u64,
+    priv local_engine_sync_ns: u64,
+    priv bound_engine_id: Vec<u8>,
+    priv auth_pw_bytes: Vec<u8>,
+    priv priv_pw_bytes: Vec<u8>,
+    priv base_loc_auth: Vec<u8>,
+    priv base_loc_priv: Vec<u8>,
+    priv cached_creds: V3Credentials,
+}
+
+/// Connects an RFC 3430 SNMPv1/SNMPv2c [[TcpClient]] to `options.agent`.
+pub fn TcpClient.connect(
+    options: ClientOptions,
+) -> TcpClient needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if options.version is .V3 { fail .BadVersion }
+    let start_id: i32 = random_positive_i32()?
+    let salt_init: u64 = random_u64()?
+    let (fd, poller) = connect_tcp_nonblocking(options.agent, options.timeout_ms)?
+    TcpClient {
+        fd,
+        poller,
+        stream: BerStream.new(),
+        is_v3: false,
+        v12_options: .Some(options.clone()),
+        v3_options: .None,
+        next_id: start_id,
+        salt_counter: salt_init,
+        engine: .None,
+        engine_sync_ns: 0,
+        local_engine_sync_ns: std.perf.now_ns(),
+        bound_engine_id: [],
+        auth_pw_bytes: [],
+        priv_pw_bytes: [],
+        base_loc_auth: [],
+        base_loc_priv: [],
+        cached_creds: V3Credentials {
+            user_name: "",
+            security_level: .NoAuthNoPriv,
+            auth_protocol: .None,
+            priv_protocol: .None,
+        },
+    }
+}
+
+/// Connects an RFC 3430 SNMPv3 USM [[TcpClient]] to `options.agent`.
+pub fn TcpClient.connect_v3(
+    options: V3Options,
+) -> TcpClient needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    validate_creds(options.credentials)?
+    let start_id: i32 = random_positive_i32()?
+    let salt_init: u64 = random_u64()?
+    let (fd, poller) = connect_tcp_nonblocking(options.agent, options.timeout_ms)?
+
+    let auth_pw_bytes: Vec<u8> = std.bytes.of_str(options.credentials.auth_password)
+    let priv_pw_bytes: Vec<u8> = std.bytes.of_str(options.credentials.priv_password)
+    let base_loc_auth: Vec<u8> = options.credentials.localized_auth_key.clone()
+    let base_loc_priv: Vec<u8> = options.credentials.localized_priv_key.clone()
+    let bound_engine_id: Vec<u8> = options.credentials.localized_engine_id.clone()
+    let redacted_creds: V3Credentials = V3Credentials {
+        user_name: options.credentials.user_name.clone(),
+        user_name_raw: options.credentials.user_name_raw.clone(),
+        security_level: options.credentials.security_level,
+        auth_protocol: options.credentials.auth_protocol,
+        priv_protocol: options.credentials.priv_protocol,
+        localized_engine_id: options.credentials.localized_engine_id.clone(),
+    }
+    let stored_opts: V3Options = V3Options {
+        agent: options.agent,
+        credentials: redacted_creds.clone(),
+        context_engine_id: options.context_engine_id.clone(),
+        context_name: options.context_name.clone(),
+        context_name_raw: options.context_name_raw.clone(),
+        timeout_ms: options.timeout_ms,
+        attempts: options.attempts,
+        max_repetitions: options.max_repetitions,
+        max_msg_size: options.max_msg_size,
+        allow_any_source_ip: options.allow_any_source_ip,
+        local_engine: options.local_engine.clone(),
+    }
+    let max_frame: u64 = if options.max_msg_size > 0 && options.max_msg_size.to_u64() < MAX_PACKET_LEN {
+        options.max_msg_size.to_u64()
+    } else {
+        MAX_PACKET_LEN
+    }
+    TcpClient {
+        fd,
+        poller,
+        stream: BerStream.with_max_frame_len(max_frame),
+        is_v3: true,
+        v12_options: .None,
+        v3_options: .Some(stored_opts),
+        next_id: start_id,
+        salt_counter: salt_init,
+        engine: .None,
+        engine_sync_ns: 0,
+        local_engine_sync_ns: std.perf.now_ns(),
+        bound_engine_id,
+        auth_pw_bytes,
+        priv_pw_bytes,
+        base_loc_auth,
+        base_loc_priv,
+        cached_creds: redacted_creds,
+    }
+}
+
+/// Borrows the underlying TCP socket file descriptor (e.g. for optional `net.sockopt` tuning).
+pub fn TcpClient.borrow_fd(c: TcpClient) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+/// Returns the currently discovered authoritative SNMPv3 engine state (or `.None`).
+pub fn TcpClient.engine_state(c: TcpClient) -> Option<UsmEngineState> {
+    match c.engine {
+        .Some(e) => .Some(advance_engine_state(e, c.engine_sync_ns)),
+        .None => .None,
+    }
+}
+
+priv fn TcpClient.alloc_id(mut c: TcpClient) -> i32 {
+    let id: i32 = c.next_id
+    c.next_id = if c.next_id >= 2_147_483_646i32 { 1i32 } else { c.next_id + 1i32 }
+    id
+}
+
+priv fn TcpClient.has_prelocalized_keys(c: TcpClient) -> bool {
+    c.base_loc_auth.len() > 0 || c.base_loc_priv.len() > 0
+}
+
+@overflow(wrap)
+priv fn TcpClient.next_salt_for(mut c: TcpClient, engine_boots: i32) -> [u8; 8] {
+    c.salt_counter = c.salt_counter + 1u64
+    let out: [u8; 8] = [0u8; 8]
+    let is_legacy: bool = match c.v3_options {
+        .Some(o) => o.credentials.priv_protocol.is_legacy(),
+        .None => false,
+    }
+    if is_legacy {
+        std.bytes.store_u32_be_slice(mut out, 0, engine_boots.to_u32())
+        std.bytes.store_u32_be_slice(mut out, 4, (c.salt_counter & 0xffff_ffffu64).to_u32())
+    } else {
+        std.bytes.store_u64_be_slice(mut out, 0, c.salt_counter)
+    }
+    out
+}
+
+priv fn TcpClient.timeout_ns(c: TcpClient) -> u64 {
+    let ms: u32 = if c.is_v3 {
+        match c.v3_options { .Some(o) => o.timeout_ms, .None => 2000u32 }
+    } else {
+        match c.v12_options { .Some(o) => o.timeout_ms, .None => 2000u32 }
+    }
+    let eff: u64 = if ms == 0 { 1u64 } else { ms.to_u64() }
+    eff * 1_000_000u64
+}
+
+priv fn TcpClient.localize_for_engine(mut c: TcpClient, engine_id: [u8]) fails { Error } {
+    let .Some(opts) = c.v3_options else { fail .BadVersion }
+    let next_creds: V3Credentials = derive_creds_for_engine(
+        opts.credentials,
+        c.auth_pw_bytes.view_of(),
+        c.priv_pw_bytes.view_of(),
+        c.base_loc_auth.view_of(),
+        c.base_loc_priv.view_of(),
+        c.bound_engine_id.view_of(),
+        engine_id,
+    )?
+    if c.has_prelocalized_keys() && c.bound_engine_id.len() == 0 {
+        c.bound_engine_id = copy_vec(engine_id)
+    }
+    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_auth_key)
+    std.crypto.Wipe.wipe_in_place(mut c.cached_creds.localized_priv_key)
+    c.cached_creds = move next_creds
+}
+
+/// Performs RFC 3414 §4 SNMPv3 engine discovery over TCP and caches localized keys.
+pub fn TcpClient.discover(
+    mut c: TcpClient,
+) -> UsmEngineState needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if !c.is_v3 { fail .BadVersion }
+    let mid: i32 = c.alloc_id()
+    let wire: Vec<u8> = build_v3_discovery_request(mid, mid)?
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), c.timeout_ns())
+    send_all_tcp_deadline(c.fd, mut c.poller, wire.view_of(), deadline_ns)?
+    let resp_wire: Vec<u8> = recv_ber_frame_deadline(c.fd, mut c.poller, mut c.stream, deadline_ns)?
+
+    let disc_creds: V3Credentials = V3Credentials {
+        user_name: "",
+        security_level: .NoAuthNoPriv,
+        auth_protocol: .None,
+        priv_protocol: .None,
+    }
+    let rep: V3Message = decode_v3_message(resp_wire.view_of(), disc_creds, .None, true)?
+    if rep.header.msg_id != mid || !is_unknown_engine_id_report(rep.scoped.pdu) || rep.usm.engine_id.len() == 0 {
+        fail .UnknownEngineId
+    }
+    c.localize_for_engine(rep.usm.engine_id.view_of())?
+    let state: UsmEngineState = UsmEngineState {
+        engine_id: rep.usm.engine_id.clone(),
+        engine_boots: rep.usm.engine_boots,
+        engine_time: rep.usm.engine_time,
+    }
+    c.engine = .Some(UsmEngineState {
+        engine_id: state.engine_id.clone(),
+        engine_boots: state.engine_boots,
+        engine_time: state.engine_time,
+    })
+    c.engine_sync_ns = std.perf.now_ns()
+    state
+}
+
+priv fn TcpClient.exchange_v12_pdu(
+    mut c: TcpClient,
+    kind: PduKind,
+    err_status: i32,
+    err_index: i32,
+    move varbinds: Vec<VarBind>,
+) -> Pdu needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let .Some(opts) = c.v12_options else { fail .BadVersion }
+    let req_id: i32 = c.alloc_id()
+    let msg: Message = Message {
+        version: opts.version,
+        community: opts.community.clone(),
+        community_bytes: opts.community_bytes.clone(),
+        pdu: Pdu { kind, request_id: req_id, error_status: err_status, error_index: err_index, varbinds },
+    }
+    let wire: Vec<u8> = encode_message(msg)?
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), c.timeout_ns())
+    send_all_tcp_deadline(c.fd, mut c.poller, wire.view_of(), deadline_ns)?
+
+    let want_comm: Vec<u8> = opts.effective_community_bytes()
+    loop {
+        let frame: Vec<u8> = recv_ber_frame_deadline(c.fd, mut c.poller, mut c.stream, deadline_ns)?
+        let resp: Message = decode_message(frame.view_of())?
+        if resp.version != opts.version { fail .BadVersion }
+        if !std.bytes.eq(resp.effective_community_bytes().view_of(), want_comm.view_of()) {
+            fail .AuthenticationFailed
+        }
+        if !(resp.pdu.kind is .Response) || resp.pdu.request_id != req_id {
+            fail .UnexpectedRequestId { expected: req_id, got: resp.pdu.request_id }
+        }
+        if resp.pdu.error_status != 0 {
+            fail .SnmpStatus { status: resp.pdu.error_status, index: resp.pdu.error_index }
+        }
+        return resp.pdu
+    }
+}
+
+priv fn TcpClient.exchange_v3_pdu(
+    mut c: TcpClient,
+    kind: PduKind,
+    err_status: i32,
+    err_index: i32,
+    move varbinds: Vec<VarBind>,
+) -> Pdu needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.engine is .None {
+        let _ = c.discover()?
+    }
+    let .Some(opts) = c.v3_options else { fail .BadVersion }
+
+    let did_rediscover: bool = false
+    let did_timesync: bool = false
+    for _ in 0..3u64 {
+        let .Some(eng) = c.engine_state() else { fail .UnknownEngineId }
+        let mid: i32 = c.alloc_id()
+        let rid: i32 = c.alloc_id()
+        let ctx_eid: Vec<u8> = if opts.context_engine_id.len() > 0 {
+            opts.context_engine_id.clone()
+        } else {
+            eng.engine_id.clone()
+        }
+        let cloned_vbs: Vec<VarBind> = Vec.with_capacity(varbinds.len())
+        for i in 0..varbinds.len() { cloned_vbs.push(clone_vb(varbinds[i])) }
+        let msg: V3Message = V3Message {
+            header: V3Header {
+                msg_id: mid,
+                max_size: opts.max_msg_size,
+                auth: !(c.cached_creds.security_level is .NoAuthNoPriv),
+                priv_flag: c.cached_creds.security_level is .AuthPriv,
+                reportable: true,
+            },
+            usm: UsmParams {
+                engine_id: eng.engine_id.clone(),
+                engine_boots: eng.engine_boots,
+                engine_time: eng.engine_time,
+                user_name: c.cached_creds.user_name.clone(),
+                user_name_raw: c.cached_creds.user_name_raw.clone(),
+            },
+            scoped: ScopedPdu {
+                context_engine_id: ctx_eid,
+                context_name: opts.context_name.clone(),
+                context_name_raw: opts.context_name_raw.clone(),
+                pdu: Pdu { kind, request_id: rid, error_status: err_status, error_index: err_index, varbinds: cloned_vbs },
+            },
+        }
+        let salt: [u8; 8] = c.next_salt_for(eng.engine_boots)
+        let wire: Vec<u8> = encode_v3_message(msg, c.cached_creds, salt)?
+
+        let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), c.timeout_ns())
+        send_all_tcp_deadline(c.fd, mut c.poller, wire.view_of(), deadline_ns)?
+        let frame: Vec<u8> = recv_ber_frame_deadline(c.fd, mut c.poller, mut c.stream, deadline_ns)?
+
+        let dec_res = try decode_v3_message(frame.view_of(), c.cached_creds, .None, false)
+        let resp: V3Message = match dec_res {
+            .Ok(m) => m,
+            .Err(orig_err) => {
+                let disc_creds: V3Credentials = V3Credentials {
+                    user_name: "",
+                    security_level: .NoAuthNoPriv,
+                    auth_protocol: .None,
+                    priv_protocol: .None,
+                }
+                match (try decode_v3_message(frame.view_of(), disc_creds, .None, true)) {
+                    .Ok(rep) => {
+                        if rep.header.msg_id == mid
+                            && !rep.header.auth
+                            && is_unknown_engine_id_report(rep.scoped.pdu)
+                            && rep.usm.engine_id.len() > 0
+                        {
+                            rep
+                        } else {
+                            fail orig_err
+                        }
+                    },
+                    .Err(_) => fail orig_err,
+                }
+            },
+        }
+        if resp.header.msg_id != mid {
+            fail .UnexpectedRequestId { expected: mid, got: resp.header.msg_id }
+        }
+
+        if resp.scoped.pdu.kind is .Report {
+            if is_not_in_time_windows_report(resp.scoped.pdu) {
+                if resp.usm.engine_id.len() == 0 { fail .UnknownEngineId }
+                if !std.bytes.eq(resp.usm.engine_id.view_of(), eng.engine_id.view_of()) {
+                    if c.has_prelocalized_keys() { fail .EngineIdMismatch }
+                    if did_rediscover { fail .UnknownEngineId }
+                    did_rediscover = true
+                    let _ = c.discover()?
+                    continue
+                }
+                if did_timesync || resp.usm.engine_boots == 2_147_483_647i32 || resp.usm.engine_boots < eng.engine_boots {
+                    fail .NotInTimeWindow
+                }
+                did_timesync = true
+                c.engine = .Some(UsmEngineState {
+                    engine_id: eng.engine_id.clone(),
+                    engine_boots: resp.usm.engine_boots,
+                    engine_time: resp.usm.engine_time,
+                })
+                c.engine_sync_ns = std.perf.now_ns()
+                continue
+            }
+            if is_unknown_engine_id_report(resp.scoped.pdu) {
+                if c.has_prelocalized_keys()
+                    && resp.usm.engine_id.len() > 0
+                    && c.bound_engine_id.len() > 0
+                    && !std.bytes.eq(resp.usm.engine_id.view_of(), c.bound_engine_id.view_of())
+                {
+                    fail .EngineIdMismatch
+                }
+                if did_rediscover { fail .UnknownEngineId }
+                did_rediscover = true
+                let _ = c.discover()?
+                continue
+            }
+            fail .BadReport
+        }
+
+        if !(c.cached_creds.security_level is .NoAuthNoPriv) {
+            if !std.bytes.eq(resp.usm.engine_id.view_of(), eng.engine_id.view_of()) {
+                if c.has_prelocalized_keys() { fail .EngineIdMismatch }
+                fail .UnknownEngineId
+            }
+            let cur_est: UsmEngineState = c.engine_state() ?? eng
+            if !check_manager_time_window(
+                cur_est.engine_boots,
+                cur_est.engine_time,
+                resp.usm.engine_boots,
+                resp.usm.engine_time,
+            ) {
+                fail .NotInTimeWindow
+            }
+            if should_slide_lcd(cur_est.engine_boots, cur_est.engine_time, resp.usm.engine_boots, resp.usm.engine_time) {
+                c.engine = .Some(UsmEngineState {
+                    engine_id: resp.usm.engine_id.clone(),
+                    engine_boots: resp.usm.engine_boots,
+                    engine_time: resp.usm.engine_time,
+                })
+                c.engine_sync_ns = std.perf.now_ns()
+            }
+        }
+        if !(resp.scoped.pdu.kind is .Response) || resp.scoped.pdu.request_id != rid {
+            fail .UnexpectedRequestId { expected: rid, got: resp.scoped.pdu.request_id }
+        }
+        if resp.scoped.pdu.error_status != 0 {
+            fail .SnmpStatus { status: resp.scoped.pdu.error_status, index: resp.scoped.pdu.error_index }
+        }
+        return resp.scoped.pdu
+    }
+    fail .NotInTimeWindow
+}
+
+priv fn TcpClient.exchange_pdu(
+    mut c: TcpClient,
+    kind: PduKind,
+    err_status: i32,
+    err_index: i32,
+    move varbinds: Vec<VarBind>,
+) -> Pdu needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.is_v3 {
+        c.exchange_v3_pdu(kind, err_status, err_index, move varbinds)?
+    } else {
+        c.exchange_v12_pdu(kind, err_status, err_index, move varbinds)?
+    }
+}
+
+/// Sends a `GetRequest` over TCP.
+pub fn TcpClient.get(
+    mut c: TcpClient,
+    oids: Vec<Oid>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.exchange_pdu(.GetRequest, 0, 0, move oids_to_null_vbs(oids))?.varbinds
+}
+
+/// Sends a `GetNextRequest` over TCP.
+pub fn TcpClient.get_next(
+    mut c: TcpClient,
+    oids: Vec<Oid>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.exchange_pdu(.GetNextRequest, 0, 0, move oids_to_null_vbs(oids))?.varbinds
+}
+
+/// Sends a `GetBulkRequest` over TCP. Fails `.UnsupportedVersion` on SNMPv1.
+pub fn TcpClient.get_bulk(
+    mut c: TcpClient,
+    non_repeaters: u16,
+    max_repetitions: u16,
+    oids: Vec<Oid>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if !c.is_v3 {
+        if c.v12_options is .Some(o) && o.version is .V1 { fail .UnsupportedVersion }
+    }
+    c.exchange_pdu(
+        .GetBulkRequest,
+        non_repeaters.to_i32(),
+        max_repetitions.to_i32(),
+        move oids_to_null_vbs(oids),
+    )?.varbinds
+}
+
+/// Sends a `SetRequest` over TCP.
+pub fn TcpClient.set(
+    mut c: TcpClient,
+    move varbinds: Vec<VarBind>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.exchange_pdu(.SetRequest, 0, 0, move varbinds)?.varbinds
+}
+
+/// Sends an acknowledged `InformRequest` over TCP and waits for `Response`.
+pub fn TcpClient.send_inform(
+    mut c: TcpClient,
+    uptime_ticks: u32,
+    trap_oid: Oid,
+    move extra_varbinds: Vec<VarBind>,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let vbs: Vec<VarBind> = Vec.with_capacity(extra_varbinds.len() + 2)
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.2.1.1.3.0")?, value: .TimeTicks(uptime_ticks) })
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.6.3.1.1.4.1.0")?, value: .Oid(trap_oid.copy_owned()) })
+    for vb in move extra_varbinds { vbs.push(move vb) }
+    c.exchange_pdu(.InformRequest, 0, 0, move vbs)?.varbinds
+}
+
+/// Sends an unacknowledged SNMPv3 `TrapV2` over TCP using an explicit local authoritative engine.
+pub fn TcpClient.send_trap_with_engine(
+    mut c: TcpClient,
+    local_engine: UsmEngineState,
+    uptime_ticks: u32,
+    trap_oid: Oid,
+    move extra_varbinds: Vec<VarBind>,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let .Some(opts) = c.v3_options else { fail .BadVersion }
+    if local_engine.engine_id.len() == 0 { fail .UnknownEngineId }
+    let trap_creds: V3Credentials = derive_creds_for_engine(
+        opts.credentials,
+        c.auth_pw_bytes.view_of(),
+        c.priv_pw_bytes.view_of(),
+        c.base_loc_auth.view_of(),
+        c.base_loc_priv.view_of(),
+        c.bound_engine_id.view_of(),
+        local_engine.engine_id.view_of(),
+    )?
+    let vbs: Vec<VarBind> = Vec.with_capacity(extra_varbinds.len() + 2)
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.2.1.1.3.0")?, value: .TimeTicks(uptime_ticks) })
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.6.3.1.1.4.1.0")?, value: .Oid(trap_oid.copy_owned()) })
+    for vb in move extra_varbinds { vbs.push(move vb) }
+    let mid: i32 = c.alloc_id()
+    let rid: i32 = c.alloc_id()
+    let ctx_eid: Vec<u8> = if opts.context_engine_id.len() > 0 {
+        opts.context_engine_id.clone()
+    } else {
+        local_engine.engine_id.clone()
+    }
+    let msg: V3Message = V3Message {
+        header: V3Header {
+            msg_id: mid,
+            max_size: opts.max_msg_size,
+            auth: !(trap_creds.security_level is .NoAuthNoPriv),
+            priv_flag: trap_creds.security_level is .AuthPriv,
+            reportable: false,
+        },
+        usm: UsmParams {
+            engine_id: local_engine.engine_id.clone(),
+            engine_boots: local_engine.engine_boots,
+            engine_time: local_engine.engine_time,
+            user_name: trap_creds.user_name.clone(),
+            user_name_raw: trap_creds.user_name_raw.clone(),
+        },
+        scoped: ScopedPdu {
+            context_engine_id: ctx_eid,
+            context_name: opts.context_name.clone(),
+            context_name_raw: opts.context_name_raw.clone(),
+            pdu: Pdu { kind: .TrapV2, request_id: rid, varbinds: vbs },
+        },
+    }
+    let salt: [u8; 8] = c.next_salt_for(local_engine.engine_boots)
+    let wire_res = try encode_v3_message(msg, trap_creds, salt)
+    trap_creds.wipe()
+    let wire: Vec<u8> = wire_res?
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), c.timeout_ns())
+    send_all_tcp_deadline(c.fd, mut c.poller, wire.view_of(), deadline_ns)?
+}
+
+/// Sends an unacknowledged `TrapV2` over TCP (SNMPv2c, or SNMPv3 using `options.local_engine`).
+pub fn TcpClient.send_trap(
+    mut c: TcpClient,
+    uptime_ticks: u32,
+    trap_oid: Oid,
+    move extra_varbinds: Vec<VarBind>,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.is_v3 {
+        let .Some(opts) = c.v3_options else { fail .BadVersion }
+        let .Some(base_local) = opts.local_engine else { fail .UnknownEngineId }
+        let cur_local: UsmEngineState = advance_engine_state(base_local, c.local_engine_sync_ns)
+        c.send_trap_with_engine(cur_local, uptime_ticks, trap_oid, move extra_varbinds)?
+        return
+    }
+    let .Some(opts) = c.v12_options else { fail .BadVersion }
+    let vbs: Vec<VarBind> = Vec.with_capacity(extra_varbinds.len() + 2)
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.2.1.1.3.0")?, value: .TimeTicks(uptime_ticks) })
+    vbs.push(VarBind { oid: Oid.parse("1.3.6.1.6.3.1.1.4.1.0")?, value: .Oid(trap_oid.copy_owned()) })
+    for vb in move extra_varbinds { vbs.push(move vb) }
+    let rid: i32 = c.alloc_id()
+    let msg: Message = Message {
+        version: .V2c,
+        community: opts.community.clone(),
+        community_bytes: opts.community_bytes.clone(),
+        pdu: Pdu { kind: .TrapV2, request_id: rid, varbinds: vbs },
+    }
+    let wire: Vec<u8> = encode_message(msg)?
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), c.timeout_ns())
+    send_all_tcp_deadline(c.fd, mut c.poller, wire.view_of(), deadline_ns)?
+}
+
+/// Walks every entry strictly under `root` over TCP with automatic `ERR_TOO_BIG` halving,
+/// `GETNEXT` fallback, mid-table `NoSuchObject`/`NoSuchInstance` skipping, and strict OID ordering.
+pub fn TcpClient.walk(
+    mut c: TcpClient,
+    root: Oid,
+    max_entries: u64,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let default_reps: u16 = if c.is_v3 {
+        match c.v3_options { .Some(o) => o.max_repetitions, .None => 25u16 }
+    } else {
+        match c.v12_options { .Some(o) => o.max_repetitions, .None => 25u16 }
+    }
+    let is_v1: bool = !c.is_v3 && (c.v12_options is .Some(ClientOptions { version: .V1, .. }))
+    let out: Vec<VarBind> = []
+    let cursor: Oid = root.copy_owned()
+    let cur_reps: u16 = if default_reps == 0 { 1u16 } else { default_reps }
+    let use_get_next: bool = is_v1
+    let skipped: u64 = 0
+    let max_skipped: u64 = std.u64.saturating_add(max_entries, 1024)
+
+    while out.len() < max_entries {
+        let batch: Vec<VarBind> = if use_get_next {
+            c.get_next([cursor.copy_owned()])?
+        } else {
+            c.get_bulk(0, cur_reps, [cursor.copy_owned()]) catch {
+                Error.SnmpStatus { status: 1, .. } => {
+                    if cur_reps > 1u16 {
+                        cur_reps = cur_reps / 2u16
+                        continue
+                    }
+                    use_get_next = true
+                    continue
+                },
+                e => fail e,
+            }
+        }
+        if batch.len() == 0 { break }
+        let progressed: bool = false
+        for vb in move batch {
+            if vb.value is .EndOfMibView { return out }
+            if !root.is_prefix_of(vb.oid) { return out }
+            if !(Oid.compare(vb.oid, cursor) is .Greater) { return out }
+            cursor = vb.oid.copy_owned()
+            progressed = true
+            if vb.value is .NoSuchObject | .NoSuchInstance {
+                skipped += 1
+                if skipped > max_skipped { return out }
+                continue
+            }
+            out.push(move vb)
+            if out.len() >= max_entries { return out }
+        }
+        if !progressed { break }
+    }
+    out
+}
+
+/// Walks every entry strictly under `root` over TCP via `GETBULK` with explicit `max_repetitions`.
+pub fn TcpClient.bulk_walk(
+    mut c: TcpClient,
+    root: Oid,
+    max_repetitions: u16,
+    max_entries: u64,
+) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if !c.is_v3 && (c.v12_options is .Some(ClientOptions { version: .V1, .. })) {
+        fail .UnsupportedVersion
+    }
+    let out: Vec<VarBind> = []
+    let cursor: Oid = root.copy_owned()
+    let cur_reps: u16 = if max_repetitions == 0 { 1u16 } else { max_repetitions }
+    let use_get_next: bool = false
+    let skipped: u64 = 0
+    let max_skipped: u64 = std.u64.saturating_add(max_entries, 1024)
+    while out.len() < max_entries {
+        let batch: Vec<VarBind> = if use_get_next {
+            c.get_next([cursor.copy_owned()])?
+        } else {
+            c.get_bulk(0, cur_reps, [cursor.copy_owned()]) catch {
+                Error.SnmpStatus { status: 1, .. } => {
+                    if cur_reps > 1u16 {
+                        cur_reps = cur_reps / 2u16
+                        continue
+                    }
+                    use_get_next = true
+                    continue
+                },
+                e => fail e,
+            }
+        }
+        if batch.len() == 0 { break }
+        let progressed: bool = false
+        for vb in move batch {
+            if vb.value is .EndOfMibView { return out }
+            if !root.is_prefix_of(vb.oid) { return out }
+            if !(Oid.compare(vb.oid, cursor) is .Greater) { return out }
+            cursor = vb.oid.copy_owned()
+            progressed = true
+            if vb.value is .NoSuchObject | .NoSuchInstance {
+                skipped += 1
+                if skipped > max_skipped { return out }
+                continue
+            }
+            out.push(move vb)
+            if out.len() >= max_entries { return out }
+        }
+        if !progressed { break }
+    }
+    out
+}
+
+/// Wipes all cached/raw USM credentials and closes `c`'s poller and TCP socket.
+pub fn TcpClient.close(move c: TcpClient) needs { std.sys.Net, std.sys.Poll } {
+    let TcpClient {
+        fd,
+        poller,
+        stream: _,
+        is_v3: _,
+        v12_options: _,
+        v3_options: _,
+        next_id: _,
+        salt_counter: _,
+        engine: _,
+        engine_sync_ns: _,
+        local_engine_sync_ns: _,
+        bound_engine_id: _,
+        auth_pw_bytes,
+        priv_pw_bytes,
+        base_loc_auth,
+        base_loc_priv,
+        cached_creds,
+    } = move c
+    std.crypto.Wipe.wipe_in_place(mut auth_pw_bytes)
+    std.crypto.Wipe.wipe_in_place(mut priv_pw_bytes)
+    std.crypto.Wipe.wipe_in_place(mut base_loc_auth)
+    std.crypto.Wipe.wipe_in_place(mut base_loc_priv)
+    std.crypto.Wipe.wipe_in_place(mut cached_creds.localized_auth_key)
+    std.crypto.Wipe.wipe_in_place(mut cached_creds.localized_priv_key)
+    close_udp_and_poller(move fd, mut poller)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 3430 Reusable SNMP-over-TCP Command Responder (`TcpAgent`)
+// ---------------------------------------------------------------------------
+
+/// Reusable, structurally linear RFC 3430 SNMPv1/SNMPv2c/SNMPv3 TCP Command Responder.
+///
+/// Shares the exact same [[AgentConfig]], [[AgentHandler]], and RFC 3414 USM engine discovery /
+/// time-window / authPriv processing as UDP [[Agent]]. Must be explicitly released via [[TcpAgent.close]].
+pub linear struct TcpAgent {
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv core: AgentCore,
+}
+
+/// Binds a non-blocking RFC 3430 TCP SNMP listener on `addr` (port `0` selects an ephemeral port).
+pub fn TcpAgent.bind(
+    addr: std.sys.SocketAddr,
+    config: AgentConfig,
+) -> TcpAgent needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let core: AgentCore = agent_core_new(config)?
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        e => {
+            agent_core_wipe(mut core)
+            fail .Io(e)
+        }
+    }
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(e) {
+        agent_core_wipe(mut core)
+        std.sys.Net.close_quiet(move listener)
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match (try open_fd_poller(listener.borrow())) {
+        .Ok(p) => p,
+        .Err(e) => {
+            agent_core_wipe(mut core)
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    TcpAgent { listener, poller, core }
+}
+
+/// Returns the local bound TCP port of `a`.
+pub fn TcpAgent.local_port(a: TcpAgent) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(a.listener) catch { e => fail .Io(e) }
+}
+
+/// Borrows the underlying TCP listener file descriptor (e.g. for optional `net.sockopt` tuning).
+pub fn TcpAgent.borrow_fd(a: TcpAgent) -> std.os.BorrowedFd from { a } {
+    a.listener.borrow()
+}
+
+/// Returns `a`'s authoritative SNMPv3 engine state with monotonically advanced `engine_time`.
+pub fn TcpAgent.engine_state(a: TcpAgent) -> Option<UsmEngineState> {
+    agent_core_engine_state(a.core)
+}
+
+priv fn accept_tcp_deadline(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        if !wait_on_poller_deadline(mut poller, deadline_ns)? { return .None }
+        match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(conn) => return .Some(move conn),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+/// Accepts one RFC 3430 TCP connection within `timeout_ms` and serves up to `max_requests`
+/// BER-framed SNMP messages (`0` = unlimited until peer closes or cumulative deadline expires),
+/// returning the number of responses sent.
+pub fn TcpAgent.serve_one_conn<H: AgentHandler>(
+    mut a: TcpAgent,
+    mut handler: H,
+    timeout_ms: u32,
+    max_requests: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let eff_ms: u64 = if timeout_ms == 0 { 1 } else { timeout_ms.to_u64() }
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+    let .Some(conn) = accept_tcp_deadline(a.listener, mut a.poller, deadline_ns)? else {
+        return 0u64
+    }
+    let nb = try std.sys.Net.set_nonblocking(conn, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move conn)
+        fail .Io(e)
+    }
+    let conn_poller: std.sys.Poller = match (try open_fd_poller(conn.borrow())) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let stream: BerStream = BerStream.new()
+    let served: u64 = 0u64
+    let res: Result<u64, Error> = try {
+        while max_requests == 0 || served < max_requests {
+            let frame_res = try recv_ber_frame_deadline(conn, mut conn_poller, mut stream, deadline_ns)
+            let frame: Vec<u8> = match frame_res {
+                .Ok(f) => f,
+                .Err(Error.ConnectionClosed) => break,
+                .Err(e) => fail e,
+            }
+            if agent_core_process_wire(mut a.core, frame.view_of(), .None, mut handler)? is .Some(reply_wire) {
+                send_all_tcp_deadline(conn, mut conn_poller, reply_wire.view_of(), deadline_ns)?
+                served += 1
+            }
+        }
+        served
+    }
+    close_udp_and_poller(move conn, mut conn_poller)
+    res?
+}
+
+/// Wipes all USM secrets and closes `a`'s poller and TCP listening socket.
+pub fn TcpAgent.close(move a: TcpAgent) needs { std.sys.Net, std.sys.Poll } {
+    let TcpAgent { listener, poller, core } = move a
+    agent_core_wipe(mut core)
+    close_udp_and_poller(move listener, mut poller)
+}

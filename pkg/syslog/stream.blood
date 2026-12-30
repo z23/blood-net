@@ -1,0 +1,186 @@
+/// Incremental RFC 6587 TCP / TLS / Unix-stream Syslog framer supporting octet-counting,
+/// LF/CRLF, and NUL (`0x00`) non-transparent framing, stream error recovery, and EOF trailing
+/// partial-frame detection (`namespace net.syslog`).
+namespace net.syslog
+
+/// Incremental RFC 6587 stream framer supporting octet-counting (`<len> <msg>`), LF/CRLF (`\n`),
+/// and NUL (`0x00`) non-transparent framing, with bounded buffer protection via [[Stream.push_checked]],
+/// error recovery via [[Stream.discard_bad_frame]] / [[Stream.reset]], and EOF check via [[Stream.finish]].
+pub struct Stream {
+    priv buf: std.bytes.Bytes,
+    priv max_frame_len: u64,
+    priv max_buf: u64,
+}
+
+pub fn Stream.new() -> Stream {
+    Stream { buf: std.bytes.Bytes.new(), max_frame_len: MAX_FRAME_LEN, max_buf: DEFAULT_MAX_BUFFER }
+}
+
+pub fn Stream.with_max_frame_len(max_frame_len: u64) -> Stream {
+    let min_buf: u64 = std.u64.saturating_add(max_frame_len, 12u64)
+    let max_buf: u64 = if min_buf > DEFAULT_MAX_BUFFER { min_buf } else { DEFAULT_MAX_BUFFER }
+    Stream { buf: std.bytes.Bytes.new(), max_frame_len, max_buf }
+}
+
+/// Requires `max_frame_len > 0` and `max_buf >= max_frame_len + 12` so a maximum-size
+/// octet-counted frame (including its `<digits> ` length prefix) can always be assembled.
+pub fn Stream.with_limits(max_frame_len: u64, max_buf: u64) -> Stream fails { Error } {
+    if max_frame_len == 0 || max_buf < std.u64.saturating_add(max_frame_len, 12u64) {
+        fail .BadFrame
+    }
+    Stream { buf: std.bytes.Bytes.new(), max_frame_len, max_buf }
+}
+
+pub fn Stream.push(mut s: Stream, chunk: [u8]) {
+    s.buf.push_bytes(chunk)
+}
+
+pub fn Stream.push_checked(mut s: Stream, chunk: [u8]) fails { Error } {
+    if chunk.len() > s.max_buf || s.buf.len() > s.max_buf - chunk.len() {
+        fail .BufferOverflow
+    }
+    s.buf.push_bytes(chunk)
+}
+
+pub fn Stream.buffered_len(s: Stream) -> u64 {
+    s.buf.len()
+}
+
+pub fn Stream.remaining_capacity(s: Stream) -> u64 {
+    if s.buf.len() >= s.max_buf { 0u64 } else { s.max_buf - s.buf.len() }
+}
+
+pub fn Stream.clear(mut s: Stream) {
+    s.buf.clear()
+}
+
+/// Resets the framer, discarding any buffered partial or malformed bytes.
+pub fn Stream.reset(mut s: Stream) {
+    s.buf.clear()
+}
+
+/// Verifies at stream EOF that no unframed trailing partial bytes remain buffered.
+/// Fails with `Error.Truncated` if any partial frame bytes remain.
+pub fn Stream.finish(s: Stream) fails { Error } {
+    if s.buf.len() > 0u64 { fail .Truncated }
+}
+
+/// Discards a malformed head frame so callers can resynchronize after [[Stream.next_message]]
+/// fails without losing subsequent valid frames already buffered. Returns the number of bytes skipped.
+pub fn Stream.discard_bad_frame(mut s: Stream) -> u64 {
+    let data: [u8] = s.buf.view_of()
+    if data.is_empty() { return 0u64 }
+
+    // 1. If the head has a valid-length octet-count header whose full payload is buffered
+    //    (e.g. failed UTF-8 or syslog parse), skip that exact frame cleanly.
+    if data[0] >= '1' && data[0] <= '9' {
+        let sp: Option<u64> = .None
+        let limit: u64 = if data.len() < 12 { data.len() } else { 12 }
+        let all_digits: bool = true
+        for i in 0..limit {
+            if data[i] == ' ' { sp = .Some(i); break }
+            if data[i] < '0' || data[i] > '9' { all_digits = false; break }
+        }
+        if all_digits && sp is .Some(sp_idx) {
+            let len_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp_idx)
+            len_b.push_bytes(data[0..sp_idx])
+            if (try len_b.to_str()) is .Ok(len_s) {
+                let flen_opt: Option<u64> = try std.num.parse_u64(len_s)
+                if flen_opt is .Some(frame_len) {
+                    if frame_len <= s.max_frame_len {
+                        let total: u64 = std.u64.saturating_add(sp_idx + 1, frame_len)
+                        if total <= data.len() {
+                            s.buf.consume(total)
+                            return total
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Otherwise advance past the next non-transparent frame delimiter (`\n` or NUL `0x00`).
+    for i in 0..data.len() {
+        if data[i] == '\n' || data[i] == 0u8 {
+            let skip: u64 = i + 1
+            s.buf.consume(skip)
+            return skip
+        }
+    }
+
+    // 3. No delimiter present in buffer: drop all buffered bytes to unwedge the stream.
+    let dropped: u64 = data.len()
+    s.buf.clear()
+    dropped
+}
+
+/// Extracts the next complete framed Syslog message together with its raw payload bytes
+/// (excluding the octet-count prefix or trailing LF/CRLF/NUL delimiter), or `.None` when
+/// more bytes are needed.
+pub fn Stream.next_raw_and_message(mut s: Stream) -> Option<(Vec<u8>, Message)> fails { Error } {
+    let data: [u8] = s.buf.view_of()
+    if data.is_empty() { return .None }
+    if data[0] == '0' { fail .BadFrame }
+
+    if data[0] >= '1' && data[0] <= '9' {
+        // RFC 6587 §3.4.1 octet-counting: `<digits> <payload>`
+        let sp: Option<u64> = .None
+        let limit: u64 = if data.len() < 12 { data.len() } else { 12 }
+        for i in 0..limit {
+            if data[i] == ' ' { sp = .Some(i); break }
+            if data[i] < '0' || data[i] > '9' { fail .BadFrame }
+        }
+        let .Some(sp_idx) = sp else {
+            if data.len() >= 12 { fail .BadFrame }
+            return .None
+        }
+        let len_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp_idx)
+        len_b.push_bytes(data[0..sp_idx])
+        let len_s: str = try { len_b.to_str()? } catch { _ => fail .BadFrame }
+        let frame_len: u64 = std.num.parse_u64(len_s) catch { _ => fail .BadFrame }
+        if frame_len > s.max_frame_len { fail .MessageTooLarge }
+        let total: u64 = sp_idx + 1 + frame_len
+        if data.len() < total { return .None }
+        let payload_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame_len)
+        payload_b.push_bytes(data[sp_idx + 1..total])
+        let raw_copy: Vec<u8> = payload_b.view_of().to_vec()
+        let line: str = try { payload_b.to_str()? } catch { _ => fail .BadUtf8 }
+        let msg: Message = decode_auto(line)?
+        s.buf.consume(total)
+        return .Some((move raw_copy, msg))
+    }
+
+    // RFC 6587 §3.4.2 non-transparent framing: terminated by `\n` (optional `\r\n`) or NUL (`0x00`).
+    let delim_idx_opt: Option<u64> = .None
+    let is_nl: bool = false
+    for i in 0..data.len() {
+        if i > s.max_frame_len { fail .MessageTooLarge }
+        if data[i] == '\n' {
+            delim_idx_opt = .Some(i)
+            is_nl = true
+            break
+        }
+        if data[i] == 0u8 {
+            delim_idx_opt = .Some(i)
+            is_nl = false
+            break
+        }
+    }
+    let .Some(delim_idx) = delim_idx_opt else { return .None }
+    let end: u64 = if is_nl && delim_idx > 0 && data[delim_idx - 1] == '\r' { delim_idx - 1 } else { delim_idx }
+    let payload_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+    payload_b.push_bytes(data[0..end])
+    let raw_copy: Vec<u8> = payload_b.view_of().to_vec()
+    let line: str = try { payload_b.to_str()? } catch { _ => fail .BadUtf8 }
+    let msg: Message = decode_auto(line)?
+    s.buf.consume(delim_idx + 1)
+    .Some((move raw_copy, msg))
+}
+
+/// Extracts the next complete framed Syslog message, or `.None` when more bytes are needed.
+pub fn Stream.next_message(mut s: Stream) -> Option<Message> fails { Error } {
+    match s.next_raw_and_message()? {
+        .Some((_, msg)) => .Some(msg),
+        .None => .None,
+    }
+}
