@@ -232,7 +232,20 @@ pub fn TrapReceiver.bind(
     config: TrapReceiverConfig,
 ) -> TrapReceiver needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let salt_init: u64 = random_u64()?
-    let (fd, poller) = bind_nonblocking_udp_server(addr)?
+    let preloc_users: UsmUserTable = match config.local_engine {
+        .Some(eng) => if eng.engine_id.len() > 0 {
+            usm_table_prelocalize_for_engine(config.users, eng.engine_id.view_of(), true)?
+        } else {
+            config.users.clone_table()
+        },
+        .None => config.users.clone_table(),
+    }
+    let (fd, poller) = bind_nonblocking_udp_server(addr) catch {
+        e => {
+            preloc_users.wipe()
+            fail e
+        }
+    }
     let cloned_comms: Vec<Vec<u8>> = Vec.with_capacity(config.communities.len())
     for i in 0..config.communities.len() { cloned_comms.push(config.communities[i].clone()) }
     TrapReceiver {
@@ -241,7 +254,7 @@ pub fn TrapReceiver.bind(
         config: TrapReceiverConfig {
             communities: cloned_comms,
             local_engine: config.local_engine.clone(),
-            users: config.users.clone_table(),
+            users: preloc_users,
             check_time_window: config.check_time_window,
         },
         start_ns: std.perf.now_ns(),
@@ -303,13 +316,17 @@ pub fn TrapReceiver.recv_one(
 
             match any_msg {
                 .TrapV1(m) => {
-                    if !community_allowed(r.config.communities, m.effective_community_bytes().view_of()) {
+                    let eff_comm: Vec<u8> = m.effective_community_bytes()
+                    if !community_allowed(r.config.communities, eff_comm.view_of()) {
                         continue
                     }
+                    m.community_bytes = move eff_comm
                     return .Some(.TrapV1 { source: info.addr, message: m })
                 },
                 .V12(m) => {
-                    if !community_allowed(r.config.communities, m.effective_community_bytes().view_of()) {
+                    if m.version is .V1 { continue }
+                    let eff_comm: Vec<u8> = m.effective_community_bytes()
+                    if !community_allowed(r.config.communities, eff_comm.view_of()) {
                         continue
                     }
                     match m.pdu.kind {
@@ -317,7 +334,7 @@ pub fn TrapReceiver.recv_one(
                             return .Some(.TrapV2 {
                                 source: info.addr,
                                 community: m.community,
-                                community_bytes: m.community_bytes,
+                                community_bytes: eff_comm,
                                 pdu: m.pdu,
                             })
                         },
@@ -327,7 +344,7 @@ pub fn TrapReceiver.recv_one(
                             let ack: Message = Message {
                                 version: m.version,
                                 community: m.community.clone(),
-                                community_bytes: m.community_bytes.clone(),
+                                community_bytes: eff_comm.clone(),
                                 pdu: Pdu {
                                     kind: .Response,
                                     request_id: m.pdu.request_id,
@@ -341,7 +358,7 @@ pub fn TrapReceiver.recv_one(
                             return .Some(.InformV2 {
                                 source: info.addr,
                                 community: m.community,
-                                community_bytes: m.community_bytes,
+                                community_bytes: eff_comm,
                                 pdu: m.pdu,
                             })
                         },
@@ -372,16 +389,12 @@ pub fn TrapReceiver.recv_one(
                         continue
                     }
 
-                    // 2) Resolve USM user localized for the message's authoritative engine_id
-                    let user_res = try r.config.users.find_user_for_engine(
+                    // 2) Metadata-only USM user lookup (BEFORE any key derivation/localization!)
+                    let .Some(user_idx) = usm_table_find_record_index(
+                        r.config.users,
                         usm.user_name_bytes().view_of(),
                         usm.engine_id.view_of(),
-                    )
-                    let user_opt: Option<V3Credentials> = match user_res {
-                        .Ok(opt) => opt,
-                        .Err(_) => continue,
-                    }
-                    let .Some(user_creds) = user_opt else {
+                    ) else {
                         // Unknown user: if reportable and engine_id differs from local_engine,
                         // report unknownEngineIDs first (per RFC 3414 §3.2 item 3b); otherwise
                         // report unknownUserNames.
@@ -413,14 +426,9 @@ pub fn TrapReceiver.recv_one(
                         continue
                     }
 
-                    // 3) Check security level requirement before MAC/decryption
-                    let sec_ok: bool = match user_creds.security_level {
-                        .NoAuthNoPriv => true,
-                        .AuthNoPriv => header.auth,
-                        .AuthPriv => header.auth && header.priv_flag,
-                    }
-                    if !sec_ok {
-                        user_creds.wipe()
+                    // 3) Check exact security level capability match BEFORE deriving/localizing any keys
+                    let user_sec_level: SecurityLevel = usm_table_record_security_level(r.config.users, user_idx)
+                    if !header_matches_security_level(header, user_sec_level) {
                         if header.reportable {
                             if r.engine_state() is .Some(eng) && eng.engine_id.len() > 0 {
                                 r.unsupported_sec_level_count = std.u32.saturating_add(r.unsupported_sec_level_count, 1u32)
@@ -437,10 +445,14 @@ pub fn TrapReceiver.recv_one(
                         continue
                     }
 
-                    // 4) Authenticate & decrypt
-                    let msg: V3Message = decode_v3_message(rx.view_of(), user_creds, .None, false) catch {
+                    // 4) Authenticate (verifying HMAC before deriving privacy key) & decrypt
+                    let (msg, user_creds): (V3Message, V3Credentials) = usm_table_decode_v3_for_record(
+                        r.config.users,
+                        user_idx,
+                        rx.view_of(),
+                        .None,
+                    ) catch {
                         Error.AuthenticationFailed => {
-                            user_creds.wipe()
                             if header.reportable {
                                 if r.engine_state() is .Some(eng) && eng.engine_id.len() > 0 {
                                     if !std.bytes.eq(usm.engine_id.view_of(), eng.engine_id.view_of()) {
@@ -469,7 +481,6 @@ pub fn TrapReceiver.recv_one(
                             continue
                         },
                         Error.DecryptionFailed => {
-                            user_creds.wipe()
                             if header.reportable {
                                 if r.engine_state() is .Some(eng) && eng.engine_id.len() > 0 {
                                     r.decryption_error_count = std.u32.saturating_add(r.decryption_error_count, 1u32)
@@ -498,14 +509,8 @@ pub fn TrapReceiver.recv_one(
                         | Error.NotInTimeWindow
                         | Error.UnknownEngineId
                         | Error.BadAuthKey
-                        | Error.BadPrivKey => {
-                            user_creds.wipe()
-                            continue
-                        },
-                        e => {
-                            user_creds.wipe()
-                            fail e
-                        },
+                        | Error.BadPrivKey => continue,
+                        e => fail e,
                     }
 
                     // 5) Dispatch TrapV2 vs InformRequest
@@ -765,8 +770,15 @@ pub impl AgentHandler for MemoryMibHandler {
                     else { req.error_index.to_u16() }
                 let oids: Vec<Oid> = Vec.with_capacity(req.varbinds.len())
                 for i in 0..req.varbinds.len() { oids.push(req.varbinds[i].oid.copy_owned()) }
-                let out: Vec<VarBind> = mock_get_bulk_impl(h.entries, nr_u16, mr_u16, oids)
-                if h.max_varbinds_per_response > 0 && out.len() > h.max_varbinds_per_response {
+                let hard_cap: u64 = if h.max_varbinds_per_response > 0 && h.max_varbinds_per_response < 8_192u64 {
+                    h.max_varbinds_per_response + 1u64
+                } else {
+                    8_192u64
+                }
+                let out: Vec<VarBind> = mock_get_bulk_impl(h.entries, nr_u16, mr_u16, oids, hard_cap)
+                if (h.max_varbinds_per_response > 0 && out.len() > h.max_varbinds_per_response)
+                    || out.len() >= 8_192u64
+                {
                     return Pdu {
                         kind: .Response,
                         request_id: req.request_id,
@@ -850,13 +862,21 @@ priv struct AgentCore {
 
 priv fn agent_core_new(config: AgentConfig) -> AgentCore needs { std.sys.Random } fails { Error } {
     let salt_init: u64 = random_u64()?
+    let preloc_users: UsmUserTable = match config.local_engine {
+        .Some(eng) => if eng.engine_id.len() > 0 {
+            usm_table_prelocalize_for_engine(config.users, eng.engine_id.view_of(), false)?
+        } else {
+            config.users.clone_table()
+        },
+        .None => config.users.clone_table(),
+    }
     let cloned_comms: Vec<Vec<u8>> = Vec.with_capacity(config.communities.len())
     for i in 0..config.communities.len() { cloned_comms.push(config.communities[i].clone()) }
     AgentCore {
         config: AgentConfig {
             communities: cloned_comms,
             local_engine: config.local_engine.clone(),
-            users: config.users.clone_table(),
+            users: preloc_users,
             check_time_window: config.check_time_window,
             max_response_bytes: config.max_response_bytes,
         },
@@ -896,7 +916,8 @@ priv fn agent_core_process_wire<H: AgentHandler>(
     match move any_msg {
         .TrapV1(_) => .None,
         .V12(msg) => {
-            if !community_allowed(core.config.communities, msg.effective_community_bytes().view_of()) {
+            let eff_comm: Vec<u8> = msg.effective_community_bytes()
+            if !community_allowed(core.config.communities, eff_comm.view_of()) {
                 return .None
             }
             if !(msg.pdu.kind is .GetRequest | .GetNextRequest | .GetBulkRequest | .SetRequest) {
@@ -910,7 +931,7 @@ priv fn agent_core_process_wire<H: AgentHandler>(
                 version: msg.version,
                 peer,
                 community: msg.community.clone(),
-                community_bytes: msg.community_bytes.clone(),
+                community_bytes: eff_comm.clone(),
             }
             let resp_pdu: Pdu = handler.handle(ctx, msg.pdu)
             resp_pdu.kind = .Response
@@ -918,7 +939,7 @@ priv fn agent_core_process_wire<H: AgentHandler>(
             let resp_msg: Message = Message {
                 version: msg.version,
                 community: msg.community.clone(),
-                community_bytes: msg.community_bytes.clone(),
+                community_bytes: eff_comm.clone(),
                 pdu: resp_pdu,
             }
             let max_bytes: u64 = if core.config.max_response_bytes == 0 {
@@ -936,7 +957,7 @@ priv fn agent_core_process_wire<H: AgentHandler>(
             let too_big: Message = Message {
                 version: msg.version,
                 community: msg.community,
-                community_bytes: msg.community_bytes,
+                community_bytes: eff_comm,
                 pdu: Pdu {
                     kind: .Response,
                     request_id: req_id,
@@ -970,12 +991,12 @@ priv fn agent_core_process_wire<H: AgentHandler>(
                 return .None
             }
 
-            // RFC 3414 §3.2 item 3c: user lookup
-            let user_opt: Option<V3Credentials> = core.config.users.find_user_for_engine(
+            // RFC 3414 §3.2 item 3c: metadata-only user lookup (BEFORE any key work)
+            let .Some(user_idx) = usm_table_find_record_index(
+                core.config.users,
                 usm.user_name_bytes().view_of(),
                 eng.engine_id.view_of(),
-            )?
-            let .Some(user_creds) = user_opt else {
+            ) else {
                 core.unknown_user_count = std.u32.saturating_add(core.unknown_user_count, 1u32)
                 if header.reportable {
                     return .Some(build_usm_report_wire(
@@ -989,14 +1010,9 @@ priv fn agent_core_process_wire<H: AgentHandler>(
                 return .None
             }
 
-            // RFC 3414 §3.2 item 5: security level check
-            let sec_ok: bool = match user_creds.security_level {
-                .NoAuthNoPriv => true,
-                .AuthNoPriv => header.auth,
-                .AuthPriv => header.auth && header.priv_flag,
-            }
-            if !sec_ok {
-                user_creds.wipe()
+            // RFC 3414 §3.2 item 5: exact security level capability check BEFORE key localization/crypto
+            let user_sec_level: SecurityLevel = usm_table_record_security_level(core.config.users, user_idx)
+            if !header_matches_security_level(header, user_sec_level) {
                 core.unsupported_sec_level_count = std.u32.saturating_add(core.unsupported_sec_level_count, 1u32)
                 if header.reportable {
                     return .Some(build_usm_report_wire(
@@ -1010,8 +1026,23 @@ priv fn agent_core_process_wire<H: AgentHandler>(
                 return .None
             }
 
-            // RFC 3414 §3.2 items 6 & 8: authentication & decryption
-            let req_msg: V3Message = decode_v3_message(wire, user_creds, .None, false) catch {
+            // Retrieve pre-localized user credentials without aborting serve loops on error
+            let user_creds: V3Credentials = match (try usm_table_localize_record(core.config.users, user_idx, eng.engine_id.view_of())) {
+                .Ok(c) => c,
+                .Err(_) => return .None,
+            }
+
+            // RFC 3414 §3.2 items 6 (auth), 7a (timeliness BEFORE decryption), and 8 (decryption)
+            let time_check_eng: Option<UsmEngineState> = if core.config.check_time_window {
+                .Some(UsmEngineState {
+                    engine_id: eng.engine_id.clone(),
+                    engine_boots: eng.engine_boots,
+                    engine_time: eng.engine_time,
+                })
+            } else {
+                .None
+            }
+            let req_msg: V3Message = decode_v3_message(wire, user_creds, time_check_eng, false) catch {
                 Error.AuthenticationFailed => {
                     user_creds.wipe()
                     core.wrong_digest_count = std.u32.saturating_add(core.wrong_digest_count, 1u32)
@@ -1025,6 +1056,26 @@ priv fn agent_core_process_wire<H: AgentHandler>(
                         )?)
                     }
                     return .None
+                },
+                Error.NotInTimeWindow => {
+                    core.not_in_window_count = std.u32.saturating_add(core.not_in_window_count, 1u32)
+                    let rep_res: Result<Option<Vec<u8>>, Error> = if header.reportable {
+                        match move (try build_usm_auth_report_wire(
+                            header.msg_id,
+                            req_id_hint,
+                            OID_USM_STATS_NOT_IN_TIME_WINDOWS,
+                            core.not_in_window_count,
+                            eng,
+                            user_creds,
+                        )) {
+                            .Ok(w) => .Ok(.Some(move w)),
+                            .Err(e) => .Err(e),
+                        }
+                    } else {
+                        .Ok(.None)
+                    }
+                    user_creds.wipe()
+                    return rep_res?
                 },
                 Error.DecryptionFailed => {
                     user_creds.wipe()
@@ -1050,7 +1101,6 @@ priv fn agent_core_process_wire<H: AgentHandler>(
                 | Error.UnsupportedSecurityModel { .. }
                 | Error.BadSecurityParameters
                 | Error.EngineIdMismatch
-                | Error.NotInTimeWindow
                 | Error.UnknownEngineId
                 | Error.BadAuthKey
                 | Error.BadPrivKey => {
@@ -1061,36 +1111,6 @@ priv fn agent_core_process_wire<H: AgentHandler>(
                     user_creds.wipe()
                     fail e
                 },
-            }
-
-            // RFC 3414 §3.2 item 7a: authoritative timeliness check -> authenticated NotInTimeWindows Report
-            if core.config.check_time_window
-                && req_msg.header.auth
-                && !check_time_window(
-                    eng.engine_boots,
-                    eng.engine_time,
-                    req_msg.usm.engine_boots,
-                    req_msg.usm.engine_time,
-                )
-            {
-                core.not_in_window_count = std.u32.saturating_add(core.not_in_window_count, 1u32)
-                let rep_res: Result<Option<Vec<u8>>, Error> = if req_msg.header.reportable {
-                    match move (try build_usm_auth_report_wire(
-                        req_msg.header.msg_id,
-                        req_msg.scoped.pdu.request_id,
-                        OID_USM_STATS_NOT_IN_TIME_WINDOWS,
-                        core.not_in_window_count,
-                        eng,
-                        user_creds,
-                    )) {
-                        .Ok(w) => .Ok(.Some(move w)),
-                        .Err(e) => .Err(e),
-                    }
-                } else {
-                    .Ok(.None)
-                }
-                user_creds.wipe()
-                return rep_res?
             }
 
             if !(req_msg.scoped.pdu.kind is .GetRequest | .GetNextRequest | .GetBulkRequest | .SetRequest) {

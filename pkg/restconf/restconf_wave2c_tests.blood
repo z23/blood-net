@@ -331,15 +331,15 @@ test "sse utf8 bom stripping, streaming timeout exemption, reconnect state, and 
         // Unary request keeps target.timeout
         assert reqs[0].timeout.total_ms == 5_000 && reqs[0].timeout.idle_ms == 3_000
         assert reqs[0].headers.get("X-Tenant") == .Some("noc-core")
-        // SSE #1 exempt from unary total/idle timeout
-        assert reqs[1].timeout.total_ms == http.CLIENT_FETCH_NO_TIMEOUT_MS
-        assert reqs[1].timeout.idle_ms == http.CLIENT_FETCH_NO_TIMEOUT_MS
+        // SSE #1 exempt from unary total/idle timeout (`0` disables the ceiling in pkg/http)
+        assert reqs[1].timeout.total_ms == 0u64
+        assert reqs[1].timeout.idle_ms == 0u64
         assert reqs[1].timeout.connect_ms == 4_500
         assert reqs[1].headers.get("X-Tenant") == .Some("noc-core")
         // SSE #2 sends Last-Event-ID: 99 and custom sse_idle_timeout_ms
         assert reqs[2].headers.get("Last-Event-ID") == .Some("99")
         assert reqs[2].timeout.idle_ms == 120_000
-        assert reqs[2].timeout.total_ms == http.CLIENT_FETCH_NO_TIMEOUT_MS
+        assert reqs[2].timeout.total_ms == 0u64
     }
 }
 
@@ -852,4 +852,504 @@ test "RestconfHandler server dispatcher routes, negotiates, enforces etags, and 
         let c_op: Response = invoke_rpc(target, "ietf-system:system-restart", .None)?
         assert c_op.status == 204u16
     }
+}
+
+// --- Adversarial Review Regression Tests (Findings 1-13) ---
+
+test "finding 1: extra_headers rejects reserved protocol headers and invalid HTTP headers without clobbering" {
+    let reserved: [str] = [
+        "Accept", "aCcEpT", "Content-Type", "Authorization", "AUTHORIZATION",
+        "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since",
+        "Last-Event-ID", "Host", "Content-Length", "Transfer-Encoding",
+    ]
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for i in 0..reserved.len() {
+            let bad_t: Target = Target { base_url: "https://pe1.isp.example", auth: .Bearer("real-tok") }
+                .with_header(reserved[i], "spoofed")
+            assert (try get_data(bad_t, "ietf-system:system", QueryParams {})) is .Err(.InvalidParam { .. })
+        }
+
+        // Invalid header syntax (CRLF injection, empty name, bad Connection framing header)
+        let crlf_t: Target = Target { base_url: "https://pe1.isp.example" }
+            .with_header("X-Custom", "ok\r\nAuthorization: Bearer evil")
+        assert (try get_data(crlf_t, "ietf-system:system", QueryParams {})) is .Err(.InvalidParam { .. })
+
+        let empty_name_t: Target = Target { base_url: "https://pe1.isp.example" }
+            .with_header("", "val")
+        assert (try get_data(empty_name_t, "ietf-system:system", QueryParams {})) is .Err(.InvalidParam { .. })
+
+        let bad_conn_t: Target = Target { base_url: "https://pe1.isp.example" }
+            .with_header("Connection", "host")
+        assert (try get_data(bad_conn_t, "ietf-system:system", QueryParams {})) is .Err(.InvalidParam { .. })
+
+        // Zero HTTP requests dispatched for any rejected extra_headers
+        assert http.ClientStubCtrl.request_count() == 0
+
+        // Valid custom headers still work alongside protocol headers
+        http.ClientStubCtrl.on_get("/restconf/data/ietf-system:system", 200u16, "{}")
+        let good_t: Target = Target { base_url: "https://pe1.isp.example", auth: .Bearer("real-tok") }
+            .with_header("X-Request-Id", "req-99")
+        let r: Response = get_data(good_t, "ietf-system:system", QueryParams {})?
+        assert r.status == 200u16
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].headers.get("X-Request-Id") == .Some("req-99")
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer real-tok")
+        assert reqs[0].headers.get("Accept") == .Some(MEDIA_YANG_JSON)
+    }
+}
+
+test "finding 2: error-info JSON/XML injection prevention, xml.escape_text control stripping, and host-meta escape_attr" {
+    // 1. JSON error-info only emits raw when single valid JSON object
+    let json_cases: [ErrorItem] = [
+        ErrorItem { error_type: "protocol", error_tag: "bad", error_info: .Some("{\"code\":42}") },
+        ErrorItem { error_type: "protocol", error_tag: "arr", error_info: .Some("[1,2,3]") },
+        ErrorItem { error_type: "protocol", error_tag: "malformed", error_info: .Some("{unclosed") },
+        ErrorItem { error_type: "protocol", error_tag: "inject", error_info: .Some("{},\"injected\":true") },
+    ]
+    let encoded_j: str = encode_errors_json(json_cases)
+    let doc: std.json.Doc = std.json.Doc.parse(encoded_j)?
+    let .Some(errs_obj) = doc.root().get("ietf-restconf:errors") else { assert false; return }
+    let .Some(arr) = errs_obj.get("error") else { assert false; return }
+    let parsed_j: Vec<ErrorItem> = parse_errors_json(encoded_j)
+    assert parsed_j.len() == 4
+    // First item stayed a JSON object; other three were JSON-escaped strings and never injected keys
+    assert parsed_j[0].error_info == .Some("{\"code\":42}")
+    assert parsed_j[1].error_info == .Some("[1,2,3]")
+    assert parsed_j[2].error_info == .Some("{unclosed")
+    assert parsed_j[3].error_info == .Some("{},\"injected\":true")
+    let it: std.json.DocElems = arr.elems()
+    let idx: u64 = 0
+    while it.next(arr) is .Some(el) {
+        assert el.get("injected") is .None
+        if idx == 0 {
+            assert el.get("error-info") is .Some(ei) && ei.is_object()
+        } else {
+            assert el.get("error-info") is .Some(ei) && ei.is_str()
+        }
+        idx += 1
+    }
+
+    // 2. XML error-info only emits raw when well-formed balanced elements without DTD/PI
+    let valid_xml_err: [ErrorItem] = [
+        ErrorItem { error_type: "application", error_tag: "invalid-value", error_info: .Some("<bad-leaf>mtu</bad-leaf><limit>9216</limit>") },
+    ]
+    let valid_x: str = encode_errors_xml(valid_xml_err)
+    assert valid_x.contains("<error-info><bad-leaf>mtu</bad-leaf><limit>9216</limit></error-info>")
+    assert parse_errors_xml(valid_x) == valid_xml_err
+
+    let hostile_xml_infos: [str] = [
+        "</error-info></error><error><error-type>fake</error-type><error-tag>injected</error-tag></error><error-info>",
+        "<!DOCTYPE x [<!ENTITY e 'boom'>]><a/>",
+        "<?xml-stylesheet type='text/xsl'?><a/>",
+        "<a><b></a></b>",
+        "<unclosed>",
+        "<a/> trailing text",
+        "<a>unescaped & ampersand</a>",
+    ]
+    for i in 0..hostile_xml_infos.len() {
+        let one: [ErrorItem] = [
+            ErrorItem { error_type: "protocol", error_tag: "invalid-value", error_info: .Some(hostile_xml_infos[i].clone()) },
+        ]
+        let ex: str = encode_errors_xml(one)
+        let dec: Vec<ErrorItem> = parse_errors_xml(ex)
+        assert dec.len() == 1
+        assert dec[0].error_tag == "invalid-value"
+        // Must not contain raw unescaped injection
+        assert !ex.contains("<!DOCTYPE") && !ex.contains("<?xml-stylesheet")
+    }
+
+    // 3. encode_yang_patch_xml drops invalid XML 1.0 control bytes via xml.escape_text
+    let ctrl_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    ctrl_b.push_bytes(b"a")
+    ctrl_b.push_byte(0x00u8)
+    ctrl_b.push_byte(0x0bu8)
+    ctrl_b.push_bytes(b"<&>b")
+    let patch_xml: str = encode_yang_patch_xml(YangPatch {
+        patch_id: std.text.from_utf8_lossy(ctrl_b.view_of()),
+        edits: [],
+    })
+    assert patch_xml.contains("<patch-id>a&lt;&amp;&gt;b</patch-id>")
+
+    // 4. /.well-known/host-meta escapes href with xml.escape_attr
+    let srv: DemoRestconfServer = DemoRestconfServer {
+        etag: "\"v1\"", hostname: "pe1", last_query: QueryParams {}, last_patch_was_yp: false, last_ds: .None,
+    }
+    let hm_req: http.Request = make_test_http_request(.Get, "/.well-known/host-meta", [], "")?
+    let hm_inj: http.Response = dispatch_request(mut srv, hm_req, "/rc\"&<evil>")
+    let hm_body: str = std.text.from_utf8_lossy(hm_inj.body.as_bytes())
+    assert hm_body.contains("&quot;&amp;&lt;evil&gt;")
+    assert parse_host_meta_root(hm_body) == .Some("/rc\"&<evil>")
+}
+
+test "finding 3: negotiate_accept enforces RFC 9110 q=0 exclusion, wildcard specificity, q=0., invalid q, and quoted params" {
+    // Specific q=0 is NEVER overridden by */* or application/*
+    assert negotiate_accept(.Some("application/yang-data+json;q=0, */*")) == .Some(.Xml)
+    assert negotiate_accept(.Some("*/*, application/yang-data+json;q=0")) == .Some(.Xml)
+    assert negotiate_accept(.Some("application/yang-data+json;q=0, application/*")) == .Some(.Xml)
+    assert negotiate_accept(.Some("application/yang-data+xml;q=0, */*")) == .Some(.Json)
+    assert negotiate_accept(.Some("application/yang-data+json;q=0, application/yang-data+xml;q=0, */*")) is .None
+
+    // Specific lower q is NEVER overridden by higher wildcard q
+    assert negotiate_accept(.Some("application/yang-data+json;q=0.2, */*;q=0.9")) == .Some(.Xml)
+    assert negotiate_accept(.Some("application/yang-data+xml;q=0.3, application/*;q=0.8")) == .Some(.Json)
+
+    // Equal effective q breaks ties by higher specificity, then Json default
+    assert negotiate_accept(.Some("application/yang-data+xml, */*")) == .Some(.Xml)
+    assert negotiate_accept(.Some("*/*")) == .Some(.Json)
+    assert negotiate_accept(.Some("application/*")) == .Some(.Json)
+
+    // q=0. and q=1. valid per RFC 9110 §12.4.2
+    assert negotiate_accept(.Some("application/yang-data+json;q=0., application/yang-data+xml;q=0.5")) == .Some(.Xml)
+    assert negotiate_accept(.Some("application/yang-data+json;q=1., application/yang-data+xml;q=0.5")) == .Some(.Json)
+
+    // Invalid qvalues rejected (not silently treated as q=1.0)
+    assert negotiate_accept(.Some("application/yang-data+json;q=2.0")) is .None
+    assert negotiate_accept(.Some("application/yang-data+json;q=abc")) is .None
+    assert negotiate_accept(.Some("application/yang-data+json;q=0.1234")) is .None
+    assert negotiate_accept(.Some("application/yang-data+json;q=1.01")) is .None
+    assert negotiate_accept(.Some("application/yang-data+json;q=\"0.5\"")) is .None
+    assert negotiate_accept(.Some("application/yang-data+json;q=2.0, application/yang-data+xml;q=0.4")) == .Some(.Xml)
+
+    // Quoted parameter values containing ',' and ';q=0' and escaped quotes
+    assert negotiate_accept(.Some("application/yang-data+json; ext=\"a,b;q=0\"; q=0.9, application/yang-data+xml; q=0.4")) == .Some(.Json)
+    assert negotiate_accept(.Some("application/yang-data+xml; ext=\"a\\\"b,c;q=0\"; q=0.8, application/yang-data+json; q=0.5")) == .Some(.Xml)
+}
+
+@derive(Copy)
+priv struct NoEtagGetServer {
+    called: u32,
+}
+
+impl Handler for NoEtagGetServer {
+    fn yang_library_version(mut _h: NoEtagGetServer) -> str fails { ServerError } { "2019-01-04" }
+    fn resource_etag(mut _h: NoEtagGetServer, _ds: Option<NmdaDatastore>, _path: str) -> ResourceEtag { .Tag("\"v1\"") }
+    fn get_data(mut h: NoEtagGetServer, req: ServerRequest) -> ServerReply fails { ServerError } {
+        h.called += 1u32
+        ServerReply { status: 200u16, body: "{\"ok\":true}", encoding: req.accept, etag: .None }
+    }
+    fn post_data(mut h: NoEtagGetServer, req: ServerRequest) -> ServerReply fails { ServerError } {
+        h.called += 1u32
+        ServerReply { status: 201u16, encoding: req.accept }
+    }
+    fn put_data(mut h: NoEtagGetServer, req: ServerRequest) -> ServerReply fails { ServerError } {
+        h.called += 1u32
+        ServerReply { status: 204u16, encoding: req.accept }
+    }
+    fn patch_data(mut h: NoEtagGetServer, req: ServerRequest) -> ServerReply fails { ServerError } {
+        h.called += 1u32
+        ServerReply { status: 204u16, encoding: req.accept }
+    }
+    fn yang_patch(mut h: NoEtagGetServer, req: ServerRequest) -> ServerReply fails { ServerError } {
+        h.called += 1u32
+        ServerReply { status: 200u16, body: "{}", encoding: req.accept }
+    }
+    fn delete_data(mut h: NoEtagGetServer, req: ServerRequest) -> ServerReply fails { ServerError } {
+        h.called += 1u32
+        ServerReply { status: 204u16, encoding: req.accept }
+    }
+    fn invoke_operation(mut h: NoEtagGetServer, _op: str, req: ServerRequest) -> ServerReply fails { ServerError } {
+        h.called += 1u32
+        ServerReply { status: 204u16, encoding: req.accept }
+    }
+}
+
+test "finding 4: strong If-Match vs weak If-None-Match, strict entity-tag syntax, and preconditions on all write methods" {
+    // Strong vs weak entity-tag comparison rules (RFC 7232 §2.3.2)
+    assert etag_matches_strong("\"v1\"", "\"v1\"")
+    assert !etag_matches_strong("W/\"v1\"", "\"v1\"")
+    assert !etag_matches_strong("\"v1\"", "W/\"v1\"")
+    assert !etag_matches_strong("W/\"v1\"", "W/\"v1\"")
+    assert !etag_matches_strong("v1", "\"v1\"")
+    assert etag_matches_strong("*", "W/\"v1\"")
+
+    assert etag_matches_weak("W/\"v1\"", "\"v1\"")
+    assert etag_matches_weak("\"v1\"", "W/\"v1\"")
+    assert !etag_matches_weak("w/\"v1\"", "\"v1\"")
+    assert !etag_matches_weak("W/ \"v1\"", "\"v1\"")
+    assert !etag_matches_weak("v1", "\"v1\"")
+    assert etag_matches_weak("\"other\", W/\"v1\"", "\"v1\"")
+
+    let srv: DemoRestconfServer = DemoRestconfServer {
+        etag: "\"v1\"", hostname: "pe1", last_query: QueryParams {}, last_patch_was_yp: false, last_ds: .None,
+    }
+    // Weak If-Match rejected with 412 on PUT/PATCH/DELETE/POST
+    assert dispatch_request(mut srv, make_test_http_request(.Put, "/restconf/data/ietf-system:system", [("Content-Type", MEDIA_YANG_JSON), ("If-Match", "W/\"v1\"")], "{}")?, "/restconf").status == 412u16
+    assert dispatch_request(mut srv, make_test_http_request(.Post, "/restconf/data/ietf-system:system", [("Content-Type", MEDIA_YANG_JSON), ("If-Match", "\"stale\"")], "{}")?, "/restconf").status == 412u16
+    assert dispatch_request(mut srv, make_test_http_request(.Post, "/restconf/data/ietf-system:system", [("Content-Type", MEDIA_YANG_JSON), ("If-None-Match", "*")], "{}")?, "/restconf").status == 412u16
+    assert dispatch_request(mut srv, make_test_http_request(.Patch, "/restconf/data/ietf-system:system", [("Content-Type", MEDIA_YANG_JSON), ("If-None-Match", "W/\"v1\"")], "{}")?, "/restconf").status == 412u16
+    assert dispatch_request(mut srv, make_test_http_request(.Delete, "/restconf/data/ietf-system:system", [("If-None-Match", "*")], "")?, "/restconf").status == 412u16
+    assert dispatch_request(mut srv, make_test_http_request(.Delete, "/restconf/data/ietf-system:system", [("If-Match", "W/\"v1\"")], "")?, "/restconf").status == 412u16
+
+    // GET & HEAD with If-None-Match: * returns 304 even when reply.etag is .None
+    let no_et: NoEtagGetServer = NoEtagGetServer { called: 0u32 }
+    let r_get: http.Response = dispatch_request(mut no_et, make_test_http_request(.Get, "/restconf/data/x", [("If-None-Match", "*")], "")?, "/restconf")
+    assert r_get.status == 304u16 && r_get.body.is_empty()
+    let r_head: http.Response = dispatch_request(mut no_et, make_test_http_request(.Head, "/restconf/data/x", [("If-None-Match", "*")], "")?, "/restconf")
+    assert r_head.status == 304u16 && r_head.body.is_empty()
+}
+
+test "finding 5: path traversal dot-segments and NUL bytes rejected with 400 before Handler dispatch" {
+    let srv: NoEtagGetServer = NoEtagGetServer { called: 0u32 }
+    let bad_paths: [str] = [
+        "/restconf/data/../secret",
+        "/restconf/data/./x",
+        "/restconf/data/%2e%2e/secret",
+        "/restconf/data/%2E/x",
+        "/restconf/data/.%2e/x",
+        "/restconf/data/%2e./x",
+        "/restconf/data/foo%00bar",
+        "/restconf/operations/..",
+    ]
+    for i in 0..bad_paths.len() {
+        let r: http.Response = dispatch_request(mut srv, make_test_http_request(.Get, bad_paths[i], [], "")?, "/restconf")
+        assert r.status == 400u16
+    }
+    assert srv.called == 0u32
+
+    // Percent-encoded slash in YANG list key remains allowed
+    let ok_r: http.Response = dispatch_request(mut srv, make_test_http_request(.Get, "/restconf/data/ietf-interfaces:interfaces/interface=et-0%2F0%2F1", [], "")?, "/restconf")
+    assert ok_r.status == 200u16 && srv.called == 1u32
+}
+
+test "finding 6: SSE id control bytes, empty id reset, retry-only frames, and attempts saturation" {
+    // 1. Control bytes in id: are rejected/ignored; empty id: clears last_event_id
+    let s: SseStream = SseStream.new()
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_bytes(b"id: good-1\ndata: one\n\n")
+    wire.push_bytes(b"id: bad")
+    wire.push_byte(0x01u8)
+    wire.push_bytes(b"id\ndata: two\n\n")
+    wire.push_bytes(b"id: bad")
+    wire.push_byte(0x7fu8)
+    wire.push_bytes(b"del\ndata: three\n\n")
+    wire.push_bytes(b"id:\ndata: four\n\n")
+    s.push(wire.view_of())?
+
+    let e1: Option<SseEvent> = s.next_event()?
+    let e2: Option<SseEvent> = s.next_event()?
+    let e3: Option<SseEvent> = s.next_event()?
+    let e4: Option<SseEvent> = s.next_event()?
+    assert e1 is .Some(ev1) && ev1.id == .Some("good-1")
+    assert e2 is .Some(ev2) && ev2.id == .Some("good-1")
+    assert e3 is .Some(ev3) && ev3.id == .Some("good-1")
+    assert e4 is .Some(ev4) && ev4.id is .None
+    assert s.last_event_id() is .None
+
+    // 2. SseReconnectState.observe_event ignores ctl bytes, clears on empty id, and saturates attempts
+    let st: SseReconnectState = SseReconnectState.new()
+    st.observe_event(SseEvent { id: .Some("evt-1"), data: "a" })
+    assert st.last_event_id == .Some("evt-1")
+    let ctl_id_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    ctl_id_b.push_bytes(b"x")
+    ctl_id_b.push_byte(0x07u8)
+    st.observe_event(SseEvent { id: .Some(std.text.from_utf8_lossy(ctl_id_b.view_of())), data: "b" })
+    assert st.last_event_id == .Some("evt-1")
+    st.observe_event(SseEvent { id: .Some(""), data: "c" })
+    assert st.last_event_id is .None && st.last_event_id_header() is .None
+
+    let sat: SseReconnectState = SseReconnectState { attempts: std.u32.MAX, retry_ms: 1_000, max_backoff_ms: 60_000 }
+    assert sat.next_delay_ms() == .Some(60_000u64)
+    assert sat.attempts == std.u32.MAX
+
+    // 3. Data-less retry-only frame retained across SseStream and applied by next_event_tracked (even before EOF)
+    let sr: SseStream = SseStream.new()
+    sr.push(b"retry: 4200\n\ndata: after-retry\n\n")?
+    let ev_r: Option<SseEvent> = sr.next_event()?
+    assert ev_r is .Some(er) && er.retry_ms == .Some(4_200u64)
+    assert sr.retry_ms() == .Some(4_200u64)
+
+    let target: Target = Target { base_url: "https://sse.isp.example" }
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        hdrs.set("Content-Type", MEDIA_EVENT_STREAM)?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/streams/RETRY_ONLY" },
+            200u16,
+            move hdrs,
+            std.bytes.of_str("retry: 7700\n\n"),
+        ))
+        let rst: SseReconnectState = SseReconnectState.new()
+        // Empty last_event_id omits Last-Event-ID header
+        let es: EventStream = subscribe_events(target, "/streams/RETRY_ONLY", StreamParams {}, .Some(""))?
+        defer EventStream.close(move es)
+        assert es.next_event_tracked(mut rst)? is .None
+        assert rst.retry_ms == 7_700u64
+        assert es.retry_ms() == .Some(7_700u64)
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1 && reqs[0].headers.get("Last-Event-ID") is .None
+
+        // Control byte in Last-Event-ID rejected with InvalidParam
+        let bad_res = try subscribe_events(target, "/streams/RETRY_ONLY", StreamParams {}, .Some("id\r\nEvil: 1"))
+        match move bad_res {
+            .Ok(bad_es) => { EventStream.close(move bad_es); assert false },
+            .Err(.InvalidParam { .. }) => (),
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "findings 7 & 8: XML CDATA no double-decode, unclosed/mismatched XML rejection, state-machine leaks, and case-insensitive Content-Type" {
+    // 1. CDATA literal entities are NOT double-decoded
+    let cdata_err: str = "<errors><error><error-type>app</error-type><error-tag>bad</error-tag><error-message><![CDATA[&lt;literal&gt; &amp;]]></error-message></error></errors>"
+    let errs: Vec<ErrorItem> = parse_errors(cdata_err, .Some("APPLICATION/YANG-DATA+XML; charset=utf-8"))
+    assert errs.len() == 1 && errs[0].error_message == .Some("&lt;literal&gt; &amp;")
+
+    let cdata_yp: str = "<yang-patch-status><patch-id><![CDATA[p&amp;1]]></patch-id><ok/></yang-patch-status>"
+    assert parse_yang_patch_status(cdata_yp, .Some("APPLICATION/YANG-DATA+XML"))?.patch_id == "p&amp;1"
+
+    let cdata_ver: str = "<yang-library-version><![CDATA[2019&amp;01]]></yang-library-version>"
+    assert parse_yang_library_version(cdata_ver, .Some("APPLICATION/YANG-DATA+XML; charset=utf-8"))? == "2019&amp;01"
+
+    let cdata_notif: str = "<notification><eventTime><![CDATA[2026&lt;T00]]></eventTime><ev/></notification>"
+    assert parse_notification_xml(cdata_notif)?.event_time == "2026&lt;T00"
+
+    // 2. Truncated / unclosed / mismatched XML rejected across all XML parsers
+    assert parse_errors_xml("<errors><error><error-type>a</error-type><error-tag>b</error-tag></error>").is_empty()
+    assert parse_errors_xml("<errors><error><error-type>a</error-tag></error></errors>").is_empty()
+    assert (try parse_yang_patch_status_xml("<yang-patch-status><patch-id>p1</patch-id><ok/>")) is .Err(.BadResponse { .. })
+    assert (try parse_yang_patch_status_xml("<yang-patch-status><patch-id>p1</wrong></yang-patch-status>")) is .Err(.BadResponse { .. })
+    assert (try parse_yang_library_xml("<yang-library><content-id>1</content-id>")) is .Err(.BadResponse { .. })
+    assert (try parse_yang_library_xml("<yang-library><content-id>1</bad></yang-library>")) is .Err(.BadResponse { .. })
+    assert (try parse_restconf_streams_xml("<streams><stream><name>A</name></stream>")) is .Err(.BadResponse { .. })
+    assert (try parse_restconf_streams_xml("<streams><stream><name>A</bad></stream></streams>")) is .Err(.BadResponse { .. })
+    assert (try parse_notification_xml("<notification><eventTime>2026-01-01T00:00:00Z</eventTime><ev/>")) is .Err(.BadResponse { .. })
+    assert (try parse_notification_xml("<notification><eventTime>2026-01-01T00:00:00Z</bad></notification>")) is .Err(.BadResponse { .. })
+    assert (try parse_yang_library_version("<yang-library-version>2019-01-04</yang-library-version><dangling>", .Some(MEDIA_YANG_XML))) is .Err(.BadResponse { .. })
+
+    // 3. parse_yang_library_xml: <deviation><revision>...</revision></deviation> does NOT leak into module revision
+    let leg_dev: str = "<modules-state><module-set-id>ms-1</module-set-id><module><name>ietf-interfaces</name><revision>2018-02-20</revision><deviation><name>vendor-dev</name><revision>2099-12-31</revision></deviation><feature><![CDATA[feat&amp;1]]></feature></module></modules-state>"
+    let lib: YangLibrary = parse_yang_library(leg_dev, .Some("APPLICATION/YANG-DATA+XML; charset=utf-8"))?
+    assert lib.modules.len() == 1
+    assert lib.modules[0].revision == "2018-02-20"
+    assert lib.modules[0].deviations == ["vendor-dev"]
+    assert lib.modules[0].features == ["feat&amp;1"]
+
+    // 4. parse_restconf_streams_xml: nested vendor <name> doesn't overwrite stream name & </streams> closes scope
+    let streams_nested: str = "<restconf-state><streams><stream><name><![CDATA[NET&amp;CONF]]></name><vendor-ext><name>WRONG</name></vendor-ext><access><encoding>json</encoding><location>/s</location></access></stream></streams><other><stream><name>OUTSIDE</name></stream></other></restconf-state>"
+    let strms: Vec<StreamInfo> = parse_restconf_streams(streams_nested, .Some("Application/Yang-Data+XML; charset=utf-8"))?
+    assert strms.len() == 1
+    assert strms[0].name == "NET&amp;CONF"
+
+    // 5. Finding 8: parameter containing "xml" on JSON Content-Type does NOT falsely select XML
+    let json_with_xml_param: str = "{\"ietf-restconf:yang-library-version\":\"2019-01-04\"}"
+    assert parse_yang_library_version(json_with_xml_param, .Some("application/yang-data+json; profile=\"http://example.com/xml\""))? == "2019-01-04"
+}
+
+test "finding 9: RFC 8527 read-only datastores, strict query validation, HEAD error body stripping, and OPTIONS before Accept" {
+    let srv: DemoRestconfServer = DemoRestconfServer {
+        etag: "\"v1\"", hostname: "pe1", last_query: QueryParams {}, last_patch_was_yp: false, last_ds: .None,
+    }
+
+    // 1. Operational datastore: forbids PUT/PATCH/DELETE (405), allows POST, omits Accept-Patch
+    let op_opt: http.Response = dispatch_request(mut srv, make_test_http_request(.Options, "/restconf/ds/ietf-datastores:operational/ietf-system:system", [("Accept", "text/plain")], "")?, "/restconf")
+    assert op_opt.status == 200u16
+    assert op_opt.header("Allow") == .Some("GET, HEAD, OPTIONS, POST")
+    assert op_opt.header("Accept-Patch") is .None
+    let op_put: http.Response = dispatch_request(mut srv, make_test_http_request(.Put, "/restconf/ds/ietf-datastores:operational/ietf-system:system", [("Content-Type", MEDIA_YANG_JSON)], "{}")?, "/restconf")
+    assert op_put.status == 405u16 && op_put.header("Allow") == .Some("GET, HEAD, OPTIONS, POST")
+    assert dispatch_request(mut srv, make_test_http_request(.Patch, "/restconf/ds/ietf-datastores:operational/ietf-system:system", [("Content-Type", MEDIA_YANG_JSON)], "{}")?, "/restconf").status == 405u16
+    assert dispatch_request(mut srv, make_test_http_request(.Delete, "/restconf/ds/ietf-datastores:operational/ietf-system:system", [], "")?, "/restconf").status == 405u16
+    assert dispatch_request(mut srv, make_test_http_request(.Post, "/restconf/ds/ietf-datastores:operational/ietf-system:system", [("Content-Type", MEDIA_YANG_JSON)], "{}")?, "/restconf").status == 201u16
+
+    // 2. Intended datastore: strictly read-only (forbids POST/PUT/PATCH/DELETE, omits Accept-Patch)
+    let int_opt: http.Response = dispatch_request(mut srv, make_test_http_request(.Options, "/restconf/ds/ietf-datastores:intended/ietf-system:system", [("Accept", "text/plain")], "")?, "/restconf")
+    assert int_opt.status == 200u16
+    assert int_opt.header("Allow") == .Some("GET, HEAD, OPTIONS")
+    assert int_opt.header("Accept-Patch") is .None
+    assert dispatch_request(mut srv, make_test_http_request(.Post, "/restconf/ds/ietf-datastores:intended/ietf-system:system", [("Content-Type", MEDIA_YANG_JSON)], "{}")?, "/restconf").status == 405u16
+    assert dispatch_request(mut srv, make_test_http_request(.Put, "/restconf/ds/ietf-datastores:intended/ietf-system:system", [("Content-Type", MEDIA_YANG_JSON)], "{}")?, "/restconf").status == 405u16
+    assert dispatch_request(mut srv, make_test_http_request(.Patch, "/restconf/ds/ietf-datastores:intended/ietf-system:system", [("Content-Type", MEDIA_YANG_JSON)], "{}")?, "/restconf").status == 405u16
+    assert dispatch_request(mut srv, make_test_http_request(.Delete, "/restconf/ds/ietf-datastores:intended/ietf-system:system", [], "")?, "/restconf").status == 405u16
+
+    // 3. Query validation: duplicates, both origin & negated-origin, empty fields=, origin on /data & non-operational, non-empty query on PATCH/DELETE/OPTIONS/ylv/operations
+    assert dispatch_request(mut srv, make_test_http_request(.Get, "/restconf/data/ietf-system:system?content=all&content=config", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Get, "/restconf/data/ietf-system:system?depth=1&depth=2", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Get, "/restconf/data/ietf-system:system?fields=a&fields=b", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Get, "/restconf/data/ietf-system:system?fields=", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Get, "/restconf/data/ietf-system:system?with-defaults=trim&with-defaults=explicit", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Get, "/restconf/ds/ietf-datastores:operational/ietf-system:system?with-origin&with-origin", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Get, "/restconf/ds/ietf-datastores:operational/ietf-system:system?origin=a&negated-origin=b", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Get, "/restconf/data/ietf-system:system?with-origin", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Get, "/restconf/ds/ietf-datastores:running/ietf-system:system?origin=ietf-origin:intended", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Post, "/restconf/data/ietf-system:system?insert=first&insert=last", [("Content-Type", MEDIA_YANG_JSON)], "{}")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Post, "/restconf/data/ietf-system:system?insert=before&point=a&point=b", [("Content-Type", MEDIA_YANG_JSON)], "{}")?, "/restconf").status == 400u16
+
+    assert dispatch_request(mut srv, make_test_http_request(.Patch, "/restconf/data/ietf-system:system?depth=1", [("Content-Type", MEDIA_YANG_JSON)], "{}")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Delete, "/restconf/data/ietf-system:system?depth=1", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Options, "/restconf/data/ietf-system:system?foo=1", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Get, "/restconf/yang-library-version?foo=1", [], "")?, "/restconf").status == 400u16
+    assert dispatch_request(mut srv, make_test_http_request(.Post, "/restconf/operations/ietf-system:system-restart?foo=1", [], "")?, "/restconf").status == 400u16
+
+    // 4. HEAD error responses strip body (RFC 9110 §9.3.2)
+    let head_404: http.Response = dispatch_request(mut srv, make_test_http_request(.Head, "/restconf/data/missing", [], "")?, "/restconf")
+    assert head_404.status == 404u16 && head_404.body.is_empty()
+    let head_406: http.Response = dispatch_request(mut srv, make_test_http_request(.Head, "/restconf/data/ietf-system:system", [("Accept", "text/html")], "")?, "/restconf")
+    assert head_406.status == 406u16 && head_406.body.is_empty()
+    let head_400: http.Response = dispatch_request(mut srv, make_test_http_request(.Head, "/restconf/data/ietf-system:system?depth=0", [], "")?, "/restconf")
+    assert head_400.status == 400u16 && head_400.body.is_empty()
+
+    // 5. OPTIONS with Accept: text/plain returns 200 OK instead of 406
+    assert dispatch_request(mut srv, make_test_http_request(.Options, "/restconf/data/ietf-system:system", [("Accept", "text/plain")], "")?, "/restconf").status == 200u16
+    assert dispatch_request(mut srv, make_test_http_request(.Options, "/restconf/yang-library-version", [("Accept", "text/plain")], "")?, "/restconf").status == 200u16
+    assert dispatch_request(mut srv, make_test_http_request(.Options, "/restconf/operations/ietf-system:system-restart", [("Accept", "text/plain")], "")?, "/restconf").status == 200u16
+}
+
+test "findings 10, 11, 12, 13: sse_client_timeout 0, host-meta/normalize_root schemes, encode_notification wrapping, and YangLibrary multi-entry features" {
+    // Finding 10: sse_client_timeout disables total_ms and default idle_ms with 0u64
+    let t_sse: Target = Target { base_url: "https://r1.isp.example" }
+    let sto: http.ClientTimeout = sse_client_timeout(t_sse)
+    assert sto.total_ms == 0u64 && sto.idle_ms == 0u64
+
+    // Finding 11: parse_host_meta_root & normalize_root
+    assert parse_host_meta_root("<NotXRD><Link rel='restconf' href='/restconf'/></NotXRD>") is .None
+    assert parse_host_meta_root("<XRD><Nested><Link rel='restconf' href='/restconf'/></Nested></XRD>") is .None
+    assert parse_host_meta_root("<XRD><Link rel='restconf' :href='/restconf'/></XRD>") is .None
+    assert parse_host_meta_root("<XRD><Link rel='restconf' href='https://pe1.isp.example:8443/api/restconf'/></XRD>") == .Some("/api/restconf")
+    assert parse_host_meta_root("<XRD><Link rel='restconf' href='https://pe1.isp.example'/></XRD>") == .Some("/")
+    assert parse_host_meta_root("<XRD><Link rel='restconf' href='https://'/></XRD>") is .None
+    assert parse_host_meta_root("<XRD><Link rel='restconf' href='javascript:alert(1)'/></XRD>") is .None
+    assert parse_host_meta_root("<XRD><Link rel='restconf' href='//evil.example/rc'/></XRD>") is .None
+    assert normalize_root("https://pe1.isp.example/api/restconf/") == "/api/restconf"
+    assert normalize_root("https://pe1.isp.example/") == ""
+    assert normalize_root("https://") == ""
+    assert normalize_root("javascript:alert(1)") == ""
+
+    // Finding 12: encode_notification validates JSON body and wraps with ev.event_name when not already wrapped
+    let unwrapped: NotificationEvent = NotificationEvent {
+        event_time: "2026-12-30T15:00:00Z",
+        event_name: .Some("example-mod:link-down"),
+        body: "{\"if-name\":\"et-0/0/1\"}",
+        format: .Json,
+    }
+    let enc_wrapped: str = encode_notification(unwrapped)
+    let parsed_wrapped: NotificationEvent = parse_notification(enc_wrapped)?
+    assert parsed_wrapped.event_name == .Some("example-mod:link-down")
+    assert parsed_wrapped.body == "{\"example-mod:link-down\":{\"if-name\":\"et-0/0/1\"}}"
+    // Re-encoding already-wrapped does NOT double-wrap
+    assert parse_notification(encode_notification(parsed_wrapped))? == parsed_wrapped
+    // Malformed body does not emit invalid JSON
+    let bad_notif: NotificationEvent = NotificationEvent {
+        event_time: "2026-12-30T15:00:00Z",
+        event_name: .Some("example-mod:raw"),
+        body: "{broken",
+        format: .Json,
+    }
+    let bad_enc: str = encode_notification(bad_notif)
+    let _ = std.json.Doc.parse(bad_enc)?
+
+    // Finding 13: YangLibrary.find_module prefers !import_only and has_feature checks all matching entries
+    let lib: YangLibrary = YangLibrary {
+        modules: [
+            YangModule { name: "ietf-interfaces", revision: "2014-05-08", import_only: true, features: [] },
+            YangModule { name: "ietf-interfaces", revision: "2018-02-20", import_only: false, features: ["if-mib"] },
+            YangModule { name: "ietf-interfaces", revision: "2018-02-20", import_only: false, features: ["pre-provisioning"] },
+        ],
+    }
+    assert lib.find_module("ietf-interfaces") is .Some(found) && !found.import_only && found.revision == "2018-02-20"
+    assert lib.has_feature("ietf-interfaces", "if-mib")
+    assert lib.has_feature("ietf-interfaces", "pre-provisioning")
+    assert !lib.has_feature("ietf-interfaces", "missing-feat")
 }

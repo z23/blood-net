@@ -29,11 +29,6 @@ priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
     std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
 }
 
-priv fn now_wall_ms() -> u64 needs { std.sys.Clock } {
-    let ns: i64 = std.sys.Clock.wall().ns
-    if ns > 0i64 { (ns / 1_000_000i64).to_u64() } else { 0u64 }
-}
-
 priv fn random_seed_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
     let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch {
         std.os.Errno { code } => fail .RandomFailed { kind: .Other { code } }
@@ -407,6 +402,10 @@ priv fn tls_shutdown_write_deadline(
     mut poller: std.sys.Poller,
     deadline_ns: u64,
 ) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    if std.perf.now_ns() >= deadline_ns {
+        let _ = s.shutdown_write().close()
+        return
+    }
     let init_sd: tls.io.Shutdown = s.shutdown_write()
     loop (sd: tls.io.Shutdown = move init_sd) {
         match move sd {
@@ -438,6 +437,7 @@ pub linear struct TlsClient {
     priv framing: Framing,
     priv format: WireFormat,
     priv timeout_ms: u32,
+    priv poisoned: bool = false,
 }
 
 /// Connects an RFC 5425 TLS 1.3 client using an explicit [[tls.TrustStore]] (avoids needing
@@ -485,6 +485,7 @@ pub fn TlsClient.connect_with_roots(
         framing: options.framing,
         format: options.format,
         timeout_ms: options.timeout_ms,
+        poisoned: false,
     }
 }
 
@@ -502,11 +503,13 @@ pub fn TlsClient.borrow_fd(c: TlsClient) -> std.os.BorrowedFd from { c } {
 }
 
 pub fn TlsClient.send(mut c: TlsClient, msg: Message) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
     let wire: Vec<u8> = encode_framed(msg, c.format, c.framing)?
     c.send_raw(wire.view_of())?
 }
 
 pub fn TlsClient.send_batch(mut c: TlsClient, msgs: [Message]) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
     if msgs.is_empty() { return }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0..msgs.len() {
@@ -517,17 +520,33 @@ pub fn TlsClient.send_batch(mut c: TlsClient, msgs: [Message]) needs { tls.Tls, 
 }
 
 pub fn TlsClient.send_raw(mut c: TlsClient, framed: [u8]) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
     if framed.is_empty() { return }
     let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
-    let s0: tls.io.Stream = c.streams.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+    let s0: tls.io.Stream = c.streams.pop() catch {
+        std.NotFound {} => {
+            c.poisoned = true
+            fail .ConnectionClosed
+        }
+    }
     let (s1, send_err) = tls_send_all_deadline(move s0, mut c.poller, framed, deadline_ns)
     c.streams.push(move s1)
-    if send_err is .Some(e) { fail e }
+    if send_err is .Some(e) {
+        c.poisoned = true
+        fail e
+    }
 }
 
 /// Sends a clean TLS `close_notify` alert, closes the underlying socket, and releases the poller.
 pub fn TlsClient.close(move c: TlsClient) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
-    let TlsClient { streams, poller, timeout_ms, .. } = move c
+    let TlsClient { streams, poller, timeout_ms, poisoned, .. } = move c
+    if poisoned {
+        for s in move streams {
+            let _ = s.shutdown_write().close()
+        }
+        close_poller_quiet(mut poller)
+        return
+    }
     let shutdown_ms: u32 = if timeout_ms < 1000u32 { timeout_ms } else { 1000u32 }
     let deadline_ns: u64 = deadline_from_ms(shutdown_ms)
     for s in move streams {
@@ -552,6 +571,7 @@ pub linear struct UnixStreamClient {
     priv framing: Framing,
     priv format: WireFormat,
     priv timeout_ms: u32,
+    priv poisoned: bool = false,
 }
 
 /// Connects to a local Unix-domain stream Syslog socket at `path` with the given framing and wire format.
@@ -576,7 +596,7 @@ pub fn UnixStreamClient.connect(
             fail e
         },
     }
-    UnixStreamClient { fd, poller, framing, format, timeout_ms }
+    UnixStreamClient { fd, poller, framing, format, timeout_ms, poisoned: false }
 }
 
 /// Connects to `/dev/log` using traditional Unix-stream NUL-delimited RFC 3164 framing.
@@ -592,11 +612,13 @@ pub fn UnixStreamClient.borrow_fd(c: UnixStreamClient) -> std.os.BorrowedFd from
 }
 
 pub fn UnixStreamClient.send(mut c: UnixStreamClient, msg: Message) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
     let wire: Vec<u8> = encode_framed(msg, c.format, c.framing)?
     c.send_raw(wire.view_of())?
 }
 
 pub fn UnixStreamClient.send_batch(mut c: UnixStreamClient, msgs: [Message]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
     if msgs.is_empty() { return }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0..msgs.len() {
@@ -607,9 +629,16 @@ pub fn UnixStreamClient.send_batch(mut c: UnixStreamClient, msgs: [Message]) nee
 }
 
 pub fn UnixStreamClient.send_raw(mut c: UnixStreamClient, framed: [u8]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
     if framed.is_empty() { return }
     let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
-    send_all_fd_deadline(c.fd, mut c.poller, framed, deadline_ns)?
+    match try send_all_fd_deadline(c.fd, mut c.poller, framed, deadline_ns) {
+        .Ok(_) => (),
+        .Err(e) => {
+            c.poisoned = true
+            fail e
+        },
+    }
 }
 
 pub fn UnixStreamClient.close(move c: UnixStreamClient) needs { std.sys.Net, std.sys.Poll } {

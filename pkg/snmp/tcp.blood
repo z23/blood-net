@@ -93,11 +93,12 @@ priv fn restore_readable_quiet(
     }
 }
 
-priv fn send_all_tcp_deadline(
+priv fn send_all_tcp_deadline_tracked(
     fd: std.os.Fd,
     mut poller: std.sys.Poller,
     bytes: [u8],
     deadline_ns: u64,
+    mut bytes_sent: u64,
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let off: u64 = 0
     let need_restore: bool = false
@@ -107,7 +108,10 @@ priv fn send_all_tcp_deadline(
             let send_res = try std.sys.Net.send_vectored2(fd, bytes[off..bytes.len()], b"")
             match send_res {
                 .Ok(0u64) => fail .ConnectionClosed,
-                .Ok(n) => { off += n },
+                .Ok(n) => {
+                    off += n
+                    bytes_sent = off
+                },
                 .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
                     if !need_restore {
                         std.sys.Poll.modify_fd(
@@ -128,6 +132,16 @@ priv fn send_all_tcp_deadline(
         restore_readable_quiet(mut poller, fd.borrow())
     }
     res?
+}
+
+priv fn send_all_tcp_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    bytes: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let sent: u64 = 0
+    send_all_tcp_deadline_tracked(fd, mut poller, bytes, deadline_ns, mut sent)?
 }
 
 priv fn recv_ber_frame_deadline(
@@ -202,6 +216,7 @@ pub linear struct TcpClient {
     priv fd: std.os.Fd,
     priv poller: std.sys.Poller,
     priv stream: BerStream,
+    priv poisoned: bool = false,
     priv is_v3: bool,
     priv v12_options: Option<ClientOptions>,
     priv v3_options: Option<V3Options>,
@@ -230,6 +245,7 @@ pub fn TcpClient.connect(
         fd,
         poller,
         stream: BerStream.new(),
+        poisoned: false,
         is_v3: false,
         v12_options: .Some(options.clone()),
         v3_options: .None,
@@ -296,6 +312,7 @@ pub fn TcpClient.connect_v3(
         fd,
         poller,
         stream: BerStream.with_max_frame_len(max_frame),
+        poisoned: false,
         is_v3: true,
         v12_options: .None,
         v3_options: .Some(stored_opts),
@@ -382,16 +399,54 @@ priv fn TcpClient.localize_for_engine(mut c: TcpClient, engine_id: [u8]) fails {
     c.cached_creds = move next_creds
 }
 
+priv fn TcpClient.poison(mut c: TcpClient) {
+    c.poisoned = true
+    c.stream.clear()
+}
+
+priv fn TcpClient.send_frame(
+    mut c: TcpClient,
+    wire: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
+    let sent: u64 = 0
+    let res = try send_all_tcp_deadline_tracked(c.fd, mut c.poller, wire, deadline_ns, mut sent)
+    match res {
+        .Ok(()) => (),
+        .Err(e) => {
+            if sent > 0 || (e is .ConnectionClosed | .Io(_)) {
+                c.poison()
+            }
+            fail e
+        },
+    }
+}
+
+priv fn TcpClient.recv_frame(
+    mut c: TcpClient,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
+    recv_ber_frame_deadline(c.fd, mut c.poller, mut c.stream, deadline_ns) catch {
+        e => {
+            c.poison()
+            fail e
+        }
+    }
+}
+
 /// Performs RFC 3414 §4 SNMPv3 engine discovery over TCP and caches localized keys.
 pub fn TcpClient.discover(
     mut c: TcpClient,
 ) -> UsmEngineState needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
     if !c.is_v3 { fail .BadVersion }
     let mid: i32 = c.alloc_id()
     let wire: Vec<u8> = build_v3_discovery_request(mid, mid)?
     let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), c.timeout_ns())
-    send_all_tcp_deadline(c.fd, mut c.poller, wire.view_of(), deadline_ns)?
-    let resp_wire: Vec<u8> = recv_ber_frame_deadline(c.fd, mut c.poller, mut c.stream, deadline_ns)?
+    c.send_frame(wire.view_of(), deadline_ns)?
+    let resp_wire: Vec<u8> = c.recv_frame(deadline_ns)?
 
     let disc_creds: V3Credentials = V3Credentials {
         user_name: "",
@@ -399,8 +454,14 @@ pub fn TcpClient.discover(
         auth_protocol: .None,
         priv_protocol: .None,
     }
-    let rep: V3Message = decode_v3_message(resp_wire.view_of(), disc_creds, .None, true)?
+    let rep: V3Message = decode_v3_message(resp_wire.view_of(), disc_creds, .None, true) catch {
+        e => {
+            c.poison()
+            fail e
+        }
+    }
     if rep.header.msg_id != mid || !is_unknown_engine_id_report(rep.scoped.pdu) || rep.usm.engine_id.len() == 0 {
+        c.poison()
         fail .UnknownEngineId
     }
     c.localize_for_engine(rep.usm.engine_id.view_of())?
@@ -425,6 +486,7 @@ priv fn TcpClient.exchange_v12_pdu(
     err_index: i32,
     move varbinds: Vec<VarBind>,
 ) -> Pdu needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
     let .Some(opts) = c.v12_options else { fail .BadVersion }
     let req_id: i32 = c.alloc_id()
     let msg: Message = Message {
@@ -435,24 +497,32 @@ priv fn TcpClient.exchange_v12_pdu(
     }
     let wire: Vec<u8> = encode_message(msg)?
     let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), c.timeout_ns())
-    send_all_tcp_deadline(c.fd, mut c.poller, wire.view_of(), deadline_ns)?
+    c.send_frame(wire.view_of(), deadline_ns)?
 
     let want_comm: Vec<u8> = opts.effective_community_bytes()
-    loop {
-        let frame: Vec<u8> = recv_ber_frame_deadline(c.fd, mut c.poller, mut c.stream, deadline_ns)?
-        let resp: Message = decode_message(frame.view_of())?
-        if resp.version != opts.version { fail .BadVersion }
-        if !std.bytes.eq(resp.effective_community_bytes().view_of(), want_comm.view_of()) {
-            fail .AuthenticationFailed
+    let frame: Vec<u8> = c.recv_frame(deadline_ns)?
+    let resp: Message = decode_message(frame.view_of()) catch {
+        e => {
+            c.poison()
+            fail e
         }
-        if !(resp.pdu.kind is .Response) || resp.pdu.request_id != req_id {
-            fail .UnexpectedRequestId { expected: req_id, got: resp.pdu.request_id }
-        }
-        if resp.pdu.error_status != 0 {
-            fail .SnmpStatus { status: resp.pdu.error_status, index: resp.pdu.error_index }
-        }
-        return resp.pdu
     }
+    if resp.version != opts.version {
+        c.poison()
+        fail .BadVersion
+    }
+    if !std.bytes.eq(resp.effective_community_bytes().view_of(), want_comm.view_of()) {
+        c.poison()
+        fail .AuthenticationFailed
+    }
+    if !(resp.pdu.kind is .Response) || resp.pdu.request_id != req_id {
+        c.poison()
+        fail .UnexpectedRequestId { expected: req_id, got: resp.pdu.request_id }
+    }
+    if resp.pdu.error_status != 0 {
+        fail .SnmpStatus { status: resp.pdu.error_status, index: resp.pdu.error_index }
+    }
+    resp.pdu
 }
 
 priv fn TcpClient.exchange_v3_pdu(
@@ -462,6 +532,7 @@ priv fn TcpClient.exchange_v3_pdu(
     err_index: i32,
     move varbinds: Vec<VarBind>,
 ) -> Pdu needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
     if c.engine is .None {
         let _ = c.discover()?
     }
@@ -506,8 +577,8 @@ priv fn TcpClient.exchange_v3_pdu(
         let wire: Vec<u8> = encode_v3_message(msg, c.cached_creds, salt)?
 
         let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), c.timeout_ns())
-        send_all_tcp_deadline(c.fd, mut c.poller, wire.view_of(), deadline_ns)?
-        let frame: Vec<u8> = recv_ber_frame_deadline(c.fd, mut c.poller, mut c.stream, deadline_ns)?
+        c.send_frame(wire.view_of(), deadline_ns)?
+        let frame: Vec<u8> = c.recv_frame(deadline_ns)?
 
         let dec_res = try decode_v3_message(frame.view_of(), c.cached_creds, .None, false)
         let resp: V3Message = match dec_res {
@@ -528,14 +599,19 @@ priv fn TcpClient.exchange_v3_pdu(
                         {
                             rep
                         } else {
+                            c.poison()
                             fail orig_err
                         }
                     },
-                    .Err(_) => fail orig_err,
+                    .Err(_) => {
+                        c.poison()
+                        fail orig_err
+                    },
                 }
             },
         }
         if resp.header.msg_id != mid {
+            c.poison()
             fail .UnexpectedRequestId { expected: mid, got: resp.header.msg_id }
         }
 
@@ -601,6 +677,7 @@ priv fn TcpClient.exchange_v3_pdu(
             }
         }
         if !(resp.scoped.pdu.kind is .Response) || resp.scoped.pdu.request_id != rid {
+            c.poison()
             fail .UnexpectedRequestId { expected: rid, got: resp.scoped.pdu.request_id }
         }
         if resp.scoped.pdu.error_status != 0 {
@@ -668,12 +745,16 @@ pub fn TcpClient.set(
 }
 
 /// Sends an acknowledged `InformRequest` over TCP and waits for `Response`.
+/// Fails `.UnsupportedVersion` on SNMPv1.
 pub fn TcpClient.send_inform(
     mut c: TcpClient,
     uptime_ticks: u32,
     trap_oid: Oid,
     move extra_varbinds: Vec<VarBind>,
 ) -> Vec<VarBind> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if !c.is_v3 {
+        if c.v12_options is .Some(o) && o.version is .V1 { fail .UnsupportedVersion }
+    }
     let vbs: Vec<VarBind> = Vec.with_capacity(extra_varbinds.len() + 2)
     vbs.push(VarBind { oid: Oid.parse("1.3.6.1.2.1.1.3.0")?, value: .TimeTicks(uptime_ticks) })
     vbs.push(VarBind { oid: Oid.parse("1.3.6.1.6.3.1.1.4.1.0")?, value: .Oid(trap_oid.copy_owned()) })
@@ -689,6 +770,7 @@ pub fn TcpClient.send_trap_with_engine(
     trap_oid: Oid,
     move extra_varbinds: Vec<VarBind>,
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
     let .Some(opts) = c.v3_options else { fail .BadVersion }
     if local_engine.engine_id.len() == 0 { fail .UnknownEngineId }
     let trap_creds: V3Credentials = derive_creds_for_engine(
@@ -738,7 +820,7 @@ pub fn TcpClient.send_trap_with_engine(
     trap_creds.wipe()
     let wire: Vec<u8> = wire_res?
     let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), c.timeout_ns())
-    send_all_tcp_deadline(c.fd, mut c.poller, wire.view_of(), deadline_ns)?
+    c.send_frame(wire.view_of(), deadline_ns)?
 }
 
 /// Sends an unacknowledged `TrapV2` over TCP (SNMPv2c, or SNMPv3 using `options.local_engine`).
@@ -748,6 +830,7 @@ pub fn TcpClient.send_trap(
     trap_oid: Oid,
     move extra_varbinds: Vec<VarBind>,
 ) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.poisoned { fail .ConnectionClosed }
     if c.is_v3 {
         let .Some(opts) = c.v3_options else { fail .BadVersion }
         let .Some(base_local) = opts.local_engine else { fail .UnknownEngineId }
@@ -769,11 +852,12 @@ pub fn TcpClient.send_trap(
     }
     let wire: Vec<u8> = encode_message(msg)?
     let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), c.timeout_ns())
-    send_all_tcp_deadline(c.fd, mut c.poller, wire.view_of(), deadline_ns)?
+    c.send_frame(wire.view_of(), deadline_ns)?
 }
 
 /// Walks every entry strictly under `root` over TCP with automatic `ERR_TOO_BIG` halving,
-/// `GETNEXT` fallback, mid-table `NoSuchObject`/`NoSuchInstance` skipping, and strict OID ordering.
+/// `GETNEXT` fallback, SNMPv1 `ERR_NO_SUCH_NAME` termination, mid-table `NoSuchObject`/`NoSuchInstance`
+/// skipping, and strict OID ordering.
 pub fn TcpClient.walk(
     mut c: TcpClient,
     root: Oid,
@@ -794,7 +878,13 @@ pub fn TcpClient.walk(
 
     while out.len() < max_entries {
         let batch: Vec<VarBind> = if use_get_next {
-            c.get_next([cursor.copy_owned()])?
+            c.get_next([cursor.copy_owned()]) catch {
+                Error.SnmpStatus { status, index } => {
+                    if is_v1 && status == ERR_NO_SUCH_NAME { return out }
+                    fail Error.SnmpStatus { status, index }
+                },
+                e => fail e,
+            }
         } else {
             c.get_bulk(0, cur_reps, [cursor.copy_owned()]) catch {
                 Error.SnmpStatus { status: 1, .. } => {
@@ -888,6 +978,7 @@ pub fn TcpClient.close(move c: TcpClient) needs { std.sys.Net, std.sys.Poll } {
         fd,
         poller,
         stream: _,
+        poisoned: _,
         is_v3: _,
         v12_options: _,
         v3_options: _,
@@ -1018,7 +1109,14 @@ pub fn TcpAgent.serve_one_conn<H: AgentHandler>(
             let frame_res = try recv_ber_frame_deadline(conn, mut conn_poller, mut stream, deadline_ns)
             let frame: Vec<u8> = match frame_res {
                 .Ok(f) => f,
-                .Err(Error.ConnectionClosed) => break,
+                .Err(Error.ConnectionClosed) => {
+                    if stream.is_empty() { break }
+                    fail Error.ConnectionClosed
+                },
+                .Err(Error.Timeout) => {
+                    if stream.is_empty() { break }
+                    fail Error.Timeout
+                },
                 .Err(e) => fail e,
             }
             if agent_core_process_wire(mut a.core, frame.view_of(), .None, mut handler)? is .Some(reply_wire) {

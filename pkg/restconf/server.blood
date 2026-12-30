@@ -126,141 +126,287 @@ pub trait Handler {
     fn invoke_operation(mut h: Self, op: str, req: ServerRequest) -> ServerReply fails { ServerError };
 }
 
-// --- HTTP Header, Content Negotiation, ETag, and Query Parsing Helpers ---
+// --- HTTP Header, Content Negotiation, ETag, Path Safety, and Query Parsing Helpers ---
 
-priv fn ascii_lower_str(s: str) -> str {
-    let raw: [u8] = s
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+priv fn trim_ows_bytes(raw: [u8]) -> [u8] {
+    let start: u64 = 0
+    while start < raw.len() && (raw[start] == ' ' || raw[start] == '\t') { start += 1 }
+    let end: u64 = raw.len()
+    while end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t') { end -= 1 }
+    raw[start..end]
+}
+
+/// Splits `raw` on `sep` bytes outside RFC 9110 quoted-strings (`"..."` with `\` escapes).
+/// Returns `.None` if a quoted-string is unterminated.
+priv fn split_unquoted_spans(raw: [u8], sep: u8) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let in_quotes: bool = false
+    let escaped: bool = false
     for i in 0..raw.len() {
         let b: u8 = raw[i]
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
-}
-
-priv fn media_type_essence(header: str) -> str {
-    let raw: [u8] = header
-    let semi: u64 = raw.len()
-    for i in 0..raw.len() {
-        if raw[i] == ';' { semi = i; break }
-    }
-    ascii_lower_str(std.text.from_utf8_lossy(raw[0..semi]).trim())
-}
-
-priv fn parse_q_weight(part: str) -> u32 {
-    // Parse `;q=0.x` in thousandths (0..=1000); default 1000 when absent.
-    let raw: [u8] = part
-    let pos: u64 = 0
-    while pos < raw.len() {
-        while pos < raw.len() && raw[pos] != ';' { pos += 1 }
-        if pos >= raw.len() { break }
-        pos += 1
-        let start: u64 = pos
-        while pos < raw.len() && raw[pos] != ';' { pos += 1 }
-        let seg: str = ascii_lower_str(std.text.from_utf8_lossy(raw[start..pos]).trim())
-        if seg.starts_with("q=") {
-            let v: str = seg[2..seg.len()].trim()
-            if v == "0" || v == "0.0" || v == "0.00" || v == "0.000" { return 0u32 }
-            if v == "1" || v == "1.0" || v == "1.00" || v == "1.000" { return 1000u32 }
-            let vb: [u8] = v
-            if vb.len() >= 3 && vb[0] == '0' && vb[1] == '.' {
-                let weight: u32 = 0u32
-                let mult: u32 = 100u32
-                for k in 2..vb.len() {
-                    if mult == 0u32 { break }
-                    if vb[k] >= '0' && vb[k] <= '9' {
-                        weight += (vb[k] - '0').to_u32() * mult
-                        mult /= 10u32
-                    } else {
-                        break
-                    }
-                }
-                return weight
+        if in_quotes {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_quotes = false
             }
+        } else if b == '"' {
+            in_quotes = true
+        } else if b == sep {
+            out.push((start, i))
+            start = i + 1
         }
     }
-    1000u32
+    if in_quotes || escaped { return .None }
+    out.push((start, raw.len()))
+    .Some(out)
 }
 
-/// Negotiates response [[Encoding]] from an HTTP `Accept` header per RFC 8040 §5.2.
-/// Returns `.Some(.Json)` when `Accept` is absent; `.None` when no RESTCONF media type is acceptable (`406`).
+/// Strictly parses an RFC 9110 §12.4.2 `qvalue` (`0` [`.` 0*3DIGIT] | `1` [`.` 0*3`0`]) into 0..=1000.
+priv fn parse_qvalue(raw: [u8]) -> Option<u32> {
+    if raw.is_empty() || raw.len() > 5 { return .None }
+    if raw[0] == '0' {
+        if raw.len() == 1 { return .Some(0u32) }
+        if raw[1] != '.' { return .None }
+        let weight: u32 = 0u32
+        let mult: u32 = 100u32
+        for k in 2..raw.len() {
+            let b: u8 = raw[k]
+            if b < '0' || b > '9' { return .None }
+            weight += (b - '0').to_u32() * mult
+            mult /= 10u32
+        }
+        return .Some(weight)
+    }
+    if raw[0] == '1' {
+        if raw.len() == 1 { return .Some(1000u32) }
+        if raw[1] != '.' { return .None }
+        for k in 2..raw.len() {
+            if raw[k] != '0' { return .None }
+        }
+        return .Some(1000u32)
+    }
+    .None
+}
+
+/// Extracts the RFC 9110 §12.5.1 media-range essence and quality weight (`0..=1000`) from one
+/// comma-separated `Accept` entry, respecting quoted parameter values and rejecting invalid `qvalue`s.
+priv fn parse_accept_item(item: [u8]) -> Option<(str, u32)> {
+    let .Some(parts) = split_unquoted_spans(item, ';') else { return .None }
+    if parts.is_empty() { return .None }
+    let (m_start, m_end): (u64, u64) = parts[0]
+    let mt_bytes: [u8] = trim_ows_bytes(item[m_start..m_end])
+    if mt_bytes.is_empty() { return .None }
+    let mt: str = ascii_lower_str(std.text.from_utf8_lossy(mt_bytes))
+
+    let q_opt: Option<u32> = .None
+    for i in 1..parts.len() {
+        let (p_start, p_end): (u64, u64) = parts[i]
+        let p: [u8] = trim_ows_bytes(item[p_start..p_end])
+        if p.is_empty() { continue }
+        let eq_opt: Option<u64> = for j in 0..p.len() {
+            if p[j] == '=' { break .Some(j) }
+            if p[j] == '"' { break .None }
+        } else {
+            .None
+        }
+        match eq_opt {
+            .Some(eq_idx) => {
+                let pname: str = ascii_lower_str(std.text.from_utf8_lossy(p[0..eq_idx]))
+                if pname == "q" {
+                    if q_opt is .Some(_) { return .None }
+                    let .Some(qv) = parse_qvalue(p[eq_idx + 1..p.len()]) else { return .None }
+                    q_opt = .Some(qv)
+                }
+            },
+            .None => {
+                if ascii_lower_str(std.text.from_utf8_lossy(p)) == "q" {
+                    return .None
+                }
+            },
+        }
+    }
+    .Some((mt, q_opt ?? 1000u32))
+}
+
+/// Negotiates response [[Encoding]] from an HTTP `Accept` header per RFC 8040 §5.2 and RFC 9110 §12.5.1.
+/// Computes effective `q` independently for `.Json` and `.Xml` from each representation's most-specific
+/// matching media-range (`exact` > `application/*` > `*/*`) so a specific `q=0` or lower `q` is never
+/// overridden by `*/*`. Returns `.Some(.Json)` when `Accept` is absent; `.None` when unacceptable (`406`).
 pub fn negotiate_accept(accept_header: Option<str>) -> Option<Encoding> {
     let .Some(raw_hdr) = accept_header else { return .Some(.Json) }
     let trimmed: str = raw_hdr.trim()
     if trimmed.is_empty() { return .Some(.Json) }
 
     let raw: [u8] = trimmed
-    let best_enc: Option<Encoding> = .None
-    let best_score: u32 = 0u32 // (q_weight * 4 + specificity)
+    let .Some(items) = split_unquoted_spans(raw, ',') else { return .None }
 
+    let json_spec: u32 = 0u32
+    let json_q: u32 = 0u32
+    let xml_spec: u32 = 0u32
+    let xml_q: u32 = 0u32
+
+    for idx in 0..items.len() {
+        let (s, e): (u64, u64) = items[idx]
+        let entry: [u8] = trim_ows_bytes(raw[s..e])
+        if entry.is_empty() { continue }
+        let .Some((mt, q)) = parse_accept_item(entry) else { continue }
+        if mt == MEDIA_YANG_JSON {
+            if 3u32 > json_spec || (json_spec == 3u32 && q > json_q) {
+                json_spec = 3u32
+                json_q = q
+            }
+        } else if mt == MEDIA_YANG_XML {
+            if 3u32 > xml_spec || (xml_spec == 3u32 && q > xml_q) {
+                xml_spec = 3u32
+                xml_q = q
+            }
+        } else if mt == "application/*" {
+            if 2u32 > json_spec || (json_spec == 2u32 && q > json_q) {
+                json_spec = 2u32
+                json_q = q
+            }
+            if 2u32 > xml_spec || (xml_spec == 2u32 && q > xml_q) {
+                xml_spec = 2u32
+                xml_q = q
+            }
+        } else if mt == "*/*" {
+            if 1u32 > json_spec || (json_spec == 1u32 && q > json_q) {
+                json_spec = 1u32
+                json_q = q
+            }
+            if 1u32 > xml_spec || (xml_spec == 1u32 && q > xml_q) {
+                xml_spec = 1u32
+                xml_q = q
+            }
+        }
+    }
+
+    let eff_json: u32 = if json_spec > 0u32 { json_q } else { 0u32 }
+    let eff_xml: u32 = if xml_spec > 0u32 { xml_q } else { 0u32 }
+    if eff_json == 0u32 && eff_xml == 0u32 { return .None }
+    if eff_json > eff_xml { return .Some(.Json) }
+    if eff_xml > eff_json { return .Some(.Xml) }
+    if xml_spec > json_spec { return .Some(.Xml) }
+    .Some(.Json)
+}
+
+/// Parses an RFC 7232 §2.3 / RFC 9110 §8.8.3 entity-tag `[ "W/" ] DQUOTE *etagc DQUOTE`.
+/// Requires case-sensitive `W/` immediately before `"..."` when weak, and a valid quoted opaque-tag.
+priv fn parse_entity_tag(tag: str) -> Option<(bool, str)> {
+    let t: str = tag.trim()
+    let raw: [u8] = t
+    let is_weak: bool = raw.len() >= 2 && raw[0] == 'W' && raw[1] == '/'
+    let start: u64 = if is_weak { 2 } else { 0 }
+    if raw.len() < start + 2 { return .None }
+    if raw[start] != '"' || raw[raw.len() - 1] != '"' { return .None }
+    for i in (start + 1)..(raw.len() - 1) {
+        let b: u8 = raw[i]
+        if b == '"' || b < 0x20u8 || b == 0x7fu8 { return .None }
+    }
+    .Some((is_weak, std.text.from_utf8_lossy(raw[start..raw.len()])))
+}
+
+priv fn split_etag_list(header_value: str) -> Option<Vec<str>> {
+    let raw: [u8] = header_value
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let in_quotes: bool = false
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b == '"' {
+            in_quotes = !in_quotes
+        } else if !in_quotes && b == ',' {
+            out.push(std.text.from_utf8_lossy(raw[start..i]).trim())
+            start = i + 1
+        }
+    }
+    if in_quotes { return .None }
+    out.push(std.text.from_utf8_lossy(raw[start..raw.len()]).trim())
+    .Some(out)
+}
+
+/// Evaluates an `If-Match` header against `current_etag` using RFC 7232 §2.3.2 strong comparison:
+/// `*` matches any existing resource; otherwise both tags must be strong (no `W/` prefix) with identical
+/// quoted opaque-tags.
+pub fn etag_matches_strong(header_value: str, current_etag: str) -> bool {
+    if header_value.trim() == "*" { return true }
+    let .Some((cur_weak, cur_opaque)) = parse_entity_tag(current_etag) else { return false }
+    if cur_weak { return false }
+    let .Some(tokens) = split_etag_list(header_value) else { return false }
+    for i in 0..tokens.len() {
+        if parse_entity_tag(tokens[i]) is .Some((tok_weak, tok_opaque)) {
+            if !tok_weak && tok_opaque == cur_opaque { return true }
+        }
+    }
+    false
+}
+
+/// Evaluates an `If-None-Match` header against `current_etag` using RFC 7232 §2.3.2 weak comparison:
+/// `*` matches any existing resource; otherwise both tags must be valid entity-tags (strong or `W/"..."`)
+/// with identical quoted opaque-tags.
+pub fn etag_matches_weak(header_value: str, current_etag: str) -> bool {
+    if header_value.trim() == "*" { return true }
+    let .Some((_, cur_opaque)) = parse_entity_tag(current_etag) else { return false }
+    let .Some(tokens) = split_etag_list(header_value) else { return false }
+    for i in 0..tokens.len() {
+        if parse_entity_tag(tokens[i]) is .Some((_, tok_opaque)) {
+            if tok_opaque == cur_opaque { return true }
+        }
+    }
+    false
+}
+
+/// Evaluates an entity-tag list header against `current_etag` using RFC 7232 §2.3.2 weak comparison
+/// (delegates to [[etag_matches_weak]]; use [[etag_matches_strong]] for `If-Match`).
+pub fn etag_matches(header_value: str, current_etag: str) -> bool {
+    etag_matches_weak(header_value, current_etag)
+}
+
+priv fn is_dot_segment(seg: [u8]) -> bool {
+    let i: u64 = 0
+    let dots: u64 = 0
+    while i < seg.len() {
+        if seg[i] == '.' {
+            dots += 1
+            i += 1
+        } else if seg[i] == '%' && i + 2 < seg.len() && seg[i + 1] == '2' && (seg[i + 2] == 'e' || seg[i + 2] == 'E') {
+            dots += 1
+            i += 3
+        } else {
+            return false
+        }
+        if dots > 2 { return false }
+    }
+    dots == 1 || dots == 2
+}
+
+priv fn segment_contains_nul(seg: [u8]) -> bool {
+    for i in 0..seg.len() {
+        if seg[i] == 0u8 { return true }
+        if seg[i] == '%' && i + 2 < seg.len() && seg[i + 1] == '0' && seg[i + 2] == '0' {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if any `/`-delimited segment of `raw_path` is a dot-segment (`.` or `..`,
+/// literal or `%2e`/`%2E`-encoded) or contains a NUL byte (`0x00` or `%00`).
+priv fn has_unsafe_path_segment(raw_path: str) -> bool {
+    let raw: [u8] = raw_path
     let pos: u64 = 0
     while pos <= raw.len() {
         let start: u64 = pos
-        while pos < raw.len() && raw[pos] != ',' { pos += 1 }
-        let item: str = std.text.from_utf8_lossy(raw[start..pos]).trim()
-        if !item.is_empty() {
-            let mt: str = media_type_essence(item)
-            let q: u32 = parse_q_weight(item)
-            if q > 0u32 {
-                let cand: Option<(Encoding, u32)> = if mt == MEDIA_YANG_JSON {
-                    .Some((.Json, q * 4u32 + 3u32))
-                } else if mt == MEDIA_YANG_XML {
-                    .Some((.Xml, q * 4u32 + 3u32))
-                } else if mt == "application/*" {
-                    .Some((.Json, q * 4u32 + 2u32))
-                } else if mt == "*/*" {
-                    .Some((.Json, q * 4u32 + 1u32))
-                } else {
-                    .None
-                }
-                if cand is .Some((enc, score)) {
-                    if score > best_score {
-                        best_score = score
-                        best_enc = .Some(enc)
-                    }
-                }
-            }
+        while pos < raw.len() && raw[pos] != '/' { pos += 1 }
+        let seg: [u8] = raw[start..pos]
+        if segment_contains_nul(seg) || is_dot_segment(seg) {
+            return true
         }
         if pos >= raw.len() { break }
-        pos += 1
-    }
-    best_enc
-}
-
-priv fn strip_weak_prefix(tag: str) -> str {
-    let t: str = tag.trim()
-    let raw: [u8] = t
-    if raw.len() >= 2 && (raw[0] == 'W' || raw[0] == 'w') && raw[1] == '/' {
-        return std.text.from_utf8_lossy(raw[2..raw.len()]).trim()
-    }
-    t
-}
-
-/// Evaluates an `If-None-Match` or `If-Match` header value against `current_etag`
-/// (supporting `*`, comma-separated ETag lists, and weak/strong entity-tag forms).
-pub fn etag_matches(header_value: str, current_etag: str) -> bool {
-    let cur_norm: str = strip_weak_prefix(current_etag)
-    let raw: [u8] = header_value
-    let pos: u64 = 0
-    let in_quotes: bool = false
-    let start: u64 = 0
-    while pos <= raw.len() {
-        let at_sep: bool = pos == raw.len() || (!in_quotes && raw[pos] == ',')
-        if !at_sep && raw[pos] == '"' {
-            in_quotes = !in_quotes
-        }
-        if at_sep {
-            let tok: str = std.text.from_utf8_lossy(raw[start..pos]).trim()
-            if tok == "*" { return true }
-            if !tok.is_empty() && strip_weak_prefix(tok) == cur_norm {
-                return true
-            }
-            start = pos + 1
-        }
         pos += 1
     }
     false
@@ -335,15 +481,27 @@ priv fn split_query_pairs(raw_query: str) -> Vec<(str, Option<str>)> fails { Err
 pub fn parse_query_params(raw_query: str) -> QueryParams fails { Error } {
     let pairs: Vec<(str, Option<str>)> = split_query_pairs(raw_query)?
     let q: QueryParams = QueryParams {}
+    let seen_content: bool = false
+    let seen_depth: bool = false
+    let seen_fields: bool = false
+    let seen_with_defaults: bool = false
+    let seen_with_origin: bool = false
+    let seen_origin: bool = false
+    let seen_negated_origin: bool = false
+
     for i in 0..pairs.len() {
         let (k, v_opt): (str, Option<str>) = pairs[i]
         if k == "content" {
+            if seen_content { fail .InvalidParam { detail: "duplicate query parameter 'content'" } }
+            seen_content = true
             let .Some(v) = v_opt else { fail .InvalidParam { detail: "missing value for 'content'" } }
             let .Some(c) = ContentQuery.parse(v) else {
                 fail .InvalidParam { detail: "invalid content query value '${v}'" }
             }
             q.content = .Some(c)
         } else if k == "depth" {
+            if seen_depth { fail .InvalidParam { detail: "duplicate query parameter 'depth'" } }
+            seen_depth = true
             let .Some(v) = v_opt else { fail .InvalidParam { detail: "missing value for 'depth'" } }
             let .Some(d) = Depth.parse(v) else {
                 fail .InvalidParam { detail: "invalid depth query value '${v}'" }
@@ -354,23 +512,46 @@ pub fn parse_query_params(raw_query: str) -> QueryParams fails { Error } {
                 .Unbounded => { q.depth = .None },
             }
         } else if k == "fields" {
+            if seen_fields { fail .InvalidParam { detail: "duplicate query parameter 'fields'" } }
+            seen_fields = true
             let .Some(v) = v_opt else { fail .InvalidParam { detail: "missing value for 'fields'" } }
+            if v.trim().is_empty() {
+                fail .InvalidParam { detail: "fields query parameter must not be empty" }
+            }
             q.fields = .Some(v.clone())
         } else if k == "with-defaults" {
+            if seen_with_defaults { fail .InvalidParam { detail: "duplicate query parameter 'with-defaults'" } }
+            seen_with_defaults = true
             let .Some(v) = v_opt else { fail .InvalidParam { detail: "missing value for 'with-defaults'" } }
             let .Some(wd) = WithDefaults.parse(v) else {
                 fail .InvalidParam { detail: "invalid with-defaults value '${v}'" }
             }
             q.with_defaults = .Some(wd)
         } else if k == "with-origin" {
+            if seen_with_origin { fail .InvalidParam { detail: "duplicate query parameter 'with-origin'" } }
+            seen_with_origin = true
             if v_opt is .Some(v) && !v.is_empty() {
                 fail .InvalidParam { detail: "with-origin query parameter does not accept a value" }
             }
             q.with_origin = true
         } else if k == "origin" {
+            if seen_negated_origin {
+                fail .InvalidParam { detail: "cannot specify both 'origin' and 'negated-origin'" }
+            }
+            if seen_origin {
+                fail .InvalidParam { detail: "duplicate query parameter 'origin'" }
+            }
+            seen_origin = true
             let .Some(v) = v_opt else { fail .InvalidParam { detail: "missing value for 'origin'" } }
             q.origin_filter = .Some(.Origin(v.clone()))
         } else if k == "negated-origin" {
+            if seen_origin {
+                fail .InvalidParam { detail: "cannot specify both 'origin' and 'negated-origin'" }
+            }
+            if seen_negated_origin {
+                fail .InvalidParam { detail: "duplicate query parameter 'negated-origin'" }
+            }
+            seen_negated_origin = true
             let .Some(v) = v_opt else { fail .InvalidParam { detail: "missing value for 'negated-origin'" } }
             q.origin_filter = .Some(.NegatedOrigin(v.clone()))
         } else {
@@ -385,15 +566,21 @@ pub fn parse_query_params(raw_query: str) -> QueryParams fails { Error } {
 pub fn parse_write_params(raw_query: str) -> WriteParams fails { Error } {
     let pairs: Vec<(str, Option<str>)> = split_query_pairs(raw_query)?
     let wp: WriteParams = WriteParams {}
+    let seen_insert: bool = false
+    let seen_point: bool = false
     for i in 0..pairs.len() {
         let (k, v_opt): (str, Option<str>) = pairs[i]
         if k == "insert" {
+            if seen_insert { fail .InvalidParam { detail: "duplicate query parameter 'insert'" } }
+            seen_insert = true
             let .Some(v) = v_opt else { fail .InvalidParam { detail: "missing value for 'insert'" } }
             let .Some(ins) = InsertMode.parse(v) else {
                 fail .InvalidParam { detail: "invalid insert value '${v}'" }
             }
             wp.insert = .Some(ins)
         } else if k == "point" {
+            if seen_point { fail .InvalidParam { detail: "duplicate query parameter 'point'" } }
+            seen_point = true
             let .Some(v) = v_opt else { fail .InvalidParam { detail: "missing value for 'point'" } }
             wp.point = .Some(v.clone())
         } else {
@@ -406,14 +593,23 @@ pub fn parse_write_params(raw_query: str) -> WriteParams fails { Error } {
 
 // --- HTTP Response Builders ---
 
-priv fn build_error_response(err: ServerError, enc: Encoding, allow_hdr: Option<str>) -> http.Response {
+priv fn build_error_response(
+    err: ServerError,
+    enc: Encoding,
+    allow_hdr: Option<str>,
+    is_head: bool,
+) -> http.Response {
     let errs: Vec<ErrorItem> = if err.errors.is_empty() {
         [ErrorItem { error_type: "protocol", error_tag: "operation-failed" }]
     } else {
         err.errors
     }
-    let body: str = encode_errors(errs.view_of(), enc)
-    let r: http.Response = http.Response.text(err.status, body).with_content_type(enc.media_type())
+    let r: http.Response = if is_head {
+        http.Response.empty(err.status).with_content_type(enc.media_type())
+    } else {
+        let body: str = encode_errors(errs.view_of(), enc)
+        http.Response.text(err.status, body).with_content_type(enc.media_type())
+    }
     if allow_hdr is .Some(al) {
         r = r.with_header("Allow", al)
     }
@@ -468,12 +664,13 @@ priv fn check_write_preconditions<H: Handler>(
     path: str,
     if_match: Option<str>,
     if_none_match: Option<str>,
-    is_put: bool,
 ) fails { ServerError } {
+    if if_match is .None && if_none_match is .None { return }
+    let cur_state: ResourceEtag = handler.resource_etag(datastore, path)
     if if_match is .Some(im) {
-        match handler.resource_etag(datastore, path) {
+        match cur_state {
             .Tag(cur) => {
-                if !etag_matches(im, cur) {
+                if !etag_matches_strong(im, cur) {
                     fail ServerError.precondition_failed("If-Match ETag precondition failed")
                 }
             },
@@ -483,10 +680,10 @@ priv fn check_write_preconditions<H: Handler>(
             .Delegate => (),
         }
     }
-    if is_put && if_none_match is .Some(inm) {
-        match handler.resource_etag(datastore, path) {
+    if if_none_match is .Some(inm) {
+        match cur_state {
             .Tag(cur) => {
-                if etag_matches(inm, cur) {
+                if etag_matches_weak(inm, cur) {
                     fail ServerError.precondition_failed("If-None-Match precondition failed")
                 }
             },
@@ -518,7 +715,17 @@ priv fn split_first_segment(s: str) -> (str, str) {
 }
 
 priv const ALLOW_DATA_METHODS: str = "GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE"
+priv const ALLOW_OPERATIONAL_METHODS: str = "GET, HEAD, OPTIONS, POST"
+priv const ALLOW_INTENDED_METHODS: str = "GET, HEAD, OPTIONS"
 priv const ACCEPT_PATCH_TYPES: str = "application/yang-data+json, application/yang-data+xml, application/yang-patch+json, application/yang-patch+xml"
+
+priv fn decode_utf8_body(req: http.Request) -> str fails { ServerError } {
+    let body_bytes: [u8] = req.body_bytes()
+    if body_bytes.is_empty() { return "" }
+    std.text.from_utf8_slice(body_bytes) catch {
+        std.Malformed => fail ServerError.bad_request("request body is not valid UTF-8")
+    }
+}
 
 /// Routes an incoming `http.Request` through a [[Handler]] for API root `root`.
 ///
@@ -527,8 +734,9 @@ priv const ACCEPT_PATCH_TYPES: str = "application/yang-data+json, application/ya
 /// - `{root}/yang-library-version`
 /// - `{root}/data[/{path}]` and `{root}/ds/ietf-datastores:<ds>[/{path}]`
 /// - `{root}/operations/{op}`
+/// - Path traversal & NUL rejection, RFC 8527 read-only datastore enforcement
 /// - `Accept` / `Content-Type` negotiation (`yang-data+json|xml`, `yang-patch+json|xml`)
-/// - `ETag`, `If-None-Match` (`304 Not Modified`), `If-Match` (`412 Precondition Failed`)
+/// - `ETag`, `If-None-Match` (`304 Not Modified` / `412`), `If-Match` (`412 Precondition Failed`)
 /// - `HEAD`, `OPTIONS`, query validation, and RFC 8040 JSON/XML error encoding.
 pub fn dispatch_request<H: Handler>(
     mut handler: H,
@@ -536,58 +744,56 @@ pub fn dispatch_request<H: Handler>(
     root: str,
 ) -> http.Response {
     let method: http.Method = req.method()
+    let is_head: bool = method == .Head
     let raw_path: str = std.text.from_utf8_lossy(req.path())
     let raw_query: str = std.text.from_utf8_lossy(req.query())
     let norm_root: str = normalize_root(root)
     let accept_hdr: Option<str> = req.header("Accept")
+    let fallback_err_enc: Encoding = negotiate_accept(accept_hdr) ?? .Json
+
+    // 0. Reject dot-segments (`.` / `..`, literal or `%2e`/`%2E`) and NUL bytes (`0x00`/`%00`) before routing.
+    if has_unsafe_path_segment(raw_path) {
+        return build_error_response(
+            ServerError.bad_request("request path contains forbidden dot-segment or NUL byte"),
+            fallback_err_enc,
+            .None,
+            is_head,
+        )
+    }
 
     // 1. RFC 8040 §3.1 `/.well-known/host-meta` (always at server root).
     if raw_path == "/.well-known/host-meta" {
         if method == .Options {
+            if !raw_query.is_empty() {
+                return build_error_response(
+                    ServerError.bad_request("query parameters are not allowed on OPTIONS"),
+                    fallback_err_enc,
+                    .None,
+                    false,
+                )
+            }
             return http.Response.empty(200u16).with_header("Allow", "GET, HEAD, OPTIONS")
         }
         if method != .Get && method != .Head {
             return build_error_response(
                 ServerError.method_not_allowed("method not allowed on /.well-known/host-meta"),
-                .Json,
+                fallback_err_enc,
                 .Some("GET, HEAD, OPTIONS"),
+                is_head,
             )
         }
         let href: str = if norm_root.is_empty() { "/" } else { norm_root }
-        let xrd: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><XRD xmlns=\"http://docs.oasis-open.org/ns/xri/xrd-1.0\"><Link rel=\"restconf\" href=\"${href}\"/></XRD>"
-        if method == .Head {
+        let href_esc_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        xml.escape_attr(mut href_esc_buf, href)
+        let href_esc: str = std.text.from_utf8_lossy(href_esc_buf.view_of())
+        let xrd: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><XRD xmlns=\"http://docs.oasis-open.org/ns/xri/xrd-1.0\"><Link rel=\"restconf\" href=\"${href_esc}\"/></XRD>"
+        if is_head {
             return http.Response.empty(200u16).with_content_type(MEDIA_XRD_XML)
         }
         return http.Response.text(200u16, xrd).with_content_type(MEDIA_XRD_XML)
     }
 
-    // Negotiate Accept header for all RESTCONF API resources.
-    let accept_enc: Encoding = match negotiate_accept(accept_hdr) {
-        .Some(enc) => enc,
-        .None => {
-            return build_error_response(
-                ServerError.not_acceptable("unsupported Accept media type"),
-                .Json,
-                .None,
-            )
-        },
-    }
-
-    // Decode UTF-8 request body once.
-    let body_bytes: [u8] = req.body_bytes()
-    let body_str: str = if body_bytes.is_empty() {
-        ""
-    } else {
-        std.text.from_utf8_slice(body_bytes) catch {
-            std.Malformed => return build_error_response(
-                ServerError.bad_request("request body is not valid UTF-8"),
-                accept_enc,
-                .None,
-            )
-        }
-    }
-
-    // Strip normalized RESTCONF API root prefix.
+    // Strip normalized RESTCONF API root prefix before Accept negotiation.
     let rel_path: str = if norm_root.is_empty() {
         raw_path.clone()
     } else if raw_path == norm_root {
@@ -597,21 +803,47 @@ pub fn dispatch_request<H: Handler>(
     } else {
         return build_error_response(
             ServerError.not_found("path '${raw_path}' is outside RESTCONF root '${norm_root}'"),
-            accept_enc,
+            fallback_err_enc,
             .None,
+            is_head,
         )
     }
 
     // 2. RFC 8040 §3.3.3 `{root}/yang-library-version`.
     if rel_path == "/yang-library-version" {
         if method == .Options {
+            if !raw_query.is_empty() {
+                return build_error_response(
+                    ServerError.bad_request("query parameters are not allowed on OPTIONS"),
+                    fallback_err_enc,
+                    .None,
+                    false,
+                )
+            }
             return http.Response.empty(200u16).with_header("Allow", "GET, HEAD, OPTIONS")
         }
         if method != .Get && method != .Head {
             return build_error_response(
                 ServerError.method_not_allowed("method not allowed on yang-library-version"),
-                accept_enc,
+                fallback_err_enc,
                 .Some("GET, HEAD, OPTIONS"),
+                is_head,
+            )
+        }
+        if !raw_query.is_empty() {
+            return build_error_response(
+                ServerError.bad_request("query parameters are not allowed on yang-library-version"),
+                fallback_err_enc,
+                .None,
+                is_head,
+            )
+        }
+        let .Some(accept_enc) = negotiate_accept(accept_hdr) else {
+            return build_error_response(
+                ServerError.not_acceptable("unsupported Accept media type"),
+                .Json,
+                .None,
+                is_head,
             )
         }
         let ver_res = try handler.yang_library_version()
@@ -631,34 +863,63 @@ pub fn dispatch_request<H: Handler>(
                 }
                 return build_reply_response(
                     ServerReply { status: 200u16, body: payload, encoding: accept_enc },
-                    method == .Head,
+                    is_head,
                 )
             },
-            .Err(se) => return build_error_response(se, accept_enc, .None),
+            .Err(se) => return build_error_response(se, accept_enc, .None, is_head),
         }
     }
 
     // 3. RFC 8040 §3.6 `{root}/operations/{op}`.
     if extract_subpath(rel_path, "/operations") is .Some(op_path) {
         if method == .Options {
+            if !raw_query.is_empty() {
+                return build_error_response(
+                    ServerError.bad_request("query parameters are not allowed on OPTIONS"),
+                    fallback_err_enc,
+                    .None,
+                    false,
+                )
+            }
             return http.Response.empty(200u16).with_header("Allow", "POST, OPTIONS")
         }
         if method != .Post {
             return build_error_response(
                 ServerError.method_not_allowed("operations only accept POST or OPTIONS"),
-                accept_enc,
+                fallback_err_enc,
                 .Some("POST, OPTIONS"),
+                is_head,
             )
         }
         if op_path.is_empty() {
             return build_error_response(
                 ServerError.not_found("missing operation name under /operations"),
-                accept_enc,
+                fallback_err_enc,
                 .None,
+                is_head,
             )
         }
+        if !raw_query.is_empty() {
+            return build_error_response(
+                ServerError.bad_request("query parameters are not allowed on /operations"),
+                fallback_err_enc,
+                .None,
+                false,
+            )
+        }
+        let .Some(accept_enc) = negotiate_accept(accept_hdr) else {
+            return build_error_response(
+                ServerError.not_acceptable("unsupported Accept media type"),
+                .Json,
+                .None,
+                false,
+            )
+        }
+        let body_str: str = decode_utf8_body(req) catch {
+            se => return build_error_response(se, accept_enc, .None, false)
+        }
         let (content_enc, _): (Option<Encoding>, bool) = parse_request_content_type(req.header("Content-Type"), false, body_str.is_empty(), true) catch {
-            se => return build_error_response(se, accept_enc, .None)
+            se => return build_error_response(se, accept_enc, .None, false)
         }
         let sreq: ServerRequest = ServerRequest {
             path: op_path.clone(),
@@ -668,7 +929,7 @@ pub fn dispatch_request<H: Handler>(
         }
         match try handler.invoke_operation(op_path, sreq) {
             .Ok(reply) => return build_reply_response(reply, false),
-            .Err(se) => return build_error_response(se, accept_enc, .None),
+            .Err(se) => return build_error_response(se, accept_enc, .None, false),
         }
     }
 
@@ -679,16 +940,18 @@ pub fn dispatch_request<H: Handler>(
         if ds_rest.is_empty() {
             return build_error_response(
                 ServerError.not_found("missing NMDA datastore identifier under /ds"),
-                accept_enc,
+                fallback_err_enc,
                 .None,
+                is_head,
             )
         }
         let (ds_seg, sub): (str, str) = split_first_segment(ds_rest)
         let .Some(ds) = NmdaDatastore.parse_segment(ds_seg) else {
             return build_error_response(
                 ServerError.not_found("unknown NMDA datastore '${ds_seg}'"),
-                accept_enc,
+                fallback_err_enc,
                 .None,
+                is_head,
             )
         }
         .Some((.Some(ds), sub))
@@ -699,16 +962,63 @@ pub fn dispatch_request<H: Handler>(
     let .Some((datastore, res_path)) = target_opt else {
         return build_error_response(
             ServerError.not_found("unknown RESTCONF resource '${raw_path}'"),
-            accept_enc,
+            fallback_err_enc,
             .None,
+            is_head,
         )
     }
 
-    // OPTIONS
+    let (allow_hdr, supports_patch): (str, bool) = match datastore {
+        .Some(.Operational) => (ALLOW_OPERATIONAL_METHODS, false),
+        .Some(.Intended) => (ALLOW_INTENDED_METHODS, false),
+        _ => (ALLOW_DATA_METHODS, true),
+    }
+
+    // OPTIONS (resolved before Accept negotiation per RFC 9110).
     if method == .Options {
-        return http.Response.empty(200u16)
-            .with_header("Allow", ALLOW_DATA_METHODS)
-            .with_header("Accept-Patch", ACCEPT_PATCH_TYPES)
+        if !raw_query.is_empty() {
+            return build_error_response(
+                ServerError.bad_request("query parameters are not allowed on OPTIONS"),
+                fallback_err_enc,
+                .None,
+                false,
+            )
+        }
+        let opt_resp: http.Response = http.Response.empty(200u16).with_header("Allow", allow_hdr)
+        if supports_patch {
+            opt_resp = opt_resp.with_header("Accept-Patch", ACCEPT_PATCH_TYPES)
+        }
+        return opt_resp
+    }
+
+    // Enforce allowed methods & RFC 8527 §3.1 read-only datastores before Accept negotiation.
+    let method_allowed: bool = match method {
+        .Get | .Head => true,
+        .Post => datastore != .Some(.Intended),
+        .Put | .Patch | .Delete => datastore != .Some(.Operational) && datastore != .Some(.Intended),
+        _ => false,
+    }
+    if !method_allowed {
+        return build_error_response(
+            ServerError.method_not_allowed("method not allowed on target datastore"),
+            fallback_err_enc,
+            .Some(allow_hdr),
+            is_head,
+        )
+    }
+
+    // Negotiate Accept header for data / datastore responses.
+    let .Some(accept_enc) = negotiate_accept(accept_hdr) else {
+        return build_error_response(
+            ServerError.not_acceptable("unsupported Accept media type"),
+            .Json,
+            .None,
+            is_head,
+        )
+    }
+
+    let body_str: str = decode_utf8_body(req) catch {
+        se => return build_error_response(se, accept_enc, .None, is_head)
     }
 
     let if_match: Option<str> = req.header("If-Match")
@@ -724,8 +1034,16 @@ pub fn dispatch_request<H: Handler>(
                     .InvalidParam { detail } => detail,
                     _ => "invalid query parameters",
                 }
-                return build_error_response(ServerError.bad_request(msg), accept_enc, .None)
+                return build_error_response(ServerError.bad_request(msg), accept_enc, .None, is_head)
             }
+        }
+        if datastore != .Some(.Operational) && (q.with_origin || q.origin_filter is .Some(_)) {
+            return build_error_response(
+                ServerError.bad_request("with-origin/origin/negated-origin are only valid on ietf-datastores:operational"),
+                accept_enc,
+                .None,
+                is_head,
+            )
         }
         let sreq: ServerRequest = ServerRequest {
             datastore,
@@ -742,8 +1060,18 @@ pub fn dispatch_request<H: Handler>(
             .Ok(reply) => {
                 if reply.status >= 200u16 && reply.status < 300u16 {
                     if if_none_match is .Some(inm) {
-                        if reply.etag is .Some(et) && etag_matches(inm, et) {
-                            let r304: http.Response = http.Response.empty(304u16).with_header("ETag", et)
+                        let matched: bool = if inm.trim() == "*" {
+                            true
+                        } else if reply.etag is .Some(et) {
+                            etag_matches_weak(inm, et)
+                        } else {
+                            false
+                        }
+                        if matched {
+                            let r304: http.Response = http.Response.empty(304u16)
+                            if reply.etag is .Some(et) {
+                                r304 = r304.with_header("ETag", et)
+                            }
                             if reply.last_modified is .Some(lm) {
                                 r304 = r304.with_header("Last-Modified", lm)
                             }
@@ -751,25 +1079,40 @@ pub fn dispatch_request<H: Handler>(
                         }
                     }
                 }
-                return build_reply_response(reply, method == .Head)
+                return build_reply_response(reply, is_head)
             },
-            .Err(se) => return build_error_response(se, accept_enc, .None),
+            .Err(se) => return build_error_response(se, accept_enc, .None, is_head),
         }
     }
 
     // POST (create resource or YANG 1.1 action)
     if method == .Post {
-        let wp: WriteParams = parse_write_params(raw_query) catch {
-            e => {
-                let msg: str = match e {
-                    .InvalidParam { detail } => detail,
-                    _ => "invalid write query parameters",
+        let wp: WriteParams = if datastore == .Some(.Operational) {
+            if !raw_query.is_empty() {
+                return build_error_response(
+                    ServerError.bad_request("query parameters are not allowed on operational datastore actions"),
+                    accept_enc,
+                    .None,
+                    false,
+                )
+            }
+            WriteParams {}
+        } else {
+            parse_write_params(raw_query) catch {
+                e => {
+                    let msg: str = match e {
+                        .InvalidParam { detail } => detail,
+                        _ => "invalid write query parameters",
+                    }
+                    return build_error_response(ServerError.bad_request(msg), accept_enc, .None, false)
                 }
-                return build_error_response(ServerError.bad_request(msg), accept_enc, .None)
             }
         }
         let (content_enc, _): (Option<Encoding>, bool) = parse_request_content_type(req.header("Content-Type"), false, body_str.is_empty(), true) catch {
-            se => return build_error_response(se, accept_enc, .None)
+            se => return build_error_response(se, accept_enc, .None, false)
+        }
+        check_write_preconditions(mut handler, datastore, res_path, if_match.clone(), if_none_match.clone()) catch {
+            se => return build_error_response(se, accept_enc, .None, false)
         }
         let sreq: ServerRequest = ServerRequest {
             datastore,
@@ -785,7 +1128,7 @@ pub fn dispatch_request<H: Handler>(
         }
         match try handler.post_data(sreq) {
             .Ok(reply) => return build_reply_response(reply, false),
-            .Err(se) => return build_error_response(se, accept_enc, .None),
+            .Err(se) => return build_error_response(se, accept_enc, .None, false),
         }
     }
 
@@ -797,14 +1140,14 @@ pub fn dispatch_request<H: Handler>(
                     .InvalidParam { detail } => detail,
                     _ => "invalid write query parameters",
                 }
-                return build_error_response(ServerError.bad_request(msg), accept_enc, .None)
+                return build_error_response(ServerError.bad_request(msg), accept_enc, .None, false)
             }
         }
         let (content_enc, _): (Option<Encoding>, bool) = parse_request_content_type(req.header("Content-Type"), false, body_str.is_empty(), false) catch {
-            se => return build_error_response(se, accept_enc, .None)
+            se => return build_error_response(se, accept_enc, .None, false)
         }
-        check_write_preconditions(mut handler, datastore, res_path, if_match.clone(), if_none_match.clone(), true) catch {
-            se => return build_error_response(se, accept_enc, .None)
+        check_write_preconditions(mut handler, datastore, res_path, if_match.clone(), if_none_match.clone()) catch {
+            se => return build_error_response(se, accept_enc, .None, false)
         }
         let sreq: ServerRequest = ServerRequest {
             datastore,
@@ -820,17 +1163,25 @@ pub fn dispatch_request<H: Handler>(
         }
         match try handler.put_data(sreq) {
             .Ok(reply) => return build_reply_response(reply, false),
-            .Err(se) => return build_error_response(se, accept_enc, .None),
+            .Err(se) => return build_error_response(se, accept_enc, .None, false),
         }
     }
 
     // PATCH (plain merge patch vs RFC 8072 YANG Patch)
     if method == .Patch {
-        let (content_enc, is_yp): (Option<Encoding>, bool) = parse_request_content_type(req.header("Content-Type"), true, body_str.is_empty(), false) catch {
-            se => return build_error_response(se, accept_enc, .None)
+        if !raw_query.is_empty() {
+            return build_error_response(
+                ServerError.bad_request("query parameters are not allowed on PATCH"),
+                accept_enc,
+                .None,
+                false,
+            )
         }
-        check_write_preconditions(mut handler, datastore, res_path, if_match.clone(), .None, false) catch {
-            se => return build_error_response(se, accept_enc, .None)
+        let (content_enc, is_yp): (Option<Encoding>, bool) = parse_request_content_type(req.header("Content-Type"), true, body_str.is_empty(), false) catch {
+            se => return build_error_response(se, accept_enc, .None, false)
+        }
+        check_write_preconditions(mut handler, datastore, res_path, if_match.clone(), if_none_match.clone()) catch {
+            se => return build_error_response(se, accept_enc, .None, false)
         }
         let sreq: ServerRequest = ServerRequest {
             datastore,
@@ -851,14 +1202,22 @@ pub fn dispatch_request<H: Handler>(
         }
         match res {
             .Ok(reply) => return build_reply_response(reply, false),
-            .Err(se) => return build_error_response(se, accept_enc, .None),
+            .Err(se) => return build_error_response(se, accept_enc, .None, false),
         }
     }
 
     // DELETE
     if method == .Delete {
-        check_write_preconditions(mut handler, datastore, res_path, if_match.clone(), .None, false) catch {
-            se => return build_error_response(se, accept_enc, .None)
+        if !raw_query.is_empty() {
+            return build_error_response(
+                ServerError.bad_request("query parameters are not allowed on DELETE"),
+                accept_enc,
+                .None,
+                false,
+            )
+        }
+        check_write_preconditions(mut handler, datastore, res_path, if_match.clone(), if_none_match.clone()) catch {
+            se => return build_error_response(se, accept_enc, .None, false)
         }
         let sreq: ServerRequest = ServerRequest {
             datastore,
@@ -872,13 +1231,14 @@ pub fn dispatch_request<H: Handler>(
         }
         match try handler.delete_data(sreq) {
             .Ok(reply) => return build_reply_response(reply, false),
-            .Err(se) => return build_error_response(se, accept_enc, .None),
+            .Err(se) => return build_error_response(se, accept_enc, .None, false),
         }
     }
 
     build_error_response(
         ServerError.method_not_allowed("unsupported HTTP method"),
         accept_enc,
-        .Some(ALLOW_DATA_METHODS),
+        .Some(allow_hdr),
+        is_head,
     )
 }

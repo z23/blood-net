@@ -239,7 +239,7 @@ pub fn TcpCollector.close(move c: TcpCollector) needs { std.sys.Net, std.sys.Pol
 }
 
 // ---------------------------------------------------------------------------
-// TLS 1.3 Syslog Collector (`TlsCollector`, RFC 5425 over `tls.io.Handshake.server`)
+// TLS 1.3 Syslog Collector (`TlsCollector`, RFC 5425 over `tls.io.Handshake.server_manual`)
 // ---------------------------------------------------------------------------
 
 /// Reusable linear RFC 5425 Syslog-over-TLS 1.3 collector listener with explicit `tls.Tls`
@@ -303,7 +303,7 @@ pub fn TlsCollector.borrow_fd(c: TlsCollector) -> std.os.BorrowedFd from { c } {
     c.listener.borrow()
 }
 
-/// Accepts one RFC 5425 TLS 1.3 connection via `tls.io.Handshake.server`, receives up to
+/// Accepts one RFC 5425 TLS 1.3 connection via `tls.io.Handshake.server_manual`, receives up to
 /// `max_messages` (`0` = until clean TLS `close_notify`) RFC 6587 messages, and dispatches them
 /// to `handler` under a cumulative `timeout_ms` deadline.
 pub fn TlsCollector.serve_one_conn<H: CollectorHandler>(
@@ -311,7 +311,7 @@ pub fn TlsCollector.serve_one_conn<H: CollectorHandler>(
     mut handler: H,
     timeout_ms: u32,
     max_messages: u64,
-) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+) -> u64 needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let deadline_ns: u64 = deadline_from_ms(timeout_ms)
     let .Some(conn) = accept_fd_deadline(c.listener, mut c.poller, deadline_ns)? else {
         return 0u64
@@ -333,19 +333,15 @@ pub fn TlsCollector.serve_one_conn<H: CollectorHandler>(
             fail e
         },
     }
-    let now_ns: u64 = std.perf.now_ns()
-    if now_ns >= deadline_ns {
+    if std.perf.now_ns() >= deadline_ns {
         close_poller_quiet(mut conn_poller)
         std.sys.Net.close_quiet(move conn)
         fail .Timeout
     }
-    let rem_ms: u64 = (deadline_ns - now_ns) / 1_000_000u64 + 1u64
-    let init_hs: tls.io.Handshake = match try tls.io.Handshake.server(
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.server_manual(
         c.tls_server,
         move conn,
         seed,
-        now_wall_ms(),
-        rem_ms,
     ) {
         .Ok(h) => move h,
         .Err(e) => {
@@ -364,7 +360,9 @@ pub fn TlsCollector.serve_one_conn<H: CollectorHandler>(
     let framer: Stream = match try Stream.with_limits(c.max_frame_len, c.max_buf) {
         .Ok(f) => f,
         .Err(e) => {
-            tls_shutdown_write_deadline(move stream, mut conn_poller, deadline_ns)
+            let cap_500: u64 = deadline_from_ms(500u32)
+            let sd_deadline: u64 = if deadline_ns < cap_500 { deadline_ns } else { cap_500 }
+            tls_shutdown_write_deadline(move stream, mut conn_poller, sd_deadline)
             close_poller_quiet(mut conn_poller)
             fail e
         },
@@ -396,15 +394,47 @@ pub fn TlsCollector.serve_one_conn<H: CollectorHandler>(
             break
         }
         if drained { continue }
+        if framer.remaining_capacity() == 0u64 {
+            loop_err = .Some(.BufferOverflow)
+            break
+        }
 
         tmp.clear()
         let (next, recv_err) = tls_recv_some_deadline(move cur, mut conn_poller, mut tmp, deadline_ns)
         cur = move next
         match recv_err {
             .None => {
-                if (try framer.push_checked(tmp.view_of())) is .Err(e) {
-                    loop_err = .Some(e)
-                    break
+                // Feed decrypted TLS record in slices bounded by `framer.remaining_capacity()`,
+                // draining complete frames between slices so coalesced small frames never spuriously
+                // overflow a tight `max_buf`.
+                let chunk: [u8] = tmp.view_of()
+                let pos: u64 = 0u64
+                while pos < chunk.len() && (max_messages == 0u64 || served < max_messages) && loop_err.is_none() {
+                    let cap: u64 = framer.remaining_capacity()
+                    if cap == 0u64 {
+                        loop_err = .Some(.BufferOverflow)
+                        break
+                    }
+                    let rem: u64 = chunk.len() - pos
+                    let take: u64 = if rem < cap { rem } else { cap }
+                    if (try framer.push_checked(chunk[pos..pos + take])) is .Err(e) {
+                        loop_err = .Some(e)
+                        break
+                    }
+                    pos += take
+                    while (max_messages == 0u64 || served < max_messages) && loop_err.is_none() {
+                        match try framer.next_raw_and_message() {
+                            .Ok(.Some((raw, parsed))) => {
+                                handler.handle(ReceivedLog { peer: .Tls, raw, parsed })
+                                served += 1u64
+                            },
+                            .Ok(.None) => break,
+                            .Err(e) => {
+                                loop_err = .Some(e)
+                                break
+                            },
+                        }
+                    }
                 }
             },
             .Some(.ConnectionClosed) => {
@@ -420,8 +450,13 @@ pub fn TlsCollector.serve_one_conn<H: CollectorHandler>(
         }
     }
 
-    let sd_deadline: u64 = deadline_from_ms(500u32)
-    tls_shutdown_write_deadline(move cur, mut conn_poller, sd_deadline)
+    if std.perf.now_ns() >= deadline_ns {
+        let _ = cur.shutdown_write().close()
+    } else {
+        let cap_500: u64 = deadline_from_ms(500u32)
+        let sd_deadline: u64 = if deadline_ns < cap_500 { deadline_ns } else { cap_500 }
+        tls_shutdown_write_deadline(move cur, mut conn_poller, sd_deadline)
+    }
     close_poller_quiet(mut conn_poller)
     if loop_err is .Some(e) { fail e }
     served
