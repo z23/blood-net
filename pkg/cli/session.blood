@@ -1,5 +1,8 @@
-/// Interactive PTY-backed SSH CLI session (`namespace net.cli`).
+/// Interactive PTY-backed SSH/Telnet CLI session (`namespace net.cli`).
 namespace net.cli
+
+/// Tail window size (in cleaned bytes) scanned by prompt/pager regexes so streaming stays O(N).
+priv const TAIL_SCAN_WINDOW: u64 = 4096
 
 /// Builds the OpenSSH argument list for `options` (without `argv[0]`).
 pub fn build_ssh_args(options: SshOptions) -> Vec<str> {
@@ -8,6 +11,11 @@ pub fn build_ssh_args(options: SshOptions) -> Vec<str> {
     args.push("-tt")
     args.push("-e")
     args.push("none")
+
+    if options.config_file is .Some(cfg) && !cfg.is_empty() {
+        args.push("-F")
+        args.push(cfg.clone())
+    }
 
     match options.host_key_policy {
         .Strict => {
@@ -21,17 +29,25 @@ pub fn build_ssh_args(options: SshOptions) -> Vec<str> {
         .InsecureIgnore => {
             args.push("-o")
             args.push("StrictHostKeyChecking=no")
+            let null_path: str = if std.os.target() is .Windows { "NUL" } else { "/dev/null" }
             args.push("-o")
-            args.push("UserKnownHostsFile=/dev/null")
+            args.push("UserKnownHostsFile=${null_path}")
         },
     }
 
-    if options.password is .None {
+    if options.password is .None && options.jump_password is .None {
         args.push("-o")
         args.push("BatchMode=yes")
     } else {
         args.push("-o")
         args.push("NumberOfPasswordPrompts=1")
+    }
+
+    if options.server_alive_interval_secs > 0u32 {
+        let sa_s: str = ""
+        std.text.push_u64(mut sa_s, options.server_alive_interval_secs.to_u64())
+        args.push("-o")
+        args.push("ServerAliveInterval=${sa_s}")
     }
 
     let connect_secs: u64 = if options.connect_timeout_ms < 1000u32 {
@@ -75,6 +91,19 @@ pub fn build_ssh_args(options: SshOptions) -> Vec<str> {
     args
 }
 
+/// Builds the `telnet` argument list for `options` (without `argv[0]`).
+pub fn build_telnet_args(options: TelnetOptions) -> Vec<str> {
+    let args: Vec<str> = []
+    for i in 0..options.extra_args.len() {
+        args.push(options.extra_args[i].clone())
+    }
+    args.push(options.host.clone())
+    let port_s: str = ""
+    std.text.push_u64(mut port_s, options.port.to_u64())
+    args.push(port_s)
+    args
+}
+
 priv fn compile_re(pat: str) -> regex.Matcher fails { Error } {
     regex.Matcher.compile(pat, regex.CompileOptions {}) catch {
         e => fail .BadPattern { detail: std.text.show(e) }
@@ -85,7 +114,7 @@ priv fn compile_re(pat: str) -> regex.Matcher fails { Error } {
 priv linear struct SessionGuard {}
 priv fn SessionGuard.close(move g: SessionGuard) { let SessionGuard {} = g }
 
-/// Live interactive CLI session over a cross-platform `pty.Pty` (typically running `ssh -tt`).
+/// Live interactive CLI session over a cross-platform `pty.Pty` (running `ssh -tt`, `telnet`, or a local command).
 pub struct Session {
     priv guard: SessionGuard,
     priv terminal: pty.Pty,
@@ -94,6 +123,7 @@ pub struct Session {
     priv pager_re: Option<regex.Matcher>,
     priv last_prompt: str,
     priv default_timeout_ms: u32,
+    priv max_output_bytes: u64,
 }
 
 priv fn find_last_span(m: regex.Matcher, text: str) -> Option<regex.Span> {
@@ -106,6 +136,26 @@ priv fn find_last_span(m: regex.Matcher, text: str) -> Option<regex.Span> {
         cur = regex.find_at(m, text, next_from)
     }
     best
+}
+
+/// True when `text[hi..]` contains only optional horizontal whitespace (no newline and no trailing text).
+priv fn is_at_stream_tail(text: str, hi: u64) -> bool {
+    let raw: [u8] = text
+    let i: u64 = hi
+    while i < raw.len() {
+        if raw[i] != ' ' && raw[i] != '\t' { return false }
+        i += 1
+    }
+    true
+}
+
+/// True when `text[hi..]` contains no newline (the match sits on the active final line).
+priv fn has_no_newline_after(text: str, hi: u64) -> bool {
+    let raw: [u8] = text
+    for i in hi..raw.len() {
+        if raw[i] == '\n' { return false }
+    }
+    true
 }
 
 priv fn pty_write(mut terminal: pty.Pty, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { Error } {
@@ -126,24 +176,31 @@ priv fn read_until_pattern(
     pager: Option<regex.Matcher>,
     pager_send: str,
     timeout_ms: u32,
+    tail_only: bool,
+    max_output_bytes: u64,
 ) -> (str, str, u64) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
     let started: u64 = std.sys.Clock.now()
     let budget_ns: u64 = timeout_ms.to_u64() * 1_000_000
-    let acc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let sanitizer: StreamSanitizer = StreamSanitizer.with_capacity(4096)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let raw_total: u64 = 0
     let pager_handled_up_to: u64 = 0
 
     loop {
-        let sanitized: str = sanitize_terminal_text(std.text.from_utf8_lossy(acc.view_of()))
-        if find_last_span(expect, sanitized) is .Some(sp) {
-            let matched: str = sanitized[sp.lo..sp.hi].clone()
-            return (sanitized, matched, sp.lo)
+        let (win_raw_start, tail): (u64, str) = sanitizer.tail_window(TAIL_SCAN_WINDOW)
+        if find_last_span(expect, tail) is .Some(sp) {
+            if !tail_only || is_at_stream_tail(tail, sp.hi) {
+                let matched: str = tail[sp.lo..sp.hi].clone()
+                let (full, abs_start): (str, u64) = sanitizer.materialize_with_offset(win_raw_start, tail, sp.lo)
+                return (full, matched, abs_start)
+            }
         }
 
-        if pager is .Some(pre) && sanitized.len() > pager_handled_up_to {
-            let start: u64 = sanitized.floor_char_boundary(pager_handled_up_to)
-            let tail: str = sanitized[start..sanitized.len()].clone()
-            if regex.find(pre, tail) is .Some(psp) {
-                pager_handled_up_to = start + psp.hi
+        if pager is .Some(pre) && sanitizer.len() > pager_handled_up_to {
+            let unseen_from: u64 = if pager_handled_up_to > win_raw_start { pager_handled_up_to } else { win_raw_start }
+            let unseen_tail: str = sanitizer.slice_from(unseen_from)
+            if find_last_span(pre, unseen_tail) is .Some(psp) && has_no_newline_after(unseen_tail, psp.hi) {
+                pager_handled_up_to = sanitizer.len()
                 let pbytes: [u8] = pager_send
                 pty_write(mut terminal, pbytes)?
             }
@@ -151,14 +208,21 @@ priv fn read_until_pattern(
 
         let elapsed: u64 = std.sys.Clock.now() - started
         if elapsed >= budget_ns {
-            fail .Timeout { partial: sanitized }
+            fail .Timeout { partial: sanitizer.to_str() }
         }
         let rem_ns: u64 = budget_ns - elapsed
         let slice_ns: u64 = if rem_ns < 200_000_000u64 { rem_ns } else { 200_000_000u64 }
-        let chunk_res: Result<u64, std.sys.IoError> = pty_read_within(mut terminal, mut acc, slice_ns.to_i64())
+        chunk.clear()
+        let chunk_res: Result<u64, std.sys.IoError> = pty_read_within(mut terminal, mut chunk, slice_ns.to_i64())
         match chunk_res {
-            .Ok(0u64) => fail .Closed { partial: sanitized },
-            .Ok(_) => (),
+            .Ok(0u64) => fail .Closed { partial: sanitizer.to_str() },
+            .Ok(n) => {
+                raw_total += n
+                sanitizer.push_bytes(chunk.view_of())
+                if max_output_bytes > 0u64 && raw_total > max_output_bytes {
+                    fail .OutputLimitExceeded { limit: max_output_bytes, partial: sanitizer.to_str() }
+                }
+            },
             .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
             .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
         }
@@ -168,77 +232,136 @@ priv fn read_until_pattern(
 priv fn wait_login_and_prompt(
     mut terminal: pty.Pty,
     prompt_re: regex.Matcher,
-    password: Option<str>,
-    timeout_ms: u32,
+    options: SessionOptions,
 ) -> (str, str) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let user_re: regex.Matcher = compile_re("(?i)(?:username|login)[^\\r\\n]*:\\s*$")?
     let pw_re: regex.Matcher = compile_re("(?i)(?:password|passphrase)[^\\r\\n]*:\\s*$")?
     let hostkey_re: regex.Matcher = compile_re("(?i)continue connecting \\(yes/no")?
-    let denied_re: regex.Matcher = compile_re("(?i)(?:permission denied|authentication failed|access denied)")?
+    let hostkey_fail_re: regex.Matcher = compile_re("(?i)(?:host key verification failed|remote host identification has changed)")?
+    let ssh_fatal_denied_re: regex.Matcher = compile_re("(?i)permission denied \\(")?
+    let denied_re: regex.Matcher = compile_re("(?i)(?:permission denied|authentication failed|access denied|login incorrect)")?
 
     let started: u64 = std.sys.Clock.now()
-    let budget_ns: u64 = timeout_ms.to_u64() * 1_000_000
-    let acc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let budget_ns: u64 = options.connect_timeout_ms.to_u64() * 1_000_000
+    let sanitizer: StreamSanitizer = StreamSanitizer.with_capacity(4096)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let raw_total: u64 = 0
+    let sent_username: bool = false
+    let sent_jump_pw: bool = false
     let sent_password: bool = false
-    let sent_hostkey: bool = false
+    let hostkey_accepts: u32 = 0
     let handled_len: u64 = 0
+    let quiet_denial_ticks: u32 = 0
 
     loop {
-        let sanitized: str = sanitize_terminal_text(std.text.from_utf8_lossy(acc.view_of()))
-        if regex.is_match(denied_re, sanitized) {
-            fail .AuthFailed { detail: "remote rejected credentials" }
-        }
-        if find_last_span(prompt_re, sanitized) is .Some(sp) {
-            let matched: str = sanitized[sp.lo..sp.hi].clone()
-            return (sanitized, matched)
+        let (_win_start, tail): (u64, str) = sanitizer.tail_window(TAIL_SCAN_WINDOW)
+
+        // Check ready device prompt FIRST so banners/MOTDs mentioning "access denied" do not abort login.
+        if find_last_span(prompt_re, tail) is .Some(sp) && is_at_stream_tail(tail, sp.hi) {
+            let matched: str = tail[sp.lo..sp.hi].clone()
+            return (sanitizer.to_str(), matched)
         }
 
-        let unseen: str = if sanitized.len() > handled_len {
-            let start: u64 = sanitized.floor_char_boundary(handled_len)
-            sanitized[start..sanitized.len()].clone()
-        } else {
-            ""
+        let unseen: str = sanitizer.slice_from(handled_len)
+
+        if regex.is_match(hostkey_fail_re, unseen) {
+            fail .HostKeyRejected { detail: "host key verification failed" }
+        }
+        if regex.is_match(ssh_fatal_denied_re, unseen) {
+            fail .AuthFailed { detail: "remote rejected SSH authentication" }
         }
 
-        if !sent_hostkey && regex.is_match(hostkey_re, unseen) {
-            sent_hostkey = true
-            handled_len = sanitized.len()
+        if find_last_span(hostkey_re, unseen) is .Some(hsp) && has_no_newline_after(unseen, hsp.hi) {
+            if options.host_key_policy == .Strict {
+                fail .HostKeyRejected { detail: "unknown host key rejected under HostKeyPolicy.Strict" }
+            }
+            if hostkey_accepts >= 2u32 {
+                fail .HostKeyRejected { detail: "host key prompt repeated after acceptance" }
+            }
+            hostkey_accepts += 1u32
+            handled_len = sanitizer.len()
+            quiet_denial_ticks = 0u32
             pty_write(mut terminal, b"yes\n")?
             continue
         }
 
         let is_pw_challenge: bool = regex.is_match(pw_re, unseen) ||
-            (sanitized.len() > handled_len && terminal.line_mode().is_password_prompt())
+            (sanitizer.len() > handled_len && terminal.line_mode().is_password_prompt())
         if is_pw_challenge {
+            if options.jump_password is .Some(jp) && !sent_jump_pw {
+                sent_jump_pw = true
+                handled_len = sanitizer.len()
+                quiet_denial_ticks = 0u32
+                let jline: str = "${jp}\n"
+                let jraw: [u8] = jline
+                pty_write(mut terminal, jraw)?
+                continue
+            }
             if sent_password {
                 fail .AuthFailed { detail: "password rejected by remote" }
             }
-            let .Some(pw) = password else {
+            let .Some(pw) = options.password else {
                 fail .AuthFailed { detail: "remote requested password but none was provided" }
             }
             sent_password = true
-            handled_len = sanitized.len()
+            handled_len = sanitizer.len()
+            quiet_denial_ticks = 0u32
             let line: str = "${pw}\n"
             let raw_pw: [u8] = line
             pty_write(mut terminal, raw_pw)?
             continue
         }
 
+        if !sent_username && options.username is .Some(u) && !u.is_empty() && regex.is_match(user_re, unseen) {
+            sent_username = true
+            handled_len = sanitizer.len()
+            quiet_denial_ticks = 0u32
+            let uline: str = "${u}\n"
+            let uraw: [u8] = uline
+            pty_write(mut terminal, uraw)?
+            continue
+        }
+
         let elapsed: u64 = std.sys.Clock.now() - started
         if elapsed >= budget_ns {
-            fail .Timeout { partial: sanitized }
+            let full: str = sanitizer.to_str()
+            if regex.is_match(denied_re, full) {
+                fail .AuthFailed { detail: "remote rejected credentials" }
+            }
+            fail .Timeout { partial: full }
         }
         let rem_ns: u64 = budget_ns - elapsed
         let slice_ns: u64 = if rem_ns < 100_000_000u64 { rem_ns } else { 100_000_000u64 }
-        let chunk_res: Result<u64, std.sys.IoError> = pty_read_within(mut terminal, mut acc, slice_ns.to_i64())
+        chunk.clear()
+        let chunk_res: Result<u64, std.sys.IoError> = pty_read_within(mut terminal, mut chunk, slice_ns.to_i64())
         match chunk_res {
             .Ok(0u64) => {
-                if regex.is_match(denied_re, sanitized) {
+                let full: str = sanitizer.to_str()
+                if regex.is_match(hostkey_fail_re, full) {
+                    fail .HostKeyRejected { detail: "host key verification failed" }
+                }
+                if regex.is_match(denied_re, full) {
                     fail .AuthFailed { detail: "remote closed after authentication denial" }
                 }
-                fail .Closed { partial: sanitized }
+                fail .Closed { partial: full }
             },
-            .Ok(_) => (),
-            .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
+            .Ok(n) => {
+                raw_total += n
+                quiet_denial_ticks = 0u32
+                sanitizer.push_bytes(chunk.view_of())
+                if options.max_output_bytes > 0u64 && raw_total > options.max_output_bytes {
+                    fail .OutputLimitExceeded { limit: options.max_output_bytes, partial: sanitizer.to_str() }
+                }
+            },
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+                // If output has gone idle after a credential denial (no prompt arriving), fail promptly.
+                if (sent_password || sent_jump_pw || sent_username) && regex.is_match(denied_re, unseen) {
+                    quiet_denial_ticks += 1u32
+                    if quiet_denial_ticks >= 3u32 {
+                        fail .AuthFailed { detail: "remote rejected credentials" }
+                    }
+                }
+            },
             .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
         }
     }
@@ -270,8 +393,7 @@ pub fn Session.connect_command(
     let login_res: Result<(str, str), Error> = try wait_login_and_prompt(
         mut terminal,
         prompt_re,
-        options.password,
-        options.connect_timeout_ms,
+        options,
     )
     let last_prompt: str = match login_res {
         .Ok((_, p)) => p,
@@ -286,10 +408,11 @@ pub fn Session.connect_command(
         pager_re,
         last_prompt,
         default_timeout_ms: options.timeout_ms,
+        max_output_bytes: options.max_output_bytes,
     }
 
-    if options.enable_secret is .Some(sec) {
-        let en_res: Result<(), Error> = try session.enter_enable(.Some(sec.clone()))
+    if options.enable_secret is .Some(_) || options.auto_enable {
+        let en_res: Result<(), Error> = try session.enter_enable(options.enable_secret.clone())
         if en_res is .Err(e) {
             let _ = Session.kill_and_close(move session)
             fail e
@@ -321,13 +444,44 @@ pub fn Session.connect_ssh(
     let sess_opts: SessionOptions = SessionOptions {
         timeout_ms: options.timeout_ms,
         connect_timeout_ms: options.connect_timeout_ms,
+        username: .None,
         password: options.password.clone(),
+        jump_password: options.jump_password.clone(),
         enable_secret: options.enable_secret.clone(),
+        auto_enable: options.auto_enable,
+        host_key_policy: options.host_key_policy,
         cols: options.cols,
         rows: options.rows,
         run_on_open: true,
+        max_output_bytes: options.max_output_bytes,
     }
     Session.connect_command(options.ssh_binary, args.view_of(), profile, sess_opts)?
+}
+
+/// Connects to a legacy or out-of-band console network device over `telnet` inside a real PTY.
+pub fn Session.connect_telnet(
+    options: TelnetOptions,
+) -> Session needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let profile: PlatformProfile = match options.custom_profile {
+        .Some(cp) => cp.clone(),
+        .None => options.platform.profile(),
+    }
+    let args: Vec<str> = build_telnet_args(options)
+    let sess_opts: SessionOptions = SessionOptions {
+        timeout_ms: options.timeout_ms,
+        connect_timeout_ms: options.connect_timeout_ms,
+        username: if options.username.is_empty() { .None } else { .Some(options.username.clone()) },
+        password: options.password.clone(),
+        jump_password: .None,
+        enable_secret: options.enable_secret.clone(),
+        auto_enable: options.auto_enable,
+        host_key_policy: .AcceptNew,
+        cols: options.cols,
+        rows: options.rows,
+        run_on_open: true,
+        max_output_bytes: options.max_output_bytes,
+    }
+    Session.connect_command(options.telnet_binary, args.view_of(), profile, sess_opts)?
 }
 
 /// Returns the most recently observed device prompt.
@@ -335,7 +489,50 @@ pub fn Session.prompt(s: Session) -> str {
     s.last_prompt.clone()
 }
 
-/// Enters privileged EXEC mode (e.g. Cisco/Arista `enable`) if supported by the profile.
+/// Returns the active [[PlatformProfile]] for this session.
+pub fn Session.profile(s: Session) -> PlatformProfile {
+    s.profile.clone()
+}
+
+/// Returns `true` when the underlying PTY/transport process has not exited or hit EOF.
+pub fn Session.is_alive(mut s: Session) -> bool needs { pty.PtySys } {
+    !s.terminal.is_eof() && s.terminal.try_wait() is .None
+}
+
+/// Writes raw bytes directly to the underlying PTY without waiting for a prompt.
+pub fn Session.send_raw(mut s: Session, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { Error } {
+    pty_write(mut s.terminal, bytes)?
+}
+
+/// Sends `Ctrl-C` (`0x03`) to interrupt a running command or abort an interactive prompt.
+pub fn Session.send_ctrl_c(mut s: Session) needs { pty.PtySys, std.os.Libc } fails { Error } {
+    pty_write(mut s.terminal, b"\x03")?
+}
+
+/// Resizes the pseudo-terminal window (`rows` x `cols`).
+pub fn Session.resize(s: Session, rows: u16, cols: u16) needs { pty.PtySys } fails { Error } {
+    s.terminal.resize(pty.WinSize.new(rows, cols)) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+}
+
+/// Sends an empty newline keepalive and waits for the device prompt, refreshing `Session.prompt()`.
+pub fn Session.keepalive(
+    mut s: Session,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    s.send_command("")?
+}
+
+priv fn has_enable_denial(text: str) -> bool {
+    let lower: str = std.text.ascii_lower_str(text)
+    lower.contains("access denied") ||
+        lower.contains("bad secrets") ||
+        lower.contains("invalid password") ||
+        lower.contains("error in authentication") ||
+        lower.contains("authorization failed")
+}
+
+/// Enters privileged EXEC mode (e.g. Cisco/Arista/ASA/FRR `enable`) if supported by the profile.
 pub fn Session.enter_enable(
     mut s: Session,
     secret: Option<str>,
@@ -361,6 +558,8 @@ pub fn Session.enter_enable(
         .None,
         "",
         s.default_timeout_ms,
+        true,
+        s.max_output_bytes,
     )?
 
     if regex.is_match(pw_only, matched) {
@@ -372,18 +571,26 @@ pub fn Session.enter_enable(
         pty_write(mut s.terminal, sraw)?
         let (after, p2, _): (str, str, u64) = read_until_pattern(
             mut s.terminal,
-            s.prompt_re,
+            combined,
             .None,
             "",
             s.default_timeout_ms,
+            true,
+            s.max_output_bytes,
         )?
-        if after.contains("Access denied") || after.contains("Bad secrets") {
+        if regex.is_match(pw_only, p2) || has_enable_denial(after) {
             fail .EnableFailed { detail: "enable secret rejected" }
         }
+        if !p2.trim_end().ends_with("#") {
+            fail .EnableFailed { detail: "failed to enter privileged mode (prompt remained unprivileged)" }
+        }
         s.last_prompt = p2
-    } else if sanitized.contains("Access denied") {
+    } else if has_enable_denial(sanitized) {
         fail .EnableFailed { detail: "enable access denied" }
     } else {
+        if !matched.trim_end().ends_with("#") {
+            fail .EnableFailed { detail: "enable command did not elevate prompt" }
+        }
         s.last_prompt = matched
     }
 }
@@ -403,6 +610,8 @@ pub fn Session.send_command(
         s.pager_re,
         s.profile.pager_send,
         s.default_timeout_ms,
+        true,
+        s.max_output_bytes,
     )?
     s.last_prompt = matched_prompt.clone()
     let output: str = extract_command_output(sanitized, command, prompt_start)
@@ -447,6 +656,8 @@ pub fn Session.send_command_expect(
         s.pager_re,
         s.profile.pager_send,
         eff_timeout,
+        false,
+        s.max_output_bytes,
     )?
     let output: str = extract_command_output(sanitized, command, start)
     let failed_marker: Option<str> = find_error_marker(output, s.profile.error_markers.view_of())
@@ -483,6 +694,8 @@ pub fn Session.send_interactive(
             s.pager_re,
             s.profile.pager_send,
             eff_timeout,
+            false,
+            s.max_output_bytes,
         )?
         if !combined_raw.is_empty() { combined_raw.push("\n") }
         combined_raw.push(sanitized)
@@ -507,28 +720,203 @@ pub fn Session.send_interactive(
     }
 }
 
-/// Enters configuration mode, sends each command in `commands`, and exits configuration mode.
+/// Enters configuration mode using `profile.config_enter`.
+pub fn Session.enter_config(
+    mut s: Session,
+) -> Vec<CommandResult> needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let out: Vec<CommandResult> = []
+    for i in 0..s.profile.config_enter.len() {
+        out.push(s.send_command_checked(s.profile.config_enter[i])?)
+    }
+    out
+}
+
+/// Exits configuration mode using `profile.config_exit`, answering any uncommitted-changes confirmation prompt.
+pub fn Session.exit_config(
+    mut s: Session,
+) -> Vec<CommandResult> needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let out: Vec<CommandResult> = []
+    for i in 0..s.profile.config_exit.len() {
+        let cmd: str = s.profile.config_exit[i].clone()
+        match s.profile.exit_config_confirm_prompt {
+            .None => {
+                out.push(s.send_command(cmd)?)
+            },
+            .Some(confirm_pat) => {
+                let confirm_re: regex.Matcher = compile_re(confirm_pat)?
+                let combined: regex.Matcher = compile_re("(?:${confirm_pat})|(?:${s.profile.prompt_pattern})")?
+                let line: str = "${cmd}${s.profile.newline}"
+                let raw: [u8] = line
+                pty_write(mut s.terminal, raw)?
+                let (sanitized, matched, start): (str, str, u64) = read_until_pattern(
+                    mut s.terminal,
+                    combined,
+                    s.pager_re,
+                    s.profile.pager_send,
+                    s.default_timeout_ms,
+                    false,
+                    s.max_output_bytes,
+                )?
+                if regex.is_match(confirm_re, matched) && !regex.is_match(s.prompt_re, matched) {
+                    let reply: str = s.profile.exit_config_discard_reply.clone()
+                    let rline: str = "${reply}${s.profile.newline}"
+                    let rraw: [u8] = rline
+                    pty_write(mut s.terminal, rraw)?
+                    let (after, p2, p2_start): (str, str, u64) = read_until_pattern(
+                        mut s.terminal,
+                        s.prompt_re,
+                        s.pager_re,
+                        s.profile.pager_send,
+                        s.default_timeout_ms,
+                        true,
+                        s.max_output_bytes,
+                    )?
+                    s.last_prompt = p2.clone()
+                    let full_raw: str = "${sanitized}\n${after}"
+                    let out_txt: str = extract_command_output(after, reply, p2_start)
+                    out.push(CommandResult {
+                        command: cmd,
+                        output: out_txt,
+                        raw: full_raw,
+                        prompt: p2,
+                        failed_marker: .None,
+                    })
+                } else {
+                    s.last_prompt = matched.clone()
+                    let body: str = extract_command_output(sanitized, cmd, start)
+                    let fm: Option<str> = find_error_marker(body, s.profile.error_markers.view_of())
+                    out.push(CommandResult {
+                        command: cmd,
+                        output: body,
+                        raw: sanitized,
+                        prompt: matched,
+                        failed_marker: fm,
+                    })
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn run_profile_op(
+    mut s: Session,
+    op_name: str,
+    cmd_opt: Option<str>,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let .Some(cmd) = cmd_opt else {
+        fail .Unsupported { detail: "platform '${s.profile.name}' does not define ${op_name}" }
+    }
+    s.send_command_checked(cmd)?
+}
+
+/// Commits the candidate configuration (e.g. Junos/IOS-XR/Nokia MD-CLI/VyOS/VRP/PAN-OS/6WIND).
+pub fn Session.commit(
+    mut s: Session,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    run_profile_op(mut s, "commit_command", s.profile.commit_command.clone())?
+}
+
+/// Validates the candidate configuration without activating it (`commit check` / `validate`).
+pub fn Session.commit_check(
+    mut s: Session,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    run_profile_op(mut s, "commit_check_command", s.profile.commit_check_command.clone())?
+}
+
+/// Commits the candidate configuration with an automatic rollback timer of `minutes` minutes.
+pub fn Session.commit_confirmed(
+    mut s: Session,
+    minutes: u32,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    if minutes == 0u32 {
+        fail .Unsupported { detail: "commit_confirmed minutes must be >= 1" }
+    }
+    let .Some(tmpl) = s.profile.commit_confirmed_template else {
+        fail .Unsupported { detail: "platform '${s.profile.name}' does not define commit_confirmed_template" }
+    }
+    let mins_s: str = ""
+    std.text.push_u64(mut mins_s, minutes.to_u64())
+    let cmd: str = tmpl.replace("{minutes}", mins_s)
+    s.send_command_checked(cmd)?
+}
+
+/// Confirms a pending `commit confirmed` transaction to cancel its automatic rollback.
+pub fn Session.confirm_commit(
+    mut s: Session,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    run_profile_op(mut s, "commit_confirm_command", s.profile.commit_confirm_command.clone())?
+}
+
+/// Discards/rolls back uncommitted candidate changes (`rollback 0`, `abort`, `discard`, etc.).
+pub fn Session.rollback(
+    mut s: Session,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    run_profile_op(mut s, "rollback_command", s.profile.rollback_command.clone())?
+}
+
+/// Displays the diff between candidate and running configuration (`show | compare`, `compare`, etc.).
+pub fn Session.show_diff(
+    mut s: Session,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    run_profile_op(mut s, "diff_command", s.profile.diff_command.clone())?
+}
+
+/// Persists running configuration to startup/NVRAM (`write memory`, `admin save`, `save`, etc.).
+pub fn Session.save_config(
+    mut s: Session,
+) -> CommandResult needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    run_profile_op(mut s, "save_command", s.profile.save_command.clone())?
+}
+
+/// Enters configuration mode, applies `commands` with `options` (error checking, optional commit/rollback), and exits cleanly.
+pub fn Session.send_config_set_options(
+    mut s: Session,
+    commands: [str],
+    options: ConfigSetOptions,
+) -> Vec<CommandResult> needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let results: Vec<CommandResult> = []
+    if options.enter_config {
+        let _ = s.enter_config()?
+    }
+    let failed: Option<Error> = .None
+    for i in 0..commands.len() {
+        let res: Result<CommandResult, Error> = if options.check_errors {
+            try s.send_command_checked(commands[i])
+        } else {
+            try s.send_command(commands[i])
+        }
+        match res {
+            .Ok(r) => results.push(move r),
+            .Err(e) => {
+                if failed is .None { failed = .Some(e) }
+                if options.stop_on_error { break }
+            },
+        }
+    }
+    if failed is .None && options.commit {
+        let commit_res: Result<CommandResult, Error> = try s.commit()
+        match commit_res {
+            .Ok(cr) => results.push(move cr),
+            .Err(e) => { failed = .Some(e) },
+        }
+    }
+    if failed is .Some(_) && options.rollback_on_error && s.profile.rollback_command is .Some(_) {
+        let _rb = try s.rollback()
+    }
+    if options.exit_config {
+        let _exit_res = try s.exit_config()
+    }
+    if failed is .Some(e) { fail e }
+    results
+}
+
+/// Enters configuration mode, sends each command in `commands` (checking error markers), and exits cleanly.
 pub fn Session.send_config_set(
     mut s: Session,
     commands: [str],
 ) -> Vec<CommandResult> needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
-    let results: Vec<CommandResult> = []
-    for i in 0..s.profile.config_enter.len() {
-        let _ = s.send_command_checked(s.profile.config_enter[i])?
-    }
-    let failed: Option<Error> = .None
-    for i in 0..commands.len() {
-        let res: Result<CommandResult, Error> = try s.send_command(commands[i])
-        match res {
-            .Ok(r) => results.push(move r),
-            .Err(e) => { failed = .Some(e); break },
-        }
-    }
-    for i in 0..s.profile.config_exit.len() {
-        let _exit_res = try s.send_command(s.profile.config_exit[i])
-    }
-    if failed is .Some(e) { fail e }
-    results
+    s.send_config_set_options(commands, ConfigSetOptions {})?
 }
 
 /// Sends the profile's graceful exit command, closes the PTY, and reaps the child process.
