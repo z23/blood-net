@@ -87,6 +87,7 @@ pub fn build_ssh_args(options: SshOptions) -> Vec<str> {
         args.push(user)
     }
 
+    args.push("--")
     args.push(options.host.clone())
     args
 }
@@ -97,6 +98,7 @@ pub fn build_telnet_args(options: TelnetOptions) -> Vec<str> {
     for i in 0..options.extra_args.len() {
         args.push(options.extra_args[i].clone())
     }
+    args.push("--")
     args.push(options.host.clone())
     let port_s: str = ""
     std.text.push_u64(mut port_s, options.port.to_u64())
@@ -158,6 +160,20 @@ priv fn has_no_newline_after(text: str, hi: u64) -> bool {
     true
 }
 
+/// True when `text` ends with a non-whitespace unterminated line (no trailing `\n`).
+priv fn has_unterminated_prompt_line(text: str) -> bool {
+    let raw: [u8] = text
+    if raw.is_empty() || raw[raw.len() - 1] == '\n' { return false }
+    let i: u64 = raw.len()
+    while i > 0 {
+        i -= 1
+        let b: u8 = raw[i]
+        if b == '\n' { return false }
+        if b != ' ' && b != '\t' { return true }
+    }
+    false
+}
+
 priv fn pty_write(mut terminal: pty.Pty, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { Error } {
     terminal.write_all(bytes) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
 }
@@ -184,11 +200,10 @@ priv fn read_until_pattern(
     let sanitizer: StreamSanitizer = StreamSanitizer.with_capacity(4096)
     let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
     let raw_total: u64 = 0
-    let pager_handled_up_to: u64 = 0
 
     loop {
-        let (win_raw_start, tail): (u64, str) = sanitizer.tail_window(TAIL_SCAN_WINDOW)
-        if find_last_span(expect, tail) is .Some(sp) {
+        let (win_raw_start, tail, at_line_start): (u64, str, bool) = sanitizer.tail_window(TAIL_SCAN_WINDOW)
+        if (!tail_only || at_line_start) && find_last_span(expect, tail) is .Some(sp) {
             if !tail_only || is_at_stream_tail(tail, sp.hi) {
                 let matched: str = tail[sp.lo..sp.hi].clone()
                 let (full, abs_start): (str, u64) = sanitizer.materialize_with_offset(win_raw_start, tail, sp.lo)
@@ -196,11 +211,76 @@ priv fn read_until_pattern(
             }
         }
 
-        if pager is .Some(pre) && sanitizer.len() > pager_handled_up_to {
-            let unseen_from: u64 = if pager_handled_up_to > win_raw_start { pager_handled_up_to } else { win_raw_start }
+        let pager_mark: u64 = sanitizer.mark()
+        if pager is .Some(pre) && sanitizer.len() > pager_mark {
+            let unseen_from: u64 = if pager_mark > win_raw_start { pager_mark } else { win_raw_start }
             let unseen_tail: str = sanitizer.slice_from(unseen_from)
             if find_last_span(pre, unseen_tail) is .Some(psp) && has_no_newline_after(unseen_tail, psp.hi) {
-                pager_handled_up_to = sanitizer.len()
+                sanitizer.set_mark()
+                let pbytes: [u8] = pager_send
+                pty_write(mut terminal, pbytes)?
+            }
+        }
+
+        let elapsed: u64 = std.sys.Clock.now() - started
+        if elapsed >= budget_ns {
+            fail .Timeout { partial: sanitizer.to_str() }
+        }
+        let rem_ns: u64 = budget_ns - elapsed
+        let slice_ns: u64 = if rem_ns < 200_000_000u64 { rem_ns } else { 200_000_000u64 }
+        chunk.clear()
+        let chunk_res: Result<u64, std.sys.IoError> = pty_read_within(mut terminal, mut chunk, slice_ns.to_i64())
+        match chunk_res {
+            .Ok(0u64) => fail .Closed { partial: sanitizer.to_str() },
+            .Ok(n) => {
+                raw_total += n
+                sanitizer.push_bytes(chunk.view_of())
+                if max_output_bytes > 0u64 && raw_total > max_output_bytes {
+                    fail .OutputLimitExceeded { limit: max_output_bytes, partial: sanitizer.to_str() }
+                }
+            },
+            .Err(std.sys.IoError { kind: .TimedOut, .. }) => (),
+            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+        }
+    }
+}
+
+/// Reads until either `prompt_re` appears at the stream tail OR `confirm_re` appears on the active final line.
+/// Returns `(sanitized, matched, start_offset, is_confirm)`.
+priv fn read_until_prompt_or_confirm(
+    mut terminal: pty.Pty,
+    prompt_re: regex.Matcher,
+    confirm_re: regex.Matcher,
+    pager: Option<regex.Matcher>,
+    pager_send: str,
+    timeout_ms: u32,
+    max_output_bytes: u64,
+) -> (str, str, u64, bool) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
+    let started: u64 = std.sys.Clock.now()
+    let budget_ns: u64 = timeout_ms.to_u64() * 1_000_000
+    let sanitizer: StreamSanitizer = StreamSanitizer.with_capacity(4096)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let raw_total: u64 = 0
+
+    loop {
+        let (win_raw_start, tail, at_line_start): (u64, str, bool) = sanitizer.tail_window(TAIL_SCAN_WINDOW)
+        if at_line_start && find_last_span(prompt_re, tail) is .Some(sp) && is_at_stream_tail(tail, sp.hi) {
+            let matched: str = tail[sp.lo..sp.hi].clone()
+            let (full, abs_start): (str, u64) = sanitizer.materialize_with_offset(win_raw_start, tail, sp.lo)
+            return (full, matched, abs_start, false)
+        }
+        if find_last_span(confirm_re, tail) is .Some(csp) && has_no_newline_after(tail, csp.hi) {
+            let matched: str = tail[csp.lo..csp.hi].clone()
+            let (full, abs_start): (str, u64) = sanitizer.materialize_with_offset(win_raw_start, tail, csp.lo)
+            return (full, matched, abs_start, true)
+        }
+
+        let pager_mark: u64 = sanitizer.mark()
+        if pager is .Some(pre) && sanitizer.len() > pager_mark {
+            let unseen_from: u64 = if pager_mark > win_raw_start { pager_mark } else { win_raw_start }
+            let unseen_tail: str = sanitizer.slice_from(unseen_from)
+            if find_last_span(pre, unseen_tail) is .Some(psp) && has_no_newline_after(unseen_tail, psp.hi) {
+                sanitizer.set_mark()
                 let pbytes: [u8] = pager_send
                 pty_write(mut terminal, pbytes)?
             }
@@ -234,11 +314,12 @@ priv fn wait_login_and_prompt(
     prompt_re: regex.Matcher,
     options: SessionOptions,
 ) -> (str, str) needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
-    let user_re: regex.Matcher = compile_re("(?i)(?:username|login)[^\\r\\n]*:\\s*$")?
-    let pw_re: regex.Matcher = compile_re("(?i)(?:password|passphrase)[^\\r\\n]*:\\s*$")?
+    let user_re: regex.Matcher = compile_re("(?i)(?:username|login)[^\\r\\n]*:[ \\t]*$")?
+    let pw_re: regex.Matcher = compile_re("(?i)(?:password|passphrase)[^\\r\\n]*:[ \\t]*$")?
     let hostkey_re: regex.Matcher = compile_re("(?i)continue connecting \\(yes/no")?
     let hostkey_fail_re: regex.Matcher = compile_re("(?i)(?:host key verification failed|remote host identification has changed)")?
     let ssh_fatal_denied_re: regex.Matcher = compile_re("(?i)permission denied \\(")?
+    let standalone_denied_re: regex.Matcher = compile_re("(?i)(?:^|\\n)[ \\t]*(?:%[ \\t]*)?(?:permission denied|authentication failed|access denied|login incorrect)[.!]?[ \\t]*\\n?$")?
     let denied_re: regex.Matcher = compile_re("(?i)(?:permission denied|authentication failed|access denied|login incorrect)")?
 
     let started: u64 = std.sys.Clock.now()
@@ -249,20 +330,20 @@ priv fn wait_login_and_prompt(
     let sent_username: bool = false
     let sent_jump_pw: bool = false
     let sent_password: bool = false
+    let awaiting_echo_restore: bool = false
     let hostkey_accepts: u32 = 0
-    let handled_len: u64 = 0
     let quiet_denial_ticks: u32 = 0
 
     loop {
-        let (_win_start, tail): (u64, str) = sanitizer.tail_window(TAIL_SCAN_WINDOW)
+        let (_win_start, tail, at_line_start): (u64, str, bool) = sanitizer.tail_window(TAIL_SCAN_WINDOW)
 
         // Check ready device prompt FIRST so banners/MOTDs mentioning "access denied" do not abort login.
-        if find_last_span(prompt_re, tail) is .Some(sp) && is_at_stream_tail(tail, sp.hi) {
+        if at_line_start && find_last_span(prompt_re, tail) is .Some(sp) && is_at_stream_tail(tail, sp.hi) {
             let matched: str = tail[sp.lo..sp.hi].clone()
             return (sanitizer.to_str(), matched)
         }
 
-        let unseen: str = sanitizer.slice_from(handled_len)
+        let unseen: str = sanitizer.slice_from(sanitizer.mark())
 
         if regex.is_match(hostkey_fail_re, unseen) {
             fail .HostKeyRejected { detail: "host key verification failed" }
@@ -279,18 +360,27 @@ priv fn wait_login_and_prompt(
                 fail .HostKeyRejected { detail: "host key prompt repeated after acceptance" }
             }
             hostkey_accepts += 1u32
-            handled_len = sanitizer.len()
+            sanitizer.set_mark()
             quiet_denial_ticks = 0u32
             pty_write(mut terminal, b"yes\n")?
             continue
         }
 
-        let is_pw_challenge: bool = regex.is_match(pw_re, unseen) ||
-            (sanitizer.len() > handled_len && terminal.line_mode().is_password_prompt())
-        if is_pw_challenge {
+        let in_no_echo: bool = terminal.line_mode().is_password_prompt()
+        if awaiting_echo_restore && !in_no_echo {
+            awaiting_echo_restore = false
+        }
+
+        let regex_pw: bool = find_last_span(pw_re, unseen) is .Some(psp) && has_no_newline_after(unseen, psp.hi)
+        // Only fall back to terminal no-echo detection after echo has toggled back from a prior password
+        // send AND the unseen buffer ends on an active non-whitespace prompt line (avoiding races with
+        // OpenSSH writing "\n" before tcsetattr or pre-auth banners).
+        let echo_pw: bool = !awaiting_echo_restore && in_no_echo && has_unterminated_prompt_line(unseen)
+        if regex_pw || echo_pw {
             if options.jump_password is .Some(jp) && !sent_jump_pw {
                 sent_jump_pw = true
-                handled_len = sanitizer.len()
+                awaiting_echo_restore = true
+                sanitizer.set_mark()
                 quiet_denial_ticks = 0u32
                 let jline: str = "${jp}\n"
                 let jraw: [u8] = jline
@@ -304,7 +394,8 @@ priv fn wait_login_and_prompt(
                 fail .AuthFailed { detail: "remote requested password but none was provided" }
             }
             sent_password = true
-            handled_len = sanitizer.len()
+            awaiting_echo_restore = true
+            sanitizer.set_mark()
             quiet_denial_ticks = 0u32
             let line: str = "${pw}\n"
             let raw_pw: [u8] = line
@@ -312,14 +403,16 @@ priv fn wait_login_and_prompt(
             continue
         }
 
-        if !sent_username && options.username is .Some(u) && !u.is_empty() && regex.is_match(user_re, unseen) {
-            sent_username = true
-            handled_len = sanitizer.len()
-            quiet_denial_ticks = 0u32
-            let uline: str = "${u}\n"
-            let uraw: [u8] = uline
-            pty_write(mut terminal, uraw)?
-            continue
+        if !sent_username && options.username is .Some(u) && !u.is_empty() {
+            if find_last_span(user_re, unseen) is .Some(usp) && has_no_newline_after(unseen, usp.hi) {
+                sent_username = true
+                sanitizer.set_mark()
+                quiet_denial_ticks = 0u32
+                let uline: str = "${u}\n"
+                let uraw: [u8] = uline
+                pty_write(mut terminal, uraw)?
+                continue
+            }
         }
 
         let elapsed: u64 = std.sys.Clock.now() - started
@@ -354,10 +447,11 @@ priv fn wait_login_and_prompt(
                 }
             },
             .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
-                // If output has gone idle after a credential denial (no prompt arriving), fail promptly.
-                if (sent_password || sent_jump_pw || sent_username) && regex.is_match(denied_re, unseen) {
+                // Only fast-fail on a standalone auth-denial line after sustained silence (1.5s),
+                // so post-auth MOTD banners mentioning "access denied" never abort slow TACACS+ logins.
+                if (sent_password || sent_jump_pw || sent_username) && regex.is_match(standalone_denied_re, unseen) {
                     quiet_denial_ticks += 1u32
-                    if quiet_denial_ticks >= 3u32 {
+                    if quiet_denial_ticks >= 15u32 {
                         fail .AuthFailed { detail: "remote rejected credentials" }
                     }
                 }
@@ -731,7 +825,8 @@ pub fn Session.enter_config(
     out
 }
 
-/// Exits configuration mode using `profile.config_exit`, answering any uncommitted-changes confirmation prompt.
+/// Exits configuration mode using `profile.config_exit`, handling both interactive uncommitted-changes
+/// confirmation prompts (Junos/IOS-XR/MD-CLI) and prompt-returning retry commands (VyOS `exit discard`).
 pub fn Session.exit_config(
     mut s: Session,
 ) -> Vec<CommandResult> needs { pty.PtySys, std.os.Libc, std.sys.Clock } fails { Error } {
@@ -740,24 +835,33 @@ pub fn Session.exit_config(
         let cmd: str = s.profile.config_exit[i].clone()
         match s.profile.exit_config_confirm_prompt {
             .None => {
-                out.push(s.send_command(cmd)?)
+                let res: CommandResult = s.send_command(cmd)?
+                if s.profile.exit_config_retry_marker is .Some(marker)
+                    && !s.profile.exit_config_retry_command.is_empty()
+                    && std.text.ascii_lower_str(res.raw).contains(std.text.ascii_lower_str(marker))
+                {
+                    let retry_cmd: str = s.profile.exit_config_retry_command.clone()
+                    out.push(move res)
+                    out.push(s.send_command(retry_cmd)?)
+                } else {
+                    out.push(move res)
+                }
             },
             .Some(confirm_pat) => {
                 let confirm_re: regex.Matcher = compile_re(confirm_pat)?
-                let combined: regex.Matcher = compile_re("(?:${confirm_pat})|(?:${s.profile.prompt_pattern})")?
                 let line: str = "${cmd}${s.profile.newline}"
                 let raw: [u8] = line
                 pty_write(mut s.terminal, raw)?
-                let (sanitized, matched, start): (str, str, u64) = read_until_pattern(
+                let (sanitized, matched, start, is_confirm): (str, str, u64, bool) = read_until_prompt_or_confirm(
                     mut s.terminal,
-                    combined,
+                    s.prompt_re,
+                    confirm_re,
                     s.pager_re,
                     s.profile.pager_send,
                     s.default_timeout_ms,
-                    false,
                     s.max_output_bytes,
                 )?
-                if regex.is_match(confirm_re, matched) && !regex.is_match(s.prompt_re, matched) {
+                if is_confirm {
                     let reply: str = s.profile.exit_config_discard_reply.clone()
                     let rline: str = "${reply}${s.profile.newline}"
                     let rraw: [u8] = rline
@@ -837,7 +941,9 @@ pub fn Session.commit_confirmed(
     }
     let mins_s: str = ""
     std.text.push_u64(mut mins_s, minutes.to_u64())
-    let cmd: str = tmpl.replace("{minutes}", mins_s)
+    let secs_s: str = ""
+    std.text.push_u64(mut secs_s, minutes.to_u64() * 60u64)
+    let cmd: str = tmpl.replace("{minutes}", mins_s).replace("{seconds}", secs_s)
     s.send_command_checked(cmd)?
 }
 
@@ -905,7 +1011,10 @@ pub fn Session.send_config_set_options(
         let _rb = try s.rollback()
     }
     if options.exit_config {
-        let _exit_res = try s.exit_config()
+        let exit_res: Result<Vec<CommandResult>, Error> = try s.exit_config()
+        if exit_res is .Err(e) && failed is .None {
+            failed = .Some(e)
+        }
     }
     if failed is .Some(e) { fail e }
     results
