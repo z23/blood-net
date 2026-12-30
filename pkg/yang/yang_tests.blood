@@ -1,0 +1,1188 @@
+/// Comprehensive lexer, parser, AST, multi-module schema resolver, path lookup, and leaf value
+/// validation tests for `namespace net.yang`.
+namespace net.yang
+
+// ---------------------------------------------------------------------------
+// 1. Lexer & RFC 7950 §6.1.3 String / Comment Tests
+// ---------------------------------------------------------------------------
+
+test "lexer handles RFC 7950 double-quoted indentation trimming, tabs, trailing ws, and escapes" {
+    let src: str = "module m {\n"
+    src.push("  description\n")
+    src.push("    \"Line 1   \n")
+    src.push("     Line 2\n")
+    src.push("       Indented\n")
+    src.push("   Less\n")
+    src.push("     \n")
+    src.push("     Escapes: \\n\\t\\\"\\\\\";\n")
+    src.push("}\n")
+
+    let stmts: Vec<Statement> = parse_statements(src)?
+    assert stmts.len() == 1u64
+    let .Some(desc) = stmts[0].find_arg("description") else { assert false }
+    assert desc == "Line 1\nLine 2\n  Indented\nLess\n\nEscapes: \n\t\"\\"
+
+    // Tab overhang: quote at 0-based col 4 (strip_target = 5); continuation line starts with `\tfoo`
+    // (tab = 8 spaces -> strips 5, leaves 3 spaces before `foo`).
+    let tab_src: str = "description\n    \"first\n\tsecond\n\t\n    third   \";"
+    let tab_stmts: Vec<Statement> = parse_statements(tab_src)?
+    assert tab_stmts[0].arg == .Some("first\n   second\n\nthird   ")
+
+    // Escaped `\t` right before literal trailing spaces + newline keeps the `\t` and trims literal spaces.
+    let esc_ws: str = "description \"a\\t  \n             b\";"
+    let esc_stmts: Vec<Statement> = parse_statements(esc_ws)?
+    assert esc_stmts[0].arg == .Some("a\t\nb")
+
+    // CRLF normalization inside double-quoted strings.
+    let crlf_src: str = "description \"one  \r\n             two\";"
+    let crlf_stmts: Vec<Statement> = parse_statements(crlf_src)?
+    assert crlf_stmts[0].arg == .Some("one\ntwo")
+}
+
+test "lexer handles single-quoted literals, string concatenation, comments, and UTF-8" {
+    let src: str = r#"
+// Top-level line comment with UTF-8: 日本語 🚀
+/* Block comment spanning
+   multiple lines /* not nested
+*/
+module demo {
+  namespace "urn:example:" + // comment between + and string
+            /* block comment */ 'demo'+"-ns";
+  prefix "d";
+  // Single-quoted preserves backslashes literally (no escapes!)
+  pattern '\d+\.\d+\\n\"';
+  description "café " + 'naïve';
+  oc-ext:openconfig-version "1.2.3";
+}
+"#
+    let stmts: Vec<Statement> = parse_statements(src)?
+    assert stmts.len() == 1u64
+    let m: Statement = stmts[0].clone()
+    assert m.keyword == "module" && m.arg == .Some("demo")
+    assert m.find_arg("namespace") == .Some("urn:example:demo-ns")
+    assert m.find_arg("pattern") == .Some("\\d+\\.\\d+\\\\n\\\"")
+    assert m.find_arg("description") == .Some("café naïve")
+
+    // Extension statement parsed losslessly with prefix & keyword separated.
+    let ext: Statement = m.substatements[4].clone()
+    assert ext.is_extension()
+    assert ext.prefix == .Some("oc-ext")
+    assert ext.keyword == "openconfig-version"
+    assert ext.full_keyword() == "oc-ext:openconfig-version"
+    assert ext.arg == .Some("1.2.3")
+}
+
+test "lexer and parser reject malformed inputs, bad YANG 1.1 escapes, and depth overflow" {
+    // Unterminated block comment.
+    assert (try parse_statements("module a { /* unterminated")) is .Err(.Lex { .. })
+    // Unterminated single-quoted and double-quoted strings.
+    assert (try parse_statements("description 'oops;")) is .Err(.Lex { .. })
+    assert (try parse_statements("description \"oops;")) is .Err(.Lex { .. })
+    // Unterminated backslash escape at EOF.
+    assert (try parse_statements("description \"abc\\")) is .Err(.Lex { .. })
+    // Stray `*/` outside comment.
+    assert (try parse_statements("module a { */ }")) is .Err(.Lex { .. })
+    // Quote inside unquoted string.
+    assert (try parse_statements("leaf foo\"bar;")) is .Err(.Lex { .. })
+    // Invalid `+` concatenation followed by unquoted word or semicolon.
+    assert (try parse_statements("description \"a\" + foo;")) is .Err(.Lex { .. })
+    assert (try parse_statements("description \"a\" + ;")) is .Err(.Lex { .. })
+    // Quoted keyword rejected.
+    assert (try parse_statements("\"module\" a {}")) is .Err(.Parse { .. })
+    // Invalid identifier keyword.
+    assert (try parse_statements("123bad foo;")) is .Err(.Parse { .. })
+    // Stray `}` and unclosed `{`.
+    assert (try parse_statements("}")) is .Err(.Parse { .. })
+    assert (try parse_statements("module a {")) is .Err(.Parse { .. })
+    // Missing required namespace / prefix / belongs-to.
+    assert (try parse_module("module m { prefix p; }")) is .Err(.InvalidModule { .. })
+    assert (try parse_module("module m { namespace urn:x; }")) is .Err(.InvalidModule { .. })
+    assert (try parse_submodule("submodule s { }")) is .Err(.InvalidModule { .. })
+    // Unsupported yang-version.
+    assert (try parse_module("module m { yang-version 2.0; namespace urn:x; prefix p; }"))
+        is .Err(.InvalidModule { .. })
+
+    // YANG 1.0 permits `\d` in double-quoted string; YANG 1.1 rejects it per RFC 7950 §6.1.3.
+    let v10_esc: str = "module m { yang-version 1; namespace urn:x; prefix p; leaf a { type string { pattern \"\\d+\"; } } }"
+    let m10: Module = parse_module(v10_esc)?
+    assert m10.version == .V1
+    let v11_esc: str = "module m { yang-version 1.1; namespace urn:x; prefix p; leaf a { type string { pattern \"\\d+\"; } } }"
+    assert (try parse_module(v11_esc)) is .Err(.Lex { .. })
+
+    // Nesting depth bound (MAX_YANG_DEPTH = 64): depth 64 succeeds, depth 65 fails DepthExceeded.
+    let ok_deep: str = ""
+    for _ in 0..64 {
+        ok_deep.push("container c { ")
+    }
+    ok_deep.push("leaf x { type string; }")
+    for _ in 0..64 {
+        ok_deep.push(" }")
+    }
+    // `leaf` is at depth 64, its `type` substatement is at depth 65 -> DepthExceeded.
+    assert (try parse_statements(ok_deep)) is .Err(.DepthExceeded { .. })
+
+    let exact_deep: str = ""
+    for _ in 0..64 {
+        exact_deep.push("container c { ")
+    }
+    exact_deep.push("leaf x;")
+    for _ in 0..64 {
+        exact_deep.push(" }")
+    }
+    let deep_stmts: Vec<Statement> = parse_statements(exact_deep)?
+    assert deep_stmts.len() == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Typed AST: Enumerations, Bits, Typedefs, Actions, RPCs, Notifications, Extensions
+// ---------------------------------------------------------------------------
+
+test "typed AST parses enumeration/bits auto-values, YANG 1.1 features, and vendor extensions" {
+    let src: str = r#"
+module test-types {
+  yang-version 1.1;
+  namespace "urn:example:test-types";
+  prefix tt;
+  organization "Blood Net";
+  contact "net@example.org";
+  description "Test module covering YANG 1.1 syntax";
+  revision 2026-01-15 {
+    description "Initial revision";
+  }
+
+  feature advanced-qos {
+    status current;
+    description "Enable QoS";
+  }
+
+  typedef admin-state {
+    type enumeration {
+      enum up { value 10; }
+      enum down { value 2; }
+      enum testing; // RFC 7950 §9.6.4.2: highest(10) + 1 = 11!
+      enum unknown { value -5; }
+      enum dormant; // highest(11) + 1 = 12!
+    }
+    default up;
+  }
+
+  typedef link-flags {
+    type bits {
+      bit auto-neg;             // 0
+      bit full-duplex { position 4; }
+      bit pause { position 2; }
+      bit jumbo;                // highest(4) + 1 = 5!
+    }
+  }
+
+  typedef percent-dec {
+    type decimal64 {
+      fraction-digits 2;
+      range "0.00..100.00";
+    }
+    units "percent";
+  }
+
+  container system {
+    presence "Enables system container";
+    tailf:cli-suppress-mode;
+    leaf-list dns-server {
+      type string {
+        length "1..64";
+        pattern "[a-z0-9.-]+" {
+          modifier invert-match;
+          error-message "bad char";
+        }
+      }
+      ordered-by user;
+      min-elements 1;
+      max-elements unbounded;
+      default "1.1.1.1";
+      default "9.9.9.9";
+    }
+    anydata raw-blob {
+      status deprecated;
+    }
+    anyxml legacy-xml {
+      status obsolete;
+    }
+    action ping {
+      input {
+        leaf host { type string; mandatory true; }
+        leaf count { type uint8; default 4; }
+      }
+      output {
+        leaf rtt-ms { type decimal64 { fraction-digits 2; } }
+      }
+    }
+  }
+
+  rpc reboot {
+    input {
+      leaf delay-seconds { type uint32; default 0; }
+    }
+    output {
+      leaf scheduled { type boolean; }
+    }
+  }
+
+  notification link-flap {
+    leaf interface { type string; }
+  }
+}
+"#
+    let m: Module = parse_module(src)?
+    assert m.name == "test-types"
+    assert m.version == .V11 && m.version.as_str() == "1.1"
+    assert m.namespace_uri == "urn:example:test-types"
+    assert m.prefix == "tt"
+    assert m.organization == .Some("Blood Net")
+    assert m.contact == .Some("net@example.org")
+    assert m.revisions.len() == 1u64 && m.revisions[0].date == "2026-01-15"
+    assert m.features.len() == 1u64 && m.features[0].name == "advanced-qos"
+
+    // Check RFC 7950 §9.6.4.2 enum auto-assignment (highest + 1).
+    let enums: Vec<EnumItem> = m.typedefs[0].type_spec.enums.clone()
+    assert enums.len() == 5u64
+    assert enums[0].name == "up" && enums[0].value == 10i32 && enums[0].explicit_value
+    assert enums[1].name == "down" && enums[1].value == 2i32 && enums[1].explicit_value
+    assert enums[2].name == "testing" && enums[2].value == 11i32 && !enums[2].explicit_value
+    assert enums[3].name == "unknown" && enums[3].value == -5i32 && enums[3].explicit_value
+    assert enums[4].name == "dormant" && enums[4].value == 12i32 && !enums[4].explicit_value
+
+    // Check RFC 7950 §9.7.4.2 bits auto-assignment (highest + 1).
+    let bits: Vec<BitItem> = m.typedefs[1].type_spec.bits.clone()
+    assert bits.len() == 4u64
+    assert bits[0].name == "auto-neg" && bits[0].position == 0u32 && !bits[0].explicit_position
+    assert bits[1].name == "full-duplex" && bits[1].position == 4u32 && bits[1].explicit_position
+    assert bits[2].name == "pause" && bits[2].position == 2u32 && bits[2].explicit_position
+    assert bits[3].name == "jumbo" && bits[3].position == 5u32 && !bits[3].explicit_position
+
+    // Check decimal64 fraction-digits & range.
+    assert m.typedefs[2].type_spec.fraction_digits == .Some(2u8)
+    assert m.typedefs[2].type_spec.range == .Some("0.00..100.00")
+    assert m.typedefs[2].units == .Some("percent")
+
+    // Check container, leaf-list, anydata, anyxml, action, rpc, notification, extensions.
+    let sys: DataNode = m.data_nodes[0].clone()
+    assert sys.kind == .Container && sys.presence == .Some("Enables system container")
+    assert sys.extensions.len() == 1u64 && sys.extensions[0].full_keyword() == "tailf:cli-suppress-mode"
+
+    let dns: DataNode = sys.children[0].clone()
+    assert dns.kind == .LeafList && dns.ordered_by == .User
+    assert dns.min_elements == .Some(1u64) && dns.max_elements == .Some(.Unbounded)
+    assert dns.defaults.len() == 2u64 && dns.defaults[0] == "1.1.1.1" && dns.defaults[1] == "9.9.9.9"
+    let .Some(dns_ts) = dns.type_spec else { assert false }
+    assert dns_ts.patterns.len() == 1u64 && dns_ts.patterns[0].invert_match
+
+    assert sys.children[1].kind == .Anydata && sys.children[1].status == .Deprecated
+    assert sys.children[2].kind == .Anyxml && sys.children[2].status == .Obsolete
+
+    let ping: DataNode = sys.children[3].clone()
+    assert ping.kind == .Action && ping.name == "ping"
+    assert ping.input_node() is .Some(_) && ping.output_node() is .Some(_)
+
+    let reboot: DataNode = m.data_nodes[1].clone()
+    assert reboot.kind == .Rpc && reboot.name == "reboot"
+    assert reboot.input_node() is .Some(_) && reboot.output_node() is .Some(_)
+
+    let notif: DataNode = m.data_nodes[2].clone()
+    assert notif.kind == .Notification && notif.name == "link-flap"
+
+    // Overflowing auto-assigned enum value (after i32.MAX) or bit position (after u32.MAX) rejected.
+    let enum_ovf: str = "module e { namespace urn:e; prefix e; leaf x { type enumeration { enum a { value 2147483647; } enum b; } } }"
+    assert (try parse_module(enum_ovf)) is .Err(.Parse { .. })
+    let bit_ovf: str = "module b { namespace urn:b; prefix b; leaf x { type bits { bit a { position 4294967295; } bit b; } } }"
+    assert (try parse_module(bit_ovf)) is .Err(.Parse { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Realistic Multi-Module Schema Resolution: ietf-interfaces + ietf-ip +
+//    submodule + iana-if-type + chained 3rd-party augment + grouping/refine
+// ---------------------------------------------------------------------------
+
+priv fn ietf_interfaces_submodule_src() -> str {
+    r#"
+submodule ietf-interfaces-common {
+  yang-version 1.1;
+  belongs-to ietf-interfaces {
+    prefix if;
+  }
+
+  grouping counter-group {
+    leaf in-octets {
+      type uint64;
+    }
+    leaf out-octets {
+      type uint64;
+    }
+  }
+
+  grouping stats-wrapper {
+    container statistics {
+      config false;
+      uses counter-group;
+      leaf discontinuity-time {
+        type string {
+          length "1..64";
+        }
+      }
+    }
+  }
+}
+"#
+}
+
+priv fn ietf_interfaces_src() -> str {
+    r#"
+module ietf-interfaces {
+  yang-version 1.1;
+  namespace "urn:ietf:params:xml:ns:yang:ietf-interfaces";
+  prefix if;
+
+  include ietf-interfaces-common;
+
+  identity interface-type {
+    description "Base identity from which specific interface types are derived.";
+  }
+
+  typedef interface-ref {
+    type leafref {
+      path "/if:interfaces/if:interface/if:name";
+    }
+  }
+
+  grouping admin-fields {
+    leaf description {
+      type string {
+        length "0..255";
+      }
+    }
+    leaf enabled {
+      type boolean;
+      default "true";
+    }
+  }
+
+  container interfaces {
+    list interface {
+      key "name";
+      leaf name {
+        type string {
+          length "1..64";
+        }
+      }
+      uses admin-fields {
+        refine "enabled" {
+          description "Refined enabled leaf on interface";
+          default "false";
+        }
+        augment "" {
+          // Handled via target below in inline augment test
+        }
+      }
+      leaf type {
+        type identityref {
+          base interface-type;
+        }
+        mandatory true;
+      }
+      leaf oper-status {
+        type enumeration {
+          enum up { value 1; }
+          enum down { value 2; }
+          enum testing { value 3; }
+        }
+        config false;
+      }
+      uses stats-wrapper {
+        augment "statistics" {
+          leaf in-errors {
+            type uint64;
+          }
+        }
+      }
+      action clear-counters {
+        input {
+          leaf force {
+            type boolean;
+            default "false";
+          }
+        }
+        output {
+          leaf cleared {
+            type boolean;
+          }
+        }
+      }
+    }
+  }
+}
+"#
+}
+
+priv fn iana_if_type_src() -> str {
+    r#"
+module iana-if-type {
+  yang-version 1.1;
+  namespace "urn:ietf:params:xml:ns:yang:iana-if-type";
+  prefix ianaift;
+
+  import ietf-interfaces {
+    prefix if;
+  }
+
+  identity iana-interface-type {
+    base if:interface-type;
+  }
+
+  identity ethernetCsmacd {
+    base iana-interface-type;
+  }
+
+  identity softwareLoopback {
+    base iana-interface-type;
+  }
+
+  identity high-speed-capability {
+    description "Secondary trait identity for YANG 1.1 multiple inheritance.";
+  }
+
+  identity ethernet100G {
+    base ethernetCsmacd;
+    base high-speed-capability;
+  }
+}
+"#
+}
+
+priv fn ietf_ip_src() -> str {
+    r#"
+module ietf-ip {
+  yang-version 1.1;
+  namespace "urn:ietf:params:xml:ns:yang:ietf-ip";
+  prefix ip;
+
+  import ietf-interfaces {
+    prefix if;
+    revision-date 2018-02-20;
+  }
+
+  typedef ipv4-prefix-len {
+    type uint8 {
+      range "0..32";
+    }
+  }
+
+  typedef ipv4-mtu {
+    type uint16 {
+      range "68..65535";
+    }
+    units "octets";
+  }
+
+  augment "/if:interfaces/if:interface" {
+    container ipv4 {
+      presence "Enables IPv4 on this interface";
+      leaf enabled {
+        type boolean;
+        default "true";
+      }
+      leaf mtu {
+        type ipv4-mtu;
+      }
+      list address {
+        key "ip";
+        leaf ip {
+          type string {
+            length "7..15";
+          }
+        }
+        choice subnet {
+          case prefix-length {
+            leaf prefix-length {
+              type ipv4-prefix-len;
+            }
+          }
+          case netmask {
+            leaf netmask {
+              type string {
+                length "7..15";
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#
+}
+
+priv fn vendor_ip_ext_src() -> str {
+    r#"
+module vendor-ip-ext {
+  yang-version 1.1;
+  namespace "urn:vendor:ip-ext";
+  prefix vip;
+
+  import ietf-interfaces {
+    prefix if;
+  }
+  import ietf-ip {
+    prefix ip;
+  }
+
+  augment "/if:interfaces/if:interface/ip:ipv4" {
+    leaf vrf-name {
+      type string {
+        length "1..32";
+      }
+      default "default";
+    }
+  }
+}
+"#
+}
+
+test "multi-module resolution handles submodule include, grouping/uses/refine, cross-module & chained augments, path lookup, and identities" {
+    // Clean version of ietf-interfaces without empty augment target.
+    let if_src: str = ietf_interfaces_src().replace("augment \"\" {\n          // Handled via target below in inline augment test\n        }", "")
+
+    // Register modules deliberately OUT OF ORDER (chained augment first, parent module last!).
+    let ctx: SchemaContext = SchemaContext.new()
+    assert ctx.add_source(vendor_ip_ext_src())? is .Module(_)
+    assert ctx.add_source(ietf_ip_src())? is .Module(_)
+    assert ctx.add_source(iana_if_type_src())? is .Module(_)
+    assert ctx.add_source(ietf_interfaces_submodule_src())? is .Submodule(_)
+    assert ctx.add_source(if_src)? is .Module(_)
+    ctx.resolve()?
+
+    // 1. Absolute module-qualified path lookup + list key mandatory check.
+    let .Some(if_name) = lookup_path(ctx, "/ietf-interfaces:interfaces/interface/name") else { assert false }
+    assert if_name.kind == .Leaf
+    assert if_name.module == "ietf-interfaces"
+    assert if_name.namespace_uri == "urn:ietf:params:xml:ns:yang:ietf-interfaces"
+    assert if_name.config
+    assert if_name.mandatory // RFC 7950 §7.8.2: list key leaf is implicitly mandatory!
+
+    // 2. Refined leaf from `uses admin-fields` carries the refined default & description.
+    let .Some(enabled) = lookup_path(ctx, "/interfaces/interface[name=eth0]/enabled") else { assert false }
+    assert enabled.default_value == .Some("false")
+    assert enabled.description == .Some("Refined enabled leaf on interface")
+
+    // 3. Nested `uses` from included submodule + inline `uses`/`augment` + `config false` inheritance.
+    let .Some(in_oct) = lookup_path(ctx, "/interfaces/interface[name=Ethernet1/1]/statistics/in-octets") else { assert false }
+    assert !in_oct.config
+    let .Some(in_err) = lookup_path(ctx, "/interfaces/interface[name=Ethernet1/1]/statistics/in-errors") else { assert false }
+    assert !in_err.config && in_err.module == "ietf-interfaces"
+
+    // 4. Cross-module augment (`ietf-ip` augmenting `ietf-interfaces`) preserves owning module/namespace!
+    let .Some(ipv4) = lookup_path(ctx, "/interfaces/interface[name=eth0]/ipv4") else { assert false }
+    assert ipv4.kind == .Container
+    assert ipv4.module == "ietf-ip"
+    assert ipv4.namespace_uri == "urn:ietf:params:xml:ns:yang:ietf-ip"
+    assert ipv4.presence == .Some("Enables IPv4 on this interface")
+
+    // 5. Unqualified path traversing cross-module augment + `choice`/`case` transparency!
+    let .Some(pfx_len) = lookup_path(ctx, "/interfaces/interface[name=eth0]/ipv4/address[ip=192.0.2.1]/prefix-length") else { assert false }
+    assert pfx_len.kind == .Leaf && pfx_len.module == "ietf-ip"
+    let .Some(ip_leaf) = lookup_path(ctx, "/interfaces/interface/ipv4/address/ip") else { assert false }
+    assert ip_leaf.mandatory && ip_leaf.module == "ietf-ip"
+
+    // 6. Chained 3rd-party augment (`vendor-ip-ext` augmenting `ietf-ip`'s augmented `ipv4`!).
+    let .Some(vrf) = lookup_path(ctx, "/interfaces/interface[name=eth0]/ipv4/vrf-name") else { assert false }
+    assert vrf.module == "vendor-ip-ext"
+    assert vrf.namespace_uri == "urn:vendor:ip-ext"
+    assert vrf.default_value == .Some("default")
+
+    // 7. YANG 1.1 `action` inside `list`.
+    let .Some(force) = lookup_path(ctx, "/interfaces/interface[name='ge-0/0/0']/clear-counters/input/force") else { assert false }
+    assert force.kind == .Leaf && !force.config
+
+    // 8. `validate_path` verifies predicate key names & rejects bogus keys or predicates on non-lists.
+    let valid_mtu: SchemaNode = validate_path(ctx, "/interfaces/interface[name=eth0]/ipv4/mtu")?
+    assert valid_mtu.kind == .Leaf && valid_mtu.module == "ietf-ip"
+    assert (try validate_path(ctx, "/interfaces/interface[badkey=eth0]/ipv4/mtu")) is .Err(.InvalidPath { .. })
+    assert (try validate_path(ctx, "/interfaces[name=eth0]/interface")) is .Err(.InvalidPath { .. })
+    assert (try validate_path(ctx, "/interfaces/interface/does-not-exist")) is .Err(.UnknownTarget { .. })
+    assert (try validate_path(ctx, "relative/path")) is .Err(.InvalidPath { .. })
+
+    // 9. `is_identity_derived_from` across transitive & YANG 1.1 multiple-inheritance hierarchies.
+    assert is_identity_derived_from(
+        ctx,
+        IdentityRef.new("iana-if-type", "ethernetCsmacd"),
+        IdentityRef.new("ietf-interfaces", "interface-type"),
+    )
+    assert is_identity_derived_from(
+        ctx,
+        IdentityRef.new("iana-if-type", "ethernet100G"),
+        IdentityRef.new("ietf-interfaces", "interface-type"),
+    )
+    assert is_identity_derived_from(
+        ctx,
+        IdentityRef.new("iana-if-type", "ethernet100G"),
+        IdentityRef.new("iana-if-type", "high-speed-capability"),
+    )
+    assert !is_identity_derived_from(
+        ctx,
+        IdentityRef.new("iana-if-type", "softwareLoopback"),
+        IdentityRef.new("iana-if-type", "high-speed-capability"),
+    )
+    // Strictly irreflexive per RFC 7950 §7.18.2.
+    assert !is_identity_derived_from(
+        ctx,
+        IdentityRef.new("ietf-interfaces", "interface-type"),
+        IdentityRef.new("ietf-interfaces", "interface-type"),
+    )
+
+    // 10. `validate_leaf_value` across typedefs, ranges, booleans, enums, strings, and identityrefs.
+    assert validate_leaf_value(ctx, valid_mtu, "1500")
+    assert validate_leaf_value(ctx, valid_mtu, "68")
+    assert validate_leaf_value(ctx, valid_mtu, "65535")
+    assert !validate_leaf_value(ctx, valid_mtu, "67")
+    assert !validate_leaf_value(ctx, valid_mtu, "65536")
+    assert !validate_leaf_value(ctx, valid_mtu, "-1")
+    assert !validate_leaf_value(ctx, valid_mtu, "abc")
+
+    assert validate_leaf_value(ctx, pfx_len, "0")
+    assert validate_leaf_value(ctx, pfx_len, "24")
+    assert validate_leaf_value(ctx, pfx_len, "32")
+    assert !validate_leaf_value(ctx, pfx_len, "33")
+
+    assert validate_leaf_value(ctx, enabled, "true")
+    assert validate_leaf_value(ctx, enabled, "false")
+    assert !validate_leaf_value(ctx, enabled, "TRUE")
+    assert !validate_leaf_value(ctx, enabled, "1")
+
+    let .Some(oper) = lookup_path(ctx, "/interfaces/interface/oper-status") else { assert false }
+    assert validate_leaf_value(ctx, oper, "up")
+    assert validate_leaf_value(ctx, oper, "down")
+    assert !validate_leaf_value(ctx, oper, "unknown")
+
+    let .Some(if_type) = lookup_path(ctx, "/interfaces/interface/type") else { assert false }
+    assert validate_leaf_value(ctx, if_type, "iana-if-type:ethernetCsmacd")
+    assert validate_leaf_value(ctx, if_type, "ianaift:ethernet100G")
+    assert !validate_leaf_value(ctx, if_type, "ietf-interfaces:interface-type")
+    assert !validate_leaf_value(ctx, if_type, "iana-if-type:nonexistent")
+}
+
+// ---------------------------------------------------------------------------
+// 4. OpenConfig-Style Module: choice/case, union, bits, decimal64, UTF-8 length,
+//    scoped typedefs, multi-base identityref, leafref, deviation
+// ---------------------------------------------------------------------------
+
+test "openconfig schema validates union, bits, decimal64, UTF-8 string length, int8..64 ranges, multi-base identityref, and deviations" {
+    let oc_src: str = r#"
+module openconfig-interfaces {
+  yang-version 1.1;
+  namespace "http://openconfig.net/yang/interfaces";
+  prefix oc-if;
+
+  oc-ext:openconfig-version "3.0.0";
+
+  identity SPEED_BASE;
+  identity OPTICAL_BASE;
+  identity SPEED_100GB {
+    base SPEED_BASE;
+    base OPTICAL_BASE;
+  }
+  identity SPEED_1GB_COPPER {
+    base SPEED_BASE;
+  }
+
+  typedef positive-mtu {
+    type uint16 {
+      range "64..9216";
+    }
+  }
+
+  typedef jumbo-mtu {
+    type positive-mtu {
+      range "1500..9216";
+    }
+  }
+
+  typedef rate-limit {
+    type union {
+      type uint32 {
+        range "1..1000000";
+      }
+      type enumeration {
+        enum UNLIMITED;
+        enum DISABLED;
+      }
+    }
+  }
+
+  typedef signed-offset {
+    type int8 {
+      range "-50..-10 | 0 | 10..50";
+    }
+  }
+
+  typedef signed-i64 {
+    type int64 {
+      range "min..-1 | 1..max";
+    }
+  }
+
+  typedef feature-flags {
+    type bits {
+      bit lldp;
+      bit lacp;
+      bit bfd { position 5; }
+    }
+  }
+
+  typedef optical-power {
+    type decimal64 {
+      fraction-digits 2;
+      range "-40.00..10.00";
+    }
+  }
+
+  grouping if-config-group {
+    typedef local-tag {
+      type string {
+        length "1..5";
+      }
+    }
+    leaf name {
+      type string {
+        length "1..32";
+      }
+    }
+    leaf mtu {
+      type jumbo-mtu;
+      default "1500";
+    }
+    leaf tag {
+      type local-tag;
+    }
+    leaf rate {
+      type rate-limit;
+    }
+    leaf offset {
+      type signed-offset;
+    }
+    leaf big-signed {
+      type signed-i64;
+    }
+    leaf flags {
+      type feature-flags;
+    }
+    leaf tx-power {
+      type optical-power;
+    }
+    leaf optical-speed {
+      type identityref {
+        base SPEED_BASE;
+        base OPTICAL_BASE;
+      }
+    }
+    leaf marker {
+      type empty;
+    }
+    leaf raw-key {
+      type binary {
+        length "1..4";
+      }
+    }
+    leaf target-ref {
+      type leafref {
+        path "/oc-if:interfaces/oc-if:interface/oc-if:name";
+      }
+    }
+    leaf target-path {
+      type instance-identifier;
+    }
+  }
+
+  container interfaces {
+    list interface {
+      key "name";
+      leaf name {
+        type string {
+          length "1..32";
+        }
+      }
+      container config {
+        uses if-config-group;
+      }
+      container state {
+        config false;
+        uses if-config-group;
+      }
+      choice encapsulation {
+        case ethernet {
+          container ethernet {
+            leaf auto-negotiate {
+              type boolean;
+              default "true";
+            }
+          }
+        }
+        leaf raw-vlan {
+          type uint16 {
+            range "1..4094";
+          }
+        }
+      }
+    }
+  }
+}
+"#
+
+    let dev_src: str = r#"
+module vendor-oc-deviations {
+  yang-version 1.1;
+  namespace "urn:vendor:oc-deviations";
+  prefix vdev;
+
+  import openconfig-interfaces {
+    prefix oc-if;
+  }
+
+  deviation "/oc-if:interfaces/oc-if:interface/oc-if:config/oc-if:marker" {
+    deviate not-supported;
+  }
+  deviation "/oc-if:interfaces/oc-if:interface/oc-if:config/oc-if:mtu" {
+    deviate replace {
+      default "9000";
+    }
+  }
+}
+"#
+
+    let ctx: SchemaContext = SchemaContext.new()
+    let _ = ctx.add_source(oc_src)?
+    let _ = ctx.add_source(dev_src)?
+    ctx.resolve()?
+
+    // Deviation removed `marker` from `config` and updated `mtu` default to `"9000"`.
+    assert lookup_path(ctx, "/interfaces/interface[name=eth0]/config/marker") is .None
+    let .Some(mtu) = lookup_path(ctx, "/interfaces/interface[name=eth0]/config/mtu") else { assert false }
+    assert mtu.default_value == .Some("9000")
+    assert mtu.config
+
+    // Narrowed typedef chain (`jumbo-mtu` -> `positive-mtu` -> `uint16`): 1500..9216 only!
+    let resolved_mtu: TypeSpec = resolve_typedef(ctx, "openconfig-interfaces", mtu.type_spec.clone() ?? TypeSpec { name: "" })?
+    assert resolved_mtu.name == "uint16" && resolved_mtu.range == .Some("1500..9216")
+    assert validate_leaf_value(ctx, mtu, "1500")
+    assert validate_leaf_value(ctx, mtu, "9216")
+    assert !validate_leaf_value(ctx, mtu, "1499")
+    assert !validate_leaf_value(ctx, mtu, "9217")
+
+    // `state` container cascades `config false` to all children expanded via `uses`.
+    let .Some(state_mtu) = lookup_path(ctx, "/interfaces/interface[name=eth0]/state/mtu") else { assert false }
+    assert !state_mtu.config
+
+    // Transparent lookup through `choice`/`case` AND shorthand leaf in `choice`.
+    let .Some(auto_neg) = lookup_path(ctx, "/interfaces/interface[name=eth0]/ethernet/auto-negotiate") else { assert false }
+    assert auto_neg.kind == .Leaf && auto_neg.default_value == .Some("true")
+    let .Some(raw_vlan) = lookup_path(ctx, "/interfaces/interface[name=eth0]/raw-vlan") else { assert false }
+    assert validate_leaf_value(ctx, raw_vlan, "4094")
+    assert !validate_leaf_value(ctx, raw_vlan, "0")
+    assert !validate_leaf_value(ctx, raw_vlan, "4095")
+
+    // Scoped `typedef local-tag` with UTF-8 Unicode char_count length ("1..5").
+    let .Some(tag) = lookup_path(ctx, "/interfaces/interface/config/tag") else { assert false }
+    assert validate_leaf_value(ctx, tag, "日本語ab") // 5 Unicode chars (11 bytes) -> valid!
+    assert !validate_leaf_value(ctx, tag, "日本語abc") // 6 Unicode chars -> invalid!
+    assert !validate_leaf_value(ctx, tag, "")
+
+    // `union` (uint32 range | enumeration).
+    let .Some(rate) = lookup_path(ctx, "/interfaces/interface/config/rate") else { assert false }
+    assert validate_leaf_value(ctx, rate, "50000")
+    assert validate_leaf_value(ctx, rate, "UNLIMITED")
+    assert validate_leaf_value(ctx, rate, "DISABLED")
+    assert !validate_leaf_value(ctx, rate, "0")
+    assert !validate_leaf_value(ctx, rate, "2000000")
+    assert !validate_leaf_value(ctx, rate, "FAST")
+
+    // Signed int8 multi-range & int64 min/max range.
+    let .Some(offset) = lookup_path(ctx, "/interfaces/interface/config/offset") else { assert false }
+    assert validate_leaf_value(ctx, offset, "-50")
+    assert validate_leaf_value(ctx, offset, "0")
+    assert validate_leaf_value(ctx, offset, "+25")
+    assert !validate_leaf_value(ctx, offset, "-5")
+    assert !validate_leaf_value(ctx, offset, "128")
+
+    let .Some(big_s) = lookup_path(ctx, "/interfaces/interface/config/big-signed") else { assert false }
+    assert validate_leaf_value(ctx, big_s, "-9223372036854775808")
+    assert validate_leaf_value(ctx, big_s, "9223372036854775807")
+    assert !validate_leaf_value(ctx, big_s, "0")
+
+    // `bits` validation (empty, valid combo, duplicate/unknown rejected).
+    let .Some(flags) = lookup_path(ctx, "/interfaces/interface/config/flags") else { assert false }
+    assert validate_leaf_value(ctx, flags, "")
+    assert validate_leaf_value(ctx, flags, "lldp bfd")
+    assert !validate_leaf_value(ctx, flags, "lldp lldp")
+    assert !validate_leaf_value(ctx, flags, "lldp stp")
+
+    // `decimal64` validation & range.
+    let .Some(tx) = lookup_path(ctx, "/interfaces/interface/config/tx-power") else { assert false }
+    assert validate_leaf_value(ctx, tx, "-3.45")
+    assert validate_leaf_value(ctx, tx, "0")
+    assert validate_leaf_value(ctx, tx, "10.00")
+    assert !validate_leaf_value(ctx, tx, "-40.01")
+    assert !validate_leaf_value(ctx, tx, "1.234") // exceeds fraction-digits 2
+    assert !validate_leaf_value(ctx, tx, ".5")
+    assert !validate_leaf_value(ctx, tx, "5.")
+
+    // YANG 1.1 multi-base `identityref`: MUST derive from BOTH `SPEED_BASE` AND `OPTICAL_BASE`!
+    let .Some(opt_speed) = lookup_path(ctx, "/interfaces/interface/config/optical-speed") else { assert false }
+    assert validate_leaf_value(ctx, opt_speed, "oc-if:SPEED_100GB")
+    assert validate_leaf_value(ctx, opt_speed, "openconfig-interfaces:SPEED_100GB")
+    assert validate_leaf_value(ctx, opt_speed, "SPEED_100GB")
+    assert !validate_leaf_value(ctx, opt_speed, "oc-if:SPEED_1GB_COPPER") // missing OPTICAL_BASE!
+
+    // `empty`, `binary`, `leafref`, `instance-identifier`.
+    let .Some(st_marker) = lookup_path(ctx, "/interfaces/interface/state/marker") else { assert false }
+    assert validate_leaf_value(ctx, st_marker, "")
+    assert !validate_leaf_value(ctx, st_marker, "1")
+
+    let .Some(raw_key) = lookup_path(ctx, "/interfaces/interface/config/raw-key") else { assert false }
+    assert validate_leaf_value(ctx, raw_key, "AQID") // 3 bytes
+    assert !validate_leaf_value(ctx, raw_key, "") // 0 bytes (min 1)
+    assert !validate_leaf_value(ctx, raw_key, "AQIDBAU=") // 5 bytes (max 4)
+    assert !validate_leaf_value(ctx, raw_key, "not!base64")
+
+    let .Some(tref) = lookup_path(ctx, "/interfaces/interface/config/target-ref") else { assert false }
+    assert validate_leaf_value(ctx, tref, "eth0")
+    assert !validate_leaf_value(ctx, tref, "")
+
+    let .Some(tpath) = lookup_path(ctx, "/interfaces/interface/config/target-path") else { assert false }
+    assert validate_leaf_value(ctx, tpath, "/interfaces/interface[name='eth0']")
+    assert !validate_leaf_value(ctx, tpath, "not-an-abs-path")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Cycle Detection & Resolver Error Diagnostics
+// ---------------------------------------------------------------------------
+
+test "resolver detects cycles in grouping, typedef, include, and identity graphs safely" {
+    // 1. Grouping cycle: g1 -> g2 -> g1.
+    let cyc_grp: str = r#"
+module cyc-grp {
+  namespace "urn:test:cyc-grp";
+  prefix cg;
+  grouping g1 { uses g2; }
+  grouping g2 { uses g1; }
+  container top { uses g1; }
+}
+"#
+    let ctx1: SchemaContext = SchemaContext.new()
+    let _ = ctx1.add_source(cyc_grp)?
+    assert (try ctx1.resolve()) is .Err(.CycleDetected { kind: "grouping", .. })
+
+    // 2. Typedef cycle: t1 -> t2 -> t1.
+    let cyc_td: str = r#"
+module cyc-td {
+  namespace "urn:test:cyc-td";
+  prefix ct;
+  typedef t1 { type t2; }
+  typedef t2 { type t1; }
+}
+"#
+    let ctx2: SchemaContext = SchemaContext.new()
+    let _ = ctx2.add_source(cyc_td)?
+    assert (try ctx2.resolve()) is .Err(.CycleDetected { kind: "typedef", .. })
+
+    // 3. Submodule include cycle: sub-a -> sub-b -> sub-a.
+    let cyc_inc_m: str = "module m { namespace urn:m; prefix m; include sub-a; }"
+    let cyc_inc_a: str = "submodule sub-a { belongs-to m { prefix m; } include sub-b; }"
+    let cyc_inc_b: str = "submodule sub-b { belongs-to m { prefix m; } include sub-a; }"
+    let ctx3: SchemaContext = SchemaContext.new()
+    let _ = ctx3.add_source(cyc_inc_m)?
+    let _ = ctx3.add_source(cyc_inc_a)?
+    let _ = ctx3.add_source(cyc_inc_b)?
+    assert (try ctx3.resolve()) is .Err(.CycleDetected { kind: "include", .. })
+
+    // 4. Identity cycle: id-a -> id-b -> id-a terminates cleanly without infinite loop.
+    let cyc_id: str = r#"
+module cyc-id {
+  namespace "urn:test:cyc-id";
+  prefix ci;
+  identity id-a { base id-b; }
+  identity id-b { base id-a; }
+  identity unrelated;
+}
+"#
+    let ctx4: SchemaContext = SchemaContext.new()
+    let _ = ctx4.add_source(cyc_id)?
+    ctx4.resolve()?
+    assert is_identity_derived_from(ctx4, IdentityRef.new("cyc-id", "id-a"), IdentityRef.new("cyc-id", "id-b"))
+    assert !is_identity_derived_from(ctx4, IdentityRef.new("cyc-id", "id-a"), IdentityRef.new("cyc-id", "unrelated"))
+
+    // 5. Unknown augment target, unknown grouping, duplicate module.
+    let bad_aug: str = "module ba { namespace urn:ba; prefix ba; augment \"/ba:missing\" { leaf x { type string; } } }"
+    let ctx5: SchemaContext = SchemaContext.new()
+    let _ = ctx5.add_source(bad_aug)?
+    assert (try ctx5.resolve()) is .Err(.UnknownTarget { .. })
+
+    let dup_mod: str = "module dup { namespace urn:dup; prefix d; }"
+    let ctx6: SchemaContext = SchemaContext.new()
+    let _ = ctx6.add_source(dup_mod)?
+    assert (try ctx6.add_source(dup_mod)) is .Err(.DuplicateModule { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 6. Cross-Module Grouping Scope, Multi-Key Predicates, Full Integer Bounds,
+//    and Adversarial UTF-8 Safety
+// ---------------------------------------------------------------------------
+
+test "cross-module uses preserves defining scope for typedefs and identityrefs, plus multi-key paths and full int bounds" {
+    let common_src: str = r#"
+module common-types {
+  yang-version 1.1;
+  namespace "urn:example:common-types";
+  prefix ct;
+
+  identity transport-proto;
+  identity proto-tcp { base transport-proto; }
+  identity proto-udp { base transport-proto; }
+
+  typedef port-num {
+    type uint16 { range "1..65535"; }
+  }
+
+  grouping endpoint-group {
+    leaf port {
+      type port-num;
+      mandatory true;
+    }
+    leaf protocol {
+      type identityref { base transport-proto; }
+    }
+  }
+}
+"#
+    let app_src: str = r#"
+module app-routing {
+  yang-version 1.1;
+  namespace "urn:example:app-routing";
+  prefix ar;
+
+  import common-types { prefix ct; }
+
+  container rib {
+    list route {
+      key "vrf prefix";
+      unique "metric";
+      min-elements 1;
+      max-elements 1024;
+      leaf vrf { type string; }
+      leaf prefix { type string; }
+      leaf metric { type uint32; }
+      leaf i16-val { type int16; }
+      leaf i32-val { type int32; }
+      leaf u64-val { type uint64; }
+      uses ct:endpoint-group;
+    }
+  }
+}
+"#
+    let ctx: SchemaContext = SchemaContext.new()
+    let _ = ctx.add_source(common_src)?
+    let _ = ctx.add_source(app_src)?
+
+    // Works even if `lookup_path` is called before explicit `ctx.resolve()`.
+    let .Some(port_lazy) = lookup_path(ctx, "/rib/route[vrf=prod][prefix='10.0.0.0/8']/port") else { assert false }
+    assert port_lazy.module == "app-routing"
+    assert port_lazy.namespace_uri == "urn:example:app-routing"
+    assert port_lazy.type_module == "common-types"
+    assert port_lazy.mandatory
+
+    ctx.resolve()?
+
+    // Multi-key list metadata & predicate validation (including escaped `\]` and quoted slashes).
+    let route: SchemaNode = validate_path(ctx, "/ar:rib/route[vrf=a\\]b][prefix=\"2001:db8::/32\"]")?
+    assert route.kind == .List
+    assert route.keys.len() == 2u64 && route.keys[0] == "vrf" && route.keys[1] == "prefix"
+    assert route.min_elements == .Some(1u64) && route.max_elements == .Some(.Bounded(1024u64))
+    assert route.uniques.len() == 1u64 && route.uniques[0] == "metric"
+
+    // Cross-module grouping typedef & identityref validation.
+    let .Some(port) = lookup_path(ctx, "/rib/route/port") else { assert false }
+    assert validate_leaf_value(ctx, port, "443")
+    assert !validate_leaf_value(ctx, port, "0")
+    assert !validate_leaf_value(ctx, port, "65536")
+
+    let .Some(proto) = lookup_path(ctx, "/rib/route/protocol") else { assert false }
+    assert validate_leaf_value(ctx, proto, "ct:proto-tcp")
+    assert validate_leaf_value(ctx, proto, "common-types:proto-udp")
+    assert !validate_leaf_value(ctx, proto, "ct:transport-proto")
+
+    // Exact int16, int32, uint64 boundary checks.
+    let .Some(i16_n) = lookup_path(ctx, "/rib/route/i16-val") else { assert false }
+    assert validate_leaf_value(ctx, i16_n, "-32768")
+    assert validate_leaf_value(ctx, i16_n, "32767")
+    assert !validate_leaf_value(ctx, i16_n, "-32769")
+    assert !validate_leaf_value(ctx, i16_n, "32768")
+
+    let .Some(i32_n) = lookup_path(ctx, "/rib/route/i32-val") else { assert false }
+    assert validate_leaf_value(ctx, i32_n, "-2147483648")
+    assert validate_leaf_value(ctx, i32_n, "2147483647")
+    assert !validate_leaf_value(ctx, i32_n, "-2147483649")
+    assert !validate_leaf_value(ctx, i32_n, "2147483648")
+
+    let .Some(u64_n) = lookup_path(ctx, "/rib/route/u64-val") else { assert false }
+    assert validate_leaf_value(ctx, u64_n, "0")
+    assert validate_leaf_value(ctx, u64_n, "18446744073709551615")
+    assert !validate_leaf_value(ctx, u64_n, "18446744073709551616")
+    assert !validate_leaf_value(ctx, u64_n, "-1")
+}
+
+test "adversarial UTF-8 and malformed inputs never panic or trap" {
+    let bom_mod: str = "\u{feff}module bom-ok { namespace \"urn:bom\"; prefix b; description \"héllo 🌍\"; }"
+    let m: Module = parse_module(bom_mod)?
+    assert m.name == "bom-ok" && m.description == .Some("héllo 🌍")
+
+    let junk: Vec<str> = [
+        "",
+        "   \t\r\n  ",
+        "日本語",
+        "🚀 { }",
+        "module \"🚀\" { }",
+        "module a { description \"🚀\\n\\t\" + '日本語'; }",
+        "/* 日本語 🚀",
+        "/*",
+        "*/",
+        "\"🚀",
+        "'🚀",
+        "a:b:c;",
+        ":foo;",
+        "foo:;",
+        "module x { namespace urn:x; prefix p; leaf a { type decimal64 { fraction-digits 99; } } }",
+        "module x { namespace urn:x; prefix p; list l { max-elements 0; } }",
+    ]
+    for sample in junk {
+        let _ = try parse_statements(sample)
+        let _ = try parse_source(sample)
+        let _ = try parse_path(sample)
+    }
+
+    let bad_paths: Vec<str> = [
+        "",
+        "/",
+        "//a",
+        "/a/",
+        "/a:b:c",
+        "/:a",
+        "/a:",
+        "/a[",
+        "/a[=1]",
+        "/a[k=]",
+        "/a[k='unterminated]",
+        "/a[k=\"unterminated]",
+        "/a[k=v\\]",
+        "/日本語[🔑=🚀]/é",
+    ]
+    let empty_ctx: SchemaContext = SchemaContext.new()
+    for p in bad_paths {
+        let _ = lookup_path(empty_ctx, p)
+    }
+}
+

@@ -1,0 +1,413 @@
+/// RFC 6020 / RFC 7950 YANG 1.0 and 1.1 lexer (`namespace net.yang`).
+///
+/// Raw-byte cursor with zero UTF-8 slicing traps: supports `//` and `/* ... */` comments,
+/// literal single-quoted strings, double-quoted strings with RFC 7950 §6.1.3 escape handling
+/// and quote-column indentation trimming, `+` quoted-string concatenation, unquoted tokens,
+/// `{`, `}`, `;`, and accurate 1-based line/column diagnostics.
+namespace net.yang
+
+@derive(Copy)
+priv struct LexState {
+    pos: u64 = 0u64,
+    line: u64 = 1u64,
+    col: u64 = 0u64,
+}
+
+priv fn is_yang_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn advance_byte(mut st: LexState, b: u8) {
+    st.pos += 1u64
+    if b == '\n' {
+        st.line += 1u64
+        st.col = 0u64
+    } else if b == '\t' {
+        st.col += 8u64
+    } else if b == '\r' {
+        // CR does not advance visual column; CRLF is handled as one line break.
+    } else if (b & 0xc0u8) != 0x80u8 {
+        st.col += 1u64
+    }
+}
+
+/// Skips whitespace, `//` line comments, and `/* ... */` block comments.
+priv fn skip_ws_and_comments(raw: [u8], mut st: LexState) fails { Error } {
+    let n: u64 = raw.len()
+    while st.pos < n {
+        let b: u8 = raw[st.pos]
+        if is_yang_ws(b) {
+            if b == '\r' && st.pos + 1u64 < n && raw[st.pos + 1u64] == '\n' {
+                st.pos += 2u64
+                st.line += 1u64
+                st.col = 0u64
+            } else if b == '\r' {
+                st.pos += 1u64
+                st.line += 1u64
+                st.col = 0u64
+            } else {
+                advance_byte(mut st, b)
+            }
+            continue
+        }
+        if b == '/' && st.pos + 1u64 < n {
+            let next: u8 = raw[st.pos + 1u64]
+            if next == '/' {
+                st.pos += 2u64
+                st.col += 2u64
+                while st.pos < n && raw[st.pos] != '\n' && raw[st.pos] != '\r' {
+                    advance_byte(mut st, raw[st.pos])
+                }
+                continue
+            }
+            if next == '*' {
+                let start_line: u64 = st.line
+                let start_col: u64 = st.col + 1u64
+                st.pos += 2u64
+                st.col += 2u64
+                let closed: bool = false
+                while st.pos < n {
+                    if raw[st.pos] == '*' && st.pos + 1u64 < n && raw[st.pos + 1u64] == '/' {
+                        st.pos += 2u64
+                        st.col += 2u64
+                        closed = true
+                        break
+                    }
+                    if raw[st.pos] == '\r' && st.pos + 1u64 < n && raw[st.pos + 1u64] == '\n' {
+                        st.pos += 2u64
+                        st.line += 1u64
+                        st.col = 0u64
+                    } else {
+                        advance_byte(mut st, raw[st.pos])
+                    }
+                }
+                if !closed {
+                    fail .Lex {
+                        line: start_line,
+                        col: start_col,
+                        reason: "unterminated block comment",
+                    }
+                }
+                continue
+            }
+        }
+        break
+    }
+}
+
+/// Reads a literal RFC 7950 §6.1.3 single-quoted string (`'...'`) into `out`.
+priv fn lex_single_quoted(raw: [u8], mut st: LexState, mut out: std.bytes.Bytes) fails { Error } {
+    let n: u64 = raw.len()
+    let start_line: u64 = st.line
+    let start_col: u64 = st.col + 1u64
+    // Consume opening `'`.
+    st.pos += 1u64
+    st.col += 1u64
+    while st.pos < n {
+        let b: u8 = raw[st.pos]
+        if b == '\'' {
+            st.pos += 1u64
+            st.col += 1u64
+            return
+        }
+        if b == '\r' && st.pos + 1u64 < n && raw[st.pos + 1u64] == '\n' {
+            out.push_byte('\r')
+            out.push_byte('\n')
+            st.pos += 2u64
+            st.line += 1u64
+            st.col = 0u64
+        } else {
+            out.push_byte(b)
+            advance_byte(mut st, b)
+        }
+    }
+    fail .Lex {
+        line: start_line,
+        col: start_col,
+        reason: "unterminated single-quoted string",
+    }
+}
+
+/// Reads an RFC 7950 §6.1.3 double-quoted string (`"..."`) into `out`, applying `\n`, `\t`, `\"`,
+/// `\\` escapes, CRLF normalization, trailing whitespace stripping before line breaks, and
+/// leading indentation stripping up to and including the column of the opening `"`.
+priv fn lex_double_quoted(
+    raw: [u8],
+    mut st: LexState,
+    mut out: std.bytes.Bytes,
+    mut bad_v11_line: Option<u64>,
+    mut bad_v11_col: Option<u64>,
+) fails { Error } {
+    let n: u64 = raw.len()
+    let start_line: u64 = st.line
+    let start_col: u64 = st.col + 1u64
+    // Opening `"` is at 0-based column `st.col`; strip up to and including that column (`st.col + 1`).
+    let strip_target: u64 = st.col + 1u64
+    st.pos += 1u64
+    st.col += 1u64
+
+    let non_ws_len: u64 = out.len()
+    while st.pos < n {
+        let b: u8 = raw[st.pos]
+        if b == '"' {
+            st.pos += 1u64
+            st.col += 1u64
+            return
+        }
+        if b == '\\' {
+            if st.pos + 1u64 >= n {
+                fail .Lex {
+                    line: start_line,
+                    col: start_col,
+                    reason: "unterminated escape in double-quoted string",
+                }
+            }
+            let esc: u8 = raw[st.pos + 1u64]
+            if esc == 'n' {
+                out.push_byte('\n')
+                st.pos += 2u64
+                st.col += 2u64
+                non_ws_len = out.len()
+            } else if esc == 't' {
+                out.push_byte('\t')
+                st.pos += 2u64
+                st.col += 2u64
+                non_ws_len = out.len()
+            } else if esc == '"' {
+                out.push_byte('"')
+                st.pos += 2u64
+                st.col += 2u64
+                non_ws_len = out.len()
+            } else if esc == '\\' {
+                out.push_byte('\\')
+                st.pos += 2u64
+                st.col += 2u64
+                non_ws_len = out.len()
+            } else {
+                // YANG 1.0 preserves `\x`; YANG 1.1 rejects it when `yang-version 1.1` is parsed.
+                if bad_v11_line is .None {
+                    bad_v11_line = .Some(st.line)
+                    bad_v11_col = .Some(st.col + 1u64)
+                }
+                out.push_byte('\\')
+                st.pos += 1u64
+                st.col += 1u64
+                non_ws_len = out.len()
+            }
+            continue
+        }
+        if b == '\r' || b == '\n' {
+            // Strip literal spaces/tabs immediately preceding a line break.
+            out.truncate(non_ws_len)
+            out.push_byte('\n')
+            non_ws_len = out.len()
+            if b == '\r' && st.pos + 1u64 < n && raw[st.pos + 1u64] == '\n' {
+                st.pos += 2u64
+            } else {
+                st.pos += 1u64
+            }
+            st.line += 1u64
+            st.col = 0u64
+
+            // Strip leading indentation up to `strip_target` columns (tabs = 8 spaces).
+            let stripped: u64 = 0u64
+            while st.pos < n && stripped < strip_target {
+                let lb: u8 = raw[st.pos]
+                if lb == ' ' {
+                    st.pos += 1u64
+                    st.col += 1u64
+                    stripped += 1u64
+                } else if lb == '\t' {
+                    st.pos += 1u64
+                    st.col += 8u64
+                    if stripped + 8u64 <= strip_target {
+                        stripped += 8u64
+                    } else {
+                        let remain_spaces: u64 = (stripped + 8u64) - strip_target
+                        for _ in 0..remain_spaces {
+                            out.push_byte(' ')
+                        }
+                        stripped = strip_target
+                    }
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+        if b == ' ' || b == '\t' {
+            out.push_byte(b)
+            advance_byte(mut st, b)
+            continue
+        }
+        out.push_byte(b)
+        advance_byte(mut st, b)
+        non_ws_len = out.len()
+    }
+
+    fail .Lex {
+        line: start_line,
+        col: start_col,
+        reason: "unterminated double-quoted string",
+    }
+}
+
+/// Lexes a quoted string token and any `+`-concatenated quoted string continuations.
+priv fn lex_quoted_concat(raw: [u8], mut st: LexState) -> Token fails { Error } {
+    let n: u64 = raw.len()
+    let start_line: u64 = st.line
+    let start_col: u64 = st.col + 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bad_v11_line: Option<u64> = .None
+    let bad_v11_col: Option<u64> = .None
+
+    if raw[st.pos] == '"' {
+        lex_double_quoted(raw, mut st, mut out, mut bad_v11_line, mut bad_v11_col)?
+    } else {
+        lex_single_quoted(raw, mut st, mut out)?
+    }
+
+    loop {
+        skip_ws_and_comments(raw, mut st)?
+        if st.pos < n && raw[st.pos] == '+' {
+            let plus_line: u64 = st.line
+            let plus_col: u64 = st.col + 1u64
+            st.pos += 1u64
+            st.col += 1u64
+            skip_ws_and_comments(raw, mut st)?
+            if st.pos >= n {
+                fail .Lex {
+                    line: plus_line,
+                    col: plus_col,
+                    reason: "expected quoted string after '+'",
+                }
+            }
+            let next_b: u8 = raw[st.pos]
+            if next_b == '"' {
+                lex_double_quoted(raw, mut st, mut out, mut bad_v11_line, mut bad_v11_col)?
+            } else if next_b == '\'' {
+                lex_single_quoted(raw, mut st, mut out)?
+            } else {
+                fail .Lex {
+                    line: st.line,
+                    col: st.col + 1u64,
+                    reason: "expected quoted string after '+'",
+                }
+            }
+        } else {
+            break
+        }
+    }
+
+    let text: str = out.into_str() catch {
+        std.Malformed { .. } => fail .Lex {
+            line: start_line,
+            col: start_col,
+            reason: "invalid UTF-8 in quoted string",
+        }
+    }
+    Token {
+        kind: .Quoted,
+        text,
+        line: start_line,
+        col: start_col,
+        bad_v11_escape_line: bad_v11_line,
+        bad_v11_escape_col: bad_v11_col,
+    }
+}
+
+/// Lexes an unquoted YANG word/string (RFC 7950 §6.1.3).
+priv fn lex_word(raw: [u8], mut st: LexState) -> Token fails { Error } {
+    let n: u64 = raw.len()
+    let start_pos: u64 = st.pos
+    let start_line: u64 = st.line
+    let start_col: u64 = st.col + 1u64
+
+    while st.pos < n {
+        let b: u8 = raw[st.pos]
+        if is_yang_ws(b) || b == '{' || b == '}' || b == ';' {
+            break
+        }
+        if b == '/' && st.pos + 1u64 < n {
+            let next: u8 = raw[st.pos + 1u64]
+            if next == '/' || next == '*' {
+                break
+            }
+        }
+        if b == '*' && st.pos + 1u64 < n && raw[st.pos + 1u64] == '/' {
+            fail .Lex {
+                line: st.line,
+                col: st.col + 1u64,
+                reason: "unexpected '*/' outside block comment",
+            }
+        }
+        if b == '"' || b == '\'' {
+            fail .Lex {
+                line: st.line,
+                col: st.col + 1u64,
+                reason: "quote character not allowed inside unquoted string",
+            }
+        }
+        advance_byte(mut st, b)
+    }
+
+    let text: str = std.text.from_utf8_slice(raw[start_pos..st.pos]) catch {
+        std.Malformed { .. } => fail .Lex {
+            line: start_line,
+            col: start_col,
+            reason: "invalid UTF-8 in unquoted token",
+        }
+    }
+    Token {
+        kind: .Word,
+        text,
+        line: start_line,
+        col: start_col,
+    }
+}
+
+/// Tokenizes YANG 1.0 / 1.1 source text into a sequence of [[Token]]s.
+pub fn lex(src: str) -> Vec<Token> fails { Error } {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let st: LexState = LexState {}
+    let tokens: Vec<Token> = []
+
+    // Strip optional UTF-8 BOM (`0xEF 0xBB 0xBF`) at start of file.
+    if n >= 3u64 && raw[0] == 0xefu8 && raw[1] == 0xbbu8 && raw[2] == 0xbfu8 {
+        st.pos = 3u64
+    }
+
+    loop {
+        skip_ws_and_comments(raw, mut st)?
+        if st.pos >= n {
+            break
+        }
+        let b: u8 = raw[st.pos]
+        if b == '{' {
+            tokens.push(Token { kind: .LBrace, text: "{", line: st.line, col: st.col + 1u64 })
+            st.pos += 1u64
+            st.col += 1u64
+        } else if b == '}' {
+            tokens.push(Token { kind: .RBrace, text: "}", line: st.line, col: st.col + 1u64 })
+            st.pos += 1u64
+            st.col += 1u64
+        } else if b == ';' {
+            tokens.push(Token { kind: .Semicolon, text: ";", line: st.line, col: st.col + 1u64 })
+            st.pos += 1u64
+            st.col += 1u64
+        } else if b == '"' || b == '\'' {
+            tokens.push(lex_quoted_concat(raw, mut st)?)
+        } else if b == '*' && st.pos + 1u64 < n && raw[st.pos + 1u64] == '/' {
+            fail .Lex {
+                line: st.line,
+                col: st.col + 1u64,
+                reason: "unexpected '*/' outside block comment",
+            }
+        } else {
+            tokens.push(lex_word(raw, mut st)?)
+        }
+    }
+
+    tokens
+}

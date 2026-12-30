@@ -1,0 +1,1395 @@
+/// PCAPNG (`.pcapng`) reader, streaming decoder (`NgReader`), and writer (`NgWriter`, `encode_ng`)
+/// (`namespace net.pcap`).
+///
+/// Implements IETF `draft-ietf-opsawg-pcapng` for Section Header Blocks (SHB), Interface
+/// Description Blocks (IDB), Enhanced Packet Blocks (EPB), Simple Packet Blocks (SPB),
+/// Interface Statistics Blocks (ISB), Name Resolution Blocks (NRB), unknown blocks, and
+/// 32-bit padded options in both little-endian and big-endian sections.
+///
+/// Strictly pure `caps: []`, zero FFI, zero `std.Unsafe`.
+namespace net.pcap
+
+/// Common PCAPNG option codes.
+pub const OPT_ENDOFOPT: u16 = 0
+pub const OPT_COMMENT: u16 = 1
+
+/// Section Header Block option codes.
+pub const SHB_HARDWARE: u16 = 2
+pub const SHB_OS: u16 = 3
+pub const SHB_USERAPPL: u16 = 4
+
+/// Interface Description Block option codes.
+pub const IF_NAME: u16 = 2
+pub const IF_DESCRIPTION: u16 = 3
+pub const IF_TSRESOL: u16 = 9
+pub const IF_FILTER: u16 = 11
+pub const IF_OS: u16 = 12
+pub const IF_TSOFFSET: u16 = 14
+
+/// Enhanced Packet Block option codes.
+pub const EPB_FLAGS: u16 = 2
+pub const EPB_DROPCOUNT: u16 = 4
+
+/// Interface Statistics Block option codes.
+pub const ISB_STARTTIME: u16 = 2
+pub const ISB_ENDTIME: u16 = 3
+pub const ISB_IFRECV: u16 = 4
+pub const ISB_IFDROP: u16 = 5
+pub const ISB_FILTERACCEPT: u16 = 6
+pub const ISB_OSDROP: u16 = 7
+pub const ISB_USRDELIV: u16 = 8
+
+/// Name Resolution Block record types and option codes.
+pub const NRB_RECORD_END: u16 = 0
+pub const NRB_RECORD_IPV4: u16 = 1
+pub const NRB_RECORD_IPV6: u16 = 2
+pub const NS_DNSNAME: u16 = 2
+pub const NS_DNSIP4ADDR: u16 = 3
+pub const NS_DNSIP6ADDR: u16 = 4
+
+/// Timestamp resolution declared by IDB option `if_tsresol` (default `10^-6`).
+@derive(Copy, std.Eq, std.Show)
+pub enum TimestampResolution {
+    /// Decimal negative power of 10 (`10^-exp`, `exp` in `0..=19`, default `6`).
+    Decimal { exp: u8 },
+    /// Binary negative power of 2 (`2^-exp`, `exp` in `0..=63`).
+    Binary { exp: u8 },
+}
+
+/// Decodes a single-byte `if_tsresol` wire value.
+pub fn TimestampResolution.from_raw(raw: u8) -> TimestampResolution fails { Error } {
+    if (raw & 0x80u8) == 0u8 {
+        if raw > 19u8 { fail .BadTimestampResolution { raw } }
+        .Decimal { exp: raw }
+    } else {
+        let exp: u8 = raw & 0x7fu8
+        if exp > 63u8 { fail .BadTimestampResolution { raw } }
+        .Binary { exp }
+    }
+}
+
+/// Encodes a [[TimestampResolution]] to its single-byte `if_tsresol` wire value.
+pub fn TimestampResolution.to_raw(res: TimestampResolution) -> u8 fails { Error } {
+    match res {
+        .Decimal { exp } => {
+            if exp > 19u8 { fail .BadTimestampResolution { raw: exp } }
+            exp
+        },
+        .Binary { exp } => {
+            if exp > 63u8 { fail .BadTimestampResolution { raw: 0x80u8 | exp } }
+            0x80u8 | exp
+        },
+    }
+}
+
+/// Normalized seconds + nanoseconds timestamp used by PCAPNG statistics blocks.
+@derive(Copy, std.Eq, std.Show)
+pub struct Timestamp {
+    pub sec: u64 = 0,
+    pub nsec: u32 = 0,
+}
+
+/// Unrecognized PCAPNG option preserved verbatim for forward compatibility.
+@derive(std.Eq, std.Show)
+pub struct RawOption {
+    pub code: u16,
+    pub value: Vec<u8>,
+}
+
+/// PCAPNG Section Header Block (SHB, `0x0a0d0d0a`).
+@derive(std.Eq, std.Show)
+pub struct SectionHeader {
+    pub endianness: Endianness = .Little,
+    pub major_version: u16 = NG_VERSION_MAJOR,
+    pub minor_version: u16 = NG_VERSION_MINOR,
+    /// Length of the following section in octets excluding the SHB itself (`-1` = unspecified).
+    pub section_length: i64 = -1,
+    pub hardware: Option<str> = .None,
+    pub os: Option<str> = .None,
+    pub userappl: Option<str> = .None,
+    pub comments: Vec<str> = [],
+    pub unknown_options: Vec<RawOption> = [],
+}
+
+/// PCAPNG Interface Description Block (IDB, `0x00000001`).
+@derive(std.Eq, std.Show)
+pub struct InterfaceDescription {
+    pub link_type: u16 = 1u16,
+    pub snaplen: u32 = 65_535,
+    pub name: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub tsresol: TimestampResolution = .Decimal { exp: 6u8 },
+    pub filter: Option<Vec<u8>> = .None,
+    pub os: Option<str> = .None,
+    pub tsoffset: i64 = 0,
+    pub comments: Vec<str> = [],
+    pub unknown_options: Vec<RawOption> = [],
+}
+
+/// PCAPNG Enhanced Packet Block (EPB, `0x00000006`).
+@derive(std.Eq, std.Show)
+pub struct EnhancedPacket {
+    pub packet: PacketRecord,
+    pub flags: Option<u32> = .None,
+    pub dropcount: Option<u64> = .None,
+    pub comments: Vec<str> = [],
+    pub unknown_options: Vec<RawOption> = [],
+}
+
+/// PCAPNG Simple Packet Block (SPB, `0x00000003`, always belongs to interface 0).
+@derive(std.Eq, std.Show)
+pub struct SimplePacket {
+    pub orig_len: u32 = 0,
+    pub data: Vec<u8> = [],
+}
+
+/// Converts a [[SimplePacket]] into a normalized [[PacketRecord]] (timestamp 0, interface 0).
+pub fn SimplePacket.to_packet_record(spb: SimplePacket) -> PacketRecord {
+    PacketRecord {
+        ts_sec: 0u64,
+        ts_nsec: 0u32,
+        orig_len: spb.orig_len,
+        data: spb.data.clone(),
+        interface_id: 0u32,
+    }
+}
+
+/// PCAPNG Interface Statistics Block (ISB, `0x00000005`).
+@derive(std.Eq, std.Show)
+pub struct InterfaceStats {
+    pub interface_id: u32 = 0,
+    pub timestamp: Timestamp = Timestamp {},
+    pub starttime: Option<Timestamp> = .None,
+    pub endtime: Option<Timestamp> = .None,
+    pub ifrecv: Option<u64> = .None,
+    pub ifdrop: Option<u64> = .None,
+    pub filteraccept: Option<u64> = .None,
+    pub osdrop: Option<u64> = .None,
+    pub usrdeliv: Option<u64> = .None,
+    pub comments: Vec<str> = [],
+    pub unknown_options: Vec<RawOption> = [],
+}
+
+/// Entry inside a PCAPNG Name Resolution Block (NRB).
+@derive(std.Eq, std.Show)
+pub enum NameRecord {
+    Ipv4 { addr: std.sys.Ipv4Addr, names: Vec<str> },
+    Ipv6 { addr: std.sys.Ipv6Addr, names: Vec<str> },
+    Unknown { record_type: u16, value: Vec<u8> },
+}
+
+/// PCAPNG Name Resolution Block (NRB, `0x00000004`).
+@derive(std.Eq, std.Show)
+pub struct NameResolution {
+    pub records: Vec<NameRecord> = [],
+    pub dns_name: Option<str> = .None,
+    pub dns_ip4: Option<std.sys.Ipv4Addr> = .None,
+    pub dns_ip6: Option<std.sys.Ipv6Addr> = .None,
+    pub comments: Vec<str> = [],
+    pub unknown_options: Vec<RawOption> = [],
+}
+
+/// Any decoded or encodable PCAPNG block.
+@derive(std.Eq, std.Show)
+pub enum Block {
+    SectionHeader(SectionHeader),
+    InterfaceDescription(InterfaceDescription),
+    EnhancedPacket(EnhancedPacket),
+    SimplePacket(SimplePacket),
+    InterfaceStats(InterfaceStats),
+    NameResolution(NameResolution),
+    Unknown { block_type: u32, body: Vec<u8> },
+}
+
+/// A single PCAPNG section (one SHB, its IDBs, and all blocks in order).
+@derive(std.Eq, std.Show)
+pub struct NgSection {
+    pub header: SectionHeader,
+    pub interfaces: Vec<InterfaceDescription>,
+    pub blocks: Vec<Block>,
+}
+
+/// Complete decoded PCAPNG file containing one or more sections.
+@derive(std.Eq, std.Show)
+pub struct NgFile {
+    pub sections: Vec<NgSection>,
+}
+
+/// Extracts all normalized packet records (EPBs and SPBs) across every section of `file`.
+pub fn NgFile.packets(file: NgFile) -> Vec<PacketRecord> {
+    let out: Vec<PacketRecord> = []
+    for s in 0..file.sections.len() {
+        let blks: Vec<Block> = file.sections[s].blocks
+        for i in 0..blks.len() {
+            match blks[i] {
+                .EnhancedPacket(epb) => out.push(epb.packet.clone()),
+                .SimplePacket(spb) => out.push(spb.to_packet_record()),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Overflow-free 64-bit / 128-bit timestamp math for `if_tsresol` + `if_tsoffset`
+// ---------------------------------------------------------------------------
+
+priv fn pow10_u64(exp: u8) -> u64 {
+    let acc: u64 = 1u64
+    let n: u64 = exp.to_u64()
+    for _ in 0..n {
+        acc = acc * 10u64
+    }
+    acc
+}
+
+/// Exact 64x64 -> 128-bit unsigned multiplication returning `(hi, lo)`.
+priv fn mul_u64_wide(a: u64, b: u64) -> (u64, u64) {
+    let mask32: u64 = 0xffff_ffffu64
+    let a_lo: u64 = a & mask32
+    let a_hi: u64 = a >> 32u64
+    let b_lo: u64 = b & mask32
+    let b_hi: u64 = b >> 32u64
+
+    let p0: u64 = a_lo * b_lo
+    let p1: u64 = a_lo * b_hi
+    let p2: u64 = a_hi * b_lo
+    let p3: u64 = a_hi * b_hi
+
+    let mid: u64 = (p0 >> 32u64) + (p1 & mask32) + (p2 & mask32)
+    let lo: u64 = (p0 & mask32) | ((mid & mask32) << 32u64)
+    let hi: u64 = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+    (hi, lo)
+}
+
+priv fn apply_tsoffset(rel_sec: u64, tsoffset: i64) -> u64 {
+    if tsoffset >= 0i64 {
+        std.u64.saturating_add(rel_sec, tsoffset.to_u64())
+    } else if tsoffset == std.i64.MIN {
+        let neg: u64 = 0x8000_0000_0000_0000u64
+        if rel_sec >= neg { rel_sec - neg } else { 0u64 }
+    } else {
+        let neg: u64 = (0i64 - tsoffset).to_u64()
+        if rel_sec >= neg { rel_sec - neg } else { 0u64 }
+    }
+}
+
+priv fn remove_tsoffset(abs_sec: u64, tsoffset: i64) -> u64 {
+    if tsoffset >= 0i64 {
+        let off: u64 = tsoffset.to_u64()
+        if abs_sec >= off { abs_sec - off } else { 0u64 }
+    } else if tsoffset == std.i64.MIN {
+        std.u64.saturating_add(abs_sec, 0x8000_0000_0000_0000u64)
+    } else {
+        std.u64.saturating_add(abs_sec, (0i64 - tsoffset).to_u64())
+    }
+}
+
+priv fn ng_raw_to_timestamp(
+    ts_high: u32,
+    ts_low: u32,
+    tsresol: TimestampResolution,
+    tsoffset: i64,
+) -> Timestamp {
+    let raw: u64 = (ts_high.to_u64() << 32u64) | ts_low.to_u64()
+    match tsresol {
+        .Decimal { exp } => {
+            let tps: u64 = pow10_u64(exp)
+            let rel_sec: u64 = raw / tps
+            let rem: u64 = raw % tps
+            let nsec: u32 = if exp <= 9u8 {
+                (rem * pow10_u64(9u8 - exp)).to_u32()
+            } else {
+                (rem / pow10_u64(exp - 9u8)).to_u32()
+            }
+            Timestamp { sec: apply_tsoffset(rel_sec, tsoffset), nsec }
+        },
+        .Binary { exp } => {
+            if exp == 0u8 {
+                return Timestamp { sec: apply_tsoffset(raw, tsoffset), nsec: 0u32 }
+            }
+            let shift: u64 = exp.to_u64()
+            let rel_sec: u64 = raw >> shift
+            let mask: u64 = (1u64 << shift) - 1u64
+            let rem: u64 = raw & mask
+            let (hi, lo): (u64, u64) = mul_u64_wide(rem, 1_000_000_000u64)
+            let nsec_u64: u64 = (hi << (64u64 - shift)) | (lo >> shift)
+            Timestamp { sec: apply_tsoffset(rel_sec, tsoffset), nsec: nsec_u64.to_u32() }
+        },
+    }
+}
+
+priv fn timestamp_to_ng_raw(
+    ts: Timestamp,
+    tsresol: TimestampResolution,
+    tsoffset: i64,
+) -> (u32, u32) {
+    let rel_sec: u64 = remove_tsoffset(ts.sec, tsoffset)
+    let nsec: u64 = if ts.nsec >= 1_000_000_000u32 { 999_999_999u64 } else { ts.nsec.to_u64() }
+    let raw: u64 = match tsresol {
+        .Decimal { exp } => {
+            let tps: u64 = pow10_u64(exp)
+            let sub: u64 = if exp <= 9u8 {
+                nsec / pow10_u64(9u8 - exp)
+            } else {
+                nsec * pow10_u64(exp - 9u8)
+            }
+            std.u64.saturating_add(std.u64.saturating_mul(rel_sec, tps), sub)
+        },
+        .Binary { exp } => {
+            if exp == 0u8 {
+                rel_sec
+            } else {
+                let shift: u64 = exp.to_u64()
+                // Compute round((nsec * 2^shift) / 1_000_000_000) without 64-bit overflow.
+                let hi0: u64 = nsec >> (64u64 - shift)
+                let lo0: u64 = nsec << shift
+                let half: u64 = 500_000_000u64
+                let carry: u64 = if lo0 > std.u64.MAX - half { 1u64 } else { 0u64 }
+                let lo1: u64 = if carry == 1u64 {
+                    (lo0 - (std.u64.MAX - half)) - 1u64
+                } else {
+                    lo0 + half
+                }
+                let hi1: u64 = hi0 + carry
+                let d: u64 = 1_000_000_000u64
+                let mid: u64 = (hi1 << 32u64) | (lo1 >> 32u64)
+                let q_hi: u64 = mid / d
+                let r_hi: u64 = mid % d
+                let bot: u64 = (r_hi << 32u64) | (lo1 & 0xffff_ffffu64)
+                let q_lo: u64 = bot / d
+                let sub: u64 = (q_hi << 32u64) | q_lo
+                let unit: u64 = 1u64 << shift
+                if sub >= unit {
+                    (rel_sec + 1u64) << shift
+                } else {
+                    (rel_sec << shift) | sub
+                }
+            }
+        },
+    }
+    (((raw >> 32u64) & 0xffff_ffffu64).to_u32(), (raw & 0xffff_ffffu64).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Option decoding & encoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_raw_options(
+    data: [u8],
+    start: u64,
+    end: u64,
+    endian: Endianness,
+) -> Vec<RawOption> fails { Error } {
+    let out: Vec<RawOption> = []
+    let pos: u64 = start
+    while pos < end {
+        if end - pos < 4u64 { fail .Truncated }
+        let code: u16 = load_u16(data, pos, endian)
+        let opt_len: u16 = load_u16(data, pos + 2u64, endian)
+        pos += 4u64
+        if code == OPT_ENDOFOPT {
+            if opt_len != 0u16 { fail .BadOptionLength { code, length: opt_len } }
+            break
+        }
+        let len_u64: u64 = opt_len.to_u64()
+        let padded: u64 = pad4(len_u64)
+        if padded > end - pos { fail .Truncated }
+        out.push(RawOption { code, value: copy_slice(data, pos, pos + len_u64) })
+        pos += padded
+    }
+    out
+}
+
+priv fn push_option(
+    mut out: std.bytes.Bytes,
+    code: u16,
+    value: [u8],
+    endian: Endianness,
+) fails { Error } {
+    if value.len() > std.u16.MAX.to_u64() { fail .ValueTooLarge }
+    push_u16(mut out, code, endian)
+    push_u16(mut out, value.len().to_u16(), endian)
+    out.push_bytes(value)
+    push_pad4(mut out, value.len())
+}
+
+priv fn push_str_option(
+    mut out: std.bytes.Bytes,
+    code: u16,
+    s: str,
+    endian: Endianness,
+) fails { Error } {
+    let raw: [u8] = s
+    push_option(mut out, code, raw, endian)?
+}
+
+priv fn push_u32_option(
+    mut out: std.bytes.Bytes,
+    code: u16,
+    v: u32,
+    endian: Endianness,
+) {
+    push_u16(mut out, code, endian)
+    push_u16(mut out, 4u16, endian)
+    push_u32(mut out, v, endian)
+}
+
+priv fn push_u64_option(
+    mut out: std.bytes.Bytes,
+    code: u16,
+    v: u64,
+    endian: Endianness,
+) {
+    push_u16(mut out, code, endian)
+    push_u16(mut out, 8u16, endian)
+    push_u64(mut out, v, endian)
+}
+
+priv fn push_i64_option(
+    mut out: std.bytes.Bytes,
+    code: u16,
+    v: i64,
+    endian: Endianness,
+) {
+    push_u16(mut out, code, endian)
+    push_u16(mut out, 8u16, endian)
+    push_i64(mut out, v, endian)
+}
+
+priv fn push_ts_option(
+    mut out: std.bytes.Bytes,
+    code: u16,
+    ts: Timestamp,
+    idb: InterfaceDescription,
+    endian: Endianness,
+) {
+    let (hi, lo): (u32, u32) = timestamp_to_ng_raw(ts, idb.tsresol, idb.tsoffset)
+    push_u16(mut out, code, endian)
+    push_u16(mut out, 8u16, endian)
+    push_u32(mut out, hi, endian)
+    push_u32(mut out, lo, endian)
+}
+
+priv fn finish_options(mut out: std.bytes.Bytes, count: u64, endian: Endianness) {
+    if count > 0u64 {
+        push_u16(mut out, OPT_ENDOFOPT, endian)
+        push_u16(mut out, 0u16, endian)
+    }
+}
+
+priv fn wrap_block(
+    block_type: u32,
+    body: [u8],
+    endian: Endianness,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let padded_body: u64 = pad4(body.len())
+    let total_u64: u64 = 12u64 + padded_body
+    if total_u64 > std.u32.MAX.to_u64() { fail .ValueTooLarge }
+    let total: u32 = total_u64.to_u32()
+    push_u32(mut out, block_type, endian)
+    push_u32(mut out, total, endian)
+    out.push_bytes(body)
+    push_pad4(mut out, body.len())
+    push_u32(mut out, total, endian)
+}
+
+// ---------------------------------------------------------------------------
+// Block decoders
+// ---------------------------------------------------------------------------
+
+priv fn decode_shb_body(
+    data: [u8],
+    body_start: u64,
+    body_end: u64,
+    endian: Endianness,
+) -> SectionHeader fails { Error } {
+    if body_end - body_start < 16u64 { fail .BadBlockLength { length: (body_end - body_start + 12u64).to_u32() } }
+    let major: u16 = load_u16(data, body_start + 4u64, endian)
+    let minor: u16 = load_u16(data, body_start + 6u64, endian)
+    if major != NG_VERSION_MAJOR || minor != NG_VERSION_MINOR {
+        fail .UnsupportedVersion { major, minor }
+    }
+    let section_length: i64 = load_i64(data, body_start + 8u64, endian)
+    if section_length < -1i64 {
+        fail .BadBlockLength { length: 0u32 }
+    }
+    let opts: Vec<RawOption> = parse_raw_options(data, body_start + 16u64, body_end, endian)?
+    let shb: SectionHeader = SectionHeader {
+        endianness: endian,
+        major_version: major,
+        minor_version: minor,
+        section_length,
+        hardware: .None,
+        os: .None,
+        userappl: .None,
+        comments: [],
+        unknown_options: [],
+    }
+    for i in 0..opts.len() {
+        let opt: RawOption = opts[i]
+        let v: [u8] = opt.value.view_of()
+        if opt.code == OPT_COMMENT {
+            shb.comments.push(decode_utf8(v, 0, v.len())?)
+        } else if opt.code == SHB_HARDWARE {
+            shb.hardware = .Some(decode_utf8(v, 0, v.len())?)
+        } else if opt.code == SHB_OS {
+            shb.os = .Some(decode_utf8(v, 0, v.len())?)
+        } else if opt.code == SHB_USERAPPL {
+            shb.userappl = .Some(decode_utf8(v, 0, v.len())?)
+        } else {
+            shb.unknown_options.push(opt.clone())
+        }
+    }
+    shb
+}
+
+priv fn decode_idb_body(
+    data: [u8],
+    body_start: u64,
+    body_end: u64,
+    endian: Endianness,
+) -> InterfaceDescription fails { Error } {
+    if body_end - body_start < 8u64 {
+        fail .BadBlockLength { length: (body_end - body_start + 12u64).to_u32() }
+    }
+    let link_type: u16 = load_u16(data, body_start, endian)
+    let snaplen: u32 = load_u32(data, body_start + 4u64, endian)
+    let opts: Vec<RawOption> = parse_raw_options(data, body_start + 8u64, body_end, endian)?
+    let idb: InterfaceDescription = InterfaceDescription {
+        link_type,
+        snaplen,
+        name: .None,
+        description: .None,
+        tsresol: .Decimal { exp: 6u8 },
+        filter: .None,
+        os: .None,
+        tsoffset: 0i64,
+        comments: [],
+        unknown_options: [],
+    }
+    for i in 0..opts.len() {
+        let opt: RawOption = opts[i]
+        let v: [u8] = opt.value.view_of()
+        if opt.code == OPT_COMMENT {
+            idb.comments.push(decode_utf8(v, 0, v.len())?)
+        } else if opt.code == IF_NAME {
+            idb.name = .Some(decode_utf8(v, 0, v.len())?)
+        } else if opt.code == IF_DESCRIPTION {
+            idb.description = .Some(decode_utf8(v, 0, v.len())?)
+        } else if opt.code == IF_TSRESOL {
+            if v.len() != 1u64 {
+                fail .BadOptionLength { code: IF_TSRESOL, length: v.len().to_u16() }
+            }
+            idb.tsresol = TimestampResolution.from_raw(v[0])?
+        } else if opt.code == IF_FILTER {
+            idb.filter = .Some(opt.value.clone())
+        } else if opt.code == IF_OS {
+            idb.os = .Some(decode_utf8(v, 0, v.len())?)
+        } else if opt.code == IF_TSOFFSET {
+            if v.len() != 8u64 {
+                fail .BadOptionLength { code: IF_TSOFFSET, length: v.len().to_u16() }
+            }
+            idb.tsoffset = load_i64(v, 0, endian)
+        } else {
+            idb.unknown_options.push(opt.clone())
+        }
+    }
+    idb
+}
+
+priv fn decode_epb_body(
+    data: [u8],
+    body_start: u64,
+    body_end: u64,
+    endian: Endianness,
+    interfaces: [InterfaceDescription],
+    max_packet_len: u32,
+) -> EnhancedPacket fails { Error } {
+    let body_len: u64 = body_end - body_start
+    if body_len < 20u64 {
+        fail .BadBlockLength { length: (body_len + 12u64).to_u32() }
+    }
+    let interface_id: u32 = load_u32(data, body_start, endian)
+    if interface_id.to_u64() >= interfaces.len() {
+        fail .UnknownInterface { interface_id }
+    }
+    let idb: InterfaceDescription = interfaces[interface_id.to_u64()]
+    let ts_high: u32 = load_u32(data, body_start + 4u64, endian)
+    let ts_low: u32 = load_u32(data, body_start + 8u64, endian)
+    let captured_len: u32 = load_u32(data, body_start + 12u64, endian)
+    let orig_len: u32 = load_u32(data, body_start + 16u64, endian)
+    if captured_len > max_packet_len {
+        fail .PacketTooLarge { len: captured_len, max: max_packet_len }
+    }
+    let cap_u64: u64 = captured_len.to_u64()
+    let padded_cap: u64 = pad4(cap_u64)
+    if padded_cap > body_len - 20u64 {
+        fail .Truncated
+    }
+    let pkt_start: u64 = body_start + 20u64
+    let payload: Vec<u8> = copy_slice(data, pkt_start, pkt_start + cap_u64)
+    let ts: Timestamp = ng_raw_to_timestamp(ts_high, ts_low, idb.tsresol, idb.tsoffset)
+    let opts: Vec<RawOption> = parse_raw_options(data, pkt_start + padded_cap, body_end, endian)?
+    let epb: EnhancedPacket = EnhancedPacket {
+        packet: PacketRecord {
+            ts_sec: ts.sec,
+            ts_nsec: ts.nsec,
+            orig_len,
+            data: payload,
+            interface_id,
+        },
+        flags: .None,
+        dropcount: .None,
+        comments: [],
+        unknown_options: [],
+    }
+    for i in 0..opts.len() {
+        let opt: RawOption = opts[i]
+        let v: [u8] = opt.value.view_of()
+        if opt.code == OPT_COMMENT {
+            epb.comments.push(decode_utf8(v, 0, v.len())?)
+        } else if opt.code == EPB_FLAGS {
+            if v.len() != 4u64 {
+                fail .BadOptionLength { code: EPB_FLAGS, length: v.len().to_u16() }
+            }
+            epb.flags = .Some(load_u32(v, 0, endian))
+        } else if opt.code == EPB_DROPCOUNT {
+            if v.len() != 8u64 {
+                fail .BadOptionLength { code: EPB_DROPCOUNT, length: v.len().to_u16() }
+            }
+            epb.dropcount = .Some(load_u64(v, 0, endian))
+        } else {
+            epb.unknown_options.push(opt.clone())
+        }
+    }
+    epb
+}
+
+priv fn decode_spb_body(
+    data: [u8],
+    body_start: u64,
+    body_end: u64,
+    endian: Endianness,
+    interfaces: [InterfaceDescription],
+    max_packet_len: u32,
+) -> SimplePacket fails { Error } {
+    let body_len: u64 = body_end - body_start
+    if body_len < 4u64 {
+        fail .BadBlockLength { length: (body_len + 12u64).to_u32() }
+    }
+    if interfaces.len() == 0u64 {
+        fail .UnknownInterface { interface_id: 0u32 }
+    }
+    let idb0: InterfaceDescription = interfaces[0]
+    let orig_len: u32 = load_u32(data, body_start, endian)
+    let captured_len: u32 = if idb0.snaplen == 0u32 || orig_len <= idb0.snaplen {
+        orig_len
+    } else {
+        idb0.snaplen
+    }
+    if captured_len > max_packet_len {
+        fail .PacketTooLarge { len: captured_len, max: max_packet_len }
+    }
+    let cap_u64: u64 = captured_len.to_u64()
+    if pad4(cap_u64) > body_len - 4u64 {
+        fail .Truncated
+    }
+    let pkt_start: u64 = body_start + 4u64
+    SimplePacket {
+        orig_len,
+        data: copy_slice(data, pkt_start, pkt_start + cap_u64),
+    }
+}
+
+priv fn decode_isb_body(
+    data: [u8],
+    body_start: u64,
+    body_end: u64,
+    endian: Endianness,
+    interfaces: [InterfaceDescription],
+) -> InterfaceStats fails { Error } {
+    let body_len: u64 = body_end - body_start
+    if body_len < 12u64 {
+        fail .BadBlockLength { length: (body_len + 12u64).to_u32() }
+    }
+    let interface_id: u32 = load_u32(data, body_start, endian)
+    if interface_id.to_u64() >= interfaces.len() {
+        fail .UnknownInterface { interface_id }
+    }
+    let idb: InterfaceDescription = interfaces[interface_id.to_u64()]
+    let ts_high: u32 = load_u32(data, body_start + 4u64, endian)
+    let ts_low: u32 = load_u32(data, body_start + 8u64, endian)
+    let timestamp: Timestamp = ng_raw_to_timestamp(ts_high, ts_low, idb.tsresol, idb.tsoffset)
+    let opts: Vec<RawOption> = parse_raw_options(data, body_start + 12u64, body_end, endian)?
+    let isb: InterfaceStats = InterfaceStats {
+        interface_id,
+        timestamp,
+        starttime: .None,
+        endtime: .None,
+        ifrecv: .None,
+        ifdrop: .None,
+        filteraccept: .None,
+        osdrop: .None,
+        usrdeliv: .None,
+        comments: [],
+        unknown_options: [],
+    }
+    for i in 0..opts.len() {
+        let opt: RawOption = opts[i]
+        let v: [u8] = opt.value.view_of()
+        if opt.code == OPT_COMMENT {
+            isb.comments.push(decode_utf8(v, 0, v.len())?)
+        } else if opt.code == ISB_STARTTIME {
+            if v.len() != 8u64 { fail .BadOptionLength { code: ISB_STARTTIME, length: v.len().to_u16() } }
+            let hi: u32 = load_u32(v, 0, endian)
+            let lo: u32 = load_u32(v, 4, endian)
+            isb.starttime = .Some(ng_raw_to_timestamp(hi, lo, idb.tsresol, idb.tsoffset))
+        } else if opt.code == ISB_ENDTIME {
+            if v.len() != 8u64 { fail .BadOptionLength { code: ISB_ENDTIME, length: v.len().to_u16() } }
+            let hi: u32 = load_u32(v, 0, endian)
+            let lo: u32 = load_u32(v, 4, endian)
+            isb.endtime = .Some(ng_raw_to_timestamp(hi, lo, idb.tsresol, idb.tsoffset))
+        } else if opt.code == ISB_IFRECV {
+            if v.len() != 8u64 { fail .BadOptionLength { code: ISB_IFRECV, length: v.len().to_u16() } }
+            isb.ifrecv = .Some(load_u64(v, 0, endian))
+        } else if opt.code == ISB_IFDROP {
+            if v.len() != 8u64 { fail .BadOptionLength { code: ISB_IFDROP, length: v.len().to_u16() } }
+            isb.ifdrop = .Some(load_u64(v, 0, endian))
+        } else if opt.code == ISB_FILTERACCEPT {
+            if v.len() != 8u64 { fail .BadOptionLength { code: ISB_FILTERACCEPT, length: v.len().to_u16() } }
+            isb.filteraccept = .Some(load_u64(v, 0, endian))
+        } else if opt.code == ISB_OSDROP {
+            if v.len() != 8u64 { fail .BadOptionLength { code: ISB_OSDROP, length: v.len().to_u16() } }
+            isb.osdrop = .Some(load_u64(v, 0, endian))
+        } else if opt.code == ISB_USRDELIV {
+            if v.len() != 8u64 { fail .BadOptionLength { code: ISB_USRDELIV, length: v.len().to_u16() } }
+            isb.usrdeliv = .Some(load_u64(v, 0, endian))
+        } else {
+            isb.unknown_options.push(opt.clone())
+        }
+    }
+    isb
+}
+
+priv fn split_nul_names(data: [u8], start: u64, end: u64) -> Vec<str> fails { Error } {
+    let names: Vec<str> = []
+    let seg_start: u64 = start
+    let pos: u64 = start
+    while pos < end {
+        if data[pos] == 0u8 {
+            if pos > seg_start {
+                names.push(decode_utf8(data, seg_start, pos)?)
+            }
+            seg_start = pos + 1u64
+        }
+        pos += 1u64
+    }
+    if seg_start < end {
+        names.push(decode_utf8(data, seg_start, end)?)
+    }
+    names
+}
+
+priv fn decode_nrb_body(
+    data: [u8],
+    body_start: u64,
+    body_end: u64,
+    endian: Endianness,
+) -> NameResolution fails { Error } {
+    let nrb: NameResolution = NameResolution {
+        records: [],
+        dns_name: .None,
+        dns_ip4: .None,
+        dns_ip6: .None,
+        comments: [],
+        unknown_options: [],
+    }
+    let pos: u64 = body_start
+    while pos < body_end {
+        if body_end - pos < 4u64 { fail .Truncated }
+        let rtype: u16 = load_u16(data, pos, endian)
+        let rlen: u16 = load_u16(data, pos + 2u64, endian)
+        pos += 4u64
+        if rtype == NRB_RECORD_END {
+            if rlen != 0u16 { fail .BadNameRecord { record_type: rtype, length: rlen } }
+            break
+        }
+        let len_u64: u64 = rlen.to_u64()
+        let padded: u64 = pad4(len_u64)
+        if padded > body_end - pos { fail .Truncated }
+        if rtype == NRB_RECORD_IPV4 {
+            if rlen < 5u16 { fail .BadNameRecord { record_type: rtype, length: rlen } }
+            let addr: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_octets([
+                data[pos], data[pos + 1u64], data[pos + 2u64], data[pos + 3u64],
+            ])
+            let names: Vec<str> = split_nul_names(data, pos + 4u64, pos + len_u64)?
+            nrb.records.push(.Ipv4 { addr, names })
+        } else if rtype == NRB_RECORD_IPV6 {
+            if rlen < 17u16 { fail .BadNameRecord { record_type: rtype, length: rlen } }
+            let octs: [u8; 16] = [0u8; 16]
+            for i in 0..16u64 { octs[i] = data[pos + i] }
+            let addr: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets(octs)
+            let names: Vec<str> = split_nul_names(data, pos + 16u64, pos + len_u64)?
+            nrb.records.push(.Ipv6 { addr, names })
+        } else {
+            nrb.records.push(.Unknown { record_type: rtype, value: copy_slice(data, pos, pos + len_u64) })
+        }
+        pos += padded
+    }
+    let opts: Vec<RawOption> = parse_raw_options(data, pos, body_end, endian)?
+    for i in 0..opts.len() {
+        let opt: RawOption = opts[i]
+        let v: [u8] = opt.value.view_of()
+        if opt.code == OPT_COMMENT {
+            nrb.comments.push(decode_utf8(v, 0, v.len())?)
+        } else if opt.code == NS_DNSNAME {
+            nrb.dns_name = .Some(decode_utf8(v, 0, v.len())?)
+        } else if opt.code == NS_DNSIP4ADDR {
+            if v.len() != 4u64 { fail .BadOptionLength { code: NS_DNSIP4ADDR, length: v.len().to_u16() } }
+            nrb.dns_ip4 = .Some(std.sys.Ipv4Addr.from_octets([v[0], v[1], v[2], v[3]]))
+        } else if opt.code == NS_DNSIP6ADDR {
+            if v.len() != 16u64 { fail .BadOptionLength { code: NS_DNSIP6ADDR, length: v.len().to_u16() } }
+            let octs: [u8; 16] = [0u8; 16]
+            for j in 0..16u64 { octs[j] = v[j] }
+            nrb.dns_ip6 = .Some(std.sys.Ipv6Addr.from_octets(octs))
+        } else {
+            nrb.unknown_options.push(opt.clone())
+        }
+    }
+    nrb
+}
+
+// ---------------------------------------------------------------------------
+// Incremental streaming PCAPNG decoder (`NgReader`)
+// ---------------------------------------------------------------------------
+
+/// Incremental, bounded streaming decoder for PCAPNG byte streams.
+pub struct NgReader {
+    priv buf: std.bytes.Bytes,
+    priv endianness: Option<Endianness>,
+    priv interfaces: Vec<InterfaceDescription>,
+    priv max_packet_len: u32,
+    priv max_block_len: u32,
+    priv max_buf_len: u64,
+}
+
+/// Creates an [[NgReader]] with default packet, block, and buffer size limits.
+pub fn NgReader.new() -> NgReader {
+    NgReader.with_limits(DEFAULT_MAX_PACKET_LEN, DEFAULT_MAX_BLOCK_LEN, DEFAULT_MAX_STREAM_BUF)
+}
+
+/// Creates an [[NgReader]] with explicit safety caps.
+pub fn NgReader.with_limits(max_packet_len: u32, max_block_len: u32, max_buf_len: u64) -> NgReader {
+    NgReader {
+        buf: std.bytes.Bytes.new(),
+        endianness: .None,
+        interfaces: [],
+        max_packet_len,
+        max_block_len,
+        max_buf_len,
+    }
+}
+
+/// Appends incoming stream bytes into the reader buffer.
+pub fn NgReader.push(mut r: NgReader, chunk: [u8]) fails { Error } {
+    if chunk.len() > r.max_buf_len || r.buf.len() > r.max_buf_len - chunk.len() {
+        fail .BufferOverflow
+    }
+    r.buf.push_bytes(chunk)
+}
+
+/// Returns the number of unconsumed bytes currently buffered.
+pub fn NgReader.buffered_len(r: NgReader) -> u64 {
+    r.buf.len()
+}
+
+/// Decodes and consumes the next complete PCAPNG block, returning `.None` if more bytes are needed.
+pub fn NgReader.next_block(mut r: NgReader) -> Option<Block> fails { Error } {
+    if r.buf.len() < 12u64 {
+        return .None
+    }
+    let view: [u8] = r.buf.view_of()
+    let first_be: u32 = std.bytes.load_u32_be(view, 0)
+    if first_be == NG_BLOCK_SHB {
+        let bom_be: u32 = std.bytes.load_u32_be(view, 8)
+        let endian: Endianness = if bom_be == NG_BYTE_ORDER_MAGIC {
+            .Big
+        } else if bom_be == NG_BYTE_ORDER_MAGIC_SWAPPED {
+            .Little
+        } else {
+            fail .BadByteOrderMagic { got: bom_be }
+        }
+        let total_len: u32 = load_u32(view, 4, endian)
+        if total_len < 28u32 || (total_len & 3u32) != 0u32 {
+            fail .BadBlockLength { length: total_len }
+        }
+        if total_len > r.max_block_len {
+            fail .BlockTooLarge { len: total_len, max: r.max_block_len }
+        }
+        let total_u64: u64 = total_len.to_u64()
+        if r.buf.len() < total_u64 {
+            return .None
+        }
+        let tail_len: u32 = load_u32(view, total_u64 - 4u64, endian)
+        if tail_len != total_len {
+            fail .BlockLengthMismatch { head: total_len, tail: tail_len }
+        }
+        let shb: SectionHeader = decode_shb_body(view, 8u64, total_u64 - 4u64, endian)?
+        r.endianness = .Some(endian)
+        r.interfaces = []
+        r.buf.consume(total_u64)
+        return .Some(.SectionHeader(shb))
+    }
+
+    let endian: Endianness = match r.endianness {
+        .Some(e) => e,
+        .None => fail .MissingSectionHeader,
+    }
+    let block_type: u32 = load_u32(view, 0, endian)
+    let total_len: u32 = load_u32(view, 4, endian)
+    if total_len < 12u32 || (total_len & 3u32) != 0u32 {
+        fail .BadBlockLength { length: total_len }
+    }
+    if total_len > r.max_block_len {
+        fail .BlockTooLarge { len: total_len, max: r.max_block_len }
+    }
+    let total_u64: u64 = total_len.to_u64()
+    if r.buf.len() < total_u64 {
+        return .None
+    }
+    let tail_len: u32 = load_u32(view, total_u64 - 4u64, endian)
+    if tail_len != total_len {
+        fail .BlockLengthMismatch { head: total_len, tail: tail_len }
+    }
+    let body_start: u64 = 8u64
+    let body_end: u64 = total_u64 - 4u64
+    let blk: Block = if block_type == NG_BLOCK_IDB {
+        let idb: InterfaceDescription = decode_idb_body(view, body_start, body_end, endian)?
+        r.interfaces.push(idb.clone())
+        .InterfaceDescription(idb)
+    } else if block_type == NG_BLOCK_EPB {
+        let epb: EnhancedPacket = decode_epb_body(
+            view, body_start, body_end, endian, r.interfaces.view_of(), r.max_packet_len,
+        )?
+        .EnhancedPacket(epb)
+    } else if block_type == NG_BLOCK_SPB {
+        let spb: SimplePacket = decode_spb_body(
+            view, body_start, body_end, endian, r.interfaces.view_of(), r.max_packet_len,
+        )?
+        .SimplePacket(spb)
+    } else if block_type == NG_BLOCK_ISB {
+        let isb: InterfaceStats = decode_isb_body(
+            view, body_start, body_end, endian, r.interfaces.view_of(),
+        )?
+        .InterfaceStats(isb)
+    } else if block_type == NG_BLOCK_NRB {
+        let nrb: NameResolution = decode_nrb_body(view, body_start, body_end, endian)?
+        .NameResolution(nrb)
+    } else {
+        .Unknown { block_type, body: copy_slice(view, body_start, body_end) }
+    }
+    r.buf.consume(total_u64)
+    .Some(blk)
+}
+
+/// Verifies clean end-of-stream (at least one SHB decoded and zero trailing partial bytes).
+pub fn NgReader.finish(r: NgReader) fails { Error } {
+    if r.endianness is .None || r.buf.len() != 0u64 {
+        fail .Truncated
+    }
+}
+
+/// Decodes a complete PCAPNG byte buffer using default size caps.
+pub fn decode_ng(data: [u8]) -> NgFile fails { Error } {
+    decode_ng_with_limits(data, DEFAULT_MAX_PACKET_LEN, DEFAULT_MAX_BLOCK_LEN)?
+}
+
+/// Decodes a complete PCAPNG byte buffer with explicit packet and block size caps.
+pub fn decode_ng_with_limits(
+    data: [u8],
+    max_packet_len: u32,
+    max_block_len: u32,
+) -> NgFile fails { Error } {
+    if data.len() < 12u64 { fail .Truncated }
+    let max_buf: u64 = if data.len() > DEFAULT_MAX_STREAM_BUF { data.len() } else { DEFAULT_MAX_STREAM_BUF }
+    let reader: NgReader = NgReader.with_limits(max_packet_len, max_block_len, max_buf)
+    reader.push(data)?
+    let sections: Vec<NgSection> = []
+    loop {
+        match reader.next_block()? {
+            .None => break,
+            .Some(blk) => {
+                match blk {
+                    .SectionHeader(shb) => {
+                        sections.push(NgSection {
+                            header: shb,
+                            interfaces: [],
+                            blocks: [],
+                        })
+                    },
+                    .InterfaceDescription(idb) => {
+                        if sections.len() == 0u64 { fail .MissingSectionHeader }
+                        let sidx: u64 = sections.len() - 1u64
+                        sections[sidx].interfaces.push(idb.clone())
+                        sections[sidx].blocks.push(.InterfaceDescription(idb))
+                    },
+                    other => {
+                        if sections.len() == 0u64 { fail .MissingSectionHeader }
+                        let sidx: u64 = sections.len() - 1u64
+                        sections[sidx].blocks.push(other)
+                    },
+                }
+            },
+        }
+    }
+    reader.finish()?
+    NgFile { sections }
+}
+
+// ---------------------------------------------------------------------------
+// PCAPNG Writer (`NgWriter` & `encode_ng`)
+// ---------------------------------------------------------------------------
+
+/// Streaming encoder for PCAPNG multi-section files.
+pub struct NgWriter {
+    priv out: std.bytes.Bytes,
+    priv endianness: Endianness,
+    priv interfaces: Vec<InterfaceDescription>,
+    priv has_section: bool,
+}
+
+/// Creates a new empty [[NgWriter]].
+pub fn NgWriter.new() -> NgWriter {
+    NgWriter {
+        out: std.bytes.Bytes.new(),
+        endianness: .Little,
+        interfaces: [],
+        has_section: false,
+    }
+}
+
+/// Writes a Section Header Block, establishing the section's endianness and resetting interface IDs.
+pub fn NgWriter.write_section_header(mut w: NgWriter, shb: SectionHeader) fails { Error } {
+    if shb.section_length < -1i64 { fail .BadBlockLength { length: 0u32 } }
+    let endian: Endianness = shb.endianness
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    push_u32(mut body, NG_BYTE_ORDER_MAGIC, endian)
+    push_u16(mut body, shb.major_version, endian)
+    push_u16(mut body, shb.minor_version, endian)
+    push_i64(mut body, shb.section_length, endian)
+
+    let opt_count: u64 = 0u64
+    for i in 0..shb.comments.len() {
+        push_str_option(mut body, OPT_COMMENT, shb.comments[i], endian)?
+        opt_count += 1u64
+    }
+    if shb.hardware is .Some(hw) {
+        push_str_option(mut body, SHB_HARDWARE, hw, endian)?
+        opt_count += 1u64
+    }
+    if shb.os is .Some(os_val) {
+        push_str_option(mut body, SHB_OS, os_val, endian)?
+        opt_count += 1u64
+    }
+    if shb.userappl is .Some(app) {
+        push_str_option(mut body, SHB_USERAPPL, app, endian)?
+        opt_count += 1u64
+    }
+    for i in 0..shb.unknown_options.len() {
+        push_option(mut body, shb.unknown_options[i].code, shb.unknown_options[i].value.view_of(), endian)?
+        opt_count += 1u64
+    }
+    finish_options(mut body, opt_count, endian)
+    wrap_block(NG_BLOCK_SHB, body.view_of(), endian, mut w.out)?
+    w.endianness = endian
+    w.interfaces = []
+    w.has_section = true
+}
+
+/// Writes an Interface Description Block and returns its assigned zero-based `interface_id`.
+pub fn NgWriter.write_interface(mut w: NgWriter, idb: InterfaceDescription) -> u32 fails { Error } {
+    if !w.has_section { fail .MissingSectionHeader }
+    let endian: Endianness = w.endianness
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    push_u16(mut body, idb.link_type, endian)
+    push_u16(mut body, 0u16, endian)
+    push_u32(mut body, idb.snaplen, endian)
+
+    let opt_count: u64 = 0u64
+    for i in 0..idb.comments.len() {
+        push_str_option(mut body, OPT_COMMENT, idb.comments[i], endian)?
+        opt_count += 1u64
+    }
+    if idb.name is .Some(nm) {
+        push_str_option(mut body, IF_NAME, nm, endian)?
+        opt_count += 1u64
+    }
+    if idb.description is .Some(desc) {
+        push_str_option(mut body, IF_DESCRIPTION, desc, endian)?
+        opt_count += 1u64
+    }
+    let raw_tsresol: u8 = idb.tsresol.to_raw()?
+    if raw_tsresol != 6u8 {
+        let single: [u8; 1] = [raw_tsresol]
+        push_option(mut body, IF_TSRESOL, single, endian)?
+        opt_count += 1u64
+    }
+    if idb.filter is .Some(flt) {
+        push_option(mut body, IF_FILTER, flt.view_of(), endian)?
+        opt_count += 1u64
+    }
+    if idb.os is .Some(os_val) {
+        push_str_option(mut body, IF_OS, os_val, endian)?
+        opt_count += 1u64
+    }
+    if idb.tsoffset != 0i64 {
+        push_i64_option(mut body, IF_TSOFFSET, idb.tsoffset, endian)
+        opt_count += 1u64
+    }
+    for i in 0..idb.unknown_options.len() {
+        push_option(mut body, idb.unknown_options[i].code, idb.unknown_options[i].value.view_of(), endian)?
+        opt_count += 1u64
+    }
+    finish_options(mut body, opt_count, endian)
+    wrap_block(NG_BLOCK_IDB, body.view_of(), endian, mut w.out)?
+    let iface_id: u32 = w.interfaces.len().to_u32()
+    w.interfaces.push(idb.clone())
+    iface_id
+}
+
+/// Writes an Enhanced Packet Block, converting timestamps using the target IDB's `tsresol` and `tsoffset`.
+pub fn NgWriter.write_enhanced_packet(mut w: NgWriter, epb: EnhancedPacket) fails { Error } {
+    if !w.has_section { fail .MissingSectionHeader }
+    let iface_id: u32 = epb.packet.interface_id
+    if iface_id.to_u64() >= w.interfaces.len() {
+        fail .UnknownInterface { interface_id: iface_id }
+    }
+    if epb.packet.data.len() > std.u32.MAX.to_u64() { fail .ValueTooLarge }
+    let endian: Endianness = w.endianness
+    let idb: InterfaceDescription = w.interfaces[iface_id.to_u64()]
+    let (ts_high, ts_low): (u32, u32) = timestamp_to_ng_raw(
+        Timestamp { sec: epb.packet.ts_sec, nsec: epb.packet.ts_nsec },
+        idb.tsresol,
+        idb.tsoffset,
+    )
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64 + pad4(epb.packet.data.len()))
+    push_u32(mut body, iface_id, endian)
+    push_u32(mut body, ts_high, endian)
+    push_u32(mut body, ts_low, endian)
+    push_u32(mut body, epb.packet.data.len().to_u32(), endian)
+    push_u32(mut body, epb.packet.orig_len, endian)
+    body.push_bytes(epb.packet.data.view_of())
+    push_pad4(mut body, epb.packet.data.len())
+
+    let opt_count: u64 = 0u64
+    for i in 0..epb.comments.len() {
+        push_str_option(mut body, OPT_COMMENT, epb.comments[i], endian)?
+        opt_count += 1u64
+    }
+    if epb.flags is .Some(fl) {
+        push_u32_option(mut body, EPB_FLAGS, fl, endian)
+        opt_count += 1u64
+    }
+    if epb.dropcount is .Some(dc) {
+        push_u64_option(mut body, EPB_DROPCOUNT, dc, endian)
+        opt_count += 1u64
+    }
+    for i in 0..epb.unknown_options.len() {
+        push_option(mut body, epb.unknown_options[i].code, epb.unknown_options[i].value.view_of(), endian)?
+        opt_count += 1u64
+    }
+    finish_options(mut body, opt_count, endian)
+    wrap_block(NG_BLOCK_EPB, body.view_of(), endian, mut w.out)?
+}
+
+/// Convenience helper writing a [[PacketRecord]] as an Enhanced Packet Block with no options.
+pub fn NgWriter.write_packet(mut w: NgWriter, pkt: PacketRecord) fails { Error } {
+    w.write_enhanced_packet(EnhancedPacket { packet: pkt.clone() })?
+}
+
+/// Writes a Simple Packet Block (always associated with interface 0).
+pub fn NgWriter.write_simple_packet(mut w: NgWriter, spb: SimplePacket) fails { Error } {
+    if !w.has_section { fail .MissingSectionHeader }
+    if w.interfaces.len() == 0u64 { fail .UnknownInterface { interface_id: 0u32 } }
+    if spb.data.len() > std.u32.MAX.to_u64() { fail .ValueTooLarge }
+    let endian: Endianness = w.endianness
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + pad4(spb.data.len()))
+    push_u32(mut body, spb.orig_len, endian)
+    body.push_bytes(spb.data.view_of())
+    push_pad4(mut body, spb.data.len())
+    wrap_block(NG_BLOCK_SPB, body.view_of(), endian, mut w.out)?
+}
+
+/// Writes an Interface Statistics Block.
+pub fn NgWriter.write_interface_stats(mut w: NgWriter, isb: InterfaceStats) fails { Error } {
+    if !w.has_section { fail .MissingSectionHeader }
+    if isb.interface_id.to_u64() >= w.interfaces.len() {
+        fail .UnknownInterface { interface_id: isb.interface_id }
+    }
+    let endian: Endianness = w.endianness
+    let idb: InterfaceDescription = w.interfaces[isb.interface_id.to_u64()]
+    let (ts_high, ts_low): (u32, u32) = timestamp_to_ng_raw(isb.timestamp, idb.tsresol, idb.tsoffset)
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    push_u32(mut body, isb.interface_id, endian)
+    push_u32(mut body, ts_high, endian)
+    push_u32(mut body, ts_low, endian)
+
+    let opt_count: u64 = 0u64
+    for i in 0..isb.comments.len() {
+        push_str_option(mut body, OPT_COMMENT, isb.comments[i], endian)?
+        opt_count += 1u64
+    }
+    if isb.starttime is .Some(st) {
+        push_ts_option(mut body, ISB_STARTTIME, st, idb, endian)
+        opt_count += 1u64
+    }
+    if isb.endtime is .Some(et) {
+        push_ts_option(mut body, ISB_ENDTIME, et, idb, endian)
+        opt_count += 1u64
+    }
+    if isb.ifrecv is .Some(v) {
+        push_u64_option(mut body, ISB_IFRECV, v, endian)
+        opt_count += 1u64
+    }
+    if isb.ifdrop is .Some(v) {
+        push_u64_option(mut body, ISB_IFDROP, v, endian)
+        opt_count += 1u64
+    }
+    if isb.filteraccept is .Some(v) {
+        push_u64_option(mut body, ISB_FILTERACCEPT, v, endian)
+        opt_count += 1u64
+    }
+    if isb.osdrop is .Some(v) {
+        push_u64_option(mut body, ISB_OSDROP, v, endian)
+        opt_count += 1u64
+    }
+    if isb.usrdeliv is .Some(v) {
+        push_u64_option(mut body, ISB_USRDELIV, v, endian)
+        opt_count += 1u64
+    }
+    for i in 0..isb.unknown_options.len() {
+        push_option(mut body, isb.unknown_options[i].code, isb.unknown_options[i].value.view_of(), endian)?
+        opt_count += 1u64
+    }
+    finish_options(mut body, opt_count, endian)
+    wrap_block(NG_BLOCK_ISB, body.view_of(), endian, mut w.out)?
+}
+
+/// Writes a Name Resolution Block.
+pub fn NgWriter.write_name_resolution(mut w: NgWriter, nrb: NameResolution) fails { Error } {
+    if !w.has_section { fail .MissingSectionHeader }
+    let endian: Endianness = w.endianness
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+
+    for i in 0..nrb.records.len() {
+        match nrb.records[i] {
+            .Ipv4 { addr, names } => {
+                let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+                rec.push_bytes(addr.octets())
+                for j in 0..names.len() {
+                    rec.push_str(names[j])
+                    rec.push_byte(0u8)
+                }
+                if names.len() == 0u64 { rec.push_byte(0u8) }
+                push_option(mut body, NRB_RECORD_IPV4, rec.view_of(), endian)?
+            },
+            .Ipv6 { addr, names } => {
+                let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+                rec.push_bytes(addr.octets())
+                for j in 0..names.len() {
+                    rec.push_str(names[j])
+                    rec.push_byte(0u8)
+                }
+                if names.len() == 0u64 { rec.push_byte(0u8) }
+                push_option(mut body, NRB_RECORD_IPV6, rec.view_of(), endian)?
+            },
+            .Unknown { record_type, value } => {
+                push_option(mut body, record_type, value.view_of(), endian)?
+            },
+        }
+    }
+    // Always terminate record list with `nrb_record_end`.
+    push_u16(mut body, NRB_RECORD_END, endian)
+    push_u16(mut body, 0u16, endian)
+
+    let opt_count: u64 = 0u64
+    for i in 0..nrb.comments.len() {
+        push_str_option(mut body, OPT_COMMENT, nrb.comments[i], endian)?
+        opt_count += 1u64
+    }
+    if nrb.dns_name is .Some(dn) {
+        push_str_option(mut body, NS_DNSNAME, dn, endian)?
+        opt_count += 1u64
+    }
+    if nrb.dns_ip4 is .Some(v4) {
+        push_option(mut body, NS_DNSIP4ADDR, v4.octets(), endian)?
+        opt_count += 1u64
+    }
+    if nrb.dns_ip6 is .Some(v6) {
+        push_option(mut body, NS_DNSIP6ADDR, v6.octets(), endian)?
+        opt_count += 1u64
+    }
+    for i in 0..nrb.unknown_options.len() {
+        push_option(mut body, nrb.unknown_options[i].code, nrb.unknown_options[i].value.view_of(), endian)?
+        opt_count += 1u64
+    }
+    finish_options(mut body, opt_count, endian)
+    wrap_block(NG_BLOCK_NRB, body.view_of(), endian, mut w.out)?
+}
+
+/// Writes an arbitrary unrecognized block using the active section's endianness.
+pub fn NgWriter.write_unknown(mut w: NgWriter, block_type: u32, body: [u8]) fails { Error } {
+    if !w.has_section { fail .MissingSectionHeader }
+    wrap_block(block_type, body, w.endianness, mut w.out)?
+}
+
+/// Writes any [[Block]] variant into the PCAPNG stream.
+pub fn NgWriter.write_block(mut w: NgWriter, block: Block) fails { Error } {
+    match block {
+        .SectionHeader(shb) => w.write_section_header(shb)?,
+        .InterfaceDescription(idb) => {
+            let _ = w.write_interface(idb)?
+        },
+        .EnhancedPacket(epb) => w.write_enhanced_packet(epb)?,
+        .SimplePacket(spb) => w.write_simple_packet(spb)?,
+        .InterfaceStats(isb) => w.write_interface_stats(isb)?,
+        .NameResolution(nrb) => w.write_name_resolution(nrb)?,
+        .Unknown { block_type, body } => w.write_unknown(block_type, body.view_of())?,
+    }
+}
+
+/// Returns the encoded PCAPNG bytes accumulated so far.
+pub fn NgWriter.to_vec(w: NgWriter) -> Vec<u8> {
+    copy_slice(w.out.view_of(), 0u64, w.out.len())
+}
+
+/// Consumes `w` and returns the encoded PCAPNG bytes without copying.
+pub fn NgWriter.into_vec(move w: NgWriter) -> Vec<u8> {
+    let NgWriter { out, .. } = move w
+    out.into_vec()
+}
+
+/// Encodes a sequence of PCAPNG blocks into wire bytes.
+pub fn encode_ng(blocks: [Block]) -> Vec<u8> fails { Error } {
+    let w: NgWriter = NgWriter.new()
+    for i in 0..blocks.len() {
+        w.write_block(blocks[i])?
+    }
+    w.into_vec()
+}
+
+/// Encodes a complete multi-section [[NgFile]] into wire bytes.
+pub fn encode_ng_file(file: NgFile) -> Vec<u8> fails { Error } {
+    let w: NgWriter = NgWriter.new()
+    for s in 0..file.sections.len() {
+        w.write_section_header(file.sections[s].header)?
+        let blks: Vec<Block> = file.sections[s].blocks
+        for i in 0..blks.len() {
+            w.write_block(blks[i])?
+        }
+    }
+    w.into_vec()
+}

@@ -1,0 +1,236 @@
+/// TextFSM finite-state execution engine (`namespace net.textfsm`).
+namespace net.textfsm
+
+/// Maximum `Continue` rule transitions permitted on a single input line.
+priv const MAX_CONTINUES_PER_LINE: u64 = 1024
+
+/// Reason the line-processing loop stopped early.
+@derive(std.Eq, std.Show, Copy)
+priv enum StopReason {
+    Completed,
+    Eof,
+    End,
+}
+
+/// Mutable working record maintained while stepping through input lines.
+/// Scalars and lists are kept in parallel columns so `List` appends stay O(1) amortized.
+priv struct WorkingRecord {
+    scalars: Vec<str>,
+    lists: Vec<Vec<str>>,
+    updated_filldown: bool,
+}
+
+priv fn new_working_record(t: Template) -> WorkingRecord {
+    let n: u64 = t.values.len()
+    let scalars: Vec<str> = []
+    let lists: Vec<Vec<str>> = []
+    for _ in 0..n {
+        scalars.push("")
+        lists.push([])
+    }
+    WorkingRecord { scalars, lists, updated_filldown: false }
+}
+
+priv fn is_record_col_empty(t: Template, rec: WorkingRecord, idx: u64) -> bool {
+    if t.values[idx].options.list {
+        rec.lists[idx].is_empty()
+    } else {
+        rec.scalars[idx].is_empty()
+    }
+}
+
+priv fn clear_non_filldown(t: Template, mut rec: WorkingRecord) {
+    for i in 0..t.values.len() {
+        if !t.values[i].options.filldown {
+            if t.values[i].options.list {
+                rec.lists[i] = []
+            } else {
+                rec.scalars[i] = ""
+            }
+        }
+    }
+    rec.updated_filldown = false
+}
+
+priv fn clear_all(t: Template, mut rec: WorkingRecord) {
+    for i in 0..t.values.len() {
+        if t.values[i].options.list {
+            rec.lists[i] = []
+        } else {
+            rec.scalars[i] = ""
+        }
+    }
+    rec.updated_filldown = false
+}
+
+priv fn backfill_column(mut rows: Vec<Row>, col_idx: u64, fill_val: Cell) {
+    let i: u64 = rows.len()
+    while i > 0 {
+        i -= 1
+        if col_idx >= rows[i].cells.len() { continue }
+        if !rows[i].cells[col_idx].is_empty() {
+            break
+        }
+        rows[i].cells[col_idx] = fill_val.clone()
+    }
+}
+
+priv fn assign_value(
+    t: Template,
+    mut rec: WorkingRecord,
+    mut rows: Vec<Row>,
+    val_idx: u64,
+    move captured: str,
+) {
+    let opts: ValueOptions = t.values[val_idx].options
+    if opts.list {
+        rec.lists[val_idx].push(move captured)
+        if opts.filldown {
+            rec.updated_filldown = true
+        }
+        if opts.fillup && !rec.lists[val_idx].is_empty() {
+            backfill_column(mut rows, val_idx, Cell.List(rec.lists[val_idx].clone()))
+        }
+    } else {
+        let non_empty: bool = !captured.is_empty()
+        rec.scalars[val_idx] = move captured
+        if opts.filldown && non_empty {
+            rec.updated_filldown = true
+        }
+        if opts.fillup && non_empty {
+            backfill_column(mut rows, val_idx, Cell.Scalar(rec.scalars[val_idx].clone()))
+        }
+    }
+}
+
+priv fn maybe_append_record(
+    t: Template,
+    headers: Vec<str>,
+    mut rec: WorkingRecord,
+    mut rows: Vec<Row>,
+) {
+    if t.values.is_empty() { return }
+
+    // Every `Required` value must be populated (non-empty).
+    for i in 0..t.values.len() {
+        if t.values[i].options.required && is_record_col_empty(t, rec, i) {
+            return
+        }
+    }
+
+    // Emit when at least one non-`Filldown` value is populated, or (if every value is
+    // `Filldown`) when a `Filldown` value was updated since the previous emit/clear.
+    let should_emit: bool = if t.has_non_filldown {
+        for i in 0..t.values.len() {
+            if !t.values[i].options.filldown && !is_record_col_empty(t, rec, i) {
+                break true
+            }
+        } else { false }
+    } else {
+        let any_pop: bool = for i in 0..t.values.len() {
+            if !is_record_col_empty(t, rec, i) { break true }
+        } else { false }
+        rec.updated_filldown && any_pop
+    }
+
+    if !should_emit { return }
+
+    let row_cells: Vec<Cell> = []
+    for i in 0..t.values.len() {
+        if t.values[i].options.list {
+            row_cells.push(Cell.List(rec.lists[i].clone()))
+        } else {
+            row_cells.push(Cell.Scalar(rec.scalars[i].clone()))
+        }
+    }
+    rows.push(Row { headers: headers.clone(), cells: row_cells })
+    rec.updated_filldown = false
+}
+
+/// Executes compiled [[Template]] `t` line-by-line against `input` and returns a structured [[Table]].
+pub fn Template.parse_text(t: Template, input: str) -> Table fails { Error } {
+    let headers: Vec<str> = t.headers()
+    let rows: Vec<Row> = []
+    let rec: WorkingRecord = new_working_record(t)
+    let cur_state_idx: u64 = t.start_index
+    let stop_reason: StopReason = .Completed
+
+    let lines: Vec<str> = split_text_lines(input)
+    for line_idx in 0..lines.len() {
+        let line_num: u64 = line_idx + 1
+        let line: str = lines[line_idx]
+        let state: State = t.states[cur_state_idx]
+        let continue_steps: u64 = 0
+
+        for rule_idx in 0..state.rules.len() {
+            let rule: Rule = state.rules[rule_idx]
+            let .Some(caps) = rule.matcher.captures(line) else { continue }
+
+            match rule.transition {
+                .Error { message } => {
+                    fail Error.RuleError {
+                        state: state.name.clone(),
+                        line: line_num,
+                        message: message.clone(),
+                    }
+                },
+                .Step { line_action, record_action, next_state: _ } => {
+                    for b_idx in 0..rule.bindings.len() {
+                        let binding: CaptureBinding = rule.bindings[b_idx]
+                        if caps.text(line, binding.group_index) is .Some(val_text) {
+                            assign_value(t, mut rec, mut rows, binding.value_index, move val_text)
+                        }
+                    }
+
+                    match record_action {
+                        .NoRecord => (),
+                        .Record => {
+                            maybe_append_record(t, headers, mut rec, mut rows)
+                            clear_non_filldown(t, mut rec)
+                        },
+                        .Clear => {
+                            clear_non_filldown(t, mut rec)
+                        },
+                        .Clearall => {
+                            clear_all(t, mut rec)
+                        },
+                    }
+
+                    match line_action {
+                        .Continue => {
+                            continue_steps += 1
+                            if continue_steps > MAX_CONTINUES_PER_LINE {
+                                fail Error.StepLimitExceeded {
+                                    state: state.name.clone(),
+                                    line: line_num,
+                                    limit: MAX_CONTINUES_PER_LINE,
+                                }
+                            }
+                        },
+                        .Next => {
+                            match rule.next_state_target {
+                                .Stay => (),
+                                .Index { idx } => cur_state_idx = idx,
+                                .Eof => stop_reason = .Eof,
+                                .End => stop_reason = .End,
+                            }
+                            break
+                        },
+                    }
+                },
+            }
+        }
+
+        if stop_reason is .Eof | .End {
+            break
+        }
+    }
+
+    // Implicit `EOF` rule: flush final pending record unless an explicit `EOF` state suppressed it
+    // or a rule transitioned to `End`.
+    if !(stop_reason is .End) && !t.explicit_eof {
+        maybe_append_record(t, headers, mut rec, mut rows)
+    }
+
+    Table { headers, rows }
+}
