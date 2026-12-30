@@ -1,0 +1,440 @@
+/// Sans-I/O network resilience primitives: cumulative monotonic deadlines, exponential backoff
+/// with jitter, circuit breakers, multi-endpoint failover pools, and token-bucket rate limiters.
+namespace net.pool
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Monotonic cumulative deadline preventing timer resets across chunked reads or retries.
+@derive(Copy, std.Eq)
+pub struct Deadline {
+    pub deadline_ns: u64,
+}
+
+/// Builds a deadline `timeout_ns` nanoseconds after `now_ns` (saturating on overflow).
+pub fn Deadline.from_timeout_ns(now_ns: u64, timeout_ns: u64) -> Deadline {
+    Deadline { deadline_ns: now_ns.saturating_add(timeout_ns) }
+}
+
+/// Builds a deadline `timeout_ms` milliseconds after `now_ns` (saturating on overflow).
+pub fn Deadline.from_timeout_ms(now_ns: u64, timeout_ms: u64) -> Deadline {
+    let timeout_ns: u64 = if timeout_ms > std.u64.MAX / NS_PER_MS {
+        std.u64.MAX
+    } else {
+        timeout_ms * NS_PER_MS
+    }
+    Deadline.from_timeout_ns(now_ns, timeout_ns)
+}
+
+/// Returns `true` when `now_ns >= d.deadline_ns`.
+pub fn Deadline.is_expired(d: Deadline, now_ns: u64) -> bool { now_ns >= d.deadline_ns }
+
+/// Returns remaining nanoseconds before expiration, or `.None` if expired.
+pub fn Deadline.remaining_ns(d: Deadline, now_ns: u64) -> Option<u64> {
+    if now_ns >= d.deadline_ns { return .None }
+    .Some(d.deadline_ns - now_ns)
+}
+
+/// Returns remaining milliseconds (rounded up to at least 1 ms when non-zero), or `.None` if expired.
+pub fn Deadline.remaining_ms(d: Deadline, now_ns: u64) -> Option<u64> {
+    let .Some(rem) = d.remaining_ns(now_ns) else { return .None }
+    let ms: u64 = ((rem - 1u64) / NS_PER_MS) + 1u64
+    .Some(ms)
+}
+
+/// Jitter strategy applied to exponential backoff delays.
+@derive(Copy, std.Eq)
+pub enum JitterMode {
+    /// Deterministic `min(max_ns, base_ns * 2^attempt)`.
+    None,
+    /// Uniform random in `[0, cap]` (AWS "Full Jitter").
+    Full,
+    /// Uniform random in `[cap / 2, cap]` ("Equal Jitter").
+    Equal,
+    /// RFC 5080 / RFC 8415 +/-10% symmetric jitter in `[0.9 * cap, 1.1 * cap]` clamped to `max_ns`.
+    RfcTenPercent,
+}
+
+/// Configuration for exponential retry backoff.
+@derive(Copy, std.Eq)
+pub struct BackoffConfig {
+    pub initial_ns: u64 = 1_000_000_000u64,
+    pub max_ns: u64 = 30_000_000_000u64,
+    pub max_attempts: u32 = 5u32,
+    pub jitter: JitterMode = .Equal,
+}
+
+/// Computes the capped exponential delay for 0-based `attempt` using caller-supplied `rand_u64`.
+pub fn BackoffConfig.delay_ns(config: BackoffConfig, attempt: u32, rand_u64: u64) -> u64 {
+    let base: u64 = if config.initial_ns == 0u64 { 1u64 } else { config.initial_ns }
+    let cap: u64 = if config.max_ns < base { base } else { config.max_ns }
+    let exp: u64 = if attempt >= 64u32 {
+        cap
+    } else {
+        let shift: u64 = attempt.to_u64()
+        let mult: u64 = 1u64 << shift
+        if base > cap / mult { cap } else { base * mult }
+    }
+    match config.jitter {
+        .None => exp,
+        .Full => {
+            if exp == 0u64 { return 0u64 }
+            if exp == std.u64.MAX { return rand_u64 }
+            rand_u64 % (exp + 1u64)
+        },
+        .Equal => {
+            let half: u64 = exp / 2u64
+            let span: u64 = exp - half
+            if span == 0u64 { return half }
+            half.saturating_add(rand_u64 % (span + 1u64))
+        },
+        .RfcTenPercent => {
+            let ten_pct: u64 = exp / 10u64
+            let lo: u64 = exp - ten_pct
+            let span: u64 = ten_pct * 2u64
+            let raw: u64 = if span == 0u64 {
+                exp
+            } else {
+                lo.saturating_add(rand_u64 % (span + 1u64))
+            }
+            if raw > cap { cap } else { raw }
+        },
+    }
+}
+
+/// Stateful retry backoff cursor.
+@derive(Copy, std.Eq)
+pub struct Backoff {
+    pub config: BackoffConfig,
+    pub attempts: u32,
+}
+
+/// Creates a new retry backoff cursor.
+pub fn Backoff.new(config: BackoffConfig) -> Backoff {
+    Backoff { config, attempts: 0u32 }
+}
+
+/// Resets the attempt counter after a successful request.
+pub fn Backoff.reset(mut b: Backoff) { b.attempts = 0u32 }
+
+/// Returns the next backoff delay in nanoseconds, or `.None` once `max_attempts` is exhausted.
+pub fn Backoff.next_delay_ns(mut b: Backoff, rand_u64: u64) -> Option<u64> {
+    if b.config.max_attempts > 0u32 && b.attempts >= b.config.max_attempts {
+        return .None
+    }
+    let delay: u64 = b.config.delay_ns(b.attempts, rand_u64)
+    b.attempts = b.attempts.saturating_add(1u32)
+    .Some(delay)
+}
+
+/// Circuit breaker state for a single remote endpoint.
+@derive(Copy, std.Eq)
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+/// Configuration for [[CircuitBreaker]].
+@derive(Copy, std.Eq)
+pub struct CircuitConfig {
+    /// Consecutive failures before tripping open (minimum 1).
+    pub failure_threshold: u32 = 3u32,
+    /// Cooldown before transitioning `Open -> HalfOpen` (nanoseconds).
+    pub open_duration_ns: u64 = 30_000_000_000u64,
+    /// Consecutive half-open successes needed to close the breaker (minimum 1).
+    pub half_open_successes: u32 = 1u32,
+}
+
+/// Sans-I/O circuit breaker tracking endpoint health.
+@derive(Copy, std.Eq)
+pub struct CircuitBreaker {
+    pub config: CircuitConfig,
+    pub state: CircuitState,
+    pub consecutive_failures: u32,
+    pub half_open_ok: u32,
+    pub opened_at_ns: u64,
+}
+
+/// Creates a closed circuit breaker.
+pub fn CircuitBreaker.new(config: CircuitConfig) -> CircuitBreaker {
+    CircuitBreaker {
+        config,
+        state: .Closed,
+        consecutive_failures: 0u32,
+        half_open_ok: 0u32,
+        opened_at_ns: 0u64,
+    }
+}
+
+/// Returns the effective state at monotonic timestamp `now_ns`.
+pub fn CircuitBreaker.effective_state(cb: CircuitBreaker, now_ns: u64) -> CircuitState {
+    match cb.state {
+        .Open => {
+            if now_ns >= cb.opened_at_ns && (now_ns - cb.opened_at_ns) >= cb.config.open_duration_ns {
+                .HalfOpen
+            } else {
+                .Open
+            }
+        },
+        s => s,
+    }
+}
+
+/// Returns `true` if a request may be sent to this endpoint at `now_ns`,
+/// transitioning `Open -> HalfOpen` when cooldown has elapsed.
+pub fn CircuitBreaker.allow(mut cb: CircuitBreaker, now_ns: u64) -> bool {
+    match cb.effective_state(now_ns) {
+        .Closed => true,
+        .HalfOpen => {
+            if cb.state is .Open {
+                cb.state = .HalfOpen
+                cb.half_open_ok = 0u32
+            }
+            true
+        },
+        .Open => false,
+    }
+}
+
+/// Records a successful request against this endpoint.
+pub fn CircuitBreaker.record_success(mut cb: CircuitBreaker, now_ns: u64) {
+    let eff: CircuitState = cb.effective_state(now_ns)
+    match eff {
+        .Closed => {
+            cb.consecutive_failures = 0u32
+        },
+        .HalfOpen | .Open => {
+            let need: u32 = if cb.config.half_open_successes == 0u32 { 1u32 } else { cb.config.half_open_successes }
+            cb.half_open_ok = cb.half_open_ok.saturating_add(1u32)
+            if cb.half_open_ok >= need {
+                cb.state = .Closed
+                cb.consecutive_failures = 0u32
+                cb.half_open_ok = 0u32
+            } else {
+                cb.state = .HalfOpen
+            }
+        },
+    }
+}
+
+/// Records a failed request against this endpoint, tripping open if the threshold is reached.
+pub fn CircuitBreaker.record_failure(mut cb: CircuitBreaker, now_ns: u64) {
+    let eff: CircuitState = cb.effective_state(now_ns)
+    match eff {
+        .HalfOpen => {
+            cb.state = .Open
+            if now_ns > cb.opened_at_ns { cb.opened_at_ns = now_ns }
+            cb.half_open_ok = 0u32
+            cb.consecutive_failures = cb.consecutive_failures.saturating_add(1u32)
+        },
+        .Open => {
+            cb.consecutive_failures = cb.consecutive_failures.saturating_add(1u32)
+            if now_ns > cb.opened_at_ns {
+                cb.opened_at_ns = now_ns
+            }
+            cb.half_open_ok = 0u32
+        },
+        .Closed => {
+            let thresh: u32 = if cb.config.failure_threshold == 0u32 { 1u32 } else { cb.config.failure_threshold }
+            cb.consecutive_failures = cb.consecutive_failures.saturating_add(1u32)
+            if cb.consecutive_failures >= thresh {
+                cb.state = .Open
+                cb.opened_at_ns = now_ns
+                cb.half_open_ok = 0u32
+            }
+        },
+    }
+}
+
+/// Selection policy for multi-endpoint failover pools.
+@derive(Copy, std.Eq)
+pub enum SelectionStrategy {
+    /// Always try endpoints in configured priority order (`0, 1, 2, ...`).
+    Priority,
+    /// Rotate starting index across calls for load spreading.
+    RoundRobin,
+    /// Pick a random starting index from `rand_u64` and fail over sequentially.
+    Random,
+}
+
+/// Multi-endpoint failover pool with per-endpoint circuit breakers.
+pub struct EndpointPool<T> {
+    priv endpoints_vec: Vec<T>,
+    priv breakers_vec: Vec<CircuitBreaker>,
+    pub strategy: SelectionStrategy,
+    priv cursor: u64,
+}
+
+/// Creates a multi-endpoint failover pool.
+pub fn EndpointPool.new<T>(
+    move endpoints: Vec<T>,
+    strategy: SelectionStrategy,
+    circuit_config: CircuitConfig,
+) -> EndpointPool<T> {
+    let n: u64 = endpoints.len()
+    let breakers: Vec<CircuitBreaker> = Vec.with_capacity(n)
+    for _ in 0..n {
+        breakers.push(CircuitBreaker.new(circuit_config))
+    }
+    EndpointPool { endpoints_vec: endpoints, breakers_vec: breakers, strategy, cursor: 0u64 }
+}
+
+/// Returns the number of configured endpoints.
+pub fn EndpointPool.len<T>(p: EndpointPool<T>) -> u64 { p.endpoints_vec.len() }
+
+/// Returns a read-only slice view of configured endpoints.
+pub fn EndpointPool.endpoints<T>(p: EndpointPool<T>) -> [T] from { p } { p.endpoints_vec.view_of() }
+
+/// Returns the circuit breaker snapshot for endpoint `idx`.
+pub fn EndpointPool.breaker<T>(p: EndpointPool<T>, idx: u64) -> Option<CircuitBreaker> {
+    if idx >= p.breakers_vec.len() { return .None }
+    .Some(p.breakers_vec[idx])
+}
+
+/// Returns the count of endpoints whose circuit breaker is not `Open` at `now_ns`.
+pub fn EndpointPool.healthy_count<T>(p: EndpointPool<T>, now_ns: u64) -> u64 {
+    let ok: u64 = 0u64
+    for i in 0..p.breakers_vec.len() {
+        if !(p.breakers_vec[i].effective_state(now_ns) is .Open) {
+            ok += 1u64
+        }
+    }
+    ok
+}
+
+/// Returns an ordered list of endpoint indices to try for one operation at `now_ns`.
+/// Healthy (`Closed` / `HalfOpen`) endpoints come first without prematurely mutating
+/// non-probed breakers; if every endpoint is `Open`, falls back to trying all endpoints
+/// starting from the least-recently-opened.
+pub fn EndpointPool.candidate_indices<T>(mut p: EndpointPool<T>, now_ns: u64, rand_u64: u64) -> Vec<u64> {
+    let n: u64 = p.endpoints_vec.len()
+    if n == 0u64 { return [] }
+    let start: u64 = match p.strategy {
+        .Priority => 0u64,
+        .RoundRobin => {
+            let s: u64 = p.cursor % n
+            p.cursor = (s + 1u64) % n
+            s
+        },
+        .Random => rand_u64 % n,
+    }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for offset in 0..n {
+        let idx: u64 = (start + offset) % n
+        if !(p.breakers_vec[idx].effective_state(now_ns) is .Open) {
+            out.push(idx)
+        }
+    }
+    if !out.is_empty() { return out }
+    let best_idx: u64 = 0u64
+    let oldest_ns: u64 = p.breakers_vec[0u64].opened_at_ns
+    for i in 1..n {
+        if p.breakers_vec[i].opened_at_ns < oldest_ns {
+            oldest_ns = p.breakers_vec[i].opened_at_ns
+            best_idx = i
+        }
+    }
+    for offset in 0..n {
+        out.push((best_idx + offset) % n)
+    }
+    out
+}
+
+/// Marks endpoint `idx` as having succeeded at `now_ns`.
+pub fn EndpointPool.mark_success<T>(mut p: EndpointPool<T>, idx: u64, now_ns: u64) {
+    if idx >= p.breakers_vec.len() { return }
+    let cb: CircuitBreaker = p.breakers_vec[idx]
+    cb.record_success(now_ns)
+    p.breakers_vec[idx] = cb
+}
+
+/// Marks endpoint `idx` as having failed at `now_ns`.
+pub fn EndpointPool.mark_failure<T>(mut p: EndpointPool<T>, idx: u64, now_ns: u64) {
+    if idx >= p.breakers_vec.len() { return }
+    let cb: CircuitBreaker = p.breakers_vec[idx]
+    cb.record_failure(now_ns)
+    p.breakers_vec[idx] = cb
+}
+
+/// Fixed-point sans-I/O token-bucket rate limiter (nanosecond precision, zero floats).
+/// Internally tracks tokens scaled by `1_000_000_000` (`NS_PER_SEC`) to avoid rounding loss.
+@derive(Copy, std.Eq)
+pub struct TokenBucket {
+    priv rate_val: u64,
+    priv burst_val: u64,
+    priv tokens_scaled: u64,
+    priv last_ns: u64,
+}
+
+/// Creates a full token bucket allowing `rate_per_sec` operations per second with `burst` capacity.
+pub fn TokenBucket.new(rate_per_sec: u64, burst: u64, now_ns: u64) -> TokenBucket {
+    let cap_tokens: u64 = if burst == 0u64 { 1u64 } else { burst }
+    let cap_scaled: u64 = if cap_tokens > std.u64.MAX / NS_PER_SEC {
+        std.u64.MAX
+    } else {
+        cap_tokens * NS_PER_SEC
+    }
+    TokenBucket {
+        rate_val: if rate_per_sec == 0u64 { 1u64 } else { rate_per_sec },
+        burst_val: cap_tokens,
+        tokens_scaled: cap_scaled,
+        last_ns: now_ns,
+    }
+}
+
+/// Returns the configured steady-state refill rate in tokens per second.
+pub fn TokenBucket.rate_per_sec(b: TokenBucket) -> u64 { b.rate_val }
+
+/// Returns the configured maximum burst capacity in tokens.
+pub fn TokenBucket.burst(b: TokenBucket) -> u64 { b.burst_val }
+
+priv fn refill_bucket(mut b: TokenBucket, now_ns: u64) {
+    if now_ns <= b.last_ns { return }
+    let elapsed: u64 = now_ns - b.last_ns
+    b.last_ns = now_ns
+    let rate: u64 = if b.rate_val == 0u64 { 1u64 } else { b.rate_val }
+    let cap_scaled: u64 = if b.burst_val > std.u64.MAX / NS_PER_SEC {
+        std.u64.MAX
+    } else {
+        b.burst_val * NS_PER_SEC
+    }
+    if b.tokens_scaled >= cap_scaled {
+        b.tokens_scaled = cap_scaled
+        return
+    }
+    let added: u64 = if elapsed > std.u64.MAX / rate {
+        cap_scaled
+    } else {
+        elapsed * rate
+    }
+    if cap_scaled - b.tokens_scaled <= added {
+        b.tokens_scaled = cap_scaled
+    } else {
+        b.tokens_scaled += added
+    }
+}
+
+/// Attempts to consume `cost` tokens at `now_ns`. Returns `true` if allowed.
+pub fn TokenBucket.try_take(mut b: TokenBucket, cost: u64, now_ns: u64) -> bool {
+    refill_bucket(mut b, now_ns)
+    if cost == 0u64 { return true }
+    if cost > b.burst_val || cost > std.u64.MAX / NS_PER_SEC { return false }
+    let need: u64 = cost * NS_PER_SEC
+    if b.tokens_scaled < need { return false }
+    b.tokens_scaled -= need
+    true
+}
+
+/// Returns nanoseconds to wait until `cost` tokens are available (`0` if immediately available,
+/// or `std.u64.MAX` if `cost > burst` and can never be satisfied).
+pub fn TokenBucket.wait_ns(mut b: TokenBucket, cost: u64, now_ns: u64) -> u64 {
+    refill_bucket(mut b, now_ns)
+    if cost == 0u64 { return 0u64 }
+    if cost > b.burst_val || cost > std.u64.MAX / NS_PER_SEC { return std.u64.MAX }
+    let need: u64 = cost * NS_PER_SEC
+    if b.tokens_scaled >= need { return 0u64 }
+    let deficit: u64 = need - b.tokens_scaled
+    let rate: u64 = if b.rate_val == 0u64 { 1u64 } else { b.rate_val }
+    ((deficit - 1u64) / rate) + 1u64
+}

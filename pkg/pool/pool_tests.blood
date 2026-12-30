@@ -1,0 +1,152 @@
+/// Unit and regression tests for `net.pool`.
+namespace net.pool
+
+test "Deadline computes cumulative remaining time and handles saturation without overflow" {
+    let dl: Deadline = Deadline.from_timeout_ms(10_000_000u64, 50u64)
+    assert !dl.is_expired(10_000_000u64)
+    assert dl.remaining_ns(10_000_000u64) is .Some(50_000_000u64)
+    assert dl.remaining_ms(10_000_000u64) is .Some(50u64)
+    assert dl.remaining_ms(59_999_999u64) is .Some(1u64)
+    assert dl.is_expired(60_000_000u64)
+    assert dl.remaining_ns(60_000_000u64).is_none()
+
+    let sat: Deadline = Deadline.from_timeout_ns(std.u64.MAX - 10u64, 1000u64)
+    assert sat.deadline_ns == std.u64.MAX
+    // Regression: saturated deadline queried at small now_ns must not overflow remaining_ms
+    assert sat.remaining_ms(0u64) is .Some(ms) && ms > 0u64
+}
+
+test "Backoff respects exponential cap, jitter modes, max_attempts, and u64::MAX bounds" {
+    let cfg_none: BackoffConfig = BackoffConfig {
+        initial_ns: 100u64,
+        max_ns: 350u64,
+        max_attempts: 4u32,
+        jitter: .None,
+    }
+    let b: Backoff = Backoff.new(cfg_none)
+    assert b.next_delay_ns(0u64) is .Some(100u64)
+    assert b.next_delay_ns(0u64) is .Some(200u64)
+    assert b.next_delay_ns(0u64) is .Some(350u64)
+    assert b.next_delay_ns(0u64) is .Some(350u64)
+    assert b.next_delay_ns(0u64).is_none()
+    b.reset()
+    assert b.next_delay_ns(0u64) is .Some(100u64)
+
+    let cfg_eq: BackoffConfig = BackoffConfig {
+        initial_ns: 1000u64,
+        max_ns: 10_000u64,
+        max_attempts: 5u32,
+        jitter: .Equal,
+    }
+    for r in 0..20u64 {
+        let d: u64 = cfg_eq.delay_ns(1u32, r * 997u64)
+        assert d >= 1000u64 && d <= 2000u64
+    }
+
+    let cfg_rfc: BackoffConfig = BackoffConfig {
+        initial_ns: 1000u64,
+        max_ns: 10_000u64,
+        max_attempts: 5u32,
+        jitter: .RfcTenPercent,
+    }
+    for r in 0..20u64 {
+        let d: u64 = cfg_rfc.delay_ns(0u32, r * 31u64)
+        assert d >= 900u64 && d <= 1100u64
+    }
+
+    // Regression: u64::MAX delays must not trap in Full, Equal, or RfcTenPercent jitter
+    let cfg_max_full: BackoffConfig = BackoffConfig {
+        initial_ns: std.u64.MAX, max_ns: std.u64.MAX, max_attempts: 1u32, jitter: .Full,
+    }
+    assert cfg_max_full.delay_ns(0u32, 12345u64) == 12345u64
+
+    let cfg_max_rfc: BackoffConfig = BackoffConfig {
+        initial_ns: std.u64.MAX, max_ns: std.u64.MAX, max_attempts: 1u32, jitter: .RfcTenPercent,
+    }
+    let ten_pct: u64 = std.u64.MAX / 10u64
+    let d_rfc_rand: u64 = cfg_max_rfc.delay_ns(0u32, std.u64.MAX)
+    assert d_rfc_rand >= std.u64.MAX - ten_pct && d_rfc_rand <= std.u64.MAX
+    let d_rfc_hi: u64 = cfg_max_rfc.delay_ns(0u32, ten_pct * 2u64)
+    assert d_rfc_hi == std.u64.MAX
+}
+
+test "CircuitBreaker transitions cleanly and resists backward timestamps" {
+    let cb: CircuitBreaker = CircuitBreaker.new(CircuitConfig {
+        failure_threshold: 2u32,
+        open_duration_ns: 1000u64,
+        half_open_successes: 2u32,
+    })
+    assert cb.allow(100u64)
+    cb.record_failure(100u64)
+    assert cb.state is .Closed
+    cb.record_failure(200u64)
+    assert cb.state is .Open
+    // Regression: out-of-order older timestamp must not move opened_at_ns backwards
+    cb.record_failure(50u64)
+    assert cb.opened_at_ns == 200u64
+    assert !cb.allow(500u64)
+    // Cooldown expires at 1200.
+    assert cb.allow(1200u64)
+    assert cb.state is .HalfOpen
+    // Probe failure immediately re-opens.
+    cb.record_failure(1250u64)
+    assert cb.state is .Open
+    assert !cb.allow(2000u64)
+    // Next cooldown expires at 2250.
+    assert cb.allow(2250u64)
+    cb.record_success(2260u64)
+    assert cb.state is .HalfOpen
+    cb.record_success(2270u64)
+    assert cb.state is .Closed
+}
+
+test "EndpointPool fails over across unhealthy peers and falls back when all open" {
+    let pool: EndpointPool<str> = EndpointPool.new(
+        ["ns1", "ns2", "ns3"],
+        .Priority,
+        CircuitConfig { failure_threshold: 1u32, open_duration_ns: 5000u64, half_open_successes: 1u32 },
+    )
+    assert pool.healthy_count(0u64) == 3u64
+    assert pool.endpoints()[0] == "ns1"
+    let c0: Vec<u64> = pool.candidate_indices(0u64, 0u64)
+    assert c0.len() == 3u64 && c0[0] == 0u64
+
+    // Trip ns1 open at t=100.
+    pool.mark_failure(0u64, 100u64)
+    assert pool.healthy_count(200u64) == 2u64
+    let c1: Vec<u64> = pool.candidate_indices(200u64, 0u64)
+    assert c1.len() == 2u64 && c1[0] == 1u64 && c1[1] == 2u64
+
+    // Trip ns2 at t=200 and ns3 at t=300: all open -> oldest-opened (ns1) comes first.
+    pool.mark_failure(1u64, 200u64)
+    pool.mark_failure(2u64, 300u64)
+    assert pool.healthy_count(400u64) == 0u64
+    let c2: Vec<u64> = pool.candidate_indices(400u64, 0u64)
+    assert c2.len() == 3u64 && c2[0] == 0u64
+
+    // RoundRobin rotates start index.
+    let rr: EndpointPool<str> = EndpointPool.new(["a", "b", "c"], .RoundRobin, CircuitConfig {})
+    assert rr.candidate_indices(0u64, 0u64)[0] == 0u64
+    assert rr.candidate_indices(0u64, 0u64)[0] == 1u64
+    assert rr.candidate_indices(0u64, 0u64)[0] == 2u64
+}
+
+test "TokenBucket enforces burst, refill, wait_ns, and unsatisfiable cost > burst" {
+    let tb: TokenBucket = TokenBucket.new(10u64, 2u64, 1_000_000_000u64)
+    assert tb.rate_per_sec() == 10u64
+    assert tb.burst() == 2u64
+    assert tb.try_take(1u64, 1_000_000_000u64)
+    assert tb.try_take(1u64, 1_000_000_000u64)
+    assert !tb.try_take(1u64, 1_000_000_000u64)
+    // At 10/s, 1 token takes 100ms = 100_000_000 ns.
+    assert tb.wait_ns(1u64, 1_000_000_000u64) == 100_000_000u64
+    // Regression: cost > burst must report u64::MAX (unsatisfiable)
+    assert tb.wait_ns(3u64, 1_000_000_000u64) == std.u64.MAX
+    assert !tb.try_take(1u64, 1_050_000_000u64)
+    assert tb.try_take(1u64, 1_100_000_000u64)
+
+    // Regression: huge rate_per_sec must not overflow wait_ns
+    let huge: TokenBucket = TokenBucket.new(std.u64.MAX, 1u64, 0u64)
+    assert huge.try_take(1u64, 0u64)
+    assert huge.wait_ns(1u64, 0u64) == 1u64
+}
