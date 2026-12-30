@@ -1,0 +1,396 @@
+/// Clean-room RFC 5297 `AEAD_AES_SIV_CMAC_256` (FIPS 197 AES-128 + RFC 4493 AES-128-CMAC +
+/// RFC 5297 S2V + AES-128-CTR with masked IV) (`namespace net.ntp`).
+///
+/// Pure Blood, zero FFI, zero host capabilities (`needs {}`). Uses constant-time tag comparison
+/// (`std.crypto.ct_eq`) and wipes all round keys, subkeys, keystream blocks, and rejected
+/// plaintext buffers in place (`std.crypto.Wipe.wipe_in_place`).
+///
+/// Note (`GAP-CRYPTO-01` in `docs/UPSTREAM_BLOOD_GAPS.md`): Blood's `std.crypto` does not yet
+/// expose raw constant-time AES-ECB / AES-CMAC primitives; this clean-room FIPS 197 AES-128 core
+/// will switch over once upstream `std.crypto` exposes them.
+namespace net.ntp
+
+/// Key size for `AEAD_AES_SIV_CMAC_256` in bytes (`K1 || K2`, two 128-bit AES keys).
+pub const AES_SIV_KEY_LEN: u64 = 32u64
+/// Synthetic IV / authentication tag size for AES-SIV in bytes.
+pub const AES_SIV_TAG_LEN: u64 = 16u64
+/// Maximum number of associated-data components accepted by RFC 5297 S2V (`126`).
+pub const AES_SIV_MAX_AD_COUNT: u64 = 126u64
+
+priv const AES_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+]
+
+priv const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36]
+
+@overflow(wrap)
+priv fn gf_xtime(x: u8) -> u8 {
+    let shifted: u8 = (x & 0x7fu8) << 1u8
+    let msb: u8 = x >> 7u8
+    let mask: u8 = (0u8 - msb) & 0x1bu8
+    shifted ^ mask
+}
+
+priv fn aes128_expand_key(key: [u8; 16]) -> Vec<u8> {
+    let rk: Vec<u8> = Vec.filled(176u64, 0u8)
+    for i in 0..16u64 { rk[i] = key[i] }
+
+    let w: u64 = 4u64
+    while w < 44u64 {
+        let prev_off: u64 = (w - 1u64) * 4u64
+        let t0: u8 = rk[prev_off]
+        let t1: u8 = rk[prev_off + 1u64]
+        let t2: u8 = rk[prev_off + 2u64]
+        let t3: u8 = rk[prev_off + 3u64]
+
+        if (w & 3u64) == 0u64 {
+            let rot0: u8 = AES_SBOX[t1.to_u64()] ^ AES_RCON[(w >> 2u64) - 1u64]
+            let rot1: u8 = AES_SBOX[t2.to_u64()]
+            let rot2: u8 = AES_SBOX[t3.to_u64()]
+            let rot3: u8 = AES_SBOX[t0.to_u64()]
+            t0 = rot0
+            t1 = rot1
+            t2 = rot2
+            t3 = rot3
+        }
+
+        let base_off: u64 = (w - 4u64) * 4u64
+        let dst_off: u64 = w * 4u64
+        rk[dst_off] = rk[base_off] ^ t0
+        rk[dst_off + 1u64] = rk[base_off + 1u64] ^ t1
+        rk[dst_off + 2u64] = rk[base_off + 2u64] ^ t2
+        rk[dst_off + 3u64] = rk[base_off + 3u64] ^ t3
+        w += 1u64
+    }
+    rk
+}
+
+priv fn aes128_encrypt_with_rk(rk: [u8], block: [u8; 16]) -> [u8; 16] {
+    let s: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { s[i] = block[i] ^ rk[i] }
+
+    for round in 1u64..11u64 {
+        for i in 0..16u64 { s[i] = AES_SBOX[s[i].to_u64()] }
+
+        let r1: u8 = s[1]
+        s[1] = s[5]
+        s[5] = s[9]
+        s[9] = s[13]
+        s[13] = r1
+
+        let r2a: u8 = s[2]
+        let r2b: u8 = s[6]
+        s[2] = s[10]
+        s[6] = s[14]
+        s[10] = r2a
+        s[14] = r2b
+
+        let r3: u8 = s[15]
+        s[15] = s[11]
+        s[11] = s[7]
+        s[7] = s[3]
+        s[3] = r3
+
+        if round < 10u64 {
+            for col in 0..4u64 {
+                let c: u64 = col * 4u64
+                let a0: u8 = s[c]
+                let a1: u8 = s[c + 1u64]
+                let a2: u8 = s[c + 2u64]
+                let a3: u8 = s[c + 3u64]
+                let xor_all: u8 = a0 ^ a1 ^ a2 ^ a3
+                s[c] = a0 ^ xor_all ^ gf_xtime(a0 ^ a1)
+                s[c + 1u64] = a1 ^ xor_all ^ gf_xtime(a1 ^ a2)
+                s[c + 2u64] = a2 ^ xor_all ^ gf_xtime(a2 ^ a3)
+                s[c + 3u64] = a3 ^ xor_all ^ gf_xtime(a3 ^ a0)
+            }
+        }
+
+        let roff: u64 = round * 16u64
+        for i in 0..16u64 { s[i] = s[i] ^ rk[roff + i] }
+    }
+    s
+}
+
+/// Encrypts a single 16-byte block with FIPS 197 AES-128.
+pub fn aes128_encrypt_block(key: [u8; 16], block: [u8; 16]) -> [u8; 16] {
+    let rk: Vec<u8> = aes128_expand_key(key)
+    let out: [u8; 16] = aes128_encrypt_with_rk(rk.view_of(), block)
+    std.crypto.Wipe.wipe_in_place(mut rk)
+    out
+}
+
+/// GF(2^128) doubling `dbl(S)` per RFC 4493 §2.3 & RFC 5297 §2.3 (`Rb = 0x87`).
+@overflow(wrap)
+priv fn dbl_128(s: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let carry: u8 = 0u8
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        let b: u8 = s[i]
+        out[i] = ((b & 0x7fu8) << 1u8) | carry
+        carry = b >> 7u8
+    }
+    let mask: u8 = (0u8 - carry) & 0x87u8
+    out[15] = out[15] ^ mask
+    out
+}
+
+priv fn xor_block(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = a[i] ^ b[i] }
+    out
+}
+
+priv fn cmac_with_rk(rk: [u8], sub_k1: [u8; 16], sub_k2: [u8; 16], msg: [u8]) -> [u8; 16] {
+    let n_blocks: u64 = if msg.len() == 0u64 { 1u64 } else { (msg.len() + 15u64) / 16u64 }
+    let complete: bool = msg.len() > 0u64 && (msg.len() & 15u64) == 0u64
+
+    let m_last: [u8; 16] = [0u8; 16]
+    let last_off: u64 = (n_blocks - 1u64) * 16u64
+    if complete {
+        for i in 0..16u64 { m_last[i] = msg[last_off + i] ^ sub_k1[i] }
+    } else {
+        let rem: u64 = msg.len() - last_off
+        for i in 0..rem { m_last[i] = msg[last_off + i] }
+        m_last[rem] = 0x80u8
+        for i in 0..16u64 { m_last[i] = m_last[i] ^ sub_k2[i] }
+    }
+
+    let x: [u8; 16] = [0u8; 16]
+    let blk: [u8; 16] = [0u8; 16]
+    for bidx in 0..(n_blocks - 1u64) {
+        let off: u64 = bidx * 16u64
+        for i in 0..16u64 { blk[i] = x[i] ^ msg[off + i] }
+        x = aes128_encrypt_with_rk(rk, blk)
+    }
+    for i in 0..16u64 { blk[i] = x[i] ^ m_last[i] }
+    let tag: [u8; 16] = aes128_encrypt_with_rk(rk, blk)
+
+    std.crypto.Wipe.wipe_in_place(mut m_last)
+    std.crypto.Wipe.wipe_in_place(mut x)
+    std.crypto.Wipe.wipe_in_place(mut blk)
+    tag
+}
+
+/// Computes RFC 4493 AES-128-CMAC over `msg` using 128-bit `key`.
+pub fn aes128_cmac(key: [u8; 16], msg: [u8]) -> [u8; 16] {
+    let rk: Vec<u8> = aes128_expand_key(key)
+    let zero: [u8; 16] = [0u8; 16]
+    let l: [u8; 16] = aes128_encrypt_with_rk(rk.view_of(), zero)
+    let k1: [u8; 16] = dbl_128(l)
+    let k2: [u8; 16] = dbl_128(k1)
+    let tag: [u8; 16] = cmac_with_rk(rk.view_of(), k1, k2, msg)
+    std.crypto.Wipe.wipe_in_place(mut rk)
+    std.crypto.Wipe.wipe_in_place(mut l)
+    std.crypto.Wipe.wipe_in_place(mut k1)
+    std.crypto.Wipe.wipe_in_place(mut k2)
+    tag
+}
+
+/// Computes RFC 5297 §2.4 `S2V(K1, AD_1, ..., AD_m, plaintext)` with pre-expanded `K1`.
+priv fn s2v_with_k1(k1_key: [u8; 16], ad_list: Vec<Vec<u8>>, plaintext: [u8]) -> [u8; 16] fails { Error } {
+    if ad_list.len() > AES_SIV_MAX_AD_COUNT {
+        fail .TooManyAssociatedData { count: ad_list.len() }
+    }
+    let rk: Vec<u8> = aes128_expand_key(k1_key)
+    let zero: [u8; 16] = [0u8; 16]
+    let l: [u8; 16] = aes128_encrypt_with_rk(rk.view_of(), zero)
+    let sub_k1: [u8; 16] = dbl_128(l)
+    let sub_k2: [u8; 16] = dbl_128(sub_k1)
+
+    let d: [u8; 16] = cmac_with_rk(rk.view_of(), sub_k1, sub_k2, zero)
+    for i in 0..ad_list.len() {
+        let ad_mac: [u8; 16] = cmac_with_rk(rk.view_of(), sub_k1, sub_k2, ad_list[i].view_of())
+        let doubled: [u8; 16] = dbl_128(d)
+        d = xor_block(doubled, ad_mac)
+        std.crypto.Wipe.wipe_in_place(mut ad_mac)
+        std.crypto.Wipe.wipe_in_place(mut doubled)
+    }
+
+    let v: [u8; 16] = if plaintext.len() >= 16u64 {
+        // RFC 5297 §2.4: `T = S_n xorend D`
+        let t: Vec<u8> = Vec.with_capacity(plaintext.len())
+        let prefix_len: u64 = plaintext.len() - 16u64
+        for i in 0..prefix_len { t.push(plaintext[i]) }
+        for i in 0..16u64 { t.push(plaintext[prefix_len + i] ^ d[i]) }
+        let res: [u8; 16] = cmac_with_rk(rk.view_of(), sub_k1, sub_k2, t.view_of())
+        std.crypto.Wipe.wipe_in_place(mut t)
+        res
+    } else {
+        // RFC 5297 §2.4: `T = dbl(D) xor pad(S_n)`
+        let doubled: [u8; 16] = dbl_128(d)
+        let padded: [u8; 16] = [0u8; 16]
+        for i in 0..plaintext.len() { padded[i] = plaintext[i] }
+        padded[plaintext.len()] = 0x80u8
+        let t_blk: [u8; 16] = xor_block(doubled, padded)
+        let res: [u8; 16] = cmac_with_rk(rk.view_of(), sub_k1, sub_k2, t_blk)
+        std.crypto.Wipe.wipe_in_place(mut doubled)
+        std.crypto.Wipe.wipe_in_place(mut padded)
+        std.crypto.Wipe.wipe_in_place(mut t_blk)
+        res
+    }
+
+    std.crypto.Wipe.wipe_in_place(mut rk)
+    std.crypto.Wipe.wipe_in_place(mut l)
+    std.crypto.Wipe.wipe_in_place(mut sub_k1)
+    std.crypto.Wipe.wipe_in_place(mut sub_k2)
+    std.crypto.Wipe.wipe_in_place(mut d)
+    v
+}
+
+/// RFC 5297 §2.5 AES-128-CTR with masked IV (`iv[8] &= 0x7f; iv[12] &= 0x7f`) and rightmost
+/// 32-bit big-endian wrapping counter.
+@overflow(wrap)
+priv fn aes128_siv_ctr(k2_key: [u8; 16], v: [u8; 16], input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(input.len(), 0u8)
+    if input.len() == 0u64 { return out }
+
+    let rk: Vec<u8> = aes128_expand_key(k2_key)
+    let ctr: [u8; 16] = v
+    ctr[8] = ctr[8] & 0x7fu8
+    ctr[12] = ctr[12] & 0x7fu8
+
+    let off: u64 = 0u64
+    while off < input.len() {
+        let ks: [u8; 16] = aes128_encrypt_with_rk(rk.view_of(), ctr)
+        let rem: u64 = input.len() - off
+        let take: u64 = if rem > 16u64 { 16u64 } else { rem }
+        for j in 0..take {
+            out[off + j] = input[off + j] ^ ks[j]
+        }
+        std.crypto.Wipe.wipe_in_place(mut ks)
+        off += take
+
+        // Increment rightmost 32-bit big-endian counter modulo 2^32 (RFC 5297 §2.5).
+        let c32: u32 = std.bytes.load_u32_be(ctr, 12u64) + 1u32
+        ctr[12] = ((c32 >> 24u32) & 0xffu32).to_u8()
+        ctr[13] = ((c32 >> 16u32) & 0xffu32).to_u8()
+        ctr[14] = ((c32 >> 8u32) & 0xffu32).to_u8()
+        ctr[15] = (c32 & 0xffu32).to_u8()
+    }
+
+    std.crypto.Wipe.wipe_in_place(mut rk)
+    std.crypto.Wipe.wipe_in_place(mut ctr)
+    out
+}
+
+priv fn split_siv_key(key32: [u8; 32]) -> ([u8; 16], [u8; 16]) {
+    let k1: [u8; 16] = [0u8; 16]
+    let k2: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        k1[i] = key32[i]
+        k2[i] = key32[16u64 + i]
+    }
+    (k1, k2)
+}
+
+/// RFC 5297 §2.6 `AES-SIV-CMAC-256` authenticated encryption over `ad_list` and `plaintext`.
+///
+/// Returns `V (16-byte synthetic IV / tag) || C (ciphertext, same length as `plaintext`)`.
+pub fn aes_siv_encrypt(
+    key32: [u8; 32],
+    ad_list: Vec<Vec<u8>>,
+    plaintext: [u8],
+) -> Vec<u8> fails { Error } {
+    let (k1, k2): ([u8; 16], [u8; 16]) = split_siv_key(key32)
+    let v_res = try s2v_with_k1(k1, ad_list, plaintext)
+    std.crypto.Wipe.wipe_in_place(mut k1)
+    let v: [u8; 16] = match v_res {
+        .Ok(val) => val,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut k2)
+            fail e
+        },
+    }
+    let ct: Vec<u8> = aes128_siv_ctr(k2, v, plaintext)
+    std.crypto.Wipe.wipe_in_place(mut k2)
+
+    let out: Vec<u8> = Vec.with_capacity(AES_SIV_TAG_LEN + ct.len())
+    for i in 0..16u64 { out.push(v[i]) }
+    for i in 0..ct.len() { out.push(ct[i]) }
+    std.crypto.Wipe.wipe_in_place(mut v)
+    out
+}
+
+/// RFC 5297 §2.7 `AES-SIV-CMAC-256` authenticated decryption over `ad_list` and `ciphertext` (`V || C`).
+///
+/// Verifies the synthetic IV in constant time (`std.crypto.ct_eq`) and wipes candidate plaintext
+/// in place on any verification failure before failing [[Error.AuthFailed]].
+pub fn aes_siv_decrypt(
+    key32: [u8; 32],
+    ad_list: Vec<Vec<u8>>,
+    ciphertext: [u8],
+) -> Vec<u8> fails { Error } {
+    if ciphertext.len() < AES_SIV_TAG_LEN { fail .AuthFailed }
+    if ad_list.len() > AES_SIV_MAX_AD_COUNT {
+        fail .TooManyAssociatedData { count: ad_list.len() }
+    }
+
+    let (k1, k2): ([u8; 16], [u8; 16]) = split_siv_key(key32)
+    let v: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { v[i] = ciphertext[i] }
+
+    let plain: Vec<u8> = aes128_siv_ctr(k2, v, ciphertext[AES_SIV_TAG_LEN..ciphertext.len()])
+    std.crypto.Wipe.wipe_in_place(mut k2)
+
+    let t_res = try s2v_with_k1(k1, ad_list, plain.view_of())
+    std.crypto.Wipe.wipe_in_place(mut k1)
+    let t: [u8; 16] = match t_res {
+        .Ok(val) => val,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut plain)
+            std.crypto.Wipe.wipe_in_place(mut v)
+            fail e
+        },
+    }
+
+    let ok: bool = std.crypto.ct_eq(t, v)
+    std.crypto.Wipe.wipe_in_place(mut t)
+    std.crypto.Wipe.wipe_in_place(mut v)
+    if !ok {
+        std.crypto.Wipe.wipe_in_place(mut plain)
+        fail .AuthFailed
+    }
+    plain
+}
+
+/// RFC 5297 §6.1 `AEAD_AES_SIV_CMAC_256` seal wrapper passing `[ad, nonce]` as S2V associated data.
+pub fn aes_siv_aead_seal(
+    key32: [u8; 32],
+    nonce: [u8],
+    ad: [u8],
+    plaintext: [u8],
+) -> Vec<u8> fails { Error } {
+    if nonce.len() == 0u64 { fail .InvalidNonceLength { len: 0u64 } }
+    let ad_list: Vec<Vec<u8>> = [copy_slice_to_vec(ad), copy_slice_to_vec(nonce)]
+    aes_siv_encrypt(key32, ad_list, plaintext)?
+}
+
+/// RFC 5297 §6.1 `AEAD_AES_SIV_CMAC_256` open wrapper passing `[ad, nonce]` as S2V associated data.
+pub fn aes_siv_aead_open(
+    key32: [u8; 32],
+    nonce: [u8],
+    ad: [u8],
+    ciphertext: [u8],
+) -> Vec<u8> fails { Error } {
+    if nonce.len() == 0u64 { fail .InvalidNonceLength { len: 0u64 } }
+    let ad_list: Vec<Vec<u8>> = [copy_slice_to_vec(ad), copy_slice_to_vec(nonce)]
+    aes_siv_decrypt(key32, ad_list, ciphertext)?
+}

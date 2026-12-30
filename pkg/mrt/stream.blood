@@ -1,0 +1,137 @@
+/// Incremental streaming MRT decoder backed by `std.bytes.Bytes.consume`, with bounded
+/// record/buffer limits and automatic `PEER_INDEX_TABLE` tracking (`namespace net.mrt`).
+/// Pure `needs {}`, zero FFI.
+namespace net.mrt
+
+/// Incremental sans-I/O MRT stream reader.
+///
+/// Feed arbitrary byte chunks via [[Reader.push]] / [[Reader.push_checked]] and drain complete
+/// records via [[Reader.next_record]]. Whenever a `TABLE_DUMP_V2` `PEER_INDEX_TABLE` record is
+/// decoded, `Reader` updates its active peer table automatically for subsequent RIB lookups.
+pub struct Reader {
+    priv buf: std.bytes.Bytes,
+    priv max_record_len: u64,
+    priv max_buffer_len: u64,
+    priv active_peer_table: Option<PeerIndexTable>,
+}
+
+/// Creates a new [[Reader]] with default limits (`DEFAULT_MAX_RECORD_LEN`, `DEFAULT_MAX_BUFFER_LEN`).
+pub fn Reader.new() -> Reader {
+    Reader {
+        buf: std.bytes.Bytes.new(),
+        max_record_len: DEFAULT_MAX_RECORD_LEN,
+        max_buffer_len: DEFAULT_MAX_BUFFER_LEN,
+        active_peer_table: .None,
+    }
+}
+
+/// Creates a new [[Reader]] enforcing `max_record_len` as the maximum MRT record payload length.
+pub fn Reader.with_max_record_len(max_record_len: u64) -> Reader {
+    let min_buf: u64 = if max_record_len <= std.u64.MAX - COMMON_HEADER_LEN {
+        max_record_len + COMMON_HEADER_LEN
+    } else {
+        std.u64.MAX
+    }
+    let max_buffer_len: u64 = if min_buf > DEFAULT_MAX_BUFFER_LEN {
+        min_buf
+    } else {
+        DEFAULT_MAX_BUFFER_LEN
+    }
+    Reader {
+        buf: std.bytes.Bytes.new(),
+        max_record_len,
+        max_buffer_len,
+        active_peer_table: .None,
+    }
+}
+
+/// Creates a new [[Reader]] with explicit `max_record_len` and `max_buffer_len` caps.
+/// Clamps `max_buffer_len` up to at least `COMMON_HEADER_LEN + max_record_len` so valid records
+/// up to `max_record_len` can never deadlock on `push_checked`.
+pub fn Reader.with_limits(max_record_len: u64, max_buffer_len: u64) -> Reader {
+    let min_buf: u64 = std.u64.saturating_add(COMMON_HEADER_LEN, max_record_len)
+    let eff_buf: u64 = if max_buffer_len < min_buf { min_buf } else { max_buffer_len }
+    Reader {
+        buf: std.bytes.Bytes.new(),
+        max_record_len,
+        max_buffer_len: eff_buf,
+        active_peer_table: .None,
+    }
+}
+
+/// Appends raw bytes from an MRT stream or file chunk into `r`.
+pub fn Reader.push(mut r: Reader, chunk: [u8]) {
+    r.buf.push_bytes(chunk)
+}
+
+/// Appends raw bytes into `r`, failing `Error.BufferOverflow` if `max_buffer_len` would be exceeded.
+pub fn Reader.push_checked(mut r: Reader, chunk: [u8]) fails { Error } {
+    if chunk.len() > r.max_buffer_len || r.buf.len() > r.max_buffer_len - chunk.len() {
+        fail .BufferOverflow
+    }
+    r.buf.push_bytes(chunk)
+}
+
+/// Returns the number of unconsumed bytes currently buffered in `r`.
+pub fn Reader.buffered_len(r: Reader) -> u64 {
+    r.buf.len()
+}
+
+/// Returns `true` if `r` has no buffered bytes remaining.
+pub fn Reader.is_empty(r: Reader) -> bool {
+    r.buf.is_empty()
+}
+
+/// Clears buffered bytes without dropping the active [[PeerIndexTable]].
+pub fn Reader.clear_buffer(mut r: Reader) {
+    r.buf.clear()
+}
+
+/// Returns a copy of the most recently decoded `PEER_INDEX_TABLE`, if any.
+pub fn Reader.peer_table(r: Reader) -> Option<PeerIndexTable> {
+    if r.active_peer_table is .Some(tbl) {
+        return .Some(tbl.clone())
+    }
+    .None
+}
+
+/// Resolves `peer_index` against the reader's active `PEER_INDEX_TABLE`.
+pub fn Reader.resolve_peer(r: Reader, peer_index: u16) -> Option<PeerEntry> {
+    let .Some(tbl) = r.active_peer_table else { return .None }
+    tbl.resolve_peer(peer_index)
+}
+
+/// Decodes and consumes the next complete MRT [[Record]] from `r`.
+///
+/// Returns `.None` when fewer bytes than a full record are buffered. Header bounds
+/// (`max_record_len`, `_ET` minimum length, and `_ET` microsecond range) are validated as soon
+/// as the header bytes arrive so oversized or malformed streams fail immediately without buffering
+/// the declared payload.
+pub fn Reader.next_record(mut r: Reader) -> Option<Record> fails { Error } {
+    let data: [u8] = r.buf.view_of()
+    if data.len() < COMMON_HEADER_LEN { return .None }
+    let opts: DecodeOptions = DecodeOptions { max_record_len: r.max_record_len }
+    let record_type: u16 = std.bytes.load_u16_be(data, 4u64)
+    let length: u64 = std.bytes.load_u32_be(data, 8u64).to_u64()
+    if length > r.max_record_len {
+        fail .RecordTooLarge { length, max: r.max_record_len }
+    }
+    if is_extended_timestamp_type(record_type) {
+        if length < 4u64 { fail .BadLength }
+        if data.len() < EXTENDED_HEADER_LEN { return .None }
+        let us: u32 = std.bytes.load_u32_be(data, COMMON_HEADER_LEN)
+        if us >= MICROS_PER_SECOND { fail .BadMicroseconds { got: us } }
+    }
+    let total_len: u64 = COMMON_HEADER_LEN + length
+    if data.len() < total_len { return .None }
+
+    // Header validation passed and the full record frame is buffered: always consume `total_len`
+    // bytes even if body decoding fails so callers can skip corrupt records and keep reading.
+    let res = try decode_record_with(data[0..total_len], opts)
+    r.buf.consume(total_len)
+    let (rec, _): (Record, u64) = res?
+    if rec.payload is .PeerIndexTable(tbl) {
+        r.active_peer_table = .Some(tbl.clone())
+    }
+    .Some(move rec)
+}

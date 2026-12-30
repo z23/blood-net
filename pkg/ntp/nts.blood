@@ -1,0 +1,2003 @@
+/// RFC 8915 Network Time Security (NTS): NTS keys, RFC 8915 §6 cookie sealing, §5 NTPv4
+/// extension field protection/unprotection, §4 NTS-KE wire codec & coalesced TLS record framer,
+/// and linear TLS 1.3 [[NtsKeClient]] / [[NtsKeServer]] (`namespace net.ntp`).
+///
+/// Zero FFI, zero `std.Unsafe`, explicit `tls.Tls` capability on all NTS-KE TLS 1.3 operations.
+///
+/// Upstream gap note (`GAP-TLS-EKM` — `anomalyco/blood#2227`, `anomalyco/blood#10561`):
+/// Blood `0.0.28`'s `tls.io.Stream` does not yet expose RFC 8446 §7.5 `export_keying_material`.
+/// [[nts_ekm_context]] constructs the exact RFC 8915 §4.3 5-byte exporter context for
+/// [[NTS_EKM_LABEL]] (`"EXPORTER-network-time-security"`), and [[NtsKeResponse.into_session]]
+/// accepts caller-supplied / EKM-derived [[NtsKeys]] cleanly so callers can plug in exported
+/// C2S/S2C keys as soon as upstream `tls.io.Stream.export_keying_material` lands.
+namespace net.ntp
+
+/// Key direction for RFC 8915 §4.3 TLS 1.3 Exporter context derivation.
+@derive(std.Eq, std.Show, Copy)
+pub enum NtsKeyDirection {
+    /// Client-to-Server key (`0x00`).
+    ClientToServer,
+    /// Server-to-Client key (`0x01`).
+    ServerToClient,
+}
+
+/// Builds the exact 5-byte RFC 8915 §4.3 TLS 1.3 Exporter context for [[NTS_EKM_LABEL]]:
+/// `next_protocol (2B BE) || aead_algorithm (2B BE) || direction (0x00 C2S | 0x01 S2C)`.
+///
+/// Used with RFC 8446 §7.5 `export_keying_material(NTS_EKM_LABEL, ctx, 32)` once upstream
+/// `GAP-TLS-EKM` (`anomalyco/blood#2227`, `#10561`) exposes TLS exporter APIs on `tls.io.Stream`.
+pub fn nts_ekm_context(
+    next_protocol: u16,
+    aead_algorithm: u16,
+    direction: NtsKeyDirection,
+) -> [u8; 5] {
+    let dir_byte: u8 = match direction {
+        .ClientToServer => NTS_EKM_CTX_C2S,
+        .ServerToClient => NTS_EKM_CTX_S2C,
+    }
+    [
+        ((next_protocol >> 8u16) & 0xffu16).to_u8(),
+        (next_protocol & 0xffu16).to_u8(),
+        ((aead_algorithm >> 8u16) & 0xffu16).to_u8(),
+        (aead_algorithm & 0xffu16).to_u8(),
+        dir_byte,
+    ]
+}
+
+// --- NTS Keys, Server Cookie Key, & Session State (Redacted Show + Wipe) ---
+
+/// RFC 8915 §4.3 symmetric C2S/S2C key pair for `AEAD_AES_SIV_CMAC_256` (32 bytes each).
+///
+/// `std.Show` redacts both keys; call [[NtsKeys.wipe]] to zeroize key material in place.
+@derive(std.Eq, Copy)
+pub struct NtsKeys {
+    pub c2s: [u8; 32],
+    pub s2c: [u8; 32],
+}
+
+pub impl std.Show for NtsKeys {
+    fn show(_k: NtsKeys, mut out: str) {
+        out.push("NtsKeys { c2s: <redacted>, s2c: <redacted> }")
+    }
+}
+
+/// Zeroizes both `c2s` and `s2c` key arrays in place via `std.crypto.Wipe.wipe_in_place`.
+pub fn NtsKeys.wipe(mut k: NtsKeys) {
+    std.crypto.Wipe.wipe_in_place(mut k.c2s)
+    std.crypto.Wipe.wipe_in_place(mut k.s2c)
+}
+
+/// Server-side master key for sealing and unsealing RFC 8915 §6 NTS cookies via AES-SIV-CMAC-256.
+@derive(std.Eq, Copy)
+pub struct NtsCookieKey {
+    pub key_id: u32,
+    pub key: [u8; 32],
+}
+
+pub impl std.Show for NtsCookieKey {
+    fn show(k: NtsCookieKey, mut out: str) {
+        out.push("NtsCookieKey { key_id: ")
+        std.Show.show(k.key_id, mut out)
+        out.push(", key: <redacted> }")
+    }
+}
+
+/// Zeroizes `k.key` in place via `std.crypto.Wipe.wipe_in_place`.
+pub fn NtsCookieKey.wipe(mut k: NtsCookieKey) {
+    std.crypto.Wipe.wipe_in_place(mut k.key)
+}
+
+/// Exact wire size of a sealed RFC 8915 §6 NTS cookie produced by [[seal_nts_cookie]]:
+/// `4B key_id + 16B nonce + 16B SIV tag + 68B plaintext = 104 bytes` (4-byte aligned).
+pub const NTS_SEALED_COOKIE_LEN: u64 = 104u64
+
+/// Seals `(aead_alg, keys)` into an authenticated, encrypted 104-byte RFC 8915 §6 NTS cookie
+/// under `cookie_key` using `AEAD_AES_SIV_CMAC_256`.
+pub fn seal_nts_cookie(
+    cookie_key: NtsCookieKey,
+    aead_alg: u16,
+    keys: NtsKeys,
+    nonce: [u8; 16],
+) -> Vec<u8> fails { Error } {
+    let ad: [u8; 4] = [
+        ((cookie_key.key_id >> 24u32) & 0xffu32).to_u8(),
+        ((cookie_key.key_id >> 16u32) & 0xffu32).to_u8(),
+        ((cookie_key.key_id >> 8u32) & 0xffu32).to_u8(),
+        (cookie_key.key_id & 0xffu32).to_u8(),
+    ]
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(68u64)
+    push_u16_be(mut plain, aead_alg)
+    push_u16_be(mut plain, 0u16)
+    plain.push_bytes(keys.c2s)
+    plain.push_bytes(keys.s2c)
+
+    let ct_res = try aes_siv_aead_seal(cookie_key.key, nonce, ad, plain.view_of())
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    let ct: Vec<u8> = ct_res?
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(NTS_SEALED_COOKIE_LEN)
+    out.push_bytes(ad)
+    out.push_bytes(nonce)
+    out.push_bytes(ct.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Unseals and authenticates an RFC 8915 §6 NTS cookie using `cookie_key`, returning
+/// `(aead_alg, NtsKeys)` or failing [[Error.AuthFailed]].
+pub fn open_nts_cookie(
+    cookie_key: NtsCookieKey,
+    cookie: [u8],
+) -> (u16, NtsKeys) fails { Error } {
+    if cookie.len() != NTS_SEALED_COOKIE_LEN { fail .AuthFailed }
+    let key_id: u32 = std.bytes.load_u32_be(cookie, 0u64)
+    if key_id != cookie_key.key_id { fail .AuthFailed }
+    let ad: [u8] = cookie[0u64..4u64]
+    let nonce: [u8] = cookie[4u64..20u64]
+    let ct: [u8] = cookie[20u64..NTS_SEALED_COOKIE_LEN]
+
+    let plain: Vec<u8> = aes_siv_aead_open(cookie_key.key, nonce, ad, ct)?
+    if plain.len() != 68u64 || plain[2] != 0u8 || plain[3] != 0u8 {
+        std.crypto.Wipe.wipe_in_place(mut plain)
+        fail .AuthFailed
+    }
+    let aead_alg: u16 = std.bytes.load_u16_be(plain.view_of(), 0u64)
+    let c2s: [u8; 32] = [0u8; 32]
+    let s2c: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        c2s[i] = plain[4u64 + i]
+        s2c[i] = plain[36u64 + i]
+    }
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    (aead_alg, NtsKeys { c2s, s2c })
+}
+
+/// Active client-side RFC 8915 NTS session holding negotiated NTP server endpoint, AEAD ID,
+/// C2S/S2C keys, and single-use cookie pool (capped at [[MAX_NTS_COOKIES]] = 8).
+@derive(std.Eq)
+pub struct NtsSession {
+    pub ntp_server: str,
+    pub ntp_port: u16 = PORT_NTP,
+    pub aead_algorithm: u16 = NTSKE_AEAD_AES_SIV_CMAC_256,
+    pub keys: NtsKeys,
+    pub cookies: Vec<Vec<u8>> = [],
+}
+
+pub impl std.Show for NtsSession {
+    fn show(s: NtsSession, mut out: str) {
+        out.push("NtsSession { ntp_server: \"")
+        out.push(s.ntp_server)
+        out.push("\", ntp_port: ")
+        std.Show.show(s.ntp_port, mut out)
+        out.push(", aead_algorithm: ")
+        std.Show.show(s.aead_algorithm, mut out)
+        out.push(", keys: <redacted>, cookie_count: ")
+        std.Show.show(s.cookies.len(), mut out)
+        out.push(" }")
+    }
+}
+
+/// Returns the number of unused NTS cookies currently stored in `s`.
+pub fn NtsSession.cookie_count(s: NtsSession) -> u64 { s.cookies.len() }
+
+/// Removes and returns one cookie for the next NTS request (RFC 8915 §5.4 forbids cookie reuse).
+pub fn NtsSession.take_cookie(mut s: NtsSession) -> Option<Vec<u8>> {
+    if s.cookies.is_empty() { return .None }
+    match try s.cookies.pop() {
+        .Ok(c) => .Some(move c),
+        .Err(_) => .None,
+    }
+}
+
+/// Stores freshly received NTS cookies in `s` up to [[MAX_NTS_COOKIES]] (8), wiping any excess
+/// (and zeroizing the caller's temporary cookie buffers).
+pub fn NtsSession.push_cookies(mut s: NtsSession, mut new_cookies: Vec<Vec<u8>>) {
+    for i in 0..new_cookies.len() {
+        if s.cookies.len() < MAX_NTS_COOKIES {
+            s.cookies.push(new_cookies[i].clone())
+        }
+        std.crypto.Wipe.wipe_in_place(mut new_cookies[i])
+    }
+    new_cookies.clear()
+}
+
+/// Returns the number of `EXT_NTS_COOKIE_PLACEHOLDER` extension fields to include in the next
+/// request (after popping one cookie) so the server replenishes `s` up to [[MAX_NTS_COOKIES]].
+pub fn NtsSession.desired_placeholders(s: NtsSession) -> u8 {
+    // Server returns 1 cookie for the Cookie EF plus 1 per Placeholder EF.
+    let target_after_send: u64 = MAX_NTS_COOKIES - 1u64
+    if s.cookies.len() >= target_after_send {
+        0u8
+    } else {
+        (target_after_send - s.cookies.len()).to_u8()
+    }
+}
+
+/// Zeroizes `s.keys` and all stored cookies in place and empties the cookie pool.
+pub fn NtsSession.wipe(mut s: NtsSession) {
+    s.keys.wipe()
+    for i in 0..s.cookies.len() {
+        std.crypto.Wipe.wipe_in_place(mut s.cookies[i])
+    }
+    s.cookies.clear()
+}
+
+// --- RFC 8915 §5 NTS Extension Field Protection & Unprotection ---
+
+/// Result of verifying and decrypting an RFC 8915 NTS server reply via [[unprotect_nts_packet]].
+@derive(std.Eq)
+pub struct NtsUnprotected {
+    pub packet: Packet,
+    pub unique_id: Vec<u8>,
+    pub encrypted_extensions: Vec<ExtensionField>,
+    pub new_cookies: Vec<Vec<u8>>,
+}
+
+pub impl std.Show for NtsUnprotected {
+    fn show(u: NtsUnprotected, mut out: str) {
+        out.push("NtsUnprotected { packet: ")
+        std.Show.show(u.packet, mut out)
+        out.push(", unique_id_len: ")
+        std.Show.show(u.unique_id.len(), mut out)
+        out.push(", encrypted_extensions: ")
+        std.Show.show(u.encrypted_extensions.len(), mut out)
+        out.push(", new_cookies: ")
+        std.Show.show(u.new_cookies.len(), mut out)
+        out.push(" }")
+    }
+}
+
+/// Result of verifying and decrypting an RFC 8915 NTS client request on the server side.
+@derive(std.Eq)
+pub struct NtsRequestUnprotected {
+    pub packet: Packet,
+    pub unique_id: Vec<u8>,
+    pub cookie: Vec<u8>,
+    pub placeholder_count: u8,
+    pub encrypted_extensions: Vec<ExtensionField>,
+}
+
+pub impl std.Show for NtsRequestUnprotected {
+    fn show(u: NtsRequestUnprotected, mut out: str) {
+        out.push("NtsRequestUnprotected { packet: ")
+        std.Show.show(u.packet, mut out)
+        out.push(", unique_id_len: ")
+        std.Show.show(u.unique_id.len(), mut out)
+        out.push(", cookie_len: ")
+        std.Show.show(u.cookie.len(), mut out)
+        out.push(", placeholder_count: ")
+        std.Show.show(u.placeholder_count, mut out)
+        out.push(" }")
+    }
+}
+
+priv fn build_nts_aead_ef_body(nonce: [u8], ciphertext: [u8]) -> Vec<u8> fails { Error } {
+    if nonce.len() == 0u64 || nonce.len() > 0xffffu64 {
+        fail .InvalidNonceLength { len: nonce.len() }
+    }
+    if ciphertext.len() < AES_SIV_TAG_LEN || ciphertext.len() > 0xffffu64 {
+        fail .InvalidNtsPacket { detail: "invalid AEAD ciphertext length" }
+    }
+    let nonce_padded: u64 = pad4_len(nonce.len())
+    let ct_padded: u64 = pad4_len(ciphertext.len())
+    let body_len: u64 = 4u64 + nonce_padded + ct_padded
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    push_u16_be(mut body, nonce.len().to_u16())
+    push_u16_be(mut body, ciphertext.len().to_u16())
+    body.push_bytes(nonce)
+    for _ in 0..(nonce_padded - nonce.len()) { body.push_byte(0u8) }
+    body.push_bytes(ciphertext)
+    for _ in 0..(ct_padded - ciphertext.len()) { body.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move body)
+}
+
+priv fn encode_encrypted_ef_into(ef: ExtensionField, mut out: std.bytes.Bytes) fails { Error } {
+    let raw_len: u64 = 4u64 + ef.body.len()
+    let total_len: u64 = pad4_len(raw_len)
+    if total_len > 0xfffcu64 {
+        fail .InvalidExtensionField { detail: "encrypted extension field exceeds 65532 bytes" }
+    }
+    push_u16_be(mut out, ef.field_type)
+    push_u16_be(mut out, total_len.to_u16())
+    out.push_bytes(ef.body.view_of())
+    for _ in 0..(total_len - raw_len) { out.push_byte(0u8) }
+}
+
+priv fn decode_encrypted_efs(plain: [u8]) -> (Vec<ExtensionField>, Vec<Vec<u8>>) fails { Error } {
+    if (plain.len() & 3u64) != 0u64 {
+        fail .InvalidNtsPacket { detail: "decrypted extension fields are not 4-byte aligned" }
+    }
+    let efs: Vec<ExtensionField> = []
+    let cookies: Vec<Vec<u8>> = []
+    let off: u64 = 0u64
+    while off < plain.len() {
+        let rem: u64 = plain.len() - off
+        if rem < 4u64 { fail .Truncated }
+        let ftype: u16 = std.bytes.load_u16_be(plain, off)
+        let flen: u64 = std.bytes.load_u16_be(plain, off + 2u64).to_u64()
+        if flen < 4u64 || (flen & 3u64) != 0u64 || flen > rem {
+            fail .InvalidNtsPacket { detail: "malformed encrypted extension field length" }
+        }
+        let body: Vec<u8> = copy_slice_to_vec(plain[(off + 4u64)..(off + flen)])
+        if ftype == EXT_NTS_COOKIE {
+            if body.is_empty() {
+                fail .InvalidNtsPacket { detail: "empty encrypted NTS Cookie extension field" }
+            }
+            cookies.push(body.clone())
+        }
+        efs.push(ExtensionField { field_type: ftype, body })
+        off += flen
+    }
+    (efs, cookies)
+}
+
+priv fn locate_nts_aead_ef(wire: [u8]) -> (Packet, u64, Vec<u8>) fails { Error } {
+    if wire.len() < HEADER_LEN { fail .Truncated }
+    if ((wire.len() - HEADER_LEN) & 3u64) != 0u64 {
+        fail .InvalidNtsPacket { detail: "NTS packet is not 4-byte aligned" }
+    }
+    let pkt: Packet = decode_packet(wire)?
+    if pkt.mac is .Some(_) {
+        fail .InvalidNtsPacket { detail: "legacy MAC is forbidden on NTS packets" }
+    }
+
+    let off: u64 = HEADER_LEN
+    let aead_off: Option<u64> = .None
+    let aead_body: Vec<u8> = []
+    while off < wire.len() {
+        let rem: u64 = wire.len() - off
+        if rem < MIN_EF_LEN {
+            fail .InvalidNtsPacket { detail: "malformed extension field framing" }
+        }
+        let ftype: u16 = std.bytes.load_u16_be(wire, off)
+        let flen: u64 = std.bytes.load_u16_be(wire, off + 2u64).to_u64()
+        if flen < MIN_EF_LEN || (flen & 3u64) != 0u64 || flen > rem {
+            fail .InvalidNtsPacket { detail: "invalid extension field length in NTS packet" }
+        }
+        if ftype == EXT_NTS_AEAD {
+            if aead_off is .Some(_) {
+                fail .InvalidNtsPacket { detail: "duplicate NTS Authenticator extension field" }
+            }
+            if off + flen != wire.len() {
+                fail .InvalidNtsPacket { detail: "unauthenticated trailing fields after NTS Authenticator" }
+            }
+            aead_off = .Some(off)
+            aead_body = copy_slice_to_vec(wire[(off + 4u64)..(off + flen)])
+        }
+        off += flen
+    }
+    let .Some(found_off) = aead_off else {
+        fail .InvalidNtsPacket { detail: "missing NTS Authenticator extension field (0x0404)" }
+    }
+    (pkt, found_off, aead_body)
+}
+
+priv fn parse_nts_aead_body(body: [u8]) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    if body.len() < 4u64 {
+        fail .InvalidNtsPacket { detail: "truncated NTS Authenticator body" }
+    }
+    let nonce_len: u64 = std.bytes.load_u16_be(body, 0u64).to_u64()
+    let ct_len: u64 = std.bytes.load_u16_be(body, 2u64).to_u64()
+    if nonce_len == 0u64 {
+        fail .InvalidNonceLength { len: 0u64 }
+    }
+    if ct_len < AES_SIV_TAG_LEN {
+        fail .InvalidNtsPacket { detail: "NTS Authenticator ciphertext shorter than 16-byte SIV tag" }
+    }
+    let nonce_padded: u64 = pad4_len(nonce_len)
+    let ct_padded: u64 = pad4_len(ct_len)
+    if 4u64 + nonce_padded + ct_padded > body.len() {
+        fail .InvalidNtsPacket { detail: "NTS Authenticator nonce/ciphertext exceeds extension field body" }
+    }
+    let nonce: Vec<u8> = copy_slice_to_vec(body[4u64..(4u64 + nonce_len)])
+    let ct_start: u64 = 4u64 + nonce_padded
+    let ct: Vec<u8> = copy_slice_to_vec(body[ct_start..(ct_start + ct_len)])
+    (nonce, ct)
+}
+
+/// Extracts the `EXT_NTS_UNIQUE_ID` extension field body from `pkt`, if present.
+pub fn extract_nts_unique_id(pkt: Packet) -> Option<Vec<u8>> {
+    for i in 0..pkt.extensions.len() {
+        if pkt.extensions[i].field_type == EXT_NTS_UNIQUE_ID {
+            return .Some(pkt.extensions[i].body.clone())
+        }
+    }
+    .None
+}
+
+priv fn extract_single_nts_unique_id(pkt: Packet) -> Option<Vec<u8>> {
+    let found: Option<Vec<u8>> = .None
+    for i in 0..pkt.extensions.len() {
+        if pkt.extensions[i].field_type == EXT_NTS_UNIQUE_ID {
+            if found is .Some(_) {
+                return .None
+            }
+            found = .Some(pkt.extensions[i].body.clone())
+        }
+    }
+    found
+}
+
+/// Protects a client NTPv4 request packet per RFC 8915 §5 using `keys.c2s` and `AEAD_AES_SIV_CMAC_256`.
+///
+/// Appends `EXT_NTS_UNIQUE_ID (0x0104)`, `EXT_NTS_COOKIE (0x0204)`, `placeholders` copies of
+/// `EXT_NTS_COOKIE_PLACEHOLDER (0x0304)`, and `EXT_NTS_AEAD (0x0404)` authenticating the entire
+/// 48-byte NTP header and all preceding extension fields as associated data.
+pub fn protect_nts_packet(
+    pkt: Packet,
+    keys: NtsKeys,
+    unique_id: [u8],
+    cookie: [u8],
+    placeholders: u8,
+    nonce: [u8],
+) -> Vec<u8> fails { Error } {
+    if pkt.mac is .Some(_) {
+        fail .InvalidNtsPacket { detail: "cannot combine legacy MAC with NTS" }
+    }
+    if unique_id.len() < 32u64 {
+        fail .InvalidNtsPacket { detail: "NTS Unique Identifier must be at least 32 bytes (RFC 8915 §5.3)" }
+    }
+    if (unique_id.len() & 3u64) != 0u64 {
+        fail .InvalidExtensionField { detail: "NTS Unique Identifier length must be a multiple of 4 bytes (RFC 8915 §5.3)" }
+    }
+    if cookie.len() < 12u64 {
+        fail .InvalidNtsPacket { detail: "NTS cookie must be at least 12 bytes" }
+    }
+    if placeholders > 7u8 {
+        fail .InvalidNtsPacket { detail: "NTS cookie placeholders must be <= 7 (max 8 cookies total)" }
+    }
+    if nonce.len() < 16u64 {
+        fail .InvalidNonceLength { len: nonce.len() }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    encode_header_into(pkt, mut out)?
+    for i in 0..pkt.extensions.len() {
+        encode_ef_into(pkt.extensions[i], MIN_EF_LEN, mut out)?
+    }
+
+    encode_ef_into(
+        ExtensionField { field_type: EXT_NTS_UNIQUE_ID, body: copy_slice_to_vec(unique_id) },
+        MIN_EF_LEN,
+        mut out,
+    )?
+    encode_ef_into(
+        ExtensionField { field_type: EXT_NTS_COOKIE, body: copy_slice_to_vec(cookie) },
+        MIN_EF_LEN,
+        mut out,
+    )?
+    let ph_len: u64 = pad4_len(cookie.len())
+    for _ in 0..placeholders.to_u64() {
+        encode_ef_into(
+            ExtensionField { field_type: EXT_NTS_COOKIE_PLACEHOLDER, body: Vec.filled(ph_len, 0u8) },
+            MIN_EF_LEN,
+            mut out,
+        )?
+    }
+
+    let ct: Vec<u8> = aes_siv_aead_seal(keys.c2s, nonce, out.view_of(), b"")?
+    let aead_body: Vec<u8> = build_nts_aead_ef_body(nonce, ct.view_of())?
+    encode_ef_into(
+        ExtensionField { field_type: EXT_NTS_AEAD, body: aead_body },
+        MIN_LAST_EF_NO_MAC_LEN,
+        mut out,
+    )?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Protects a server NTPv4 reply packet per RFC 8915 §5 using `keys.s2c` and `AEAD_AES_SIV_CMAC_256`.
+///
+/// Echoes `EXT_NTS_UNIQUE_ID (0x0104)` unencrypted, encrypts `new_cookies` as `EXT_NTS_COOKIE (0x0204)`
+/// extension fields inside `EXT_NTS_AEAD (0x0404)`, and authenticates the full 48-byte header plus
+/// preceding unencrypted extension fields as associated data.
+pub fn protect_nts_response(
+    pkt: Packet,
+    keys: NtsKeys,
+    unique_id: [u8],
+    new_cookies: Vec<Vec<u8>>,
+    nonce: [u8],
+) -> Vec<u8> fails { Error } {
+    if pkt.mac is .Some(_) {
+        fail .InvalidNtsPacket { detail: "cannot combine legacy MAC with NTS" }
+    }
+    if unique_id.len() < 32u64 {
+        fail .InvalidNtsPacket { detail: "NTS Unique Identifier must be at least 32 bytes" }
+    }
+    if (unique_id.len() & 3u64) != 0u64 {
+        fail .InvalidExtensionField { detail: "NTS Unique Identifier length must be a multiple of 4 bytes (RFC 8915 §5.3)" }
+    }
+    if nonce.len() < 16u64 {
+        fail .InvalidNonceLength { len: nonce.len() }
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    encode_header_into(pkt, mut out)?
+    for i in 0..pkt.extensions.len() {
+        encode_ef_into(pkt.extensions[i], MIN_EF_LEN, mut out)?
+    }
+    encode_ef_into(
+        ExtensionField { field_type: EXT_NTS_UNIQUE_ID, body: copy_slice_to_vec(unique_id) },
+        MIN_EF_LEN,
+        mut out,
+    )?
+
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(new_cookies.len() * 112u64)
+    for i in 0..new_cookies.len() {
+        let enc_res = try encode_encrypted_ef_into(
+            ExtensionField { field_type: EXT_NTS_COOKIE, body: new_cookies[i].clone() },
+            mut plain,
+        )
+        if enc_res is .Err(e) {
+            std.crypto.Wipe.wipe_in_place(mut plain)
+            fail e
+        }
+    }
+
+    let ct_res = try aes_siv_aead_seal(keys.s2c, nonce, out.view_of(), plain.view_of())
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    let ct: Vec<u8> = ct_res?
+
+    let aead_body: Vec<u8> = build_nts_aead_ef_body(nonce, ct.view_of())?
+    encode_ef_into(
+        ExtensionField { field_type: EXT_NTS_AEAD, body: aead_body },
+        MIN_LAST_EF_NO_MAC_LEN,
+        mut out,
+    )?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Verifies and decrypts an RFC 8915 NTS server reply (`wire`) using `keys.s2c`.
+///
+/// Authenticates the full 48-byte NTP header plus all preceding extension fields as AD first
+/// (so tampered packets always report `.AuthFailed`), then verifies there is exactly one
+/// `EXT_NTS_UNIQUE_ID` matching `expected_unique_id` in constant time, and decrypts and
+/// extracts any fresh server-issued cookies (`EXT_NTS_COOKIE`).
+pub fn unprotect_nts_packet(
+    wire: [u8],
+    keys: NtsKeys,
+    expected_unique_id: [u8],
+) -> NtsUnprotected fails { Error } {
+    let (pkt, aead_off, aead_body): (Packet, u64, Vec<u8>) = locate_nts_aead_ef(wire)?
+    let (nonce, ct): (Vec<u8>, Vec<u8>) = parse_nts_aead_body(aead_body.view_of())?
+    let plain: Vec<u8> = aes_siv_aead_open(keys.s2c, nonce.view_of(), wire[0u64..aead_off], ct.view_of())?
+
+    let found_uid_opt: Option<Vec<u8>> = .None
+    for i in 0..pkt.extensions.len() {
+        if pkt.extensions[i].field_type == EXT_NTS_UNIQUE_ID {
+            if found_uid_opt is .Some(_) {
+                std.crypto.Wipe.wipe_in_place(mut plain)
+                fail .InvalidNtsPacket { detail: "duplicate NTS Unique Identifier extension field (0x0104)" }
+            }
+            found_uid_opt = .Some(pkt.extensions[i].body.clone())
+        }
+    }
+    let .Some(found_uid) = found_uid_opt else {
+        std.crypto.Wipe.wipe_in_place(mut plain)
+        fail .InvalidNtsPacket { detail: "missing NTS Unique Identifier extension field (0x0104)" }
+    }
+    if !std.crypto.ct_eq(found_uid.view_of(), expected_unique_id) {
+        std.crypto.Wipe.wipe_in_place(mut plain)
+        fail .UniqueIdMismatch
+    }
+
+    let dec_res = try decode_encrypted_efs(plain.view_of())
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    let (encrypted_extensions, new_cookies): (Vec<ExtensionField>, Vec<Vec<u8>>) = dec_res?
+
+    NtsUnprotected {
+        packet: pkt,
+        unique_id: found_uid,
+        encrypted_extensions,
+        new_cookies,
+    }
+}
+
+/// Verifies and decrypts an RFC 8915 NTS client request (`wire`) using known `keys.c2s`.
+///
+/// Only counts `EXT_NTS_COOKIE_PLACEHOLDER` extension fields whose body is at least
+/// `max(cookie.len(), NTS_SEALED_COOKIE_LEN)` bytes (preventing RFC 8915 §5.5 UDP amplification).
+pub fn unprotect_nts_request_with_keys(
+    wire: [u8],
+    keys: NtsKeys,
+) -> NtsRequestUnprotected fails { Error } {
+    let (pkt, aead_off, aead_body): (Packet, u64, Vec<u8>) = locate_nts_aead_ef(wire)?
+    let (nonce, ct): (Vec<u8>, Vec<u8>) = parse_nts_aead_body(aead_body.view_of())?
+    let plain: Vec<u8> = aes_siv_aead_open(keys.c2s, nonce.view_of(), wire[0u64..aead_off], ct.view_of())?
+
+    let found_uid: Option<Vec<u8>> = .None
+    let found_cookie: Option<Vec<u8>> = .None
+    for i in 0..pkt.extensions.len() {
+        let ef: ExtensionField = pkt.extensions[i]
+        if ef.field_type == EXT_NTS_UNIQUE_ID {
+            if found_uid is .Some(_) {
+                std.crypto.Wipe.wipe_in_place(mut plain)
+                fail .InvalidNtsPacket { detail: "duplicate NTS Unique Identifier" }
+            }
+            found_uid = .Some(ef.body.clone())
+        } else if ef.field_type == EXT_NTS_COOKIE {
+            if found_cookie is .Some(_) {
+                std.crypto.Wipe.wipe_in_place(mut plain)
+                fail .InvalidNtsPacket { detail: "multiple NTS Cookie fields in client request" }
+            }
+            found_cookie = .Some(ef.body.clone())
+        }
+    }
+    let .Some(uid) = found_uid else {
+        std.crypto.Wipe.wipe_in_place(mut plain)
+        fail .InvalidNtsPacket { detail: "missing NTS Unique Identifier in client request" }
+    }
+    if uid.len() < 32u64 {
+        std.crypto.Wipe.wipe_in_place(mut plain)
+        fail .InvalidNtsPacket { detail: "NTS Unique Identifier shorter than 32 bytes" }
+    }
+    let .Some(cookie) = found_cookie else {
+        std.crypto.Wipe.wipe_in_place(mut plain)
+        fail .InvalidNtsPacket { detail: "missing NTS Cookie in client request" }
+    }
+    if cookie.is_empty() {
+        std.crypto.Wipe.wipe_in_place(mut plain)
+        fail .InvalidNtsPacket { detail: "empty NTS Cookie in client request" }
+    }
+
+    let min_ph_len: u64 = if cookie.len() > NTS_SEALED_COOKIE_LEN {
+        cookie.len()
+    } else {
+        NTS_SEALED_COOKIE_LEN
+    }
+    let placeholders: u8 = 0u8
+    for i in 0..pkt.extensions.len() {
+        let ef: ExtensionField = pkt.extensions[i]
+        if ef.field_type == EXT_NTS_COOKIE_PLACEHOLDER && ef.body.len() >= min_ph_len {
+            if placeholders < 7u8 { placeholders += 1u8 }
+        }
+    }
+
+    let dec_res = try decode_encrypted_efs(plain.view_of())
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    let (encrypted_extensions, _): (Vec<ExtensionField>, Vec<Vec<u8>>) = dec_res?
+
+    NtsRequestUnprotected {
+        packet: pkt,
+        unique_id: uid,
+        cookie,
+        placeholder_count: placeholders,
+        encrypted_extensions,
+    }
+}
+
+/// Unseals the client's RFC 8915 §6 cookie under `cookie_key` and verifies the NTS request's
+/// AEAD tag with the recovered `c2s` key, returning `(aead_alg, keys, NtsRequestUnprotected)`.
+pub fn unprotect_nts_request(
+    wire: [u8],
+    cookie_key: NtsCookieKey,
+) -> (u16, NtsKeys, NtsRequestUnprotected) fails { Error } {
+    let pkt: Packet = decode_packet(wire)?
+    let cookie_opt: Option<Vec<u8>> = .None
+    for i in 0..pkt.extensions.len() {
+        if pkt.extensions[i].field_type == EXT_NTS_COOKIE {
+            cookie_opt = .Some(pkt.extensions[i].body.clone())
+            break
+        }
+    }
+    let .Some(cookie) = cookie_opt else {
+        fail .InvalidNtsPacket { detail: "missing NTS Cookie in client request" }
+    }
+    let (aead_alg, keys): (u16, NtsKeys) = open_nts_cookie(cookie_key, cookie.view_of())?
+    if aead_alg != NTSKE_AEAD_AES_SIV_CMAC_256 {
+        keys.wipe()
+        fail .UnsupportedAeadAlgorithm
+    }
+    let unp_res = try unprotect_nts_request_with_keys(wire, keys)
+    match unp_res {
+        .Ok(unp) => (aead_alg, keys, unp),
+        .Err(e) => {
+            keys.wipe()
+            fail e
+        },
+    }
+}
+
+// --- RFC 8915 §4 NTS-KE Wire Codec & Coalesced TLS Record Framer ---
+
+/// RFC 8915 §4.1 NTS-KE record (`C` critical bit + 15-bit record type + 16-bit body length).
+@derive(std.Eq)
+pub enum NtsKeRecord {
+    /// Type 0 (C=1, body len 0): End of Message.
+    EndOfMessage,
+    /// Type 1 (C=1): NTS Next Protocol Negotiation (`0` = NTPv4).
+    NextProtocol { protocols: Vec<u16> },
+    /// Type 2 (C=1): Error (`0` = Unrecognized Critical, `1` = Bad Request, `2` = Internal Server).
+    ErrorRecord { code: u16 },
+    /// Type 3 (C=1): Warning.
+    WarningRecord { code: u16 },
+    /// Type 4: AEAD Algorithm Negotiation (`15` = `AEAD_AES_SIV_CMAC_256`).
+    AeadAlgorithm { critical: bool = false, algorithms: Vec<u16> },
+    /// Type 5 (C=0): New Cookie for NTPv4.
+    NewCookie { cookie: Vec<u8> },
+    /// Type 6: NTPv4 Server Negotiation (hostname or IP literal).
+    NtpServer { critical: bool = false, server: str },
+    /// Type 7: NTPv4 Port Negotiation.
+    NtpPort { critical: bool = false, port: u16 },
+    /// Unknown non-critical (or encoded critical) record type.
+    Unknown { critical: bool, record_type: u16, body: Vec<u8> },
+}
+
+pub impl std.Show for NtsKeRecord {
+    fn show(r: NtsKeRecord, mut out: str) {
+        match r {
+            .EndOfMessage => out.push("EndOfMessage"),
+            .NextProtocol { protocols } => {
+                out.push("NextProtocol { protocols: ")
+                std.Show.show(protocols, mut out)
+                out.push(" }")
+            },
+            .ErrorRecord { code } => {
+                out.push("ErrorRecord { code: ")
+                std.Show.show(code, mut out)
+                out.push(" }")
+            },
+            .WarningRecord { code } => {
+                out.push("WarningRecord { code: ")
+                std.Show.show(code, mut out)
+                out.push(" }")
+            },
+            .AeadAlgorithm { critical, algorithms } => {
+                out.push("AeadAlgorithm { critical: ")
+                std.Show.show(critical, mut out)
+                out.push(", algorithms: ")
+                std.Show.show(algorithms, mut out)
+                out.push(" }")
+            },
+            .NewCookie { cookie } => {
+                out.push("NewCookie { len: ")
+                std.Show.show(cookie.len(), mut out)
+                out.push(", cookie: <redacted> }")
+            },
+            .NtpServer { critical, server } => {
+                out.push("NtpServer { critical: ")
+                std.Show.show(critical, mut out)
+                out.push(", server: \"")
+                out.push(server)
+                out.push("\" }")
+            },
+            .NtpPort { critical, port } => {
+                out.push("NtpPort { critical: ")
+                std.Show.show(critical, mut out)
+                out.push(", port: ")
+                std.Show.show(port, mut out)
+                out.push(" }")
+            },
+            .Unknown { critical, record_type, body } => {
+                out.push("Unknown { critical: ")
+                std.Show.show(critical, mut out)
+                out.push(", record_type: ")
+                std.Show.show(record_type, mut out)
+                out.push(", body_len: ")
+                std.Show.show(body.len(), mut out)
+                out.push(" }")
+            },
+        }
+    }
+}
+
+priv fn push_ntske_raw_header(mut out: std.bytes.Bytes, critical_bit: u16, rec_type: u16, body_len: u64) fails { Error } {
+    if rec_type > 0x7fffu16 {
+        fail .InvalidNtsKeRecord { detail: "NTS-KE record type exceeds 15 bits" }
+    }
+    if body_len > 0xffffu64 {
+        fail .InvalidNtsKeRecord { detail: "NTS-KE record body exceeds 65535 bytes" }
+    }
+    push_u16_be(mut out, critical_bit | (rec_type & 0x7fffu16))
+    push_u16_be(mut out, body_len.to_u16())
+}
+
+/// Encodes a sequence of RFC 8915 §4 [[NtsKeRecord]]s to wire bytes.
+///
+/// Automatically appends a terminating `EndOfMessage` record if the caller did not include one.
+pub fn encode_ntske_records(records: Vec<NtsKeRecord>) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let saw_eom: bool = false
+    for i in 0..records.len() {
+        if saw_eom {
+            fail .InvalidNtsKeRecord { detail: "records after EndOfMessage are forbidden" }
+        }
+        match records[i] {
+            .EndOfMessage => {
+                push_ntske_raw_header(mut out, 0x8000u16, NTSKE_REC_END_OF_MESSAGE, 0u64)?
+                saw_eom = true
+            },
+            .NextProtocol { protocols } => {
+                push_ntske_raw_header(mut out, 0x8000u16, NTSKE_REC_NEXT_PROTOCOL, protocols.len() * 2u64)?
+                for j in 0..protocols.len() { push_u16_be(mut out, protocols[j]) }
+            },
+            .ErrorRecord { code } => {
+                push_ntske_raw_header(mut out, 0x8000u16, NTSKE_REC_ERROR, 2u64)?
+                push_u16_be(mut out, code)
+            },
+            .WarningRecord { code } => {
+                push_ntske_raw_header(mut out, 0x8000u16, NTSKE_REC_WARNING, 2u64)?
+                push_u16_be(mut out, code)
+            },
+            .AeadAlgorithm { critical, algorithms } => {
+                let cbit: u16 = if critical { 0x8000u16 } else { 0u16 }
+                push_ntske_raw_header(mut out, cbit, NTSKE_REC_AEAD_ALGORITHM, algorithms.len() * 2u64)?
+                for j in 0..algorithms.len() { push_u16_be(mut out, algorithms[j]) }
+            },
+            .NewCookie { cookie } => {
+                push_ntske_raw_header(mut out, 0u16, NTSKE_REC_NEW_COOKIE, cookie.len())?
+                out.push_bytes(cookie.view_of())
+            },
+            .NtpServer { critical, server } => {
+                let raw: [u8] = server
+                let cbit: u16 = if critical { 0x8000u16 } else { 0u16 }
+                push_ntske_raw_header(mut out, cbit, NTSKE_REC_NTP_SERVER, raw.len())?
+                out.push_bytes(raw)
+            },
+            .NtpPort { critical, port } => {
+                let cbit: u16 = if critical { 0x8000u16 } else { 0u16 }
+                push_ntske_raw_header(mut out, cbit, NTSKE_REC_NTP_PORT, 2u64)?
+                push_u16_be(mut out, port)
+            },
+            .Unknown { critical, record_type, body } => {
+                let cbit: u16 = if critical { 0x8000u16 } else { 0u16 }
+                push_ntske_raw_header(mut out, cbit, record_type, body.len())?
+                out.push_bytes(body.view_of())
+            },
+        }
+    }
+    if !saw_eom {
+        push_ntske_raw_header(mut out, 0x8000u16, NTSKE_REC_END_OF_MESSAGE, 0u64)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes one complete RFC 8915 §4 NTS-KE message (terminated by `EndOfMessage`) from `wire`,
+/// returning `(records, consumed_bytes)`.
+///
+/// Strictly validates mandatory critical bits and body lengths on known records and fails
+/// [[Error.UnrecognizedCriticalRecord]] on any unknown record with the critical (`C`) bit set.
+pub fn decode_ntske_records(wire: [u8]) -> (Vec<NtsKeRecord>, u64) fails { Error } {
+    let records: Vec<NtsKeRecord> = []
+    let off: u64 = 0u64
+    while off < wire.len() {
+        let rem: u64 = wire.len() - off
+        if rem < 4u64 { fail .Truncated }
+        let hdr: u16 = std.bytes.load_u16_be(wire, off)
+        let critical: bool = (hdr & 0x8000u16) != 0u16
+        let rec_type: u16 = hdr & 0x7fffu16
+        let body_len: u64 = std.bytes.load_u16_be(wire, off + 2u64).to_u64()
+        let body_start: u64 = off + 4u64
+        if body_len > wire.len() - body_start { fail .Truncated }
+        let body: [u8] = wire[body_start..(body_start + body_len)]
+        off = body_start + body_len
+
+        if rec_type == NTSKE_REC_END_OF_MESSAGE {
+            if !critical || body_len != 0u64 {
+                fail .InvalidNtsKeRecord { detail: "EndOfMessage must have C=1 and length 0" }
+            }
+            records.push(.EndOfMessage)
+            return (records, off)
+        } else if rec_type == NTSKE_REC_NEXT_PROTOCOL {
+            if !critical || (body_len & 1u64) != 0u64 {
+                fail .InvalidNtsKeRecord { detail: "NextProtocol must have C=1 and even length" }
+            }
+            let count: u64 = body_len / 2u64
+            if count > body.len() / 2u64 { fail .Truncated }
+            let protos: Vec<u16> = Vec.with_capacity(count)
+            for j in 0..count {
+                protos.push(std.bytes.load_u16_be(body, j * 2u64))
+            }
+            records.push(.NextProtocol { protocols: protos })
+        } else if rec_type == NTSKE_REC_ERROR {
+            if !critical || body_len != 2u64 {
+                fail .InvalidNtsKeRecord { detail: "Error record must have C=1 and length 2" }
+            }
+            records.push(.ErrorRecord { code: std.bytes.load_u16_be(body, 0u64) })
+        } else if rec_type == NTSKE_REC_WARNING {
+            if !critical || body_len != 2u64 {
+                fail .InvalidNtsKeRecord { detail: "Warning record must have C=1 and length 2" }
+            }
+            records.push(.WarningRecord { code: std.bytes.load_u16_be(body, 0u64) })
+        } else if rec_type == NTSKE_REC_AEAD_ALGORITHM {
+            if (body_len & 1u64) != 0u64 {
+                fail .InvalidNtsKeRecord { detail: "AeadAlgorithm must have even length" }
+            }
+            let count: u64 = body_len / 2u64
+            if count > body.len() / 2u64 { fail .Truncated }
+            let algs: Vec<u16> = Vec.with_capacity(count)
+            for j in 0..count {
+                algs.push(std.bytes.load_u16_be(body, j * 2u64))
+            }
+            records.push(.AeadAlgorithm { critical, algorithms: algs })
+        } else if rec_type == NTSKE_REC_NEW_COOKIE {
+            if critical {
+                fail .InvalidNtsKeRecord { detail: "NewCookie must not set the critical bit" }
+            }
+            records.push(.NewCookie { cookie: copy_slice_to_vec(body) })
+        } else if rec_type == NTSKE_REC_NTP_SERVER {
+            let server: str = std.text.from_utf8_slice(body) catch {
+                std.Malformed { .. } => fail .InvalidNtsKeRecord { detail: "NtpServer is not valid UTF-8" }
+            }
+            records.push(.NtpServer { critical, server })
+        } else if rec_type == NTSKE_REC_NTP_PORT {
+            if body_len != 2u64 {
+                fail .InvalidNtsKeRecord { detail: "NtpPort must have length 2" }
+            }
+            records.push(.NtpPort { critical, port: std.bytes.load_u16_be(body, 0u64) })
+        } else {
+            if critical {
+                fail .UnrecognizedCriticalRecord { record_type: rec_type }
+            }
+            records.push(.Unknown { critical: false, record_type: rec_type, body: copy_slice_to_vec(body) })
+        }
+    }
+    fail .Truncated
+}
+
+/// Incremental coalesced TLS plaintext framer for NTS-KE messages (`pending_plain`).
+///
+/// Retains coalesced trailing plaintext across TLS records and drains consumed messages via
+/// `std.bytes.Bytes.consume`.
+pub struct NtsKeFramer {
+    priv pending_plain: std.bytes.Bytes,
+    pub max_buffer_len: u64,
+}
+
+/// Creates a new [[NtsKeFramer]] with default `MAX_NTSKE_MESSAGE_LEN` capacity limit.
+pub fn NtsKeFramer.new() -> NtsKeFramer {
+    NtsKeFramer {
+        pending_plain: std.bytes.Bytes.new(),
+        max_buffer_len: MAX_NTSKE_MESSAGE_LEN,
+    }
+}
+
+/// Creates a new [[NtsKeFramer]] with explicit maximum staging buffer limit `max_buffer_len`.
+pub fn NtsKeFramer.with_max_len(max_buffer_len: u64) -> NtsKeFramer {
+    NtsKeFramer {
+        pending_plain: std.bytes.Bytes.new(),
+        max_buffer_len,
+    }
+}
+
+/// Returns the number of unread plaintext bytes currently staged in `f`.
+pub fn NtsKeFramer.buffered_len(f: NtsKeFramer) -> u64 {
+    f.pending_plain.len()
+}
+
+/// Appends decrypted TLS plaintext `chunk` to `f`'s staging buffer, enforcing `f.max_buffer_len`.
+pub fn NtsKeFramer.push(mut f: NtsKeFramer, chunk: [u8]) fails { Error } {
+    if chunk.len() > f.max_buffer_len || f.pending_plain.len() > f.max_buffer_len - chunk.len() {
+        fail .BufferOverflow
+    }
+    f.pending_plain.push_bytes(chunk)
+}
+
+/// Attempts to extract one complete `EndOfMessage`-terminated NTS-KE record sequence from
+/// `f.pending_plain`, preserving any coalesced subsequent bytes via `Bytes.consume`.
+pub fn NtsKeFramer.next_message(mut f: NtsKeFramer) -> Option<Vec<NtsKeRecord>> fails { Error } {
+    let data: [u8] = f.pending_plain.view_of()
+    let off: u64 = 0u64
+    let complete_len: Option<u64> = .None
+    while off + 4u64 <= data.len() {
+        let hdr: u16 = std.bytes.load_u16_be(data, off)
+        let rec_type: u16 = hdr & 0x7fffu16
+        let body_len: u64 = std.bytes.load_u16_be(data, off + 2u64).to_u64()
+        let next_off: u64 = off + 4u64 + body_len
+        if next_off > data.len() {
+            return .None
+        }
+        off = next_off
+        if rec_type == NTSKE_REC_END_OF_MESSAGE {
+            complete_len = .Some(off)
+            break
+        }
+    }
+    let .Some(msg_len) = complete_len else { return .None }
+    let dec_res = try decode_ntske_records(data[0u64..msg_len])
+    let consumed_slice: [u8] = f.pending_plain.slice_mut(0u64, msg_len)
+    std.mem.volatile_zero(mut consumed_slice)
+    f.pending_plain.consume(msg_len)
+    let (records, _): (Vec<NtsKeRecord>, u64) = dec_res?
+    .Some(records)
+}
+
+/// Zeroizes all staged plaintext in `f` and clears the buffer.
+pub fn NtsKeFramer.wipe(mut f: NtsKeFramer) {
+    std.crypto.Wipe.wipe_in_place(mut f.pending_plain)
+    f.pending_plain.clear()
+}
+
+// --- Structured NTS-KE Request & Response ---
+
+/// Structured RFC 8915 §4 client NTS-KE negotiation request.
+@derive(std.Eq, std.Show)
+pub struct NtsKeRequest {
+    pub next_protocols: Vec<u16> = [NTSKE_NEXT_PROTOCOL_NTPV4],
+    pub aead_algorithms: Vec<u16> = [NTSKE_AEAD_AES_SIV_CMAC_256],
+    pub extra_records: Vec<NtsKeRecord> = [],
+}
+
+/// Encodes `req` into a terminated list of wire [[NtsKeRecord]]s.
+pub fn NtsKeRequest.to_records(req: NtsKeRequest) -> Vec<NtsKeRecord> {
+    let recs: Vec<NtsKeRecord> = [
+        .NextProtocol { protocols: req.next_protocols.clone() },
+        .AeadAlgorithm { critical: false, algorithms: req.aead_algorithms.clone() },
+    ]
+    for i in 0..req.extra_records.len() {
+        recs.push(req.extra_records[i].clone())
+    }
+    recs.push(.EndOfMessage)
+    recs
+}
+
+/// Parses raw NTS-KE request records into a validated [[NtsKeRequest]].
+pub fn parse_ntske_request(records: Vec<NtsKeRecord>) -> NtsKeRequest fails { Error } {
+    let protos: Option<Vec<u16>> = .None
+    let aeads: Option<Vec<u16>> = .None
+    let extra: Vec<NtsKeRecord> = []
+    for i in 0..records.len() {
+        match records[i] {
+            .EndOfMessage => break,
+            .NextProtocol { protocols } => {
+                if protos is .Some(_) {
+                    fail .InvalidNtsKeRecord { detail: "duplicate NextProtocol in NTS-KE request" }
+                }
+                protos = .Some(protocols.clone())
+            },
+            .AeadAlgorithm { algorithms, .. } => {
+                if aeads is .Some(_) {
+                    fail .InvalidNtsKeRecord { detail: "duplicate AeadAlgorithm in NTS-KE request" }
+                }
+                aeads = .Some(algorithms.clone())
+            },
+            .ErrorRecord { .. } => {
+                fail .InvalidNtsKeRecord { detail: "Error record is forbidden in client NTS-KE request" }
+            },
+            .WarningRecord { .. } => {
+                fail .InvalidNtsKeRecord { detail: "Warning record is forbidden in client NTS-KE request" }
+            },
+            .NewCookie { .. } => {
+                fail .InvalidNtsKeRecord { detail: "NewCookie record is forbidden in client NTS-KE request" }
+            },
+            other => extra.push(other.clone()),
+        }
+    }
+    let .Some(next_protocols) = protos else {
+        fail .InvalidNtsKeRecord { detail: "missing NextProtocol record in NTS-KE request" }
+    }
+    let aead_algorithms: Vec<u16> = match aeads {
+        .Some(a) => a,
+        .None => [],
+    }
+    NtsKeRequest {
+        next_protocols,
+        aead_algorithms,
+        extra_records: extra,
+    }
+}
+
+/// Structured RFC 8915 §4 server NTS-KE negotiation response.
+@derive(std.Eq)
+pub struct NtsKeResponse {
+    pub next_protocol: u16 = NTSKE_NEXT_PROTOCOL_NTPV4,
+    pub aead_algorithm: u16 = NTSKE_AEAD_AES_SIV_CMAC_256,
+    pub cookies: Vec<Vec<u8>> = [],
+    pub ntp_server: Option<str> = .None,
+    pub ntp_port: Option<u16> = .None,
+    pub warnings: Vec<u16> = [],
+    pub extra_records: Vec<NtsKeRecord> = [],
+}
+
+pub impl std.Show for NtsKeResponse {
+    fn show(r: NtsKeResponse, mut out: str) {
+        out.push("NtsKeResponse { next_protocol: ")
+        std.Show.show(r.next_protocol, mut out)
+        out.push(", aead_algorithm: ")
+        std.Show.show(r.aead_algorithm, mut out)
+        out.push(", cookie_count: ")
+        std.Show.show(r.cookies.len(), mut out)
+        out.push(", ntp_server: ")
+        std.Show.show(r.ntp_server, mut out)
+        out.push(", ntp_port: ")
+        std.Show.show(r.ntp_port, mut out)
+        out.push(", warnings: ")
+        std.Show.show(r.warnings, mut out)
+        out.push(" }")
+    }
+}
+
+/// Encodes `resp` into a terminated list of wire [[NtsKeRecord]]s.
+pub fn NtsKeResponse.to_records(resp: NtsKeResponse) -> Vec<NtsKeRecord> {
+    let recs: Vec<NtsKeRecord> = [
+        .NextProtocol { protocols: [resp.next_protocol] },
+        .AeadAlgorithm { critical: false, algorithms: [resp.aead_algorithm] },
+    ]
+    for i in 0..resp.warnings.len() {
+        recs.push(.WarningRecord { code: resp.warnings[i] })
+    }
+    if resp.ntp_server is .Some(srv) {
+        recs.push(.NtpServer { critical: false, server: srv.clone() })
+    }
+    if resp.ntp_port is .Some(p) {
+        recs.push(.NtpPort { critical: false, port: p })
+    }
+    for i in 0..resp.cookies.len() {
+        recs.push(.NewCookie { cookie: resp.cookies[i].clone() })
+    }
+    for i in 0..resp.extra_records.len() {
+        recs.push(resp.extra_records[i].clone())
+    }
+    recs.push(.EndOfMessage)
+    recs
+}
+
+/// Parses raw NTS-KE server response records into a validated [[NtsKeResponse]].
+pub fn parse_ntske_response(records: Vec<NtsKeRecord>) -> NtsKeResponse fails { Error } {
+    let next_proto: Option<u16> = .None
+    let aead_alg: Option<u16> = .None
+    let cookies: Vec<Vec<u8>> = []
+    let ntp_server: Option<str> = .None
+    let ntp_port: Option<u16> = .None
+    let extra: Vec<NtsKeRecord> = []
+
+    for i in 0..records.len() {
+        match records[i] {
+            .EndOfMessage => break,
+            .ErrorRecord { code } => fail .NtsKeRemoteError { code },
+            .WarningRecord { .. } => {
+                // RFC 8915 §4.1.4 defines no warning codes; unrecognized warnings MUST abort negotiation.
+                fail .InvalidNtsKeRecord { detail: "unrecognized NTS-KE Warning record code (RFC 8915 §4.1.4)" }
+            },
+            .NextProtocol { protocols } => {
+                if next_proto is .Some(_) {
+                    fail .InvalidNtsKeRecord { detail: "duplicate NextProtocol in NTS-KE response" }
+                }
+                if protocols.is_empty() {
+                    fail .UnsupportedNextProtocol
+                }
+                if protocols.len() != 1u64 {
+                    fail .InvalidNtsKeRecord { detail: "server NextProtocol must negotiate exactly one protocol" }
+                }
+                next_proto = .Some(protocols[0])
+            },
+            .AeadAlgorithm { algorithms, .. } => {
+                if aead_alg is .Some(_) {
+                    fail .InvalidNtsKeRecord { detail: "duplicate AeadAlgorithm in NTS-KE response" }
+                }
+                if algorithms.is_empty() {
+                    fail .UnsupportedAeadAlgorithm
+                }
+                if algorithms.len() != 1u64 {
+                    fail .InvalidNtsKeRecord { detail: "server AeadAlgorithm must negotiate exactly one algorithm" }
+                }
+                aead_alg = .Some(algorithms[0])
+            },
+            .NewCookie { cookie } => {
+                if cookie.is_empty() {
+                    fail .InvalidNtsKeRecord { detail: "empty NewCookie in NTS-KE response" }
+                }
+                if cookies.len() < MAX_NTS_COOKIES {
+                    cookies.push(cookie.clone())
+                }
+            },
+            .NtpServer { server, .. } => {
+                if ntp_server is .Some(_) {
+                    fail .InvalidNtsKeRecord { detail: "duplicate NtpServer in NTS-KE response" }
+                }
+                if server.is_empty() {
+                    fail .InvalidNtsKeRecord { detail: "empty NtpServer in NTS-KE response" }
+                }
+                ntp_server = .Some(server.clone())
+            },
+            .NtpPort { port, .. } => {
+                if ntp_port is .Some(_) {
+                    fail .InvalidNtsKeRecord { detail: "duplicate NtpPort in NTS-KE response" }
+                }
+                if port == 0u16 {
+                    fail .InvalidNtsKeRecord { detail: "NtpPort must be non-zero in NTS-KE response" }
+                }
+                ntp_port = .Some(port)
+            },
+            other => extra.push(other.clone()),
+        }
+    }
+
+    let .Some(np) = next_proto else { fail .UnsupportedNextProtocol }
+    let .Some(ae) = aead_alg else { fail .UnsupportedAeadAlgorithm }
+    NtsKeResponse {
+        next_protocol: np,
+        aead_algorithm: ae,
+        cookies,
+        ntp_server,
+        ntp_port,
+        warnings: [],
+        extra_records: extra,
+    }
+}
+
+/// Converts a negotiated [[NtsKeResponse]] plus TLS-exporter / caller-derived [[NtsKeys]] into
+/// a ready-to-use [[NtsSession]] (`default_server` is used when the server omitted `NtpServer`).
+pub fn NtsKeResponse.into_session(
+    resp: NtsKeResponse,
+    default_server: str,
+    keys: NtsKeys,
+) -> NtsSession fails { Error } {
+    if resp.next_protocol != NTSKE_NEXT_PROTOCOL_NTPV4 {
+        fail .UnsupportedNextProtocol
+    }
+    if resp.aead_algorithm != NTSKE_AEAD_AES_SIV_CMAC_256 {
+        fail .UnsupportedAeadAlgorithm
+    }
+    if resp.cookies.is_empty() {
+        fail .NoNtsCookies
+    }
+    let srv: str = match resp.ntp_server {
+        .Some(s) => s.clone(),
+        .None => default_server.clone(),
+    }
+    let port: u16 = match resp.ntp_port {
+        .Some(p) => p,
+        .None => PORT_NTP,
+    }
+    let cookies: Vec<Vec<u8>> = Vec.with_capacity(resp.cookies.len())
+    for i in 0..resp.cookies.len() {
+        cookies.push(resp.cookies[i].clone())
+    }
+    NtsSession {
+        ntp_server: srv,
+        ntp_port: port,
+        aead_algorithm: resp.aead_algorithm,
+        keys,
+        cookies,
+    }
+}
+
+/// Zeroizes all cookies stored inside `resp` and empties the list.
+pub fn NtsKeResponse.wipe(mut resp: NtsKeResponse) {
+    for i in 0..resp.cookies.len() {
+        std.crypto.Wipe.wipe_in_place(mut resp.cookies[i])
+    }
+    resp.cookies.clear()
+}
+
+// --- TLS 1.3 Helpers for NTS-KE (`NtsKeClient` & `NtsKeServer`) ---
+
+priv fn ascii_lower_str(s: str) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b >= 0x41u8 && b <= 0x5au8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn strip_trailing_dot_str(s: str) -> str {
+    let raw: [u8] = s
+    if raw.len() > 0u64 && raw[raw.len() - 1u64] == 0x2eu8 {
+        std.text.from_utf8_slice(raw[0u64..(raw.len() - 1u64)]) catch {
+            std.Malformed { .. } => s.clone()
+        }
+    } else {
+        s.clone()
+    }
+}
+
+priv fn build_tls_server_name(server_name: str, addr: std.sys.SocketAddr) -> tls.ServerName fails { Error } {
+    let trimmed: view str = server_name.trim()
+    if !trimmed.is_empty() {
+        let owned: str = trimmed.to_owned()
+        match try std.sys.IpAddr.parse(owned) {
+            .Ok(.V4(ip)) => return tls.ServerName.Ip4 { addr: ip.addr },
+            .Ok(.V6(ip)) => return tls.ServerName.Ip6 { hi: ip.hi, lo: ip.lo },
+            .Err(_) => {
+                let dns: str = strip_trailing_dot_str(ascii_lower_str(owned))
+                if dns.is_empty() {
+                    fail .TlsError { detail: "invalid TLS server name" }
+                }
+                return tls.ServerName.Dns { name: dns }
+            },
+        }
+    }
+    match addr {
+        .V4 { ip, .. } => tls.ServerName.Ip4 { addr: ip.addr },
+        .V6 { ip, .. } => tls.ServerName.Ip6 { hi: ip.hi, lo: ip.lo },
+    }
+}
+
+priv fn build_tls_trust_store(trust: TlsTrust) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    match trust {
+        .System => tls.TrustStore.system() catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+        .CaPem { pem } => tls.TrustStore.from_pem(std.bytes.of_str(pem).view_of()) catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+}
+
+priv fn alpn_is_allowed(negotiated: Option<str>, allowed: Vec<str>) -> bool {
+    let .Some(proto) = negotiated else { return false }
+    for i in 0..allowed.len() {
+        if allowed[i] == proto { return true }
+    }
+    false
+}
+
+priv fn connect_tcp_nonblocking(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let eff_ms: i64 = if timeout_ms == 0u32 { 1i64 } else { timeout_ms.to_i64() }
+    let secs: i64 = eff_ms / 1000i64
+    let nsec: i64 = (eff_ms % 1000i64) * 1_000_000i64
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        e => fail .Io(e)
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    fd
+}
+
+priv fn send_all_tls_deadline(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    data: [u8],
+    deadline_ns: u64,
+    mut wrote_any: bool,
+) -> (tls.io.Stream, Option<Error>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let off: u64 = 0u64
+    let cur: tls.io.Stream = move s
+    while off < data.len() {
+        if (try remaining_ns(deadline_ns)) is .Err(e) {
+            return (move cur, .Some(e.clone()))
+        }
+        let end: u64 = if data.len() - off > 16_384u64 { off + 16_384u64 } else { data.len() }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[off..end])
+        cur = move next
+        match flow {
+            .Moved { n } => {
+                if n > 0u64 { wrote_any = true }
+                off += n
+            },
+            .Blocked => {
+                let wres = try wait_fd_interest(
+                    mut poller,
+                    cur.borrow_fd(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )
+                match wres {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Timeout)),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Ended => return (move cur, .Some(.ConnectionClosed)),
+            .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+    while cur.wants_write() {
+        if (try remaining_ns(deadline_ns)) is .Err(e) {
+            return (move cur, .Some(e.clone()))
+        }
+        match cur.flush() {
+            .Done => break,
+            .Pending => {
+                let wres = try wait_fd_interest(
+                    mut poller,
+                    cur.borrow_fd(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )
+                match wres {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Timeout)),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+    (move cur, .None)
+}
+
+priv fn recv_ntske_msg_tls(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    mut framer: NtsKeFramer,
+    deadline_ns: u64,
+) -> (tls.io.Stream, Result<Vec<NtsKeRecord>, Error>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let cur: tls.io.Stream = move s
+    match try framer.next_message() {
+        .Ok(.Some(recs)) => return (move cur, .Ok(move recs)),
+        .Ok(.None) => (),
+        .Err(e) => return (move cur, .Err(e.clone())),
+    }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if (try remaining_ns(deadline_ns)) is .Err(e) {
+            return (move cur, .Err(e.clone()))
+        }
+        while cur.wants_write() {
+            if (try remaining_ns(deadline_ns)) is .Err(e) {
+                return (move cur, .Err(e.clone()))
+            }
+            match cur.flush() {
+                .Done => break,
+                .Pending => {
+                    let wres = try wait_fd_interest(
+                        mut poller,
+                        cur.borrow_fd(),
+                        mut cur_interest,
+                        std.sys.Interest.of(.Writable),
+                        deadline_ns,
+                    )
+                    match wres {
+                        .Ok(true) => (),
+                        .Ok(false) => return (move cur, .Err(.Timeout)),
+                        .Err(e) => return (move cur, .Err(e.clone())),
+                    }
+                },
+                .Failed { error } => return (move cur, .Err(.TlsError { detail: std.text.show(error) })),
+            }
+        }
+        chunk.clear()
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut chunk)
+        cur = move next
+        match flow {
+            .Moved { n } => {
+                if n > 0u64 {
+                    let push_res = try framer.push(chunk.view_of())
+                    std.crypto.Wipe.wipe_in_place(mut chunk)
+                    if push_res is .Err(e) {
+                        return (move cur, .Err(e.clone()))
+                    }
+                    match try framer.next_message() {
+                        .Ok(.Some(recs)) => return (move cur, .Ok(move recs)),
+                        .Ok(.None) => (),
+                        .Err(e) => return (move cur, .Err(e.clone())),
+                    }
+                }
+            },
+            .Blocked => {
+                if cur.wants_write() {
+                    continue
+                }
+                let wres = try wait_fd_interest(
+                    mut poller,
+                    cur.borrow_fd(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Readable),
+                    deadline_ns,
+                )
+                match wres {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Err(.Timeout)),
+                    .Err(e) => return (move cur, .Err(e.clone())),
+                }
+            },
+            .Ended => return (move cur, .Err(.ConnectionClosed)),
+            .Failed { error } => return (move cur, .Err(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+}
+
+// --- Linear RFC 8915 §4 NTS-KE TLS 1.3 Client ---
+
+/// Configuration for an RFC 8915 §4 TLS 1.3 [[NtsKeClient]].
+@derive(std.Eq, std.Show)
+pub struct NtsKeClientOptions {
+    pub server: std.sys.SocketAddr,
+    /// Hostname (SNI & SAN verification) or IP literal; if empty, derived from `server`.
+    pub server_name: str = "",
+    pub tls_trust: TlsTrust = .System,
+    /// ALPN protocols offered (RFC 8915 §4 mandates `["ntske/1"]`).
+    pub alpn: Vec<str> = [ALPN_NTSKE],
+    /// Require negotiated ALPN to match an offered entry when `alpn` is non-empty (default `true`).
+    pub require_alpn: bool = true,
+    /// Cumulative connect / handshake / exchange timeout in milliseconds.
+    pub timeout_ms: u32 = 5000u32,
+    /// Maximum staged plaintext bytes accepted in `pending_plain` (default 64 KiB).
+    pub max_message_len: u64 = MAX_NTSKE_MESSAGE_LEN,
+}
+
+/// Linear RFC 8915 §4 NTS-KE TLS 1.3 client holding a persistent `Poller`, coalesced TLS record
+/// staging buffer (`pending_plain` via [[NtsKeFramer]]), and stream-poisoning guard.
+///
+/// Requires explicit `tls.Tls` capability so callers select `tls.awslc.Live` or `tls.Unaudited`.
+/// Must be explicitly released via [[NtsKeClient.close]].
+pub linear struct NtsKeClient {
+    pub options: NtsKeClientOptions,
+    priv stream_slot: Vec<tls.io.Stream>,
+    priv poller: std.sys.Poller,
+    priv poll_interest: std.sys.Interest,
+    priv framer: NtsKeFramer,
+    priv broken: bool = false,
+}
+
+priv fn drive_ntske_client_handshake(
+    move fd: std.os.Fd,
+    options: NtsKeClientOptions,
+    move roots: tls.TrustStore,
+    deadline_ns: u64,
+) -> (tls.io.Stream, std.sys.Poller, std.sys.Interest) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let sni: tls.ServerName = match try build_tls_server_name(options.server_name, options.server) {
+        .Ok(n) => n,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let seed: [u8; 32] = match try random_seed_32() {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let cur_interest: std.sys.Interest = init_interest
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: sni,
+        roots,
+        alpn: options.alpn.clone(),
+    }
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.client_manual(move cfg, move fd, seed, now) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(mut poller)
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    let stream: tls.io.Stream = loop (hs: tls.io.Handshake = move init_hs) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => break move stream,
+            .Ok(.Waiting { hs: waiting }) => {
+                if (try remaining_ns(deadline_ns)) is .Err(e) {
+                    close_poller_quiet(mut poller)
+                    waiting.close()
+                    fail e.clone()
+                }
+                let want: std.sys.Interest = if waiting.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let wres = try wait_fd_interest(
+                    mut poller,
+                    waiting.borrow_fd(),
+                    mut cur_interest,
+                    want,
+                    deadline_ns,
+                )
+                match wres {
+                    .Ok(true) => continue(waiting),
+                    .Ok(false) => {
+                        close_poller_quiet(mut poller)
+                        waiting.close()
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        close_poller_quiet(mut poller)
+                        waiting.close()
+                        fail e.clone()
+                    },
+                }
+            },
+            .Err(e) => {
+                close_poller_quiet(mut poller)
+                fail .TlsError { detail: std.text.show(e) }
+            },
+        }
+    }
+    if options.require_alpn && !options.alpn.is_empty() {
+        let got_alpn: Option<str> = stream.alpn()
+        if !alpn_is_allowed(got_alpn, options.alpn) {
+            close_poller_quiet(mut poller)
+            let _ = stream.shutdown_write().close()
+            fail .AlpnMismatch { expected: options.alpn[0].clone(), got: got_alpn }
+        }
+    }
+    (move stream, move poller, cur_interest)
+}
+
+/// Connects an RFC 8915 §4 [[NtsKeClient]] over TLS 1.3 using an explicit [[tls.TrustStore]].
+pub fn NtsKeClient.connect_with_roots(
+    options: NtsKeClientOptions,
+    move roots: tls.TrustStore,
+) -> NtsKeClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(options.timeout_ms)
+    let fd: std.os.Fd = connect_tcp_nonblocking(options.server, options.timeout_ms)?
+    let (stream, poller, poll_interest) = drive_ntske_client_handshake(
+        move fd,
+        options,
+        move roots,
+        deadline_ns,
+    )?
+    NtsKeClient {
+        options: options.clone(),
+        stream_slot: [move stream],
+        poller,
+        poll_interest,
+        framer: NtsKeFramer.with_max_len(options.max_message_len),
+        broken: false,
+    }
+}
+
+/// Connects an RFC 8915 §4 [[NtsKeClient]] over TLS 1.3 using `options.tls_trust`.
+pub fn NtsKeClient.connect(
+    options: NtsKeClientOptions,
+) -> NtsKeClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let roots: tls.TrustStore = build_tls_trust_store(options.tls_trust)?
+    NtsKeClient.connect_with_roots(options, move roots)?
+}
+
+/// Borrows `c`'s underlying TCP/TLS socket descriptor.
+pub fn NtsKeClient.borrow_fd(c: NtsKeClient) -> std.os.BorrowedFd from { c } {
+    c.stream_slot[0].borrow_fd()
+}
+
+/// Returns the negotiated TLS ALPN protocol (e.g. `.Some("ntske/1")`), if any.
+pub fn NtsKeClient.alpn(c: NtsKeClient) -> Option<str> {
+    if c.stream_slot.is_empty() { return .None }
+    c.stream_slot[0].alpn()
+}
+
+/// Sends `req` over `c`'s TLS 1.3 NTS-KE connection and returns the parsed [[NtsKeResponse]].
+///
+/// Poisons `c` on partial-write, TLS, timeout, or framing errors so callers cannot read
+/// desynchronized records on a broken stream.
+pub fn NtsKeClient.exchange(
+    mut c: NtsKeClient,
+    req: NtsKeRequest,
+) -> NtsKeResponse needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    if c.broken { fail .ConnectionClosed }
+    let wire: Vec<u8> = encode_ntske_records(req.to_records())?
+    let deadline_ns: u64 = deadline_from_ms(c.options.timeout_ms)
+
+    let s0: tls.io.Stream = c.stream_slot.pop() catch { std.NotFound {} => fail .ConnectionClosed }
+    let wrote_any: bool = false
+    let (s1, send_err): (tls.io.Stream, Option<Error>) = send_all_tls_deadline(
+        move s0,
+        mut c.poller,
+        mut c.poll_interest,
+        wire.view_of(),
+        deadline_ns,
+        mut wrote_any,
+    )
+    if send_err is .Some(e) {
+        if wrote_any || s1.wants_write() || !(e is .Timeout) {
+            c.broken = true
+        }
+        c.stream_slot.push(move s1)
+        fail e
+    }
+
+    let (s2, msg_res): (tls.io.Stream, Result<Vec<NtsKeRecord>, Error>) = recv_ntske_msg_tls(
+        move s1,
+        mut c.poller,
+        mut c.poll_interest,
+        mut c.framer,
+        deadline_ns,
+    )
+    c.stream_slot.push(move s2)
+    let recs: Vec<NtsKeRecord> = match msg_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            c.broken = true
+            fail e
+        },
+    }
+    parse_ntske_response(recs)?
+}
+
+/// Wipes staged plaintext, closes `c`'s poller, sends TLS `close_notify`, and closes the socket.
+pub fn NtsKeClient.close(move c: NtsKeClient) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let NtsKeClient { options: _, stream_slot, poller, poll_interest: _, framer, broken: _ } = move c
+    framer.wipe()
+    close_poller_quiet(mut poller)
+    for stream in move stream_slot {
+        let _ = stream.shutdown_write().close()
+    }
+}
+
+// --- Linear RFC 8915 §4 NTS-KE TLS 1.3 Server ---
+
+/// Configuration for an RFC 8915 §4 TLS 1.3 [[NtsKeServer]].
+@derive(std.Eq, std.Show, Copy)
+pub struct NtsKeServerOptions {
+    /// Require clients to negotiate ALPN `"ntske/1"` (defaults empty server ALPN to `[ALPN_NTSKE]`).
+    pub require_alpn: bool = true,
+    /// Cumulative TLS 1.3 handshake timeout per accepted connection (ms).
+    pub handshake_timeout_ms: u32 = 5000u32,
+    /// Cumulative request/response exchange timeout per accepted connection (ms).
+    pub connection_timeout_ms: u32 = 5000u32,
+    /// Maximum staged plaintext bytes per accepted connection (default 64 KiB).
+    pub max_message_len: u64 = MAX_NTSKE_MESSAGE_LEN,
+}
+
+/// Request handler implemented by callers of [[NtsKeServer]].
+pub trait NtsKeHandler {
+    /// Handles a decoded client [[NtsKeRequest]] and returns the server [[NtsKeResponse]].
+    fn handle(mut h: Self, req: NtsKeRequest) -> NtsKeResponse fails { Error }
+}
+
+/// Linear RFC 8915 §4 NTS-KE TLS 1.3 server with explicit `tls.Tls` capability, mandatory ALPN
+/// `"ntske/1"` enforcement, persistent listener/connection pollers, and coalesced TLS record staging.
+/// Must be explicitly released via [[NtsKeServer.close]].
+pub linear struct NtsKeServer {
+    pub options: NtsKeServerOptions,
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv tls_server: tls.Server,
+    priv port: u16,
+    priv allowed_alpn: Vec<str>,
+}
+
+/// Binds a non-blocking RFC 8915 §4 [[NtsKeServer]] on `addr` using `tls_config` and `options`.
+///
+/// When `options.require_alpn` is `true` and `tls_config.alpn` is empty, defaults ALPN to `[ALPN_NTSKE]`.
+pub fn NtsKeServer.bind(
+    addr: std.sys.SocketAddr,
+    move tls_config: tls.ServerConfig,
+    options: NtsKeServerOptions,
+) -> NtsKeServer needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    let cfg: tls.ServerConfig = move tls_config
+    if options.require_alpn && cfg.alpn.is_empty() {
+        cfg.alpn = [ALPN_NTSKE]
+    }
+    let allowed_alpn: Vec<str> = cfg.alpn.clone()
+    let tls_server: tls.Server = tls.Tls.open_server(move cfg) catch {
+        _ => fail .TlsError { detail: "open_server failed" }
+    }
+    let listener: std.os.Fd = match try std.sys.Net.listen(addr, std.sys.ListenOptions {}) {
+        .Ok(fd) => move fd,
+        .Err(e) => {
+            tls.Tls.close_server(move tls_server)
+            fail .Io(e)
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        tls.Tls.close_server(move tls_server)
+        fail .Io(e)
+    }
+    let port: u16 = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            tls.Tls.close_server(move tls_server)
+            fail .Io(e)
+        },
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(listener.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            tls.Tls.close_server(move tls_server)
+            fail e
+        },
+    }
+    NtsKeServer {
+        options,
+        listener,
+        poller,
+        tls_server,
+        port,
+        allowed_alpn,
+    }
+}
+
+/// Returns the local TCP port bound by `s`.
+pub fn NtsKeServer.local_port(s: NtsKeServer) -> u16 { s.port }
+
+/// Borrows `s`'s underlying TCP listener descriptor.
+pub fn NtsKeServer.borrow_fd(s: NtsKeServer) -> std.os.BorrowedFd from { s } {
+    s.listener.borrow()
+}
+
+priv fn drive_ntske_server_handshake(
+    tls_server: tls.Server,
+    move conn: std.os.Fd,
+    timeout_ms: u32,
+) -> (tls.io.Stream, std.sys.Poller, std.sys.Interest) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    let seed: [u8; 32] = match try random_seed_32() {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let conn_poller: std.sys.Poller = match try open_fd_poller(conn.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let cur_interest: std.sys.Interest = init_interest
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.server_manual(tls_server, move conn, seed) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            close_poller_quiet(mut conn_poller)
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    loop (hs: tls.io.Handshake = move init_hs) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => break (move stream, move conn_poller, cur_interest),
+            .Ok(.Waiting { hs: waiting }) => {
+                if (try remaining_ns(deadline_ns)) is .Err(e) {
+                    close_poller_quiet(mut conn_poller)
+                    waiting.close()
+                    fail e.clone()
+                }
+                let want: std.sys.Interest = if waiting.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let wres = try wait_fd_interest(
+                    mut conn_poller,
+                    waiting.borrow_fd(),
+                    mut cur_interest,
+                    want,
+                    deadline_ns,
+                )
+                match wres {
+                    .Ok(true) => continue(waiting),
+                    .Ok(false) => {
+                        close_poller_quiet(mut conn_poller)
+                        waiting.close()
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        close_poller_quiet(mut conn_poller)
+                        waiting.close()
+                        fail e.clone()
+                    },
+                }
+            },
+            .Err(e) => {
+                close_poller_quiet(mut conn_poller)
+                fail .TlsError { detail: std.text.show(e) }
+            },
+        }
+    }
+}
+
+/// Completes the TLS 1.3 server handshake on `conn`, verifies ALPN `"ntske/1"`, serves one
+/// RFC 8915 §4 NTS-KE request/response exchange via `handler`, and cleanly closes the stream.
+pub fn NtsKeServer.serve_connection<H: NtsKeHandler>(
+    s: NtsKeServer,
+    move conn: std.os.Fd,
+    mut handler: H,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    if (try std.sys.Net.set_nonblocking(conn, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move conn)
+        fail .Io(e)
+    }
+    let (stream, conn_poller, cur_interest) = drive_ntske_server_handshake(
+        s.tls_server,
+        move conn,
+        s.options.handshake_timeout_ms,
+    )?
+    let cur: tls.io.Stream = move stream
+    let negotiated_alpn: Option<str> = cur.alpn()
+    if s.options.require_alpn && !s.allowed_alpn.is_empty() && !alpn_is_allowed(negotiated_alpn, s.allowed_alpn) {
+        close_poller_quiet(mut conn_poller)
+        let _ = cur.shutdown_write().close()
+        fail .AlpnMismatch { expected: s.allowed_alpn[0].clone(), got: negotiated_alpn }
+    }
+
+    let framer: NtsKeFramer = NtsKeFramer.with_max_len(s.options.max_message_len)
+    let deadline_ns: u64 = deadline_from_ms(s.options.connection_timeout_ms)
+    let (next_s, msg_res): (tls.io.Stream, Result<Vec<NtsKeRecord>, Error>) = recv_ntske_msg_tls(
+        move cur,
+        mut conn_poller,
+        mut cur_interest,
+        mut framer,
+        deadline_ns,
+    )
+    cur = move next_s
+    framer.wipe()
+
+    let out_records: Vec<NtsKeRecord> = match msg_res {
+        .Ok(recs) => match try parse_ntske_request(recs) {
+            .Ok(req) => match try handler.handle(req) {
+                .Ok(resp) => resp.to_records(),
+                .Err(_) => [.ErrorRecord { code: NTSKE_ERR_INTERNAL_SERVER }, .EndOfMessage],
+            },
+            .Err(_) => [.ErrorRecord { code: NTSKE_ERR_BAD_REQUEST }, .EndOfMessage],
+        },
+        .Err(.UnrecognizedCriticalRecord { .. }) => [
+            .ErrorRecord { code: NTSKE_ERR_UNRECOGNIZED_CRITICAL },
+            .EndOfMessage,
+        ],
+        .Err(.InvalidNtsKeRecord { .. }) => [
+            .ErrorRecord { code: NTSKE_ERR_BAD_REQUEST },
+            .EndOfMessage,
+        ],
+        .Err(e) => {
+            close_poller_quiet(mut conn_poller)
+            let _ = cur.shutdown_write().close()
+            fail e
+        },
+    }
+
+    let wire: Vec<u8> = match try encode_ntske_records(out_records) {
+        .Ok(w) => w,
+        .Err(e) => {
+            close_poller_quiet(mut conn_poller)
+            let _ = cur.shutdown_write().close()
+            fail e
+        },
+    }
+    let wrote_any: bool = false
+    let (s_after, send_err): (tls.io.Stream, Option<Error>) = send_all_tls_deadline(
+        move cur,
+        mut conn_poller,
+        mut cur_interest,
+        wire.view_of(),
+        deadline_ns,
+        mut wrote_any,
+    )
+    close_poller_quiet(mut conn_poller)
+    let _ = s_after.shutdown_write().close()
+    if send_err is .Some(e) {
+        fail e
+    }
+}
+
+/// Accepts one incoming TLS 1.3 NTS-KE connection within `accept_timeout_ms` and serves one
+/// NTS-KE exchange via `handler`. Returns `true` if a connection was accepted, `false` on timeout.
+pub fn NtsKeServer.accept_and_serve_one<H: NtsKeHandler>(
+    mut s: NtsKeServer,
+    mut handler: H,
+    accept_timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(accept_timeout_ms)
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return false }
+        match try std.sys.Net.accept_nonblocking(s.listener) {
+            .Ok(conn) => {
+                s.serve_connection(move conn, mut handler)?
+                return true
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_on_poller(mut s.poller, deadline_ns)? { return false }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+/// Releases `s`'s `tls.Server`, persistent poller, and listening TCP socket.
+pub fn NtsKeServer.close(move s: NtsKeServer) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let NtsKeServer { options: _, listener, poller, tls_server, port: _, allowed_alpn: _ } = move s
+    tls.Tls.close_server(move tls_server)
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}

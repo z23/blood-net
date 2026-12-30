@@ -1,0 +1,2284 @@
+/// Comprehensive unit, cryptographic vector, codec round-trip, SLA math, and live loopback
+/// TCP/UDP integration tests for `net.twamp`.
+namespace net.twamp
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff: f64 = if a >= b { a - b } else { b - a }
+    diff <= eps
+}
+
+priv fn str_contains_bytes(haystack: str, needle: [u8]) -> bool {
+    let raw: [u8] = haystack
+    if needle.len() == 0u64 { return true }
+    if raw.len() < needle.len() { return false }
+    let limit: u64 = raw.len() - needle.len() + 1u64
+    for i in 0..limit {
+        if std.bytes.eq(raw[i..(i + needle.len())], needle) { return true }
+    }
+    false
+}
+
+// --- 1. Primitives, Timestamps, ErrorEstimate, and Secret Redaction / Wipe ---
+
+test "constants, ntp/ptp timestamps, wraparound diff, and error estimate" {
+    assert PORT_TWAMP_CONTROL == 862u16
+    assert PORT_STAMP_DEFAULT == 862u16
+
+    // NTP 64-bit round-trip: exact half-second and sub-nanosecond rounding
+    let unix_ns: i64 = 1_700_000_000_500_000_000i64
+    let ts: Timestamp = Timestamp.from_unix_ns(unix_ns)
+    assert ts.seconds == (1_700_000_000u64 + NTP_UNIX_EPOCH_DELTA).to_u32()
+    assert ts.fraction == 0x8000_0000u32
+    assert ts.to_unix_ns() == unix_ns
+
+    let fine_ns: i64 = 1_735_689_600_123_456_789i64
+    let fine_ts: Timestamp = Timestamp.from_unix_ns(fine_ns)
+    let diff_roundtrip: i64 = fine_ts.to_unix_ns() - fine_ns
+    assert diff_roundtrip >= -1i64 && diff_roundtrip <= 1i64
+
+    // Positive, negative, and NTP 32-bit era wraparound signed diffs
+    let t_a: Timestamp = Timestamp { seconds: 100u32, fraction: 0x4000_0000u32 }
+    let t_b: Timestamp = Timestamp { seconds: 100u32, fraction: 0x8000_0000u32 }
+    assert Timestamp.signed_diff_ns(t_b, t_a) == 250_000_000i64
+    assert Timestamp.signed_diff_ns(t_a, t_b) == -250_000_000i64
+
+    let pre_wrap: Timestamp = Timestamp { seconds: 0xffff_ffffu32, fraction: 0x8000_0000u32 }
+    let post_wrap: Timestamp = Timestamp { seconds: 0u32, fraction: 0x8000_0000u32 }
+    assert Timestamp.signed_diff_ns(post_wrap, pre_wrap) == 1_000_000_000i64
+    assert Timestamp.signed_diff_ns(pre_wrap, post_wrap) == -1_000_000_000i64
+
+    // PTPv2 format (Z bit = 1 per RFC 8186 / RFC 8762)
+    let ptp_ns: i64 = 1_700_000_005_250_000_123i64
+    let ptp_ts: Timestamp = Timestamp.from_ptp_ns(ptp_ns)
+    assert ptp_ts.seconds == 1_700_000_005u32
+    assert ptp_ts.fraction == 250_000_123u32
+    assert ptp_ts.to_ptp_ns() == ptp_ns
+    let ptp_later: Timestamp = Timestamp.from_ptp_ns(ptp_ns + 4_500_000i64)
+    assert Timestamp.signed_diff_ns_for(ptp_later, ptp_ts, .Ptp) == 4_500_000i64
+
+    // ErrorEstimate 16-bit wire layout (S | Z | Scale(6b) | Multiplier(8b))
+    let ee_ntp: ErrorEstimate = ErrorEstimate.synced_ntp(10u8, 5u8)
+    let wire_ntp: u16 = ee_ntp.to_u16()
+    assert wire_ntp == 0x8a05u16
+    assert ErrorEstimate.from_u16(wire_ntp) == ee_ntp
+    assert ee_ntp.timestamp_format() is .Ntp
+    assert approx_eq(ee_ntp.estimate_seconds(), 5.0 * std.f64.exp2(-22.0), 1e-12)
+
+    let ee_ptp: ErrorEstimate = ErrorEstimate.synced_ptp(6u8, 12u8)
+    let wire_ptp: u16 = ee_ptp.to_u16()
+    assert wire_ptp == 0xc60cu16
+    assert ErrorEstimate.from_u16(wire_ptp) == ee_ptp
+    assert ee_ptp.timestamp_format() is .Ptp
+}
+
+test "hmac key, session keys, credentials, and configs redact Show and wipe cleanly" {
+    let hk: HmacKey = HmacKey.from_str("super-secret-stamp-key-999")?
+    let hk_text: str = std.text.show(hk)
+    assert str_contains_bytes(hk_text, b"<redacted>")
+    assert !str_contains_bytes(hk_text, b"super-secret")
+    let hk2: HmacKey = HmacKey.from_str("super-secret-stamp-key-999")?
+    let hk3: HmacKey = HmacKey.from_str("different-secret")?
+    assert hk == hk2
+    assert hk != hk3
+    hk.wipe()
+    assert hk.is_empty()
+
+    let sk: SessionKeys = SessionKeys.new([0x11u8; 16], [0x22u8; 32])
+    let sk_text: str = std.text.show(sk)
+    assert str_contains_bytes(sk_text, b"<redacted>")
+    sk.wipe()
+    assert sk.aes_key() == [0u8; 16]
+    assert sk.hmac_key() == [0u8; 32]
+
+    let creds: ControlCredentials = ControlCredentials.new("ops-key-1", "top-secret-passphrase")?
+    let c_text: str = std.text.show(creds)
+    assert str_contains_bytes(c_text, b"ops-key-1")
+    assert str_contains_bytes(c_text, b"<redacted>")
+    assert !str_contains_bytes(c_text, b"top-secret")
+
+    let cfg: ControlServerConfig = ControlServerConfig.with_modes(Mode.authenticated(), 1024u32, 2000u32)?
+    cfg.add_credential(creds)
+    let cfg_text: str = std.text.show(cfg)
+    assert str_contains_bytes(cfg_text, b"<redacted")
+    assert !str_contains_bytes(cfg_text, b"top-secret")
+    cfg.wipe()
+    creds.wipe()
+
+    let rcfg: UdpReflectorConfig = UdpReflectorConfig {
+        mode: .Stateful,
+        hmac_key: .Some(HmacKey.from_str("reflector-secret-xyz")?),
+        session_keys: .Some(SessionKeys.new([0x33u8; 16], [0x44u8; 32])),
+    }
+    let rcfg_text: str = std.text.show(rcfg)
+    assert !str_contains_bytes(rcfg_text, b"reflector-secret")
+    assert str_contains_bytes(rcfg_text, b"has_session_keys: true")
+    let UdpReflectorConfig { hmac_key: rk_opt, session_keys: rsk_opt, .. } = move rcfg
+    if rk_opt is .Some(k) { k.wipe() }
+    if rsk_opt is .Some(sk) { sk.wipe() }
+}
+
+// --- 2. SLA Statistics Collector ---
+
+test "stats collector computes OWD, RTT, RFC 3550 jitter, loss, out-of-order, and duplicates" {
+    // Verify clock-offset cancellation on ProbeSample.rtt_ns()
+    // Reflector clock is +50ms ahead of sender; true fwd = 6ms, proc = 1ms, rev = 4ms -> RTT = 10ms
+    let base: i64 = 1_700_000_000_000_000_000i64
+    let sample: ProbeSample = ProbeSample {
+        seq: 0u32,
+        t1: Timestamp.from_ptp_ns(base),
+        t2: Timestamp.from_ptp_ns(base + 56_000_000i64),
+        t3: Timestamp.from_ptp_ns(base + 57_000_000i64),
+        t4: Timestamp.from_ptp_ns(base + 11_000_000i64),
+        sender_format: .Ptp,
+        reflector_format: .Ptp,
+    }
+    assert sample.fwd_owd_ns() == 56_000_000i64
+    assert sample.reflector_proc_ns() == 1_000_000i64
+    assert sample.rev_owd_ns() == -46_000_000i64
+    assert sample.rtt_ns() == 10_000_000i64
+
+    // Collector test: 5 sent, 4 unique received (seq 4 lost), 1 out-of-order (seq 2 after 3), 1 duplicate (seq 2)
+    let col: StatsCollector = StatsCollector.new()
+    col.record_sent_n(5u64)
+
+    // RTTs: 10ms, 12ms, 10ms, 14ms
+    // Fwd OWDs: 4ms, 5ms, 6ms, 7ms
+    // Rev OWDs: 6ms, 7ms, 4ms, 7ms
+    col.record_ns(0u32, 10_000_000i64, 4_000_000i64, 6_000_000i64)
+    col.record_ns(1u32, 12_000_000i64, 5_000_000i64, 7_000_000i64)
+    col.record_ns(3u32, 10_000_000i64, 6_000_000i64, 4_000_000i64)
+    col.record_ns(2u32, 14_000_000i64, 7_000_000i64, 7_000_000i64) // out-of-order (2 < 3)
+    col.record_ns(2u32, 99_000_000i64, 99_000_000i64, 99_000_000i64) // duplicate (ignored for delay/loss)
+
+    let st: SlaStats = col.snapshot()
+    assert st.sent == 5u64
+    assert st.received == 5u64
+    assert st.lost == 1u64
+    assert st.out_of_order == 1u64
+    assert st.duplicated == 1u64
+    assert approx_eq(st.loss_pct, 20.0, 1e-9)
+
+    assert st.min_rtt_ns == 10_000_000i64
+    assert st.max_rtt_ns == 14_000_000i64
+    assert approx_eq(st.avg_rtt_ns, 11_500_000.0, 1e-6)
+
+    assert st.min_fwd_owd_ns == 4_000_000i64
+    assert st.max_fwd_owd_ns == 7_000_000i64
+    assert approx_eq(st.avg_fwd_owd_ns, 5_500_000.0, 1e-6)
+
+    assert st.min_rev_owd_ns == 4_000_000i64
+    assert st.max_rev_owd_ns == 7_000_000i64
+    assert approx_eq(st.avg_rev_owd_ns, 6_000_000.0, 1e-6)
+
+    // Expected RFC 3550 RTT jitter:
+    // J0 = 0
+    // J1 = 0 + (2_000_000 - 0) / 16 = 125_000
+    // J2 = 125_000 + (2_000_000 - 125_000) / 16 = 242_187.5
+    // J3 = 242_187.5 + (4_000_000 - 242_187.5) / 16 = 477_050.78125
+    assert approx_eq(st.jitter_ns, 477_050.78125, 1e-4)
+    // Forward OWD deltas are all 1_000_000:
+    // J1 = 62_500, J2 = 121_093.75, J3 = 176_025.390625
+    assert approx_eq(st.fwd_jitter_ns, 176_025.390625, 1e-4)
+}
+
+// --- 3. RFC 5357 TWAMP-Test & TWAMP-Light Codecs ---
+
+test "twamp-test unauthenticated sender (14B) and reflector (41B) wire round-trips" {
+    let sender: TestSenderPacket = TestSenderPacket {
+        seq: 42u32,
+        tx_ts: Timestamp { seconds: 3_908_988_800u32, fraction: 0x1234_5678u32 },
+        err_est: ErrorEstimate.synced_ntp(8u8, 2u8),
+        padding: [0xaau8, 0xbbu8, 0xccu8, 0xddu8],
+    }
+    let swire: Vec<u8> = encode_test_sender(sender)
+    assert swire.len() == TEST_SENDER_UNAUTH_MIN_LEN + 4u64
+    let sdec: TestSenderPacket = decode_test_sender(swire.view_of())?
+    assert sdec == sender
+    assert (try decode_test_sender(swire.view_of()[0..13])) is .Err(.Truncated)
+
+    let refl: TestReflectorPacket = reflect_test_packet(
+        sender,
+        Timestamp { seconds: 3_908_988_801u32, fraction: 0x0010_0000u32 },
+        Timestamp { seconds: 3_908_988_801u32, fraction: 0x0020_0000u32 },
+        7u32,
+        ErrorEstimate.synced_ntp(4u8, 1u8),
+        64u8,
+    )
+    let rwire: Vec<u8> = encode_test_reflector(refl)
+    assert rwire.len() == TEST_REFLECTOR_UNAUTH_MIN_LEN
+    let rdec: TestReflectorPacket = decode_test_reflector(rwire.view_of())?
+    assert rdec == refl
+    assert rdec.sender_seq == 42u32
+    assert rdec.sender_ttl == 64u8
+    assert (try decode_test_reflector(rwire.view_of()[0..40])) is .Err(.Truncated)
+}
+
+test "twamp-test authenticated (AES-ECB + HMAC-SHA1) and encrypted (AES-CBC + HMAC-SHA1) codecs" {
+    let keys: SessionKeys = SessionKeys.new(
+        [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c],
+        [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+            0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+            0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+        ],
+    )
+    let wrong: SessionKeys = SessionKeys.new([0x99u8; 16], [0x88u8; 32])
+
+    let sender: TestSenderPacket = TestSenderPacket {
+        seq: 1001u32,
+        tx_ts: Timestamp { seconds: 3_910_000_000u32, fraction: 0x5555_0000u32 },
+        err_est: ErrorEstimate.synced_ntp(5u8, 3u8),
+        padding: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8],
+    }
+
+    // Authenticated mode (RFC 4656 §4.1.2): bytes 0..16 encrypted with AES-128-ECB,
+    // bytes 16..32 remain plaintext, HMAC at 32..48 covers plaintext bytes 0..16!
+    let swire: Vec<u8> = encode_test_sender_auth(sender, keys)?
+    assert swire.len() == TEST_SENDER_AUTH_MIN_LEN + 8u64
+    // Bytes 0..4 MUST be encrypted (not plaintext seq 0x000003e9)
+    assert std.bytes.load_u32_be(swire.view_of(), 0u64) != 1001u32
+    // Bytes 16..24 (tx_ts) MUST remain unencrypted in authenticated mode
+    assert std.bytes.load_u32_be(swire.view_of(), 16u64) == 3_910_000_000u32
+    // HMAC at 32..48 MUST match truncated HMAC-SHA1 over plaintext block 0 (`seq || 0[12]`)
+    let pt_s0: [u8; 16] = [0x00, 0x00, 0x03, 0xe9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let exp_s_tag: [u8; 16] = hmac_sha1_trunc16(keys.hmac_key(), pt_s0)
+    assert std.bytes.eq(swire.view_of()[32u64..48u64], exp_s_tag)
+
+    let sdec: TestSenderPacket = decode_test_sender_auth(swire.view_of(), keys)?
+    assert sdec == sender
+    assert (try decode_test_sender_auth(swire.view_of(), wrong)) is .Err(.BadAuth)
+
+    // Tamper first 16B ciphertext -> decrypts to different block 0 -> HMAC mismatch!
+    let bad_s: Vec<u8> = swire.clone()
+    bad_s[3u64] = bad_s[3u64] ^ 0x01u8
+    assert (try decode_test_sender_auth(bad_s.view_of(), keys)) is .Err(.BadAuth)
+
+    // Encrypted mode Sender (RFC 4656 §4.1.2): bytes 0..32 AES-128-CBC (IV=0), HMAC over plaintext 0..32
+    let e_swire: Vec<u8> = encode_test_sender_encrypted(sender, keys)?
+    assert e_swire.len() == TEST_SENDER_AUTH_MIN_LEN + 8u64
+    // Both block 0 (seq) and block 1 (tx_ts) are encrypted on wire
+    assert std.bytes.load_u32_be(e_swire.view_of(), 0u64) != 1001u32
+    assert std.bytes.load_u32_be(e_swire.view_of(), 16u64) != 3_910_000_000u32
+    assert decode_test_sender_encrypted(e_swire.view_of(), keys)? == sender
+    assert (try decode_test_sender_encrypted(e_swire.view_of(), wrong)) is .Err(.BadAuth)
+    // Tamper second encrypted block (offset 20) -> .BadAuth
+    let bad_es: Vec<u8> = e_swire.clone()
+    bad_es[20u64] = bad_es[20u64] ^ 0x01u8
+    assert (try decode_test_sender_encrypted(bad_es.view_of(), keys)) is .Err(.BadAuth)
+
+    let refl: TestReflectorPacket = TestReflectorPacket {
+        seq: 55u32,
+        tx_ts: Timestamp { seconds: 3_910_000_001u32, fraction: 0x2000_0000u32 },
+        err_est: ErrorEstimate.synced_ntp(3u8, 2u8),
+        mbz: 0u16,
+        rx_ts: Timestamp { seconds: 3_910_000_001u32, fraction: 0x1000_0000u32 },
+        sender_seq: 1001u32,
+        sender_ts: sender.tx_ts,
+        sender_err_est: sender.err_est,
+        mbz2: 0u16,
+        sender_ttl: 254u8,
+        padding: [0xfeu8, 0xedu8],
+    }
+
+    // Authenticated mode Reflector (RFC 5357 §4.2.1): block 0 AES-128-ECB + HMAC over plaintext 0..16
+    let rwire: Vec<u8> = encode_test_reflector_auth(refl, keys)?
+    assert rwire.len() == TEST_REFLECTOR_AUTH_MIN_LEN + 2u64
+    assert std.bytes.load_u32_be(rwire.view_of(), 0u64) != 55u32
+    assert rwire[80u64] == 254u8
+    let pt_r0: [u8; 16] = [0x00, 0x00, 0x00, 0x37, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let exp_r_tag: [u8; 16] = hmac_sha1_trunc16(keys.hmac_key(), pt_r0)
+    assert std.bytes.eq(rwire.view_of()[96u64..112u64], exp_r_tag)
+    let rdec: TestReflectorPacket = decode_test_reflector_auth(rwire.view_of(), keys)?
+    assert rdec == refl
+    assert (try decode_test_reflector_auth(rwire.view_of(), wrong)) is .Err(.BadAuth)
+    // Tamper encrypted block 0 and HMAC tag -> .BadAuth
+    let bad_r0: Vec<u8> = rwire.clone()
+    bad_r0[0u64] = bad_r0[0u64] ^ 0x01u8
+    assert (try decode_test_reflector_auth(bad_r0.view_of(), keys)) is .Err(.BadAuth)
+    let bad_tag: Vec<u8> = rwire.clone()
+    bad_tag[100u64] = bad_tag[100u64] ^ 0x80u8
+    assert (try decode_test_reflector_auth(bad_tag.view_of(), keys)) is .Err(.BadAuth)
+
+    // Encrypted mode Reflector (RFC 5357 §4.2.1): bytes 0..96 AES-128-CBC (IV=0) + HMAC over plaintext 0..96
+    let e_rwire: Vec<u8> = encode_test_reflector_encrypted(refl, keys)?
+    assert e_rwire.len() == TEST_REFLECTOR_AUTH_MIN_LEN + 2u64
+    assert std.bytes.load_u32_be(e_rwire.view_of(), 0u64) != 55u32
+    assert std.bytes.load_u32_be(e_rwire.view_of(), 16u64) != 3_910_000_001u32
+    assert decode_test_reflector_encrypted(e_rwire.view_of(), keys)? == refl
+    assert (try decode_test_reflector_encrypted(e_rwire.view_of(), wrong)) is .Err(.BadAuth)
+    // Tamper TTL block at offset 80 (inside 0..96 CBC ciphertext) -> .BadAuth
+    let bad_er: Vec<u8> = e_rwire.clone()
+    bad_er[80u64] = bad_er[80u64] ^ 0x01u8
+    assert (try decode_test_reflector_encrypted(bad_er.view_of(), keys)) is .Err(.BadAuth)
+
+    // Wiped SessionKeys rejected
+    keys.wipe()
+    assert (try encode_test_sender_auth(sender, keys)) is .Err(.BadAuth)
+    assert (try decode_test_sender_auth(swire.view_of(), keys)) is .Err(.BadAuth)
+    assert (try encode_test_reflector_encrypted(refl, keys)) is .Err(.BadAuth)
+    wrong.wipe()
+}
+
+// --- 4. AES-128-CBC NIST Vectors, PBKDF2 Key Derivation, and ALL 9 TWAMP-Control Messages ---
+
+test "fips 197 / sp 800-38a aes-128-cbc vectors, pbkdf2 key derivation, and token seal/open" {
+    // NIST SP 800-38A F.2.1 AES-128-CBC encrypt/decrypt vector
+    let key: [u8; 16] = [
+        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+        0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+    ]
+    let iv0: [u8; 16] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    ]
+    let pt: [u8; 32] = [
+        0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
+        0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+        0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c,
+        0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51,
+    ]
+    let expected_ct: [u8; 32] = [
+        0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46,
+        0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9, 0x19, 0x7d,
+        0x50, 0x86, 0xcb, 0x9b, 0x50, 0x72, 0x19, 0xee,
+        0x95, 0xdb, 0x11, 0x3a, 0x91, 0x76, 0x78, 0xb2,
+    ]
+    let enc_iv: [u8; 16] = iv0
+    let ct: Vec<u8> = aes128_cbc_encrypt(key, mut enc_iv, pt)?
+    assert std.bytes.eq(ct.view_of(), expected_ct)
+    let dec_iv: [u8; 16] = iv0
+    let dec: Vec<u8> = aes128_cbc_decrypt(key, mut dec_iv, ct.view_of())?
+    assert std.bytes.eq(dec.view_of(), pt)
+    assert enc_iv == dec_iv
+
+    // PBKDF2-HMAC-SHA1 session key derivation (first 16B == derive_master_key)
+    let salt: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let mk: [u8; 16] = derive_master_key(b"carrier-twamp-secret", salt, 1024u32)?
+    let sk: SessionKeys = derive_session_keys(b"carrier-twamp-secret", salt, 1024u32)?
+    assert sk.aes_key() == mk
+    assert sk.hmac_key() != [0u8; 32]
+    assert (try derive_session_keys(b"", salt, 1024u32)) is .Err(.KeyDerivationFailed)
+    assert (try derive_session_keys(b"secret", salt, 0u32)) is .Err(.KeyDerivationFailed)
+
+    // Token seal/open round-trip & test session key derivation
+    let challenge: [u8; 16] = [0xa1u8; 16]
+    let token: [u8; 64] = seal_token(mk, challenge, sk)?
+    let (opened_ch, opened_sk): ([u8; 16], SessionKeys) = open_token(mk, token)?
+    assert opened_ch == challenge
+    assert opened_sk == sk
+
+    let sid: [u8; 16] = [0x42u8; 16]
+    let test_keys: SessionKeys = derive_test_session_keys(sk, sid)
+    assert test_keys.aes_key() != sk.aes_key()
+    assert test_keys.hmac_key() != sk.hmac_key()
+    sk.wipe()
+    opened_sk.wipe()
+    test_keys.wipe()
+}
+
+test "all 9 twamp-control messages wire round-trips and error checks" {
+    // 1. ServerGreeting (64B)
+    let g: ServerGreeting = ServerGreeting {
+        modes: Mode.unauthenticated().with(MODE_AUTHENTICATED).with(MODE_INDIVIDUAL_SESSION_CONTROL),
+        challenge: [0x11u8; 16],
+        salt: [0x22u8; 16],
+        count: 4096u32,
+    }
+    let gw: Vec<u8> = encode_server_greeting(g)
+    assert gw.len() == 64u64
+    assert decode_server_greeting(gw.view_of())? == g
+    assert (try decode_server_greeting(gw.view_of()[0..63])) is .Err(.Truncated)
+
+    // 2. SetUpResponse (164B)
+    let su: SetUpResponse = SetUpResponse {
+        mode: Mode.authenticated(),
+        key_id: "router-edge-01",
+        token: [0x33u8; 64],
+        client_iv: [0x44u8; 16],
+    }
+    let suw: Vec<u8> = encode_setup_response(su)?
+    assert suw.len() == 164u64
+    assert decode_setup_response(suw.view_of())? == su
+    assert (try decode_setup_response(suw.view_of()[0..163])) is .Err(.Truncated)
+
+    // 3. ServerStart (48B)
+    let ss: ServerStart = ServerStart {
+        accept: .Ok,
+        server_iv: [0x55u8; 16],
+        start_time: Timestamp { seconds: 3_920_000_000u32, fraction: 0x0102_0304u32 },
+    }
+    let ssw: Vec<u8> = encode_server_start(ss)
+    assert ssw.len() == 48u64
+    assert decode_server_start(ssw.view_of())? == ss
+
+    // 4. RequestTwSession (112B) - IPv4 + DSCP EF (46)
+    let (ipvn4, saddr4): (u8, [u8; 16]) = ip_to_wire16(.V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1])))
+    let (_, raddr4): (u8, [u8; 16]) = ip_to_wire16(.V4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 2])))
+    let req: RequestTwSession = RequestTwSession {
+        ipvn: ipvn4,
+        sender_port: 50000u16,
+        receiver_port: 862u16,
+        sender_addr: saddr4,
+        receiver_addr: raddr4,
+        sid: [0u8; 16],
+        padding_length: 64u32,
+        start_time: Timestamp { seconds: 3_920_000_010u32, fraction: 0u32 },
+        timeout: Timestamp { seconds: 5u32, fraction: 0u32 },
+        type_p_descriptor: dscp_to_type_p(46u8),
+        hmac: [0x77u8; 16],
+    }
+    let reqw: Vec<u8> = encode_request_tw_session(req)?
+    assert reqw.len() == 112u64
+    assert reqw[0u64] == CMD_REQUEST_TW_SESSION
+    let reqd: RequestTwSession = decode_request_tw_session(reqw.view_of())?
+    assert reqd == req
+    assert type_p_to_dscp(reqd.type_p_descriptor) == 46u8
+    assert wire16_to_ip(reqd.ipvn, reqd.sender_addr)? == std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 1]))
+    // Wrong command opcode rejected
+    let bad_req: Vec<u8> = reqw.clone()
+    bad_req[0u64] = 99u8
+    assert (try decode_request_tw_session(bad_req.view_of())) is .Err(.BadCommand { expected: 5u8, got: 99u8 })
+
+    // 5. AcceptSession (48B)
+    let acc: AcceptSession = AcceptSession {
+        accept: .Ok,
+        port: 20001u16,
+        sid: [0x88u8; 16],
+        hmac: [0x99u8; 16],
+    }
+    let accw: Vec<u8> = encode_accept_session(acc)
+    assert accw.len() == 48u64
+    assert decode_accept_session(accw.view_of())? == acc
+
+    // 6. StartSessions (32B)
+    let st: StartSessions = StartSessions { hmac: [0xaau8; 16] }
+    let stw: Vec<u8> = encode_start_sessions(st)
+    assert stw.len() == 32u64
+    assert stw[0u64] == CMD_START_SESSIONS
+    assert decode_start_sessions(stw.view_of())? == st
+
+    // 7. StartAck (32B)
+    let sa: StartAck = StartAck { accept: .Ok, hmac: [0xbbu8; 16] }
+    let saw: Vec<u8> = encode_start_ack(sa)
+    assert saw.len() == 32u64
+    assert decode_start_ack(saw.view_of())? == sa
+
+    // 8. StopSessions (32B)
+    let sp: StopSessions = StopSessions { accept: .Ok, num_sessions: 3u32, hmac: [0xccu8; 16] }
+    let spw: Vec<u8> = encode_stop_sessions(sp)
+    assert spw.len() == 32u64
+    assert spw[0u64] == CMD_STOP_SESSIONS
+    assert decode_stop_sessions(spw.view_of())? == sp
+
+    // 9. StopNSessions (RFC 5938 §3.4: 32 + 16*N B, Cmd=9, MBZ(11), count at offset 12, N >= 1)
+    assert MODE_INDIVIDUAL_SESSION_CONTROL == 16u32
+    assert MODE_REFLECT_OCTETS == 32u32
+    assert MODE_SYMMETRICAL_SIZE == 64u32
+    assert MODE_IKEV2 == 128u32
+    assert CMD_STOP_N_SESSIONS == 9u8
+
+    let spn: StopNSessions = StopNSessions {
+        sids: [[0x01u8; 16], [0x02u8; 16]],
+        hmac: [0xddu8; 16],
+    }
+    let spnw: Vec<u8> = encode_stop_n_sessions(spn)?
+    assert spnw.len() == 64u64
+    assert spnw[0u64] == 9u8
+    for i in 1u64..12u64 { assert spnw[i] == 0u8 }
+    assert std.bytes.load_u32_be(spnw.view_of(), 12u64) == 2u32
+    assert std.bytes.eq(spnw.view_of()[16u64..32u64], [0x01u8; 16])
+    assert std.bytes.eq(spnw.view_of()[32u64..48u64], [0x02u8; 16])
+    assert std.bytes.eq(spnw.view_of()[48u64..64u64], [0xddu8; 16])
+    assert decode_stop_n_sessions(spnw.view_of())? == spn
+
+    // N = 0 rejected per RFC 5938 §3.4
+    assert (try encode_stop_n_sessions(StopNSessions { sids: [], hmac: [0u8; 16] })) is .Err(.BadFieldValue)
+    let zero_spn: Vec<u8> = Vec.filled(48u64, 0u8)
+    zero_spn[0u64] = CMD_STOP_N_SESSIONS
+    assert (try decode_stop_n_sessions(zero_spn.view_of())) is .Err(.BadFieldValue)
+
+    // Huge untrusted count in StopNSessions rejected before allocation
+    let fake_spn: Vec<u8> = Vec.filled(48u64, 0u8)
+    fake_spn[0u64] = CMD_STOP_N_SESSIONS
+    fake_spn[12u64] = 0x00u8
+    fake_spn[13u64] = 0x00u8
+    fake_spn[14u64] = 0x01u8
+    fake_spn[15u64] = 0x00u8 // count = 256 -> needs 4128B, only 48B present
+    assert (try decode_stop_n_sessions(fake_spn.view_of())) is .Err(.Truncated)
+}
+
+// --- 5. RFC 8762 STAMP + ALL 8 RFC 8972 TLVs + HMAC TLV + Unknown U-Flag Reflection ---
+
+test "stamp unauthenticated (44B) and authenticated (112B) + all 8 rfc 8972 tlvs + unknown U-flag" {
+    let key: HmacKey = HmacKey.from_str("stamp-rfc8972-auth-secret")?
+    let wrong: HmacKey = HmacKey.from_str("wrong-stamp-secret")?
+
+    let all_tlvs: Vec<StampTlv> = [
+        .ExtraPadding { flags: 0u8, data: [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8] },
+        .Location {
+            flags: 0u8,
+            dest_port: 862u16,
+            src_port: 54321u16,
+            sub_tlvs: [
+                .SourceMacPlaceholder,
+                .SourceEui48([0xde, 0xad, 0xbe, 0xef, 0x00, 0x01]),
+                .SourceEui64([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]),
+                .SourceIpv4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 10])),
+                .DestIpv4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 20])),
+                .SourceIpv6(std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])),
+                .DestIpv6(std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])),
+            ],
+        },
+        .TimestampInfo {
+            flags: 0u8,
+            sync_src_in: SYNC_SRC_PTP,
+            ts_method_in: TS_METHOD_HW_ASSIST,
+            sync_src_out: SYNC_SRC_NTP,
+            ts_method_out: TS_METHOD_SW_LOCAL,
+            sub_tlvs: [],
+        },
+        .ClassOfService {
+            flags: 0u8,
+            dscp1: 46u8,
+            dscp2: 34u8,
+            ecn: 2u8,
+            rp: 1u8,
+        },
+        .DirectMeasurement {
+            flags: 0u8,
+            sender_tx_count: 100u32,
+            reflector_rx_count: 98u32,
+            reflector_tx_count: 97u32,
+        },
+        .AccessReport {
+            flags: 0u8,
+            access_id: ACCESS_ID_3GPP,
+            return_code: ACCESS_RC_AVAILABLE,
+        },
+        .FollowUpTelemetry {
+            flags: 0u8,
+            seq: 99u32,
+            timestamp: Timestamp { seconds: 3_930_000_000u32, fraction: 0x0000_1234u32 },
+            ts_method: TS_METHOD_HW_ASSIST,
+        },
+        .Unknown {
+            flags: 0u8,
+            kind: 250u8,
+            value: [0xcau8, 0xfeu8, 0xbau8, 0xbeu8],
+        },
+    ]
+
+    // Unauthenticated base (44B) + TLVs round-trip (PTPv2 fraction MUST be < 10^9)
+    let s_unauth: StampSenderPacket = StampSenderPacket {
+        seq: 11u32,
+        tx_ts: Timestamp { seconds: 3_930_000_001u32, fraction: 500_000_000u32 },
+        err_est: ErrorEstimate.synced_ptp(4u8, 2u8),
+        ssid: 0x1234u16,
+        tlvs: all_tlvs.clone(),
+    }
+    let su_wire: Vec<u8> = encode_stamp_sender(s_unauth)?
+    assert su_wire.len() > STAMP_UNAUTH_MIN_LEN
+    let su_dec: StampSenderPacket = decode_stamp_sender(su_wire.view_of())?
+    assert su_dec == s_unauth
+
+    // Authenticated base (112B) + TLVs + trailing HMAC TLV (Type 8)
+    let signed_tlvs: Vec<StampTlv> = sign_stamp_tlvs(11u32, all_tlvs.view_of(), key)?
+    assert signed_tlvs.len() == all_tlvs.len() + 1u64
+    let s_auth: StampSenderPacket = StampSenderPacket {
+        seq: 11u32,
+        tx_ts: s_unauth.tx_ts,
+        err_est: s_unauth.err_est,
+        ssid: 0x1234u16,
+        tlvs: signed_tlvs,
+    }
+    let sa_wire: Vec<u8> = encode_stamp_sender_auth(s_auth, key)?
+    assert sa_wire.len() > STAMP_AUTH_MIN_LEN
+    let sa_dec: StampSenderPacket = decode_stamp_sender_auth(sa_wire.view_of(), key)?
+    assert sa_dec == s_auth
+    assert (try decode_stamp_sender_auth(sa_wire.view_of(), wrong)) is .Err(.BadAuth)
+
+    // Tamper base packet (offset 20 inside 0..96) -> .BadAuth
+    let bad_base: Vec<u8> = sa_wire.clone()
+    bad_base[20u64] = bad_base[20u64] ^ 0x01u8
+    assert (try decode_stamp_sender_auth(bad_base.view_of(), key)) is .Err(.BadAuth)
+
+    // Tamper preceding TLV (inside ExtraPadding payload after offset 112) -> HMAC TLV rejects!
+    let bad_tlv: Vec<u8> = sa_wire.clone()
+    bad_tlv[STAMP_AUTH_MIN_LEN + 4u64] = bad_tlv[STAMP_AUTH_MIN_LEN + 4u64] ^ 0xffu8
+    assert (try decode_stamp_sender_auth(bad_tlv.view_of(), key)) is .Err(.BadAuth)
+
+    // Non-ExtraPadding TLV after HMAC TLV -> .HmacTlvNotLast (RFC 8972 §4.8)
+    let bad_order_pkt: StampSenderPacket = StampSenderPacket {
+        seq: 1u32,
+        tx_ts: Timestamp.zero(),
+        err_est: ErrorEstimate.unsynced(),
+        ssid: 1u16,
+        tlvs: [
+            .Hmac { flags: 0u8, tag: [0u8; 16] },
+            .DirectMeasurement { flags: 0u8, sender_tx_count: 1u32 },
+        ],
+    }
+    assert (try encode_stamp_sender(bad_order_pkt)) is .Err(.HmacTlvNotLast)
+
+    // Reflect STAMP packet -> unknown TLV gets U flag (0x80) set & HMAC TLV is re-signed for reflector seq
+    let rx_ts: Timestamp = Timestamp { seconds: 3_930_000_002u32, fraction: 0x1000_0000u32 }
+    let tx_ts: Timestamp = Timestamp { seconds: 3_930_000_002u32, fraction: 0x2000_0000u32 }
+    let refl: StampReflectorPacket = reflect_stamp_packet(
+        sa_dec,
+        rx_ts,
+        tx_ts,
+        77u32,
+        64u8,
+        .Some(key.clone_key()),
+    )?
+    assert refl.seq == 77u32
+    assert refl.sender_seq == 11u32
+    assert refl.ssid == 0x1234u16
+    assert refl.sender_ttl == 64u8
+    // Unknown TLV at index 7 MUST have TLV_FLAG_U set
+    assert refl.tlvs[7u64] is .Unknown { flags: 0x80u8, kind: 250u8, .. }
+    // Encode & verify reflected authenticated packet (both base HMAC and TLV HMAC!)
+    let rw_auth: Vec<u8> = encode_stamp_reflector_auth(refl, key)?
+    let rdec_auth: StampReflectorPacket = decode_stamp_reflector_auth(rw_auth.view_of(), key)?
+    assert rdec_auth == refl
+    assert rdec_auth.tlvs[7u64] is .Unknown { flags: 0x80u8, kind: 250u8, .. }
+
+    // Unauthenticated base reflector (44B) round-trip
+    let r_plain: StampReflectorPacket = StampReflectorPacket {
+        seq: 5u32,
+        tx_ts,
+        err_est: ErrorEstimate.unsynced(),
+        ssid: 9u16,
+        rx_ts,
+        sender_seq: 4u32,
+        sender_ts: s_unauth.tx_ts,
+        sender_err_est: ErrorEstimate.unsynced(),
+        mbz: 0u16,
+        sender_ttl: 255u8,
+        tlvs: [],
+    }
+    let rp_wire: Vec<u8> = encode_stamp_reflector(r_plain)?
+    assert rp_wire.len() == STAMP_UNAUTH_MIN_LEN
+    assert decode_stamp_reflector(rp_wire.view_of())? == r_plain
+
+    key.wipe()
+    wrong.wipe()
+}
+
+// --- 6. Live Loopback TCP ControlClient <-> ControlServer ---
+
+@derive(Copy)
+priv struct RecordingControlHandler {
+    pub requests: u64,
+    pub starts: u64,
+    pub stops: u64,
+    pub stop_ns: u64,
+    pub last_stop_n_count: u64,
+}
+
+impl ControlHandler for RecordingControlHandler {
+    fn on_request_session(mut h: RecordingControlHandler, req: RequestTwSession, _mode: Mode) -> AcceptSession {
+        h.requests += 1u64
+        let sid: [u8; 16] = [0x5au8; 16]
+        sid[0u64] = h.requests.to_u8()
+        AcceptSession {
+            accept: .Ok,
+            port: if req.receiver_port != 0u16 { req.receiver_port } else { 20000u16 },
+            sid,
+            hmac: [0u8; 16],
+        }
+    }
+
+    fn on_start_sessions(mut h: RecordingControlHandler, _mode: Mode) -> AcceptCode {
+        h.starts += 1u64
+        .Ok
+    }
+
+    fn on_stop_sessions(mut h: RecordingControlHandler, _stop: StopSessions, _mode: Mode) {
+        h.stops += 1u64
+    }
+
+    fn on_stop_n_sessions(mut h: RecordingControlHandler, stop: StopNSessions, _mode: Mode) {
+        h.stop_ns += 1u64
+        h.last_stop_n_count = stop.sids.len()
+    }
+}
+
+test "live loopback tcp twamp-control unauthenticated full session lifecycle" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let cfg: ControlServerConfig = ControlServerConfig.unauthenticated(3000u32)
+        let server: ControlServer = ControlServer.bind(std.sys.SocketAddr.localhost(0u16), cfg)?
+        defer ControlServer.close(move server)
+        let _sfd = server.borrow_fd()
+        let port: u16 = server.local_port()?
+
+        let h: RecordingControlHandler = RecordingControlHandler {
+            requests: 0u64,
+            starts: 0u64,
+            stops: 0u64,
+            stop_ns: 0u64,
+            last_stop_n_count: 0u64,
+        }
+        let served: bool = scope {
+            let t_cli = fork {
+                let client: ControlClient = ControlClient.connect_unauthenticated(
+                    std.sys.SocketAddr.localhost(port),
+                    3000u32,
+                )?
+                defer ControlClient.close(move client)
+                let _cfd = client.borrow_fd()
+                assert client.mode().is_unauthenticated()
+                assert client.session_keys() is .None
+
+                // Pre-send validation error (bad ipvn=9) MUST NOT poison the TCP stream!
+                let bad_req: RequestTwSession = RequestTwSession { ipvn: 9u8 }
+                assert (try client.request_session(bad_req)) is .Err(.InvalidAddress)
+                assert !client.is_broken()
+
+                let (_, saddr): (u8, [u8; 16]) = ip_to_wire16(.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])))
+                let acc: AcceptSession = client.request_session(RequestTwSession {
+                    ipvn: 4u8,
+                    sender_port: 41000u16,
+                    receiver_port: 42000u16,
+                    sender_addr: saddr,
+                    receiver_addr: saddr,
+                    padding_length: 32u32,
+                    type_p_descriptor: dscp_to_type_p(46u8),
+                })?
+                assert acc.accept is .Ok
+                assert acc.port == 42000u16
+
+                let ack: StartAck = client.start_sessions()?
+                assert ack.accept is .Ok
+                client.stop_sessions(.Ok, 1u32)?
+                0u8
+            }
+            let srv_res = try server.serve_one(mut h, 3000u32)
+            let cli_res = t_cli.join()
+            let _ = cli_res?
+            srv_res?
+        }
+        assert served
+        assert h.requests == 1u64 && h.starts == 1u64 && h.stops == 1u64
+    }
+}
+
+test "live loopback tcp twamp-control authenticated pbkdf2 + aes-128-cbc + hmac handshake" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let creds: ControlCredentials = ControlCredentials.new("netops-probe", "s3cr3t-twamp-passphrase")?
+        let cfg: ControlServerConfig = ControlServerConfig.with_modes(
+            Mode.authenticated().with(MODE_INDIVIDUAL_SESSION_CONTROL),
+            1024u32,
+            3000u32,
+        )?
+        cfg.add_credential(creds)
+        let server: ControlServer = ControlServer.bind(std.sys.SocketAddr.localhost(0u16), cfg)?
+        defer ControlServer.close(move server)
+        let port: u16 = server.local_port()?
+
+        let h: RecordingControlHandler = RecordingControlHandler {
+            requests: 0u64,
+            starts: 0u64,
+            stops: 0u64,
+            stop_ns: 0u64,
+            last_stop_n_count: 0u64,
+        }
+        let served: bool = scope {
+            let t_cli = fork {
+                let c_creds: ControlCredentials = ControlCredentials.new("netops-probe", "s3cr3t-twamp-passphrase")?
+                let client: ControlClient = ControlClient.connect_authenticated(
+                    std.sys.SocketAddr.localhost(port),
+                    c_creds,
+                    3000u32,
+                )?
+                defer ControlClient.close(move client)
+                c_creds.wipe()
+                assert client.mode().is_authenticated()
+                let .Some(ctrl_keys) = client.session_keys() else { assert false; fail Error.BadAuth }
+
+                let (_, saddr): (u8, [u8; 16]) = ip_to_wire16(.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])))
+                let acc: AcceptSession = client.request_session(RequestTwSession {
+                    ipvn: 4u8,
+                    sender_port: 43000u16,
+                    receiver_port: 44000u16,
+                    sender_addr: saddr,
+                    receiver_addr: saddr,
+                })?
+                assert acc.accept is .Ok
+                assert acc.port == 44000u16
+
+                // Derive per-test-session keys from negotiated control session keys + server SID
+                let test_keys: SessionKeys = derive_test_session_keys(ctrl_keys, acc.sid)
+                assert test_keys.aes_key() != [0u8; 16]
+                test_keys.wipe()
+                ctrl_keys.wipe()
+
+                let ack: StartAck = client.start_sessions()?
+                assert ack.accept is .Ok
+
+                // Exercise RFC 5938 Stop-N-Sessions over the encrypted/authenticated CBC stream
+                client.stop_n_sessions([acc.sid])?
+                client.stop_sessions(.Ok, 1u32)?
+                0u8
+            }
+            let srv_res = try server.serve_one(mut h, 3000u32)
+            let cli_res = t_cli.join()
+            let _ = cli_res?
+            srv_res?
+        }
+        creds.wipe()
+        assert served
+        assert h.requests == 1u64 && h.starts == 1u64 && h.stops == 1u64 && h.last_stop_n_count == 1u64
+    }
+}
+
+test "live loopback tcp twamp-control rejects wrong shared secret and poisons on peer close" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let good_creds: ControlCredentials = ControlCredentials.new("probe-1", "correct-secret")?
+        let cfg: ControlServerConfig = ControlServerConfig.with_modes(Mode.authenticated(), 1024u32, 3000u32)?
+        cfg.add_credential(good_creds)
+        let server: ControlServer = ControlServer.bind(std.sys.SocketAddr.localhost(0u16), cfg)?
+        defer ControlServer.close(move server)
+        let port: u16 = server.local_port()?
+
+        scope {
+            let t_cli = fork {
+                let bad_creds: ControlCredentials = ControlCredentials.new("probe-1", "wrong-secret")?
+                let c_res = try ControlClient.connect_authenticated(
+                    std.sys.SocketAddr.localhost(port),
+                    bad_creds,
+                    3000u32,
+                )
+                bad_creds.wipe()
+                match move c_res {
+                    .Ok(c) => {
+                        ControlClient.close(move c)
+                        assert false
+                    },
+                    .Err(e) => assert e is .Rejected { accept: .Failure },
+                }
+                0u8
+            }
+            let h: RecordingControlHandler = RecordingControlHandler {
+                requests: 0u64,
+                starts: 0u64,
+                stops: 0u64,
+                stop_ns: 0u64,
+                last_stop_n_count: 0u64,
+            }
+            let srv_res = try server.serve_one(mut h, 3000u32)
+            let cli_res = t_cli.join()
+            let _ = cli_res?
+            assert srv_res is .Err(.BadAuth)
+        }
+        good_creds.wipe()
+
+        // Stream poisoning after server closes right after Stop-Sessions
+        let cfg2: ControlServerConfig = ControlServerConfig.unauthenticated(3000u32)
+        let server2: ControlServer = ControlServer.bind(std.sys.SocketAddr.localhost(0u16), cfg2)?
+        defer ControlServer.close(move server2)
+        let port2: u16 = server2.local_port()?
+        scope {
+            let t_cli2 = fork {
+                let client2: ControlClient = ControlClient.connect_unauthenticated(
+                    std.sys.SocketAddr.localhost(port2),
+                    3000u32,
+                )?
+                defer ControlClient.close(move client2)
+                client2.stop_sessions(.Ok, 0u32)?
+                // Server closes connection upon Stop-Sessions -> next RPC fails and poisons stream
+                let after_eof = try client2.start_sessions()
+                assert after_eof is .Err(_)
+                assert client2.is_broken()
+                assert (try client2.start_sessions()) is .Err(.ConnectionClosed)
+                0u8
+            }
+            let h2: RecordingControlHandler = RecordingControlHandler {
+                requests: 0u64,
+                starts: 0u64,
+                stops: 0u64,
+                stop_ns: 0u64,
+                last_stop_n_count: 0u64,
+            }
+            let srv_res2 = try server2.serve_one(mut h2, 3000u32)
+            let cli_res2 = t_cli2.join()
+            let _ = cli_res2?
+            assert srv_res2?
+        }
+    }
+}
+
+// --- 7. Live Loopback UDP UdpSender <-> UdpReflector (TWAMP-Light & STAMP + TLVs + Auth + Burst) ---
+
+test "live loopback udp twamp-light unauthenticated and authenticated probes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Unauthenticated TWAMP-Light
+        let refl: UdpReflector = UdpReflector.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            UdpReflectorConfig {
+                mode: .Stateful,
+                err_est: ErrorEstimate.synced_ntp(4u8, 1u8),
+                default_ttl: 64u8,
+                hmac_key: .None,
+            },
+        )?
+        defer UdpReflector.close(move refl)
+        let _rfd = refl.borrow_fd()
+        let port: u16 = refl.local_port()?
+
+        let res: TestProbeResult = scope {
+            let t_cli = fork {
+                let sender: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer UdpSender.close(move sender)
+                let _sfd = sender.borrow_fd()
+                sender.set_error_estimate(ErrorEstimate.synced_ntp(4u8, 1u8))
+                sender.probe_twamp_light(std.sys.SocketAddr.localhost(port), 40u64, 2000u32)?
+            }
+            let srv_res = try refl.serve_twamp_light_once(2000u32)
+            let cli_res = t_cli.join()
+            assert srv_res?
+            cli_res?
+        }
+        assert res.reply.sender_seq == 0u32
+        assert res.reply.seq == 0u32
+        assert res.reply.sender_ttl == 64u8
+        assert res.rtt_ns >= 0i64
+
+        // Authenticated TWAMP-Light (AES-128-ECB block 0 + HMAC-SHA1 via SessionKeys)
+        let skeys: SessionKeys = SessionKeys.new([0x1au8; 16], [0x2bu8; 32])
+        let arefl: UdpReflector = UdpReflector.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            UdpReflectorConfig {
+                mode: .Stateless,
+                err_est: ErrorEstimate.synced_ntp(2u8, 1u8),
+                default_ttl: 255u8,
+                session_keys: .Some(skeys.clone_keys()),
+                encrypted: false,
+            },
+        )?
+        defer UdpReflector.close(move arefl)
+        let aport: u16 = arefl.local_port()?
+
+        let ares: TestProbeResult = scope {
+            let t_cli = fork {
+                let ckeys: SessionKeys = SessionKeys.new([0x1au8; 16], [0x2bu8; 32])
+                let asender: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer UdpSender.close(move asender)
+                // 48B header + 64B padding = 112B (symmetric with 112B reflector reply, zero amplification)
+                let probe: TestProbeResult = asender.probe_twamp_light_auth(
+                    std.sys.SocketAddr.localhost(aport),
+                    64u64,
+                    ckeys,
+                    2000u32,
+                )?
+                ckeys.wipe()
+                move probe
+            }
+            let srv_res = try arefl.serve_twamp_light_once(2000u32)
+            let cli_res = t_cli.join()
+            assert srv_res?
+            cli_res?
+        }
+        assert ares.reply.sender_seq == 0u32
+        assert ares.reply.seq == 0u32
+        assert ares.reply.sender_ttl == 255u8
+        assert ares.reply.padding.is_empty()
+
+        // Encrypted TWAMP-Light (AES-128-CBC zero IV + HMAC-SHA1 via SessionKeys)
+        let erefl: UdpReflector = UdpReflector.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            UdpReflectorConfig {
+                mode: .Stateful,
+                err_est: ErrorEstimate.synced_ntp(2u8, 1u8),
+                default_ttl: 128u8,
+                session_keys: .Some(skeys.clone_keys()),
+                encrypted: true,
+            },
+        )?
+        defer UdpReflector.close(move erefl)
+        let eport: u16 = erefl.local_port()?
+
+        let eres: TestProbeResult = scope {
+            let t_cli = fork {
+                let ckeys: SessionKeys = SessionKeys.new([0x1au8; 16], [0x2bu8; 32])
+                let esender: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer UdpSender.close(move esender)
+                // 48B header + 80B padding = 128B -> reflected with 16B padding = 128B
+                let probe: TestProbeResult = esender.probe_twamp_light_encrypted(
+                    std.sys.SocketAddr.localhost(eport),
+                    80u64,
+                    ckeys,
+                    2000u32,
+                )?
+                ckeys.wipe()
+                move probe
+            }
+            let srv_res = try erefl.serve_twamp_light_once(2000u32)
+            let cli_res = t_cli.join()
+            assert srv_res?
+            cli_res?
+        }
+        assert eres.reply.sender_seq == 0u32
+        assert eres.reply.sender_ttl == 128u8
+        assert eres.reply.padding.len() == 16u64
+        skeys.wipe()
+    }
+}
+
+test "live loopback udp stamp + rfc 8972 tlvs + hmac auth + burst SlaStats verification" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let key: HmacKey = HmacKey.from_str("live-stamp-auth-key-256")?
+        let refl: UdpReflector = UdpReflector.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            UdpReflectorConfig {
+                mode: .Stateful,
+                err_est: ErrorEstimate.synced_ptp(3u8, 1u8),
+                default_ttl: 255u8,
+                hmac_key: .Some(key.clone_key()),
+                sync_src: SYNC_SRC_PTP,
+                ts_method: TS_METHOD_SW_LOCAL,
+            },
+        )?
+        defer UdpReflector.close(move refl)
+        let port: u16 = refl.local_port()?
+
+        // Serve 1 single probe + 5 burst probes = 6 total authenticated STAMP packets on one reflector
+        let (single, stats): (StampProbeResult, SlaStats) = scope {
+            let t_cli = fork {
+                let ckey: HmacKey = HmacKey.from_str("live-stamp-auth-key-256")?
+                let dst: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+                let sender: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer UdpSender.close(move sender)
+                sender.set_error_estimate(ErrorEstimate.synced_ptp(3u8, 1u8))
+
+                let probe_tlvs: Vec<StampTlv> = [
+                    .ExtraPadding { flags: 0u8, data: Vec.filled(8u64, 0u8) },
+                    .Location { flags: 0u8, dest_port: 0u16, src_port: 0u16, sub_tlvs: [] },
+                    .TimestampInfo { flags: 0u8 },
+                    .ClassOfService { flags: 0u8, dscp1: 46u8, dscp2: 0u8, ecn: 1u8, rp: 0u8 },
+                    .DirectMeasurement { flags: 0u8, sender_tx_count: 1u32 },
+                    .AccessReport { flags: 0u8, access_id: ACCESS_ID_NON_3GPP, return_code: ACCESS_RC_AVAILABLE },
+                    .Unknown { flags: 0u8, kind: 222u8, value: [0xdeu8, 0xadu8] },
+                    .Hmac { flags: 0u8, tag: [0u8; 16] },
+                ]
+                let p: StampProbeResult = sender.probe_stamp_auth(
+                    dst,
+                    0x4242u16,
+                    probe_tlvs.view_of(),
+                    ckey,
+                    2000u32,
+                )?
+                let st: SlaStats = sender.run_stamp_burst_auth(
+                    dst,
+                    0x4242u16,
+                    probe_tlvs.view_of(),
+                    ckey,
+                    5u32,
+                    2u32,
+                    1000u32,
+                )?
+                ckey.wipe()
+                (move p, move st)
+            }
+            let srv_res = try refl.serve_stamp_n(6u32, 4000u32)
+            let cli_res = t_cli.join()
+            assert srv_res? == 6u64
+            cli_res?
+        }
+        assert single.reply.ssid == 0x4242u16
+        assert single.reply.sender_seq == 0u32
+        assert single.reply.seq == 0u32
+        assert single.reply.tlvs.len() == 8u64
+        // Location TLV filled with actual ports
+        assert single.reply.tlvs[1u64] is .Location { dest_port: p_dst, .. } && p_dst == port
+        // TimestampInfo populated by reflector
+        assert single.reply.tlvs[2u64] is .TimestampInfo { sync_src_in: SYNC_SRC_PTP, ts_method_in: TS_METHOD_SW_LOCAL, .. }
+        // DirectMeasurement populated with reflector rx/tx counters (1, 1)
+        assert single.reply.tlvs[4u64] is .DirectMeasurement { sender_tx_count: 1u32, reflector_rx_count: 1u32, reflector_tx_count: 1u32, .. }
+        // Unknown TLV reflected with U flag (0x80) set!
+        assert single.reply.tlvs[6u64] is .Unknown { flags: 0x80u8, kind: 222u8, .. }
+        // Trailing HMAC TLV present and already verified by decode_stamp_reflector_auth
+        assert single.reply.tlvs[7u64] is .Hmac { .. }
+
+        assert stats.sent == 5u64
+        assert stats.received == 5u64
+        assert stats.lost == 0u64
+        assert stats.duplicated == 0u64
+        assert stats.out_of_order == 0u64
+        assert approx_eq(stats.loss_pct, 0.0, 1e-9)
+        assert stats.min_rtt_ns <= stats.max_rtt_ns
+        assert stats.avg_rtt_ns >= stats.min_rtt_ns.to_f64() - 1.0
+        assert stats.avg_rtt_ns <= stats.max_rtt_ns.to_f64() + 1.0
+        assert stats.jitter_ns >= 0.0
+        key.wipe()
+
+        // Unauthenticated STAMP burst with partial loss (2 of 4 reflected -> 50% loss)
+        let urefl: UdpReflector = UdpReflector.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            UdpReflectorConfig { mode: .Stateless, hmac_key: .None },
+        )?
+        defer UdpReflector.close(move urefl)
+        let uport: u16 = urefl.local_port()?
+        let loss_stats: SlaStats = scope {
+            let t_cli = fork {
+                let usender: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer UdpSender.close(move usender)
+                usender.run_stamp_burst(
+                    std.sys.SocketAddr.localhost(uport),
+                    7u16,
+                    [],
+                    4u32,
+                    0u32,
+                    120u32,
+                )?
+            }
+            let srv_res = try urefl.serve_stamp_n(2u32, 2000u32)
+            let cli_res = t_cli.join()
+            assert srv_res? == 2u64
+            cli_res?
+        }
+        assert loss_stats.sent == 4u64
+        assert loss_stats.received == 2u64
+        assert loss_stats.lost == 2u64
+        assert approx_eq(loss_stats.loss_pct, 50.0, 1e-9)
+    }
+}
+
+test "live loopback udp stamp sender ignores spoofed and bad-hmac datagrams within cumulative deadline" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let key: HmacKey = HmacKey.from_str("real-stamp-key")?
+        let refl: UdpReflector = UdpReflector.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            UdpReflectorConfig {
+                mode: .Stateful,
+                hmac_key: .Some(key.clone_key()),
+            },
+        )?
+        defer UdpReflector.close(move refl)
+        let rport: u16 = refl.local_port()?
+
+        let res: StampProbeResult = scope {
+            let t_cli = fork {
+                let ckey: HmacKey = HmacKey.from_str("real-stamp-key")?
+                let s2: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer UdpSender.close(move s2)
+                let s2_port: u16 = s2.local_port()?
+                let rogue2: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                defer std.sys.Net.close_quiet(move rogue2)
+                let _ = std.sys.Net.send_to(rogue2, std.sys.SocketAddr.localhost(s2_port), b"spoof-before-real") catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                let p: StampProbeResult = s2.probe_stamp_auth(
+                    std.sys.SocketAddr.localhost(rport),
+                    0x0101u16,
+                    [],
+                    ckey,
+                    2000u32,
+                )?
+                ckey.wipe()
+                move p
+            }
+            let srv_res = try refl.serve_stamp_once(2000u32)
+            let cli_res = t_cli.join()
+            assert srv_res?
+            cli_res?
+        }
+        assert res.reply.ssid == 0x0101u16
+        assert res.reply.sender_seq == 0u32
+        key.wipe()
+    }
+}
+
+test "ipv6 request_tw_session address round-trip and dscp type-p helper" {
+    let ip6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([
+        0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0x00, 0x02,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x42,
+    ])
+    let (ipvn, wire_addr): (u8, [u8; 16]) = ip_to_wire16(.V6(ip6))
+    assert ipvn == 6u8
+    let req: RequestTwSession = RequestTwSession {
+        ipvn: 6u8,
+        sender_port: 12345u16,
+        receiver_port: 862u16,
+        sender_addr: wire_addr,
+        receiver_addr: wire_addr,
+        type_p_descriptor: dscp_to_type_p(48u8),
+    }
+    let w: Vec<u8> = encode_request_tw_session(req)?
+    assert w.len() == REQUEST_TW_SESSION_LEN
+    let dec: RequestTwSession = decode_request_tw_session(w.view_of())?
+    assert dec == req
+    assert wire16_to_ip(dec.ipvn, dec.sender_addr)? == std.sys.IpAddr.V6(ip6)
+    assert type_p_to_dscp(dec.type_p_descriptor) == 48u8
+}
+
+test "property: error estimate and stamp packets round-trip cleanly" (seed: u64, mut random: std.Tape) {
+    let raw_ee: u16 = random.pick(65536u64).to_u16()
+    let ee: ErrorEstimate = ErrorEstimate.from_u16(raw_ee)
+    assert ee.to_u16() == raw_ee
+
+    let valid_ee: ErrorEstimate = if ee.multiplier == 0u8 {
+        ErrorEstimate { s_sync: ee.s_sync, z_ptp: ee.z_ptp, scale: ee.scale, multiplier: 1u8 }
+    } else {
+        ee
+    }
+    let seq: u32 = random.pick(1_000_000u64).to_u32()
+    let ssid: u16 = random.pick(65536u64).to_u16()
+    let sec: u32 = random.pick(1_000_000u64).to_u32() + 3_900_000_000u32
+    let frac: u32 = random.pick(1_000_000u64).to_u32()
+    let pkt: StampSenderPacket = StampSenderPacket {
+        seq,
+        tx_ts: Timestamp { seconds: sec, fraction: frac },
+        err_est: valid_ee,
+        ssid,
+        tlvs: [
+            .DirectMeasurement { flags: 0u8, sender_tx_count: seq },
+            .ClassOfService {
+                flags: 0u8,
+                dscp1: (seq % 64u32).to_u8(),
+                dscp2: ((seq / 7u32) % 64u32).to_u8(),
+                ecn: (seq % 4u32).to_u8(),
+                rp: ((seq / 3u32) % 4u32).to_u8(),
+            },
+        ],
+    }
+    let wire: Vec<u8> = encode_stamp_sender(pkt)?
+    let dec: StampSenderPacket = decode_stamp_sender(wire.view_of())?
+    assert dec == pkt
+}
+
+
+// --- 8. Targeted Adversarial-Review Regression Tests (Items 1..19) ---
+
+test "regression [item 2]: RFC 4656 §3.1 derive_test_session_keys KAT (SID as AES key + CBC HMAC key)" {
+    // NIST FIPS 197 / SP 800-38A AES-128 key & plaintext blocks
+    let sid: [u8; 16] = [
+        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+        0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+    ]
+    let ctrl_aes: [u8; 16] = [
+        0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
+        0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+    ]
+    let ctrl_hmac: [u8; 32] = [
+        0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
+        0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+        0xae, 0x2d, 0x8a, 0x57, 0x1e, 0x03, 0xac, 0x9c,
+        0x9e, 0xb7, 0x6f, 0xac, 0x45, 0xaf, 0x8e, 0x51,
+    ]
+    // Expected AES-128-ECB(key=sid, pt=ctrl_aes) from NIST SP 800-38A F.1.1
+    let expected_test_aes: [u8; 16] = [
+        0x3a, 0xd7, 0x7b, 0xb4, 0x0d, 0x7a, 0x36, 0x60,
+        0xa8, 0x9e, 0xca, 0xf3, 0x24, 0x66, 0xef, 0x97,
+    ]
+    // Expected AES-128-CBC(key=sid, iv=0, pt=ctrl_hmac)
+    let zero_iv: [u8; 16] = [0u8; 16]
+    let expected_test_hmac_vec: Vec<u8> = aes128_cbc_encrypt(sid, mut zero_iv, ctrl_hmac)?
+
+    let ctrl_keys: SessionKeys = SessionKeys.new(ctrl_aes, ctrl_hmac)
+    let derived: SessionKeys = derive_test_session_keys(ctrl_keys, sid)
+    assert derived.aes_key() == expected_test_aes
+    assert std.bytes.eq(derived.hmac_key(), expected_test_hmac_vec.view_of())
+    ctrl_keys.wipe()
+    derived.wipe()
+}
+
+test "regression [item 4]: ServerGreeting.count power-of-2 & bounds enforcement" {
+    let salt: [u8; 16] = [7u8; 16]
+    // Valid boundary powers of 2: 1024 (2^10) and 2048 (2^11)
+    assert (try derive_master_key(b"secret", salt, 1024u32)) is .Ok(_)
+    assert (try derive_session_keys(b"secret", salt, 1024u32)) is .Ok(_)
+    assert (try ControlServerConfig.with_modes(Mode.authenticated(), 1024u32, 1000u32)) is .Ok(_)
+    assert (try ControlServerConfig.with_modes(Mode.authenticated(), MAX_PBKDF2_COUNT, 1000u32)) is .Ok(_)
+
+    // Rejected invalid counts: 0, 1, 1000 (not power of 2 & < 1024), 1025, 2000, 2^21, 0xFFFF_FFFF
+    let bad_counts: [u32; 7] = [0u32, 1u32, 1000u32, 1025u32, 2000u32, 2_097_152u32, 0xffff_ffffu32]
+    for i in 0..7u64 {
+        let c: u32 = bad_counts[i]
+        assert (try derive_master_key(b"secret", salt, c)) is .Err(.KeyDerivationFailed)
+        assert (try derive_session_keys(b"secret", salt, c)) is .Err(.KeyDerivationFailed)
+        assert (try ControlServerConfig.with_modes(Mode.authenticated(), c, 1000u32)) is .Err(.BadFieldValue)
+    }
+
+    // Live ControlClient.connect_authenticated rejects malicious ServerGreeting with count = 1000 or 0xFFFF_FFFF
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // Also verify ControlServer.bind rejects struct-literal config with invalid count
+        let bad_cfg: ControlServerConfig = ControlServerConfig {
+            modes: Mode.authenticated(),
+            pbkdf2_count: 1000u32,
+            timeout_ms: 1000u32,
+        }
+        match try ControlServer.bind(std.sys.SocketAddr.localhost(0u16), bad_cfg) {
+            .Ok(s) => {
+                ControlServer.close(move s)
+                assert false
+            },
+            .Err(e) => assert e is .BadFieldValue,
+        }
+
+        let malicious_counts: [u32; 3] = [1u32, 1000u32, 0xffff_ffffu32]
+        for idx in 0..3u64 {
+            let bad_c: u32 = malicious_counts[idx]
+            let listener: std.os.Fd = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0u16),
+                std.sys.ListenOptions {},
+            ) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener) catch {
+                std.sys.IoError { kind, .. } => fail Error.Io { kind }
+            }
+            let creds: ControlCredentials = ControlCredentials.new("k1", "secret")?
+            scope {
+                let t_srv = fork {
+                    let conn: std.os.Fd = std.sys.Net.accept(listener) catch {
+                        std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                    }
+                    defer std.sys.Net.close_quiet(move conn)
+                    let g_wire: Vec<u8> = encode_server_greeting(ServerGreeting {
+                        modes: Mode.authenticated(),
+                        challenge: [0x11u8; 16],
+                        salt: [0x22u8; 16],
+                        count: bad_c,
+                    })
+                    let _ = std.sys.Net.send_vectored2(conn, g_wire.view_of(), b"") catch {
+                        std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                    }
+                    0u8
+                }
+                let c_res = try ControlClient.connect_authenticated(
+                    std.sys.SocketAddr.localhost(port),
+                    creds,
+                    2000u32,
+                )
+                creds.wipe()
+                let srv_join = t_srv.join()
+                match move c_res {
+                    .Ok(c) => {
+                        ControlClient.close(move c)
+                        let _ = srv_join?
+                        assert false
+                    },
+                    .Err(e) => {
+                        let _ = srv_join?
+                        assert e is .BadFieldValue
+                    },
+                }
+            }
+        }
+    }
+}
+
+test "regression [items 3 & 16]: Server-Start bytes 32..48 CBC encryption, running IV, encrypted mode, and zero start_time on reject" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let creds: ControlCredentials = ControlCredentials.new("ops-enc", "enc-passphrase-123")?
+        let cfg: ControlServerConfig = ControlServerConfig.with_modes(
+            Mode.authenticated().with(MODE_ENCRYPTED).with(MODE_INDIVIDUAL_SESSION_CONTROL),
+            1024u32,
+            3000u32,
+        )?
+        cfg.add_credential(creds)
+        let server: ControlServer = ControlServer.bind(std.sys.SocketAddr.localhost(0u16), cfg)?
+        defer ControlServer.close(move server)
+        let port: u16 = server.local_port()?
+
+        // 1. Raw wire inspection: verify Server-Start bytes 32..48 are AES-128-CBC encrypted on wire
+        //    and advance the server->client CBC IV for subsequent Accept-Session!
+        let h1: RecordingControlHandler = RecordingControlHandler {
+            requests: 0u64, starts: 0u64, stops: 0u64, stop_ns: 0u64, last_stop_n_count: 0u64,
+        }
+        scope {
+            let t_cli = fork {
+                let fd: std.os.Fd = connect_tcp_nonblocking(std.sys.SocketAddr.localhost(port), 2000u32)?
+                defer std.sys.Net.close_quiet(move fd)
+                let cur_i: std.sys.Interest = std.sys.Interest.of(.Readable)
+                let poller: std.sys.Poller = open_fd_poller(fd.borrow(), cur_i)?
+                defer close_poller_quiet(mut poller)
+                let dl: u64 = deadline_from_ms(2000u32)
+
+                let gw: Vec<u8> = read_exact_nb(fd, mut poller, mut cur_i, SERVER_GREETING_LEN, dl)?
+                let g: ServerGreeting = decode_server_greeting(gw.view_of())?
+                let mk: [u8; 16] = derive_master_key(b"enc-passphrase-123", g.salt, g.count)?
+                let sk: SessionKeys = SessionKeys.new([0x41u8; 16], [0x52u8; 32])
+                let client_iv: [u8; 16] = [0x63u8; 16]
+                let tok: [u8; 64] = seal_token(mk, g.challenge, sk)?
+                let suw: Vec<u8> = encode_setup_response(SetUpResponse {
+                    mode: Mode.authenticated(),
+                    key_id: "ops-enc",
+                    token: tok,
+                    client_iv,
+                })?
+                let wa: bool = false
+                send_all_nb(fd, mut poller, mut cur_i, suw.view_of(), dl, mut wa)?
+
+                let sw: Vec<u8> = read_exact_nb(fd, mut poller, mut cur_i, SERVER_START_LEN, dl)?
+                assert sw[15u64] == 0u8
+                // Encrypted bytes 40..48 MUST NOT be plaintext zero MBZ!
+                let any_nonzero: bool = false
+                for i in 40u64..48u64 { if sw[i] != 0u8 { any_nonzero = true } }
+                assert any_nonzero
+
+                // Decrypt 32..48 with server_iv and advance rx_iv to sw[32..48]
+                let srv_iv: [u8; 16] = copy_16(sw.view_of(), 16u64)
+                let rx_iv: [u8; 16] = srv_iv
+                let plain_tail: Vec<u8> = aes128_cbc_decrypt(sk.aes_key(), mut rx_iv, sw.view_of()[32u64..48u64])?
+                // Decrypted MBZ bytes 8..16 MUST all be zero!
+                for i in 8u64..16u64 { assert plain_tail[i] == 0u8 }
+                assert std.bytes.eq(rx_iv, sw.view_of()[32u64..48u64])
+
+                // Send encrypted Request-TW-Session and verify Accept-Session decrypts using advanced rx_iv!
+                let (_, saddr): (u8, [u8; 16]) = ip_to_wire16(.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])))
+                let req_plain: Vec<u8> = encode_request_tw_session(RequestTwSession {
+                    ipvn: 4u8,
+                    sender_port: 40001u16,
+                    receiver_port: 40002u16,
+                    sender_addr: saddr,
+                    receiver_addr: saddr,
+                })?
+                stamp_control_hmac(mut req_plain, sk.hmac_key())
+                let tx_iv: [u8; 16] = client_iv
+                let req_ct: Vec<u8> = aes128_cbc_encrypt(sk.aes_key(), mut tx_iv, req_plain.view_of())?
+                send_all_nb(fd, mut poller, mut cur_i, req_ct.view_of(), dl, mut wa)?
+
+                let acc_ct: Vec<u8> = read_exact_nb(fd, mut poller, mut cur_i, ACCEPT_SESSION_LEN, dl)?
+                let acc_plain: Vec<u8> = aes128_cbc_decrypt(sk.aes_key(), mut rx_iv, acc_ct.view_of())?
+                verify_control_hmac(acc_plain.view_of(), sk.hmac_key())?
+                let acc: AcceptSession = decode_accept_session(acc_plain.view_of())?
+                assert acc.accept is .Ok
+                assert acc.port == 40002u16
+                sk.wipe()
+                0u8
+            }
+            let srv_res = try server.serve_one(mut h1, 3000u32)
+            let _ = t_cli.join()?
+            assert srv_res?
+        }
+        assert h1.requests == 1u64
+
+        // 2. Full Encrypted-mode ControlClient.connect_encrypted lifecycle
+        let h2: RecordingControlHandler = RecordingControlHandler {
+            requests: 0u64, starts: 0u64, stops: 0u64, stop_ns: 0u64, last_stop_n_count: 0u64,
+        }
+        scope {
+            let t_cli = fork {
+                let c_creds: ControlCredentials = ControlCredentials.new("ops-enc", "enc-passphrase-123")?
+                let client: ControlClient = ControlClient.connect_encrypted(
+                    std.sys.SocketAddr.localhost(port),
+                    c_creds,
+                    3000u32,
+                )?
+                defer ControlClient.close(move client)
+                c_creds.wipe()
+                assert client.mode().is_encrypted()
+                let ack: StartAck = client.start_sessions()?
+                assert ack.accept is .Ok
+                client.stop_sessions(.Ok, 0u32)?
+                0u8
+            }
+            let srv_res = try server.serve_one(mut h2, 3000u32)
+            let _ = t_cli.join()?
+            assert srv_res?
+        }
+        assert h2.starts == 1u64 && h2.stops == 1u64
+
+        // 3. Unknown KeyID exercises constant-work dummy PBKDF2 and returns Accept=Failure with Start-Time=0
+        let h3: RecordingControlHandler = RecordingControlHandler {
+            requests: 0u64, starts: 0u64, stops: 0u64, stop_ns: 0u64, last_stop_n_count: 0u64,
+        }
+        scope {
+            let t_cli = fork {
+                let fd: std.os.Fd = connect_tcp_nonblocking(std.sys.SocketAddr.localhost(port), 2000u32)?
+                defer std.sys.Net.close_quiet(move fd)
+                let cur_i: std.sys.Interest = std.sys.Interest.of(.Readable)
+                let poller: std.sys.Poller = open_fd_poller(fd.borrow(), cur_i)?
+                defer close_poller_quiet(mut poller)
+                let dl: u64 = deadline_from_ms(2000u32)
+                let _gw: Vec<u8> = read_exact_nb(fd, mut poller, mut cur_i, SERVER_GREETING_LEN, dl)?
+                let suw: Vec<u8> = encode_setup_response(SetUpResponse {
+                    mode: Mode.authenticated(),
+                    key_id: "nonexistent-key-id",
+                    token: [0x12u8; 64],
+                    client_iv: [0x34u8; 16],
+                })?
+                let wa: bool = false
+                send_all_nb(fd, mut poller, mut cur_i, suw.view_of(), dl, mut wa)?
+                let sw: Vec<u8> = read_exact_nb(fd, mut poller, mut cur_i, SERVER_START_LEN, dl)?
+                let ss: ServerStart = decode_server_start(sw.view_of())?
+                assert ss.accept is .Failure
+                assert ss.start_time == Timestamp.zero()
+                0u8
+            }
+            let srv_res = try server.serve_one(mut h3, 3000u32)
+            let _ = t_cli.join()?
+            assert srv_res is .Err(.BadAuth)
+        }
+        // 4. Client rejects unencrypted/corrupted Server-Start bytes 32..48 (non-zero decrypted MBZ) with .BadAuth
+        let bad_srv: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions {},
+        ) catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
+        defer std.sys.Net.close_quiet(move bad_srv)
+        let bad_port: u16 = std.sys.Net.local_port(bad_srv) catch {
+            std.sys.IoError { kind, .. } => fail Error.Io { kind }
+        }
+        let bad_creds: ControlCredentials = ControlCredentials.new("ops-enc", "enc-passphrase-123")?
+        scope {
+            let t_srv = fork {
+                let conn: std.os.Fd = std.sys.Net.accept(bad_srv) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                defer std.sys.Net.close_quiet(move conn)
+                let gw: Vec<u8> = encode_server_greeting(ServerGreeting {
+                    modes: Mode.authenticated(),
+                    challenge: [0x11u8; 16],
+                    salt: [0x22u8; 16],
+                    count: 1024u32,
+                })
+                let _ = std.sys.Net.send_vectored2(conn, gw.view_of(), b"") catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                let su_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SETUP_RESPONSE_LEN)
+                while su_buf.len() < SETUP_RESPONSE_LEN {
+                    let n: u64 = std.sys.Net.recv_upto(conn, mut su_buf, SETUP_RESPONSE_LEN - su_buf.len()) catch {
+                        std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                    }
+                    if n == 0u64 { break }
+                }
+                // Deliberately send PLAINTEXT (unencrypted) Server-Start bytes 32..48!
+                let bad_start: Vec<u8> = encode_server_start(ServerStart {
+                    accept: .Ok,
+                    server_iv: [0x77u8; 16],
+                    start_time: Timestamp.now(),
+                })
+                let _ = std.sys.Net.send_vectored2(conn, bad_start.view_of(), b"") catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                0u8
+            }
+            let c_res = try ControlClient.connect_authenticated(
+                std.sys.SocketAddr.localhost(bad_port),
+                bad_creds,
+                2000u32,
+            )
+            bad_creds.wipe()
+            let srv_join = t_srv.join()
+            match move c_res {
+                .Ok(c) => {
+                    ControlClient.close(move c)
+                    let _ = srv_join?
+                    assert false
+                },
+                .Err(e) => {
+                    let _ = srv_join?
+                    assert e is .BadAuth
+                },
+            }
+        }
+        creds.wipe()
+    }
+}
+
+test "regression [item 5]: STAMP mandatory HMAC TLV, trailing ExtraPadding after HMAC, and RFC 8972 §4.8 I-flag" {
+    let key: HmacKey = HmacKey.from_str("stamp-item5-key-256")?
+    let ts: Timestamp = Timestamp { seconds: 3_930_000_010u32, fraction: 123_456_789u32 }
+
+    // 1. Single ExtraPadding TLV WITHOUT HMAC TLV is allowed in authenticated STAMP
+    let pad_only: StampSenderPacket = StampSenderPacket {
+        seq: 1u32,
+        tx_ts: ts,
+        err_est: ErrorEstimate.synced_ptp(3u8, 1u8),
+        ssid: 10u16,
+        tlvs: [.ExtraPadding { flags: 0u8, data: Vec.filled(8u64, 0u8) }],
+    }
+    let pad_wire: Vec<u8> = encode_stamp_sender_auth(pad_only, key)?
+    assert decode_stamp_sender_auth(pad_wire.view_of(), key)? == pad_only
+
+    // 2. Non-ExtraPadding TLV or two ExtraPadding TLVs WITHOUT HMAC TLV MUST fail .BadAuth
+    let missing_hmac: StampSenderPacket = StampSenderPacket {
+        seq: 2u32,
+        tx_ts: ts,
+        err_est: ErrorEstimate.synced_ptp(3u8, 1u8),
+        ssid: 10u16,
+        tlvs: [.DirectMeasurement { flags: 0u8, sender_tx_count: 5u32 }],
+    }
+    assert (try encode_stamp_sender_auth(missing_hmac, key)) is .Err(.BadAuth)
+
+    let two_pads_no_hmac: StampSenderPacket = StampSenderPacket {
+        seq: 2u32,
+        tx_ts: ts,
+        err_est: ErrorEstimate.synced_ptp(3u8, 1u8),
+        ssid: 10u16,
+        tlvs: [
+            .ExtraPadding { flags: 0u8, data: Vec.filled(4u64, 0u8) },
+            .ExtraPadding { flags: 0u8, data: Vec.filled(4u64, 0u8) },
+        ],
+    }
+    assert (try encode_stamp_sender_auth(two_pads_no_hmac, key)) is .Err(.BadAuth)
+
+    // 3. Stripped HMAC TLV attack: valid base HMAC + Location TLV with 20B HMAC TLV stripped off
+    let signed_loc: StampSenderPacket = StampSenderPacket {
+        seq: 3u32,
+        tx_ts: ts,
+        err_est: ErrorEstimate.synced_ptp(3u8, 1u8),
+        ssid: 11u16,
+        tlvs: [
+            .DirectMeasurement { flags: 0u8, sender_tx_count: 7u32 },
+            .Hmac { flags: 0u8, tag: [0u8; 16] },
+        ],
+    }
+    let signed_wire: Vec<u8> = encode_stamp_sender_auth(signed_loc, key)?
+    let stripped_wire: Vec<u8> = copy_slice(signed_wire.view_of(), 0u64, signed_wire.len() - 20u64)
+    // Strict decode MUST fail .BadAuth!
+    assert (try decode_stamp_sender_auth(stripped_wire.view_of(), key)) is .Err(.BadAuth)
+
+    // Reflector-aware decode accepts valid base HMAC but reports tlv_integrity_ok == false!
+    let rdec_stripped: AuthStampDecode = decode_stamp_sender_auth_for_reflector(stripped_wire.view_of(), key)?
+    assert !rdec_stripped.tlv_integrity_ok
+    let refl_i: StampReflectorPacket = reflect_stamp_packet_with(
+        rdec_stripped.packet,
+        ts,
+        ts,
+        99u32,
+        64u8,
+        ReflectContext {
+            err_est: ErrorEstimate.synced_ptp(3u8, 1u8),
+            rx_count: 777u32,
+            tx_count: 777u32,
+            tlv_integrity_ok: rdec_stripped.tlv_integrity_ok,
+        },
+        .Some(key.clone_key()),
+    )?
+    assert refl_i.has_tlv_integrity_error()
+    // DirectMeasurement MUST NOT be processed (reflector counters stay 0) and MUST carry TLV_FLAG_I!
+    assert refl_i.tlvs[0u64] is .DirectMeasurement {
+        flags: 0x20u8,
+        sender_tx_count: 7u32,
+        reflector_rx_count: 0u32,
+        reflector_tx_count: 0u32,
+    }
+    assert refl_i.tlvs[1u64] is .Hmac { flags: 0x20u8, .. }
+    // Reflected packet itself has valid base & TLV HMAC and sender detects I-flag!
+    let refl_i_wire: Vec<u8> = encode_stamp_reflector_auth(refl_i, key)?
+    let sender_seen: StampReflectorPacket = decode_stamp_reflector_auth(refl_i_wire.view_of(), key)?
+    assert sender_seen.has_tlv_integrity_error()
+
+    // 4. Optional single trailing ExtraPadding TLV AFTER HMAC TLV (outside HMAC scope per RFC 8972 §4.8)
+    let trail_pkt: StampSenderPacket = StampSenderPacket {
+        seq: 4u32,
+        tx_ts: ts,
+        err_est: ErrorEstimate.synced_ptp(3u8, 1u8),
+        ssid: 12u16,
+        tlvs: [
+            .DirectMeasurement { flags: 0u8, sender_tx_count: 20u32 },
+            .Hmac { flags: 0u8, tag: [0u8; 16] },
+            .ExtraPadding { flags: 0u8, data: [0xaau8, 0xbbu8, 0xccu8, 0xddu8] },
+        ],
+    }
+    let trail_wire: Vec<u8> = encode_stamp_sender_auth(trail_pkt, key)?
+    let trail_dec: StampSenderPacket = decode_stamp_sender_auth(trail_wire.view_of(), key)?
+    assert trail_dec.tlvs.len() == 3u64
+    assert trail_dec.tlvs[1u64] is .Hmac { .. }
+    assert trail_dec.tlvs[2u64] is .ExtraPadding { data: d1, .. }
+        && std.bytes.eq(d1.view_of(), [0xaau8, 0xbbu8, 0xccu8, 0xddu8])
+
+    // Mutating trailing ExtraPadding payload (outside HMAC scope) still verifies!
+    let mut_trail: Vec<u8> = trail_wire.clone()
+    mut_trail[mut_trail.len() - 1u64] = 0x99u8
+    let mut_dec: StampSenderPacket = decode_stamp_sender_auth(mut_trail.view_of(), key)?
+    assert mut_dec.tlvs[2u64] is .ExtraPadding { data: d2, .. }
+        && std.bytes.eq(d2.view_of(), [0xaau8, 0xbbu8, 0xccu8, 0x99u8])
+
+    // Mutating TLV BEFORE HMAC fails .BadAuth!
+    let bad_pre: Vec<u8> = trail_wire.clone()
+    bad_pre[STAMP_AUTH_MIN_LEN + 4u64] = bad_pre[STAMP_AUTH_MIN_LEN + 4u64] ^ 0xffu8
+    assert (try decode_stamp_sender_auth(bad_pre.view_of(), key)) is .Err(.BadAuth)
+
+    // Reflection preserves trailing ExtraPadding AFTER re-signed HMAC TLV!
+    let trail_refl: StampReflectorPacket = reflect_stamp_packet_with(
+        trail_dec,
+        ts,
+        ts,
+        55u32,
+        64u8,
+        ReflectContext { err_est: ErrorEstimate.synced_ptp(3u8, 1u8), rx_count: 1u32, tx_count: 1u32 },
+        .Some(key.clone_key()),
+    )?
+    assert trail_refl.tlvs.len() == 3u64
+    assert trail_refl.tlvs[1u64] is .Hmac { .. }
+    assert trail_refl.tlvs[2u64] is .ExtraPadding { .. }
+    let trail_refl_wire: Vec<u8> = encode_stamp_reflector_auth(trail_refl, key)?
+    assert decode_stamp_reflector_auth(trail_refl_wire.view_of(), key)? == trail_refl
+
+    // Reject duplicate HMAC TLV and two trailing ExtraPadding TLVs after HMAC
+    assert (try encode_stamp_tlvs([
+        .Hmac { flags: 0u8, tag: [0u8; 16] },
+        .Hmac { flags: 0u8, tag: [0u8; 16] },
+    ])) is .Err(.HmacTlvNotLast)
+    assert (try encode_stamp_tlvs([
+        .Hmac { flags: 0u8, tag: [0u8; 16] },
+        .ExtraPadding { flags: 0u8, data: Vec.filled(4u64, 0u8) },
+        .ExtraPadding { flags: 0u8, data: Vec.filled(4u64, 0u8) },
+    ])) is .Err(.HmacTlvNotLast)
+
+    key.wipe()
+}
+
+test "regression [items 6 & 12]: RFC 8972 CoS/AccessReport wire KATs, Location Sub-TLVs, and TimestampInfo sub-TLVs" {
+    // 1. Class of Service (Type 4, RFC 8972 §4.4 Fig. 12) exact wire bytes
+    // DSCP1 = 46 (101110), DSCP2 = 34 (100010), ECN = 2 (10), RP = 1 (01)
+    // b0 = (46 << 2) | (34 >> 4) = 0xb8 | 0x02 = 0xba
+    // b1 = ((34 & 0x0f) << 4) | (2 << 2) | 1 = 0x20 | 0x08 | 0x01 = 0x29
+    let cos_wire: Vec<u8> = encode_stamp_tlvs([
+        .ClassOfService { flags: 0u8, dscp1: 46u8, dscp2: 34u8, ecn: 2u8, rp: 1u8 },
+    ])?
+    let expected_cos: [u8; 8] = [0x00, 0x04, 0x00, 0x04, 0xba, 0x29, 0x00, 0x00]
+    assert std.bytes.eq(cos_wire.view_of(), expected_cos)
+    let cos_dec: Vec<StampTlv> = decode_stamp_tlvs(cos_wire.view_of())?
+    assert cos_dec[0u64] == StampTlv.ClassOfService { flags: 0u8, dscp1: 46u8, dscp2: 34u8, ecn: 2u8, rp: 1u8 }
+
+    // Observed DSCP=0 (Best Effort) and ECN=0 (Not-ECT) recorded via Option<u8>
+    let cos_req: StampSenderPacket = StampSenderPacket {
+        seq: 1u32,
+        tx_ts: Timestamp.zero(),
+        err_est: ErrorEstimate.unsynced(),
+        ssid: 1u16,
+        tlvs: [.ClassOfService { flags: 0u8, dscp1: 46u8, dscp2: 46u8, ecn: 3u8, rp: 0u8 }],
+    }
+    let cos_refl: StampReflectorPacket = reflect_stamp_packet_with(
+        cos_req,
+        Timestamp.zero(),
+        Timestamp.zero(),
+        1u32,
+        64u8,
+        ReflectContext {
+            observed_dscp: .Some(0u8),
+            observed_ecn: .Some(0u8),
+        },
+        .None,
+    )?
+    assert cos_refl.tlvs[0u64] == StampTlv.ClassOfService { flags: 0u8, dscp1: 46u8, dscp2: 0u8, ecn: 0u8, rp: 0u8 }
+
+    // 2. Access Report (Type 6, RFC 8972 §4.6 Fig. 14 & §5.6) exact wire bytes & constants
+    assert ACCESS_RC_AVAILABLE == 1u8
+    assert ACCESS_RC_UNAVAILABLE == 2u8
+    let ar_wire: Vec<u8> = encode_stamp_tlvs([
+        .AccessReport { flags: 0u8, access_id: ACCESS_ID_NON_3GPP, return_code: ACCESS_RC_AVAILABLE },
+        .AccessReport { flags: 0u8, access_id: ACCESS_ID_3GPP, return_code: 200u8 },
+    ])?
+    let expected_ar: [u8; 16] = [
+        0x00, 0x06, 0x00, 0x04, 0x20, 0x01, 0x00, 0x00,
+        0x00, 0x06, 0x00, 0x04, 0x10, 0xc8, 0x00, 0x00,
+    ]
+    assert std.bytes.eq(ar_wire.view_of(), expected_ar)
+    let ar_dec: Vec<StampTlv> = decode_stamp_tlvs(ar_wire.view_of())?
+    assert ar_dec[0u64] == StampTlv.AccessReport { flags: 0u8, access_id: 2u8, return_code: 1u8 }
+    assert ar_dec[1u64] == StampTlv.AccessReport { flags: 0u8, access_id: 1u8, return_code: 200u8 }
+
+    // 3. Location Sub-TLV Type 1 is 8B MBZ placeholder; Type 10 decodes as Unknown & reflects with U flag
+    let loc_wire: Vec<u8> = encode_stamp_tlvs([
+        .Location {
+            flags: 0u8,
+            dest_port: 862u16,
+            src_port: 50000u16,
+            sub_tlvs: [
+                .SourceMacPlaceholder,
+                .Unknown { flags: 0u8, kind: 10u8, value: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0, 0] },
+            ],
+        },
+    ])?
+    // Type 1 sub-TLV header+body at bytes 8..20 MUST be [0, 1, 0, 8, 0*8]
+    let expected_sub1: [u8; 12] = [0x00, 0x01, 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert std.bytes.eq(loc_wire.view_of()[8u64..20u64], expected_sub1)
+    let loc_dec: Vec<StampTlv> = decode_stamp_tlvs(loc_wire.view_of())?
+    assert loc_dec[0u64] is .Location { sub_tlvs: s, .. }
+        && (s[0u64] is .SourceMacPlaceholder)
+        && (s[1u64] is .Unknown { flags: 0u8, kind: 10u8, .. })
+
+    let loc_refl: StampReflectorPacket = reflect_stamp_packet(
+        StampSenderPacket { seq: 1u32, tx_ts: Timestamp.zero(), err_est: ErrorEstimate.unsynced(), ssid: 1u16, tlvs: loc_dec },
+        Timestamp.zero(),
+        Timestamp.zero(),
+        1u32,
+        64u8,
+        .None,
+    )?
+    // Unknown Location Sub-TLV (Type 10) MUST have TLV_FLAG_U set on reflection!
+    assert loc_refl.tlvs[0u64] is .Location { sub_tlvs: rs, .. }
+        && (rs[1u64] is .Unknown { flags: 0x80u8, kind: 10u8, .. })
+
+    // 4. TimestampInfo vlen >= 4 preserves trailing optional sub-TLVs
+    let ti_tlv: StampTlv = .TimestampInfo {
+        flags: 0u8,
+        sync_src_in: SYNC_SRC_PTP,
+        ts_method_in: TS_METHOD_HW_ASSIST,
+        sync_src_out: SYNC_SRC_PTP,
+        ts_method_out: TS_METHOD_HW_ASSIST,
+        sub_tlvs: [0x00, 0x01, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef],
+    }
+    let ti_wire: Vec<u8> = encode_stamp_tlvs([ti_tlv.clone()])?
+    assert ti_wire.len() == 16u64 // 4B TLV hdr + 4B fixed + 8B sub-TLVs
+    assert decode_stamp_tlvs(ti_wire.view_of())?[0u64] == ti_tlv
+}
+
+test "regression [items 13 & 14]: StatsCollector 32-bit wraparound, sliding window, and mixed NTP/PTP ProbeSample" {
+    // 1. 32-bit wraparound: 0xFFFF_FFFE -> 0xFFFF_FFFF -> 0 -> 1 -> 2 (in-order!)
+    let col: StatsCollector = StatsCollector.new()
+    col.record_sent_n(6u64)
+    col.record_ns(0xffff_fffeu32, 1_000_000i64, 500_000i64, 500_000i64)
+    col.record_ns(0xffff_ffffu32, 1_000_000i64, 500_000i64, 500_000i64)
+    col.record_ns(0u32, 1_000_000i64, 500_000i64, 500_000i64)
+    col.record_ns(1u32, 1_000_000i64, 500_000i64, 500_000i64)
+    col.record_ns(2u32, 1_000_000i64, 500_000i64, 500_000i64)
+    let st0: SlaStats = col.snapshot()
+    assert st0.out_of_order == 0u64
+    assert st0.duplicated == 0u64
+    assert st0.lost == 1u64
+
+    // Duplicate across wrap boundary (0xFFFF_FFFF already seen, age = 3)
+    col.record_ns(0xffff_ffffu32, 99_000_000i64, 99_000_000i64, 99_000_000i64)
+    // Out-of-order unseen across wrap boundary (0xFFFF_FFFD, age = 5)
+    col.record_ns(0xffff_fffdu32, 2_000_000i64, 1_000_000i64, 1_000_000i64)
+    // Duplicate of that out-of-order packet
+    col.record_ns(0xffff_fffdu32, 88_000_000i64, 88_000_000i64, 88_000_000i64)
+    let st1: SlaStats = col.snapshot()
+    assert st1.out_of_order == 1u64
+    assert st1.duplicated == 2u64
+    assert st1.lost == 0u64
+    assert st1.max_rtt_ns == 2_000_000i64
+
+    // 2. Bounded 1024-bit sliding window: advancing by 1500 drops old sequences cleanly
+    let wcol: StatsCollector = StatsCollector.new()
+    wcol.record_ns(0u32, 1_000_000i64, 500_000i64, 500_000i64)
+    wcol.record_ns(1500u32, 1_000_000i64, 500_000i64, 500_000i64)
+    // Age 1500 >= 1024 -> treated as stale/duplicate (ignored for delay)
+    wcol.record_ns(0u32, 50_000_000i64, 50_000_000i64, 50_000_000i64)
+    // Age 500 < 1024 -> unseen in window -> accepted as out-of-order
+    wcol.record_ns(1000u32, 3_000_000i64, 1_500_000i64, 1_500_000i64)
+    // Repeat of seq 1000 -> caught as duplicate by bitmap!
+    wcol.record_ns(1000u32, 60_000_000i64, 60_000_000i64, 60_000_000i64)
+    let wst: SlaStats = wcol.snapshot()
+    assert wst.out_of_order == 1u64
+    assert wst.duplicated == 2u64
+    assert wst.max_rtt_ns == 3_000_000i64
+
+    // 3. Mixed NTP sender / PTP reflector ProbeSample
+    // True fwd = 6ms, proc = 1ms, rev = 4ms, reflector clock offset = +50ms -> RTT = 10ms
+    let base: i64 = 1_700_000_000_000_000_000i64
+    let mixed: ProbeSample = ProbeSample {
+        seq: 1u32,
+        t1: Timestamp.from_unix_ns(base),
+        t2: Timestamp.from_ptp_ns(base + 56_000_000i64),
+        t3: Timestamp.from_ptp_ns(base + 57_000_000i64),
+        t4: Timestamp.from_unix_ns(base + 11_000_000i64),
+        sender_format: .Ntp,
+        reflector_format: .Ptp,
+    }
+    assert mixed.reflector_proc_ns() == 1_000_000i64
+    assert mixed.rtt_ns() == 10_000_000i64
+    assert mixed.fwd_owd_ns() == 56_000_000i64
+    assert mixed.rev_owd_ns() == -46_000_000i64
+
+    // Live loopback mixed NTP sender <-> PTP reflector STAMP probe
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let refl: UdpReflector = UdpReflector.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            UdpReflectorConfig { mode: .Stateful, err_est: ErrorEstimate.synced_ptp(3u8, 1u8) },
+        )?
+        defer UdpReflector.close(move refl)
+        let port: u16 = refl.local_port()?
+        let res: StampProbeResult = scope {
+            let t_cli = fork {
+                let sender: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer UdpSender.close(move sender)
+                sender.set_error_estimate(ErrorEstimate.synced_ntp(3u8, 1u8))
+                sender.probe_stamp(std.sys.SocketAddr.localhost(port), 55u16, [], 2000u32)?
+            }
+            let srv_res = try refl.serve_stamp_once(2000u32)
+            let cli_res = t_cli.join()
+            assert srv_res?
+            cli_res?
+        }
+        assert res.rtt_ns >= -5_000_000i64 && res.rtt_ns < 1_000_000_000i64
+        assert res.fwd_owd_ns > -1_000_000_000i64 && res.fwd_owd_ns < 1_000_000_000i64
+        assert res.rev_owd_ns > -1_000_000_000i64 && res.rev_owd_ns < 1_000_000_000i64
+    }
+}
+
+test "regression [item 15]: reject ErrorEstimate.multiplier == 0 and PTPv2 fraction >= 10^9" {
+    let zero_ee: ErrorEstimate = ErrorEstimate { s_sync: true, z_ptp: false, scale: 4u8, multiplier: 0u8 }
+    let ok_ee: ErrorEstimate = ErrorEstimate.synced_ntp(4u8, 1u8)
+    let ptp_ee: ErrorEstimate = ErrorEstimate.synced_ptp(4u8, 1u8)
+    let bad_ptp_ts: Timestamp = Timestamp { seconds: 1_700_000_000u32, fraction: 1_000_000_000u32 }
+    let ok_ptp_ts: Timestamp = Timestamp { seconds: 1_700_000_000u32, fraction: 999_999_999u32 }
+    let ok_ntp_ts: Timestamp = Timestamp { seconds: 3_900_000_000u32, fraction: 0x8000_0000u32 }
+
+    // TWAMP-Test unauthenticated sender & reflector
+    let w_ts_z: Vec<u8> = encode_test_sender(TestSenderPacket { seq: 1u32, tx_ts: ok_ntp_ts, err_est: zero_ee })
+    assert (try decode_test_sender(w_ts_z.view_of())) is .Err(.BadFieldValue)
+    let w_ts_ptp_bad: Vec<u8> = encode_test_sender(TestSenderPacket { seq: 1u32, tx_ts: bad_ptp_ts, err_est: ptp_ee })
+    assert (try decode_test_sender(w_ts_ptp_bad.view_of())) is .Err(.BadFieldValue)
+    let w_ts_ptp_ok: Vec<u8> = encode_test_sender(TestSenderPacket { seq: 1u32, tx_ts: ok_ptp_ts, err_est: ptp_ee })
+    assert (try decode_test_sender(w_ts_ptp_ok.view_of())) is .Ok(_)
+
+    let w_tr_sender_z: Vec<u8> = encode_test_reflector(TestReflectorPacket {
+        seq: 1u32, tx_ts: ok_ntp_ts, err_est: ok_ee, rx_ts: ok_ntp_ts,
+        sender_seq: 1u32, sender_ts: ok_ntp_ts, sender_err_est: zero_ee, sender_ttl: 64u8,
+    })
+    assert (try decode_test_reflector(w_tr_sender_z.view_of())) is .Err(.BadFieldValue)
+
+    // TWAMP-Test authenticated & encrypted
+    let keys: SessionKeys = SessionKeys.new([0x11u8; 16], [0x22u8; 32])
+    let w_sa_bad: Vec<u8> = encode_test_sender_auth(TestSenderPacket { seq: 1u32, tx_ts: bad_ptp_ts, err_est: ptp_ee }, keys)?
+    assert (try decode_test_sender_auth(w_sa_bad.view_of(), keys)) is .Err(.BadFieldValue)
+    let w_se_bad: Vec<u8> = encode_test_sender_encrypted(TestSenderPacket { seq: 1u32, tx_ts: ok_ntp_ts, err_est: zero_ee }, keys)?
+    assert (try decode_test_sender_encrypted(w_se_bad.view_of(), keys)) is .Err(.BadFieldValue)
+    keys.wipe()
+
+    // STAMP unauthenticated & authenticated
+    let hkey: HmacKey = HmacKey.from_str("item15-stamp-key")?
+    let ws_z: Vec<u8> = encode_stamp_sender(StampSenderPacket { seq: 1u32, tx_ts: ok_ntp_ts, err_est: zero_ee, ssid: 1u16 })?
+    assert (try decode_stamp_sender(ws_z.view_of())) is .Err(.BadFieldValue)
+    let ws_ptp_bad: Vec<u8> = encode_stamp_sender_auth(StampSenderPacket { seq: 1u32, tx_ts: bad_ptp_ts, err_est: ptp_ee, ssid: 1u16 }, hkey)?
+    assert (try decode_stamp_sender_auth(ws_ptp_bad.view_of(), hkey)) is .Err(.BadFieldValue)
+    let wr_ptp_bad: Vec<u8> = encode_stamp_reflector(StampReflectorPacket {
+        seq: 1u32, tx_ts: ok_ptp_ts, err_est: ptp_ee, ssid: 1u16, rx_ts: bad_ptp_ts,
+        sender_seq: 1u32, sender_ts: ok_ntp_ts, sender_err_est: ok_ee, sender_ttl: 64u8,
+    })?
+    assert (try decode_stamp_reflector(wr_ptp_bad.view_of())) is .Err(.BadFieldValue)
+    hkey.wipe()
+}
+
+test "regression [items 10, 11 & 19]: mode bitmask validation, Stop-N gating, RFC 5357 §3.5 validation, and truncated EOF" {
+    // Unit check for RequestTwSession.validate()
+    assert (try (RequestTwSession { ipvn: 4u8 }).validate()) is .Ok(_)
+    assert (try (RequestTwSession { ipvn: 4u8, conf_sender: 1u8 }).validate()) is .Err(.BadFieldValue)
+    assert (try (RequestTwSession { ipvn: 4u8, conf_receiver: 1u8 }).validate()) is .Err(.BadFieldValue)
+    assert (try (RequestTwSession { ipvn: 4u8, num_slots: 1u32 }).validate()) is .Err(.BadFieldValue)
+    assert (try (RequestTwSession { ipvn: 4u8, num_packets: 1u32 }).validate()) is .Err(.BadFieldValue)
+
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // Server advertising ONLY unauthenticated mode (NO MODE_INDIVIDUAL_SESSION_CONTROL)
+        let server: ControlServer = ControlServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            ControlServerConfig.unauthenticated(3000u32),
+        )?
+        defer ControlServer.close(move server)
+        let port: u16 = server.local_port()?
+
+        // 1. Unadvertised mode bit in SetUpResponse -> ServerStart(NotSupported, start_time=0) & server .BadMode
+        let h1: RecordingControlHandler = RecordingControlHandler {
+            requests: 0u64, starts: 0u64, stops: 0u64, stop_ns: 0u64, last_stop_n_count: 0u64,
+        }
+        scope {
+            let t_cli = fork {
+                let fd: std.os.Fd = connect_tcp_nonblocking(std.sys.SocketAddr.localhost(port), 2000u32)?
+                defer std.sys.Net.close_quiet(move fd)
+                let cur_i: std.sys.Interest = std.sys.Interest.of(.Readable)
+                let poller: std.sys.Poller = open_fd_poller(fd.borrow(), cur_i)?
+                defer close_poller_quiet(mut poller)
+                let dl: u64 = deadline_from_ms(2000u32)
+                let _gw: Vec<u8> = read_exact_nb(fd, mut poller, mut cur_i, SERVER_GREETING_LEN, dl)?
+                let suw: Vec<u8> = encode_setup_response(SetUpResponse {
+                    mode: Mode.from_u32(MODE_UNAUTHENTICATED | MODE_INDIVIDUAL_SESSION_CONTROL | 0x8000_0000u32),
+                    key_id: "",
+                    token: [0u8; 64],
+                    client_iv: [0u8; 16],
+                })?
+                let wa: bool = false
+                send_all_nb(fd, mut poller, mut cur_i, suw.view_of(), dl, mut wa)?
+                let sw: Vec<u8> = read_exact_nb(fd, mut poller, mut cur_i, SERVER_START_LEN, dl)?
+                let ss: ServerStart = decode_server_start(sw.view_of())?
+                assert ss.accept is .NotSupported
+                assert ss.start_time == Timestamp.zero()
+                0u8
+            }
+            let srv_res = try server.serve_one(mut h1, 3000u32)
+            let _ = t_cli.join()?
+            assert srv_res is .Err(.BadMode { .. })
+        }
+
+        // 2. RFC 5357 §3.5: non-zero conf_sender/conf_receiver/num_slots/num_packets replies Accept=NotSupported
+        //    WITHOUT invoking handler.on_request_session, and keeps control session alive!
+        let h2: RecordingControlHandler = RecordingControlHandler {
+            requests: 0u64, starts: 0u64, stops: 0u64, stop_ns: 0u64, last_stop_n_count: 0u64,
+        }
+        scope {
+            let t_cli = fork {
+                let client: ControlClient = ControlClient.connect_unauthenticated(
+                    std.sys.SocketAddr.localhost(port),
+                    3000u32,
+                )?
+                defer ControlClient.close(move client)
+                let a1: AcceptSession = client.request_session(RequestTwSession { ipvn: 4u8, conf_sender: 1u8 })?
+                assert a1.accept is .NotSupported
+                let a2: AcceptSession = client.request_session(RequestTwSession { ipvn: 4u8, conf_receiver: 1u8 })?
+                assert a2.accept is .NotSupported
+                let a3: AcceptSession = client.request_session(RequestTwSession { ipvn: 4u8, num_slots: 4u32 })?
+                assert a3.accept is .NotSupported
+                let a4: AcceptSession = client.request_session(RequestTwSession { ipvn: 4u8, num_packets: 10u32 })?
+                assert a4.accept is .NotSupported
+                // Valid request still succeeds on the same TCP session!
+                let ok: AcceptSession = client.request_session(RequestTwSession { ipvn: 4u8, receiver_port: 22222u16 })?
+                assert ok.accept is .Ok && ok.port == 22222u16
+                // Clean 0-byte EOF at command boundary when client closes -> server returns Ok(true)
+                0u8
+            }
+            let srv_res = try server.serve_one(mut h2, 3000u32)
+            let _ = t_cli.join()?
+            assert srv_res?
+        }
+        assert h2.requests == 1u64
+
+        // 3. Stop-N-Sessions gated on MODE_INDIVIDUAL_SESSION_CONTROL -> server rejects with .BadMode
+        let h3: RecordingControlHandler = RecordingControlHandler {
+            requests: 0u64, starts: 0u64, stops: 0u64, stop_ns: 0u64, last_stop_n_count: 0u64,
+        }
+        scope {
+            let t_cli = fork {
+                let client: ControlClient = ControlClient.connect_unauthenticated(
+                    std.sys.SocketAddr.localhost(port),
+                    3000u32,
+                )?
+                defer ControlClient.close(move client)
+                client.stop_n_sessions([[0x01u8; 16]])?
+                0u8
+            }
+            let srv_res = try server.serve_one(mut h3, 3000u32)
+            let _ = t_cli.join()?
+            assert srv_res is .Err(.BadMode { .. })
+        }
+        assert h3.stop_ns == 0u64
+
+        // 4. Truncated (<16B) trailing command on EOF MUST fail .Truncated (NOT clean return!)
+        let h4: RecordingControlHandler = RecordingControlHandler {
+            requests: 0u64, starts: 0u64, stops: 0u64, stop_ns: 0u64, last_stop_n_count: 0u64,
+        }
+        scope {
+            let t_cli = fork {
+                let fd: std.os.Fd = connect_tcp_nonblocking(std.sys.SocketAddr.localhost(port), 2000u32)?
+                defer std.sys.Net.close_quiet(move fd)
+                let cur_i: std.sys.Interest = std.sys.Interest.of(.Readable)
+                let poller: std.sys.Poller = open_fd_poller(fd.borrow(), cur_i)?
+                defer close_poller_quiet(mut poller)
+                let dl: u64 = deadline_from_ms(2000u32)
+                let _gw: Vec<u8> = read_exact_nb(fd, mut poller, mut cur_i, SERVER_GREETING_LEN, dl)?
+                let suw: Vec<u8> = encode_setup_response(SetUpResponse {
+                    mode: Mode.unauthenticated(),
+                    key_id: "",
+                    token: [0u8; 64],
+                    client_iv: [0u8; 16],
+                })?
+                let wa: bool = false
+                send_all_nb(fd, mut poller, mut cur_i, suw.view_of(), dl, mut wa)?
+                let _sw: Vec<u8> = read_exact_nb(fd, mut poller, mut cur_i, SERVER_START_LEN, dl)?
+                // Send 5-byte truncated trailing header and close TCP
+                let partial: [u8; 5] = [CMD_START_SESSIONS, 0u8, 0u8, 0u8, 0u8]
+                send_all_nb(fd, mut poller, mut cur_i, partial, dl, mut wa)?
+                0u8
+            }
+            let srv_res = try server.serve_one(mut h4, 3000u32)
+            let _ = t_cli.join()?
+            assert srv_res is .Err(.Truncated)
+        }
+    }
+}
+
+test "regression [items 8, 9 & 17]: anti-amplification, auth 64B delta, padding cap, flood deadline, and reflector resilience" {
+    // 1. Authenticated reflection delta is 64B (112 - 48): 112B req -> 112B reply, 128B req -> 128B reply
+    let s112: TestSenderPacket = TestSenderPacket {
+        seq: 1u32,
+        tx_ts: Timestamp.zero(),
+        err_est: ErrorEstimate.unsynced(),
+        padding: Vec.filled(64u64, 0u8),
+    }
+    let r112: TestReflectorPacket = reflect_test_packet_auth(
+        s112, Timestamp.zero(), Timestamp.zero(), 1u32, ErrorEstimate.unsynced(), 64u8,
+    )
+    assert r112.padding.is_empty()
+
+    let s128: TestSenderPacket = TestSenderPacket {
+        seq: 2u32,
+        tx_ts: Timestamp.zero(),
+        err_est: ErrorEstimate.unsynced(),
+        padding: Vec.filled(80u64, 0u8),
+    }
+    let r128: TestReflectorPacket = reflect_test_packet_auth(
+        s128, Timestamp.zero(), Timestamp.zero(), 2u32, ErrorEstimate.unsynced(), 64u8,
+    )
+    assert r128.padding.len() == 16u64
+
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // 2. Outbound padding_len > MAX_UDP_DATAGRAM fails cleanly with .BadLength before allocating
+        let cap_sender: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer UdpSender.close(move cap_sender)
+        assert (try cap_sender.probe_twamp_light(
+            std.sys.SocketAddr.localhost(862u16),
+            MAX_UDP_DATAGRAM,
+            100u32,
+        )) is .Err(.BadLength { .. })
+        assert (try cap_sender.probe_stamp(
+            std.sys.SocketAddr.localhost(862u16),
+            1u16,
+            [.ExtraPadding { flags: 0u8, data: Vec.filled(MAX_UDP_DATAGRAM, 0u8) }],
+            100u32,
+        )) is .Err(.BadLength { .. })
+
+        // 3. Anti-amplification: unauth < 41B and auth < 112B requests are dropped by reflector
+        let urefl: UdpReflector = UdpReflector.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            UdpReflectorConfig { mode: .Stateful },
+        )?
+        defer UdpReflector.close(move urefl)
+        let uport: u16 = urefl.local_port()?
+        scope {
+            let t_cli = fork {
+                let s: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer UdpSender.close(move s)
+                // 14B request (< 41B) MUST be dropped by reflector -> Timeout
+                assert (try s.probe_twamp_light(std.sys.SocketAddr.localhost(uport), 0u64, 150u32)) is .Err(.Timeout)
+                0u8
+            }
+            let srv_res = try urefl.serve_twamp_light_once(180u32)
+            let _ = t_cli.join()?
+            assert !(srv_res?)
+        }
+
+        let sk: SessionKeys = SessionKeys.new([0x55u8; 16], [0x66u8; 32])
+        let arefl: UdpReflector = UdpReflector.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            UdpReflectorConfig { mode: .Stateful, session_keys: .Some(sk.clone_keys()) },
+        )?
+        defer UdpReflector.close(move arefl)
+        let aport: u16 = arefl.local_port()?
+        scope {
+            let t_cli = fork {
+                let csk: SessionKeys = SessionKeys.new([0x55u8; 16], [0x66u8; 32])
+                let s: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer UdpSender.close(move s)
+                // 48 + 16 = 64B request (< 112B) MUST be dropped by reflector -> Timeout
+                assert (try s.probe_twamp_light_auth(std.sys.SocketAddr.localhost(aport), 16u64, csk, 150u32)) is .Err(.Timeout)
+                csk.wipe()
+                0u8
+            }
+            let srv_res = try arefl.serve_twamp_light_once(180u32)
+            let _ = t_cli.join()?
+            assert !(srv_res?)
+        }
+        sk.wipe()
+
+        // 4. Reflector resilience: discards oversized (>4096B) & malformed datagrams, still reflects valid STAMP probe
+        let srefl: UdpReflector = UdpReflector.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            UdpReflectorConfig { mode: .Stateful },
+        )?
+        defer UdpReflector.close(move srefl)
+        let sport: u16 = srefl.local_port()?
+        let ok_res: StampProbeResult = scope {
+            let t_cli = fork {
+                let junk_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                defer std.sys.Net.close_quiet(move junk_fd)
+                let dst: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sport)
+                let big: Vec<u8> = Vec.filled(MAX_UDP_DATAGRAM + 64u64, 0x41u8)
+                let _ = std.sys.Net.send_to(junk_fd, dst, big.view_of()) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                let _ = std.sys.Net.send_to(junk_fd, dst, b"malformed-short") catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                let s: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer UdpSender.close(move s)
+                s.probe_stamp(dst, 0x7777u16, [], 2000u32)?
+            }
+            let srv_res = try srefl.serve_stamp_once(2000u32)
+            let cli_res = t_cli.join()
+            assert srv_res?
+            cli_res?
+        }
+        assert ok_res.reply.ssid == 0x7777u16
+
+        // 5. Continuous spoofed UDP flood does NOT hang udp_recv_deadline past deadline_ns (item 8)
+        let victim: UdpSender = UdpSender.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer UdpSender.close(move victim)
+        let vport: u16 = victim.local_port()?
+        let start_ns: u64 = std.perf.now_ns()
+        scope {
+            let t_flood = fork {
+                let flood_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                defer std.sys.Net.close_quiet(move flood_fd)
+                let target: std.sys.SocketAddr = std.sys.SocketAddr.localhost(vport)
+                let stop_ns: u64 = deadline_from_ms(160u32)
+                while std.perf.now_ns() < stop_ns {
+                    let _ = std.sys.Net.send_to(flood_fd, target, b"flood-garbage-datagram") catch {
+                        std.sys.IoError { kind: .WouldBlock, .. } => continue,
+                        std.sys.IoError { kind, .. } => fail Error.Io { kind },
+                    }
+                }
+                0u8
+            }
+            // Unused unreachable port on localhost; victim gets flooded on its own port
+            let p_res = try victim.probe_stamp(std.sys.SocketAddr.localhost(1u16), 9u16, [], 80u32)
+            let elapsed_ms: u64 = (std.perf.now_ns() - start_ns) / 1_000_000u64
+            let _ = t_flood.join()?
+            assert p_res is .Err(.Timeout)
+            assert elapsed_ms < 500u64
+        }
+
+        // 6. Live UDP reflector sets TLV_FLAG_I on tampered TLV HMAC (item 5 end-to-end)
+        let ikey: HmacKey = HmacKey.from_str("live-iflag-stamp-key")?
+        let irefl: UdpReflector = UdpReflector.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            UdpReflectorConfig { mode: .Stateful, hmac_key: .Some(ikey.clone_key()) },
+        )?
+        defer UdpReflector.close(move irefl)
+        let iport: u16 = irefl.local_port()?
+        scope {
+            let t_cli = fork {
+                let ckey: HmacKey = HmacKey.from_str("live-iflag-stamp-key")?
+                let raw_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                defer std.sys.Net.close_quiet(move raw_fd)
+                let pkt: StampSenderPacket = StampSenderPacket {
+                    seq: 7u32,
+                    tx_ts: Timestamp.now(),
+                    err_est: ErrorEstimate.unsynced(),
+                    ssid: 0x3333u16,
+                    tlvs: [
+                        .DirectMeasurement { flags: 0u8, sender_tx_count: 10u32 },
+                        .Hmac { flags: 0u8, tag: [0u8; 16] },
+                    ],
+                }
+                let wire: Vec<u8> = encode_stamp_sender_auth(pkt, ckey)?
+                // Tamper last byte of TLV HMAC (base HMAC 0..112 remains intact!)
+                wire[wire.len() - 1u64] = wire[wire.len() - 1u64] ^ 0xffu8
+                let _ = std.sys.Net.send_to(raw_fd, std.sys.SocketAddr.localhost(iport), wire.view_of()) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                let rbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM)
+                let _ = std.sys.Net.recv_from(raw_fd, mut rbuf, MAX_UDP_DATAGRAM) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                let reply: StampReflectorPacket = decode_stamp_reflector_auth(rbuf.view_of(), ckey)?
+                assert reply.has_tlv_integrity_error()
+                assert reply.tlvs[0u64] is .DirectMeasurement {
+                    flags: 0x20u8,
+                    sender_tx_count: 10u32,
+                    reflector_rx_count: 0u32,
+                    reflector_tx_count: 0u32,
+                }
+                ckey.wipe()
+                0u8
+            }
+            let srv_res = try irefl.serve_stamp_once(2000u32)
+            let _ = t_cli.join()?
+            assert srv_res?
+        }
+        ikey.wipe()
+    }
+}

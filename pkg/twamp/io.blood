@@ -1,0 +1,806 @@
+/// Live linear non-blocking UDP `UdpSender` and `UdpReflector` for RFC 5357 TWAMP-Light
+/// (unauthenticated, authenticated, and encrypted with anti-amplification enforcement) and
+/// RFC 8762 / RFC 8972 STAMP (+ TLV extensions & `I`-flag integrity handling) with persistent
+/// `std.sys.Poller`, cumulative monotonic deadlines, EINTR retry, RX truncation guard, and
+/// `borrow_fd()` (`namespace net.twamp`). Zero FFI.
+namespace net.twamp
+
+/// Maximum supported UDP TWAMP/STAMP payload size in octets.
+pub const MAX_UDP_DATAGRAM: u64 = 4096u64
+
+/// Session-Reflector sequence numbering mode (RFC 8762 §4.3).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ReflectorMode {
+    /// Stateless reflection: echoes `sender_seq` in the reflector's `seq` field.
+    Stateless,
+    /// Stateful reflection: maintains an independent monotonically incrementing reflector sequence.
+    Stateful,
+}
+
+/// Result of a single live TWAMP-Light probe (`T1..T4` timestamps and derived delays).
+@derive(std.Eq, std.Show)
+pub struct TestProbeResult {
+    pub reply: TestReflectorPacket,
+    pub t1: Timestamp,
+    pub t2: Timestamp,
+    pub t3: Timestamp,
+    pub t4: Timestamp,
+    pub rtt_ns: i64,
+    pub fwd_owd_ns: i64,
+    pub rev_owd_ns: i64,
+}
+
+/// Result of a single live STAMP probe (`T1..T4` timestamps, derived delays, and RFC 8972 §4.8
+/// `I`-flag TLV integrity status).
+@derive(std.Eq, std.Show)
+pub struct StampProbeResult {
+    pub reply: StampReflectorPacket,
+    pub t1: Timestamp,
+    pub t2: Timestamp,
+    pub t3: Timestamp,
+    pub t4: Timestamp,
+    pub rtt_ns: i64,
+    pub fwd_owd_ns: i64,
+    pub rev_owd_ns: i64,
+    /// `true` if any reflected TLV carries [[TLV_FLAG_I]] indicating reflector TLV integrity failure.
+    pub tlv_integrity_failed: bool = false,
+}
+
+/// Configuration for [[UdpReflector]] (mode, error estimate, default TTL, optional STAMP HMAC key,
+/// optional TWAMP-Test/Light [[SessionKeys]] + `encrypted` flag, and RFC 8972 Timestamp Information
+/// telemetry). Implements redacted `std.Show`.
+pub struct UdpReflectorConfig {
+    pub mode: ReflectorMode = .Stateful,
+    pub err_est: ErrorEstimate = ErrorEstimate {},
+    pub default_ttl: u8 = 255u8,
+    pub hmac_key: Option<HmacKey> = .None,
+    pub session_keys: Option<SessionKeys> = .None,
+    pub encrypted: bool = false,
+    pub sync_src: u8 = SYNC_SRC_LOCAL,
+    pub ts_method: u8 = TS_METHOD_SW_LOCAL,
+}
+
+pub impl std.Show for UdpReflectorConfig {
+    fn show(cfg: UdpReflectorConfig, mut out: str) {
+        out.push("UdpReflectorConfig { mode: ")
+        std.Show.show(cfg.mode, mut out)
+        out.push(", err_est: ")
+        std.Show.show(cfg.err_est, mut out)
+        out.push(", default_ttl: ")
+        std.Show.show(cfg.default_ttl, mut out)
+        out.push(", has_hmac_key: ")
+        std.Show.show(cfg.hmac_key is .Some(_), mut out)
+        out.push(", has_session_keys: ")
+        std.Show.show(cfg.session_keys is .Some(_), mut out)
+        out.push(", encrypted: ")
+        std.Show.show(cfg.encrypted, mut out)
+        out.push(" }")
+    }
+}
+
+@derive(Copy)
+priv enum TestSecurity {
+    Unauthenticated,
+    Authenticated,
+    Encrypted,
+}
+
+priv fn reflector_config_clone(cfg: UdpReflectorConfig) -> UdpReflectorConfig {
+    let key_copy: Option<HmacKey> = match cfg.hmac_key {
+        .Some(k) => .Some(k.clone_key()),
+        .None => .None,
+    }
+    let sk_copy: Option<SessionKeys> = match cfg.session_keys {
+        .Some(sk) => .Some(sk.clone_keys()),
+        .None => .None,
+    }
+    UdpReflectorConfig {
+        mode: cfg.mode,
+        err_est: cfg.err_est,
+        default_ttl: cfg.default_ttl,
+        hmac_key: key_copy,
+        session_keys: sk_copy,
+        encrypted: cfg.encrypted,
+        sync_src: cfg.sync_src,
+        ts_method: cfg.ts_method,
+    }
+}
+
+priv fn udp_send_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    dst: std.sys.SocketAddr,
+    wire: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        let _rem: u64 = remaining_ns(deadline_ns)?
+        match try std.sys.Net.send_to(fd, dst, wire) {
+            .Ok(_) => return,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )?
+                if !ready { fail .Timeout }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+priv fn udp_recv_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    mut rx_buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Option<std.sys.DatagramInfo> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return .None }
+        rx_buf.clear()
+        match try std.sys.Net.recv_from(fd, mut rx_buf, MAX_UDP_DATAGRAM + 1u64) {
+            .Ok(info) => {
+                // Discard datagrams exceeding MAX_UDP_DATAGRAM (prevents silent truncation).
+                if rx_buf.len() > MAX_UDP_DATAGRAM { continue }
+                return .Some(info)
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Readable),
+                    deadline_ns,
+                )?
+                if !ready { return .None }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) || is_emsgsize(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+// --- Live Linear UDP Session-Sender ---
+
+/// Reusable linear non-blocking UDP TWAMP-Light & STAMP Session-Sender with a persistent
+/// `std.sys.Poller` and wrapping 32-bit sequence counter.
+pub linear struct UdpSender {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv poll_interest: std.sys.Interest,
+    priv next_seq: u32,
+    priv err_est: ErrorEstimate,
+}
+
+/// Binds a non-blocking UDP Session-Sender on `bind_addr` (`port == 0` picks an ephemeral port).
+pub fn UdpSender.bind(
+    bind_addr: std.sys.SocketAddr,
+) -> UdpSender needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { kind }
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    UdpSender {
+        fd,
+        poller,
+        poll_interest: init_interest,
+        next_seq: 0u32,
+        err_est: ErrorEstimate.unsynced(),
+    }
+}
+
+/// Borrows the underlying UDP socket descriptor so callers can apply OS socket options
+/// (e.g. DSCP/TOS, TTL, `SO_TIMESTAMPNS`, VRF binding) without adding FFI to `net.twamp`.
+pub fn UdpSender.borrow_fd(s: UdpSender) -> std.os.BorrowedFd from { s } {
+    s.fd.borrow()
+}
+
+/// Returns the local bound UDP port of `s`.
+pub fn UdpSender.local_port(s: UdpSender) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(s.fd) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+}
+
+/// Configures the [[ErrorEstimate]] stamped into outbound probes (including `z_ptp` timestamp format).
+pub fn UdpSender.set_error_estimate(mut s: UdpSender, err_est: ErrorEstimate) {
+    s.err_est = err_est
+}
+
+@overflow(wrap)
+priv fn sender_alloc_seq(mut s: UdpSender) -> u32 {
+    let seq: u32 = s.next_seq
+    s.next_seq = s.next_seq + 1u32
+    seq
+}
+
+priv fn probe_twamp_light_impl(
+    mut s: UdpSender,
+    dst: std.sys.SocketAddr,
+    padding_len: u64,
+    sec: TestSecurity,
+    keys: Option<SessionKeys>,
+    timeout_ms: u32,
+) -> TestProbeResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let hdr_len: u64 = match sec {
+        .Unauthenticated => TEST_SENDER_UNAUTH_MIN_LEN,
+        .Authenticated => TEST_SENDER_AUTH_MIN_LEN,
+        .Encrypted => TEST_SENDER_AUTH_MIN_LEN,
+    }
+    if padding_len > MAX_UDP_DATAGRAM - hdr_len {
+        fail .BadLength {
+            expected: MAX_UDP_DATAGRAM,
+            got: std.u64.saturating_add(hdr_len, padding_len),
+        }
+    }
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let fmt: TimestampFormat = s.err_est.timestamp_format()
+    let seq: u32 = sender_alloc_seq(mut s)
+    let t1: Timestamp = Timestamp.now_for(fmt)
+    let padding: Vec<u8> = if padding_len > 0u64 { Vec.filled(padding_len, 0u8) } else { [] }
+    let req: TestSenderPacket = TestSenderPacket {
+        seq,
+        tx_ts: t1,
+        err_est: s.err_est,
+        padding,
+    }
+    let wire: Vec<u8> = match sec {
+        .Unauthenticated => encode_test_sender(req),
+        .Authenticated => match keys {
+            .Some(k) => encode_test_sender_auth(req, k)?,
+            .None => fail .BadAuth,
+        },
+        .Encrypted => match keys {
+            .Some(k) => encode_test_sender_encrypted(req, k)?,
+            .None => fail .BadAuth,
+        },
+    }
+    if wire.len() > MAX_UDP_DATAGRAM {
+        fail .BadLength { expected: MAX_UDP_DATAGRAM, got: wire.len() }
+    }
+    udp_send_deadline(s.fd, mut s.poller, mut s.poll_interest, dst, wire.view_of(), deadline_ns)?
+
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    loop {
+        let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+            s.fd,
+            mut s.poller,
+            mut s.poll_interest,
+            mut rx_buf,
+            deadline_ns,
+        )?
+        let .Some(info) = info_opt else { fail .Timeout }
+        let t4: Timestamp = Timestamp.now_for(fmt)
+        if info.addr != dst { continue }
+        let dec_res = match sec {
+            .Unauthenticated => try decode_test_reflector(rx_buf.view_of()),
+            .Authenticated => match keys {
+                .Some(k) => try decode_test_reflector_auth(rx_buf.view_of(), k),
+                .None => fail .BadAuth,
+            },
+            .Encrypted => match keys {
+                .Some(k) => try decode_test_reflector_encrypted(rx_buf.view_of(), k),
+                .None => fail .BadAuth,
+            },
+        }
+        let .Ok(reply) = dec_res else { continue }
+        if reply.sender_seq != seq { continue }
+        let sample: ProbeSample = ProbeSample {
+            seq,
+            t1,
+            t2: reply.rx_ts,
+            t3: reply.tx_ts,
+            t4,
+            sender_format: fmt,
+            reflector_format: reply.err_est.timestamp_format(),
+        }
+        return TestProbeResult {
+            reply,
+            t1,
+            t2: sample.t2,
+            t3: sample.t3,
+            t4,
+            rtt_ns: sample.rtt_ns(),
+            fwd_owd_ns: sample.fwd_owd_ns(),
+            rev_owd_ns: sample.rev_owd_ns(),
+        }
+    }
+}
+
+/// Sends one unauthenticated TWAMP-Light probe to `dst` and awaits the matching reflector reply.
+pub fn UdpSender.probe_twamp_light(
+    mut s: UdpSender,
+    dst: std.sys.SocketAddr,
+    padding_len: u64,
+    timeout_ms: u32,
+) -> TestProbeResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    probe_twamp_light_impl(mut s, dst, padding_len, .Unauthenticated, .None, timeout_ms)?
+}
+
+/// Sends one authenticated TWAMP-Test / TWAMP-Light probe (AES-128-ECB block 0 + HMAC-SHA1)
+/// using `keys` to `dst` and verifies the reflector reply.
+pub fn UdpSender.probe_twamp_light_auth(
+    mut s: UdpSender,
+    dst: std.sys.SocketAddr,
+    padding_len: u64,
+    keys: SessionKeys,
+    timeout_ms: u32,
+) -> TestProbeResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let kopt: Option<SessionKeys> = .Some(keys.clone_keys())
+    let res = try probe_twamp_light_impl(mut s, dst, padding_len, .Authenticated, kopt, timeout_ms)
+    if kopt is .Some(k) { k.wipe() }
+    res?
+}
+
+/// Sends one encrypted TWAMP-Test / TWAMP-Light probe (AES-128-CBC zero IV + HMAC-SHA1)
+/// using `keys` to `dst` and verifies the reflector reply.
+pub fn UdpSender.probe_twamp_light_encrypted(
+    mut s: UdpSender,
+    dst: std.sys.SocketAddr,
+    padding_len: u64,
+    keys: SessionKeys,
+    timeout_ms: u32,
+) -> TestProbeResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let kopt: Option<SessionKeys> = .Some(keys.clone_keys())
+    let res = try probe_twamp_light_impl(mut s, dst, padding_len, .Encrypted, kopt, timeout_ms)
+    if kopt is .Some(k) { k.wipe() }
+    res?
+}
+
+priv fn probe_stamp_impl(
+    mut s: UdpSender,
+    dst: std.sys.SocketAddr,
+    ssid: u16,
+    tlvs: [StampTlv],
+    key: Option<HmacKey>,
+    timeout_ms: u32,
+) -> StampProbeResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let fmt: TimestampFormat = s.err_est.timestamp_format()
+    let seq: u32 = sender_alloc_seq(mut s)
+    let t1: Timestamp = Timestamp.now_for(fmt)
+    let tlv_vec: Vec<StampTlv> = [t.clone() for t in tlvs]
+    let req: StampSenderPacket = StampSenderPacket {
+        seq,
+        tx_ts: t1,
+        err_est: s.err_est,
+        ssid,
+        tlvs: move tlv_vec,
+    }
+    let wire: Vec<u8> = match key {
+        .Some(k) => encode_stamp_sender_auth(req, k)?,
+        .None => encode_stamp_sender(req)?,
+    }
+    if wire.len() > MAX_UDP_DATAGRAM {
+        fail .BadLength { expected: MAX_UDP_DATAGRAM, got: wire.len() }
+    }
+    udp_send_deadline(s.fd, mut s.poller, mut s.poll_interest, dst, wire.view_of(), deadline_ns)?
+
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    loop {
+        let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+            s.fd,
+            mut s.poller,
+            mut s.poll_interest,
+            mut rx_buf,
+            deadline_ns,
+        )?
+        let .Some(info) = info_opt else { fail .Timeout }
+        let t4: Timestamp = Timestamp.now_for(fmt)
+        if info.addr != dst { continue }
+        let dec_res = match key {
+            .Some(k) => try decode_stamp_reflector_auth(rx_buf.view_of(), k),
+            .None => try decode_stamp_reflector(rx_buf.view_of()),
+        }
+        let .Ok(reply) = dec_res else { continue }
+        if reply.sender_seq != seq || reply.ssid != ssid { continue }
+        let sample: ProbeSample = ProbeSample {
+            seq,
+            t1,
+            t2: reply.rx_ts,
+            t3: reply.tx_ts,
+            t4,
+            sender_format: fmt,
+            reflector_format: reply.err_est.timestamp_format(),
+        }
+        let tlv_integrity_failed: bool = reply.has_tlv_integrity_error()
+        return StampProbeResult {
+            reply,
+            t1,
+            t2: sample.t2,
+            t3: sample.t3,
+            t4,
+            rtt_ns: sample.rtt_ns(),
+            fwd_owd_ns: sample.fwd_owd_ns(),
+            rev_owd_ns: sample.rev_owd_ns(),
+            tlv_integrity_failed,
+        }
+    }
+}
+
+/// Sends one unauthenticated RFC 8762/8972 STAMP probe to `dst` and awaits the reflector reply.
+pub fn UdpSender.probe_stamp(
+    mut s: UdpSender,
+    dst: std.sys.SocketAddr,
+    ssid: u16,
+    tlvs: [StampTlv],
+    timeout_ms: u32,
+) -> StampProbeResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    probe_stamp_impl(mut s, dst, ssid, tlvs, .None, timeout_ms)?
+}
+
+/// Sends one authenticated RFC 8762/8972 STAMP probe (HMAC-SHA-256) to `dst` and verifies the reply.
+pub fn UdpSender.probe_stamp_auth(
+    mut s: UdpSender,
+    dst: std.sys.SocketAddr,
+    ssid: u16,
+    tlvs: [StampTlv],
+    key: HmacKey,
+    timeout_ms: u32,
+) -> StampProbeResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let kopt: Option<HmacKey> = .Some(key.clone_key())
+    let res = try probe_stamp_impl(mut s, dst, ssid, tlvs, kopt, timeout_ms)
+    if kopt is .Some(k) { k.wipe() }
+    res?
+}
+
+priv fn run_stamp_burst_impl(
+    mut s: UdpSender,
+    dst: std.sys.SocketAddr,
+    ssid: u16,
+    tlvs: [StampTlv],
+    key: Option<HmacKey>,
+    count: u32,
+    interval_ms: u32,
+    per_probe_timeout_ms: u32,
+) -> SlaStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let stats: StatsCollector = StatsCollector.new()
+    let fmt: TimestampFormat = s.err_est.timestamp_format()
+    for i in 0..count.to_u64() {
+        stats.record_sent()
+        match try probe_stamp_impl(mut s, dst, ssid, tlvs, key, per_probe_timeout_ms) {
+            .Ok(res) => {
+                stats.record_sample(ProbeSample {
+                    seq: res.reply.sender_seq,
+                    t1: res.t1,
+                    t2: res.t2,
+                    t3: res.t3,
+                    t4: res.t4,
+                    sender_format: fmt,
+                    reflector_format: res.reply.err_est.timestamp_format(),
+                })
+            },
+            .Err(.Timeout) => (),
+            .Err(e) => fail e,
+        }
+        if interval_ms > 0u32 && i + 1u64 < count.to_u64() {
+            std.sys.Clock.sleep(std.time.Duration { ns: interval_ms.to_i64() * 1_000_000i64 })
+        }
+    }
+    stats.snapshot()
+}
+
+/// Sends a burst of `count` unauthenticated STAMP probes spaced by `interval_ms` and returns
+/// aggregated [[SlaStats]] (RTT, OWD, RFC 3550 jitter, and packet loss percentage).
+pub fn UdpSender.run_stamp_burst(
+    mut s: UdpSender,
+    dst: std.sys.SocketAddr,
+    ssid: u16,
+    tlvs: [StampTlv],
+    count: u32,
+    interval_ms: u32,
+    per_probe_timeout_ms: u32,
+) -> SlaStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    run_stamp_burst_impl(mut s, dst, ssid, tlvs, .None, count, interval_ms, per_probe_timeout_ms)?
+}
+
+/// Sends a burst of `count` authenticated STAMP probes (HMAC-SHA-256) spaced by `interval_ms`
+/// and returns aggregated [[SlaStats]].
+pub fn UdpSender.run_stamp_burst_auth(
+    mut s: UdpSender,
+    dst: std.sys.SocketAddr,
+    ssid: u16,
+    tlvs: [StampTlv],
+    key: HmacKey,
+    count: u32,
+    interval_ms: u32,
+    per_probe_timeout_ms: u32,
+) -> SlaStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let kopt: Option<HmacKey> = .Some(key.clone_key())
+    let res = try run_stamp_burst_impl(mut s, dst, ssid, tlvs, kopt, count, interval_ms, per_probe_timeout_ms)
+    if kopt is .Some(k) { k.wipe() }
+    res?
+}
+
+/// Closes `s`'s persistent poller and UDP socket.
+pub fn UdpSender.close(move s: UdpSender) needs { std.sys.Net, std.sys.Poll } {
+    let UdpSender { fd, poller, poll_interest: _, next_seq: _, err_est: _ } = move s
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+// --- Live Linear UDP Session-Reflector ---
+
+/// Reusable linear non-blocking UDP TWAMP-Light & STAMP Session-Reflector with persistent
+/// `std.sys.Poller`, automatic stateful/stateless sequence numbering, RFC 8972 TLV handling,
+/// anti-amplification guard, and constant-time HMAC verification.
+pub linear struct UdpReflector {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv poll_interest: std.sys.Interest,
+    priv config: UdpReflectorConfig,
+    priv seq: u32,
+    priv rx_count: u32,
+    priv tx_count: u32,
+}
+
+/// Binds a non-blocking UDP Session-Reflector on `bind_addr` (`port == 0` picks an ephemeral port).
+pub fn UdpReflector.bind(
+    bind_addr: std.sys.SocketAddr,
+    config: UdpReflectorConfig,
+) -> UdpReflector needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if config.encrypted && (config.session_keys is .None) {
+        fail .BadAuth
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { kind }
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    UdpReflector {
+        fd,
+        poller,
+        poll_interest: init_interest,
+        config: reflector_config_clone(config),
+        seq: 0u32,
+        rx_count: 0u32,
+        tx_count: 0u32,
+    }
+}
+
+/// Borrows the underlying UDP socket descriptor of `r`.
+pub fn UdpReflector.borrow_fd(r: UdpReflector) -> std.os.BorrowedFd from { r } {
+    r.fd.borrow()
+}
+
+/// Returns the local bound UDP port of `r`.
+pub fn UdpReflector.local_port(r: UdpReflector) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(r.fd) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+}
+
+@overflow(wrap)
+priv fn reflector_next_seq(mut r: UdpReflector, sender_seq: u32) -> u32 {
+    match r.config.mode {
+        .Stateless => sender_seq,
+        .Stateful => {
+            let seq: u32 = r.seq
+            r.seq = r.seq + 1u32
+            seq
+        },
+    }
+}
+
+@overflow(wrap)
+priv fn reflector_bump_counters(mut r: UdpReflector) -> (u32, u32) {
+    r.rx_count = r.rx_count + 1u32
+    r.tx_count = r.tx_count + 1u32
+    (r.rx_count, r.tx_count)
+}
+
+/// Waits up to `timeout_ms` for one TWAMP-Light sender datagram (authenticated or encrypted when
+/// `config.session_keys` is `.Some`, unauthenticated otherwise), enforces anti-amplification
+/// (`reply.len() <= request.len()`), reflects it, and returns `true` if a valid packet was
+/// reflected or `false` on timeout. Per-datagram decode/encode/send errors are discarded cleanly.
+pub fn UdpReflector.serve_twamp_light_once(
+    mut r: UdpReflector,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let fmt: TimestampFormat = r.config.err_est.timestamp_format()
+    let min_rx_len: u64 = if r.config.session_keys is .Some(_) {
+        TEST_REFLECTOR_AUTH_MIN_LEN
+    } else {
+        TEST_REFLECTOR_UNAUTH_MIN_LEN
+    }
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    loop {
+        let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+            r.fd,
+            mut r.poller,
+            mut r.poll_interest,
+            mut rx_buf,
+            deadline_ns,
+        )?
+        let .Some(info) = info_opt else { return false }
+        let rx_len: u64 = rx_buf.len()
+        // Anti-amplification: drop requests smaller than the reflector reply header.
+        if rx_len < min_rx_len { continue }
+        let rx_ts: Timestamp = Timestamp.now_for(fmt)
+        let req_res = match r.config.session_keys {
+            .Some(sk) => if r.config.encrypted {
+                try decode_test_sender_encrypted(rx_buf.view_of(), sk)
+            } else {
+                try decode_test_sender_auth(rx_buf.view_of(), sk)
+            },
+            .None => try decode_test_sender(rx_buf.view_of()),
+        }
+        let .Ok(req) = req_res else { continue }
+        let ref_seq: u32 = reflector_next_seq(mut r, req.seq)
+        let tx_ts: Timestamp = Timestamp.now_for(fmt)
+        let reply: TestReflectorPacket = if r.config.session_keys is .Some(_) {
+            reflect_test_packet_auth(
+                req,
+                rx_ts,
+                tx_ts,
+                ref_seq,
+                r.config.err_est,
+                r.config.default_ttl,
+            )
+        } else {
+            reflect_test_packet(
+                req,
+                rx_ts,
+                tx_ts,
+                ref_seq,
+                r.config.err_est,
+                r.config.default_ttl,
+            )
+        }
+        let wire_res: Result<Vec<u8>, Error> = match r.config.session_keys {
+            .Some(sk) => if r.config.encrypted {
+                try encode_test_reflector_encrypted(reply, sk)
+            } else {
+                try encode_test_reflector_auth(reply, sk)
+            },
+            .None => Result.Ok(encode_test_reflector(reply)),
+        }
+        let .Ok(wire) = wire_res else { continue }
+        if wire.len() > rx_len || wire.len() > MAX_UDP_DATAGRAM { continue }
+        match try udp_send_deadline(r.fd, mut r.poller, mut r.poll_interest, info.addr, wire.view_of(), deadline_ns) {
+            .Ok(_) => return true,
+            .Err(.Timeout) => return false,
+            .Err(_) => continue,
+        }
+    }
+}
+
+priv fn serve_stamp_deadline(
+    mut r: UdpReflector,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let fmt: TimestampFormat = r.config.err_est.timestamp_format()
+    let local_port: u16 = r.local_port()?
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    loop {
+        let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+            r.fd,
+            mut r.poller,
+            mut r.poll_interest,
+            mut rx_buf,
+            deadline_ns,
+        )?
+        let .Some(info) = info_opt else { return false }
+        let rx_ts: Timestamp = Timestamp.now_for(fmt)
+        let decoded_res: Result<AuthStampDecode, Error> = match r.config.hmac_key {
+            .Some(k) => try decode_stamp_sender_auth_for_reflector(rx_buf.view_of(), k),
+            .None => match try decode_stamp_sender(rx_buf.view_of()) {
+                .Ok(pkt) => Result.Ok(AuthStampDecode { packet: pkt, tlv_integrity_ok: true }),
+                .Err(e) => Result.Err(e),
+            },
+        }
+        let .Ok(AuthStampDecode { packet: req, tlv_integrity_ok }) = decoded_res else { continue }
+        let ref_seq: u32 = reflector_next_seq(mut r, req.seq)
+        let (rx_cnt, tx_cnt): (u32, u32) = reflector_bump_counters(mut r)
+        let tx_ts: Timestamp = Timestamp.now_for(fmt)
+        let ctx: ReflectContext = ReflectContext {
+            err_est: r.config.err_est,
+            sync_src: r.config.sync_src,
+            ts_method: r.config.ts_method,
+            rx_count: rx_cnt,
+            tx_count: tx_cnt,
+            src_port: info.addr.port(),
+            dest_port: local_port,
+            tlv_integrity_ok,
+        }
+        let reply_res = try reflect_stamp_packet_with(
+            req,
+            rx_ts,
+            tx_ts,
+            ref_seq,
+            r.config.default_ttl,
+            ctx,
+            r.config.hmac_key,
+        )
+        let .Ok(reply) = reply_res else { continue }
+        let wire_res = match r.config.hmac_key {
+            .Some(k) => try encode_stamp_reflector_auth(reply, k),
+            .None => try encode_stamp_reflector(reply),
+        }
+        let .Ok(wire) = wire_res else { continue }
+        if wire.len() > MAX_UDP_DATAGRAM { continue }
+        match try udp_send_deadline(r.fd, mut r.poller, mut r.poll_interest, info.addr, wire.view_of(), deadline_ns) {
+            .Ok(_) => return true,
+            .Err(.Timeout) => return false,
+            .Err(_) => continue,
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for one RFC 8762/8972 STAMP sender datagram, verifies HMAC when
+/// configured, reflects TLVs (including `U`-flag on unknown TLVs, `I`-flag on TLV integrity
+/// failure, and Direct Measurement counters), and sends the reply. Returns `true` if a valid
+/// packet was reflected, `false` on timeout.
+pub fn UdpReflector.serve_stamp_once(
+    mut r: UdpReflector,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    serve_stamp_deadline(mut r, deadline_ns)?
+}
+
+/// Serves up to `count` STAMP datagrams within a single cumulative `timeout_ms` deadline,
+/// returning the number of reflected datagrams.
+pub fn UdpReflector.serve_stamp_n(
+    mut r: UdpReflector,
+    count: u32,
+    timeout_ms: u32,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let handled: u64 = 0u64
+    while handled < count.to_u64() {
+        if !serve_stamp_deadline(mut r, deadline_ns)? { break }
+        handled += 1u64
+    }
+    handled
+}
+
+/// Securely zeroizes any configured HMAC or TWAMP session keys and closes `r`'s persistent
+/// poller and UDP socket.
+pub fn UdpReflector.close(move r: UdpReflector) needs { std.sys.Net, std.sys.Poll } {
+    let UdpReflector { fd, poller, poll_interest: _, config, seq: _, rx_count: _, tx_count: _ } = move r
+    if config.hmac_key is .Some(k) {
+        let tk: HmacKey = k
+        tk.wipe()
+    }
+    if config.session_keys is .Some(sk) {
+        let tsk: SessionKeys = sk
+        tsk.wipe()
+    }
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}

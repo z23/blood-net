@@ -1,0 +1,548 @@
+/// RFC 3912 WHOIS TCP transport (`Transport`, `Transport.Live`, `Transport.Mock`) and
+/// referral-chasing [[Client]] (`namespace net.whois`).
+namespace net.whois
+
+/// Pluggable WHOIS/IRRd request-response transport service (Port 43 TCP or deterministic mock).
+pub shareable service Transport {
+    fn exchange(server: Server, query: str, options: ExchangeOptions) -> Vec<u8> fails { Error }
+}
+
+// ---------------------------------------------------------------------------
+// Shared non-blocking TCP + Poller primitives (cumulative deadline + EINTR)
+// ---------------------------------------------------------------------------
+
+priv fn open_fd_poller_with(
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let reg = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, interest)
+    if reg is .Err(std.sys.IoError { kind, .. }) {
+        match (try std.sys.Poll.close(mut poller)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        fail .Io { kind }
+    }
+    poller
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn restore_readable_quiet(mut poller: std.sys.Poller, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    match (try std.sys.Poll.modify_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable),
+    )) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Waits on `poller` until an event is ready or `deadline_ns` expires, retrying on EINTR.
+priv fn wait_poller_deadline(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+        if ready > 0u64 { return true }
+        if !poller.was_interrupted() { return false }
+    }
+}
+
+priv fn resolve_server_addrs(server: Server) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    if (try std.sys.IpAddr.parse(server.host)) is .Ok(ip) {
+        return [std.sys.SocketAddr.from_ip(ip, server.port)]
+    }
+    let resolved: Vec<str> = std.sys.Dns.resolve(server.host) catch {
+        e => fail .Dns { host: server.host.clone(), detail: "${e}" }
+    }
+    if resolved.is_empty() {
+        fail .Dns { host: server.host.clone(), detail: "no addresses returned" }
+    }
+    std.sys.SocketAddr.from_dns(resolved, server.port) catch {
+        _ => fail .Dns { host: server.host.clone(), detail: "invalid resolved IP address" }
+    }
+}
+
+priv fn connect_one_addr_deadline(
+    addr: std.sys.SocketAddr,
+    deadline_ns: u64,
+) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+    let started: std.os.TcpConnectStart = std.sys.Net.connect_start(addr) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    match move started {
+        .Connected { fd } => {
+            let poller_res = try open_fd_poller_with(fd.borrow(), std.sys.Interest.of(.Readable))
+            match move poller_res {
+                .Ok(poller) => (move fd, move poller),
+                .Err(e) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail e
+                },
+            }
+        },
+        .InProgress { fd } => {
+            // Non-blocking connect completes on writability ONLY.
+            let poller_res = try open_fd_poller_with(fd.borrow(), std.sys.Interest.of(.Writable))
+            let poller: std.sys.Poller = match move poller_res {
+                .Ok(p) => p,
+                .Err(e) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail e
+                },
+            }
+            let wait_res = try wait_poller_deadline(mut poller, deadline_ns)
+            match move wait_res {
+                .Ok(true) => (),
+                .Ok(false) => {
+                    close_poller_quiet(mut poller)
+                    std.sys.Net.close_quiet(move fd)
+                    fail .Timeout
+                },
+                .Err(e) => {
+                    close_poller_quiet(mut poller)
+                    std.sys.Net.close_quiet(move fd)
+                    fail e.clone()
+                },
+            }
+            let fin_res = try std.sys.Net.connect_finish(fd)
+            if fin_res is .Err(std.sys.IoError { kind, .. }) {
+                close_poller_quiet(mut poller)
+                std.sys.Net.close_quiet(move fd)
+                fail .Io { kind }
+            }
+            let mod_res = try std.sys.Poll.modify_fd(
+                mut poller,
+                fd.borrow(),
+                std.sys.Token { raw: 1 },
+                std.sys.Interest.of(.Readable),
+            )
+            if mod_res is .Err(std.sys.IoError { kind, .. }) {
+                close_poller_quiet(mut poller)
+                std.sys.Net.close_quiet(move fd)
+                fail .Io { kind }
+            }
+            (move fd, move poller)
+        },
+    }
+}
+
+priv fn connect_tcp_deadline(
+    addrs: [std.sys.SocketAddr],
+    deadline_ns: u64,
+) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let last_err: Error = .ConnectionClosed
+    for i in 0..addrs.len() {
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+        let res = try connect_one_addr_deadline(addrs[i], deadline_ns)
+        match move res {
+            .Ok(pair) => return move pair,
+            .Err(.Timeout) => fail .Timeout,
+            .Err(e) => { last_err = e },
+        }
+    }
+    fail last_err
+}
+
+/// Writes `bytes` completely over a non-blocking TCP socket against `deadline_ns`.
+/// Switches poller interest to write-only `.Writable` on `WouldBlock` and restores `.Readable`.
+priv fn send_all_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    bytes: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let off: u64 = 0
+    let need_restore: bool = false
+    let res: Result<(), Error> = try {
+        while off < bytes.len() {
+            if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+            let wr = try std.sys.Net.send_vectored2(fd, bytes[off..bytes.len()], b"")
+            match wr {
+                .Ok(0u64) => fail .ConnectionClosed,
+                .Ok(n) => { off += n },
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    if !need_restore {
+                        std.sys.Poll.modify_fd(
+                            mut poller,
+                            fd.borrow(),
+                            std.sys.Token { raw: 1 },
+                            std.sys.Interest.of(.Writable),
+                        ) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+                        need_restore = true
+                    }
+                    if !wait_poller_deadline(mut poller, deadline_ns)? { fail .Timeout }
+                },
+                .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+            }
+        }
+    }
+    if need_restore {
+        restore_readable_quiet(mut poller, fd.borrow())
+    }
+    res?
+}
+
+/// Reads until peer closes the TCP stream (RFC 3912 EOF), enforcing cumulative `deadline_ns`
+/// and `max_bytes` response size cap.
+priv fn recv_all_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let probe: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
+    loop {
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+        if out.len() >= max_bytes {
+            probe.clear()
+            let r = try std.sys.Net.recv_upto(fd, mut probe, 1)
+            match r {
+                .Ok(0u64) => break,
+                .Ok(_) => fail .ResponseTooLarge { limit: max_bytes },
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    if !wait_poller_deadline(mut poller, deadline_ns)? { fail .Timeout }
+                },
+                .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+            }
+        } else {
+            let rem: u64 = max_bytes - out.len()
+            let want: u64 = if rem < 16_384u64 { rem } else { 16_384u64 }
+            let r = try std.sys.Net.recv_upto(fd, mut out, want)
+            match r {
+                .Ok(0u64) => break,
+                .Ok(_) => (),
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    if !wait_poller_deadline(mut poller, deadline_ns)? { fail .Timeout }
+                },
+                .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn socket_addr_ip(addr: std.sys.SocketAddr) -> std.sys.IpAddr {
+    match addr {
+        .V4 { ip, .. } => .V4(ip),
+        .V6 { ip, .. } => .V6(ip),
+    }
+}
+
+priv fn validate_public_addrs(addrs: [std.sys.SocketAddr], host: str) fails { Error } {
+    for i in 0..addrs.len() {
+        if !is_public_global_ip(socket_addr_ip(addrs[i])) {
+            fail .InvalidServer { detail: "WHOIS referral target '${host}' resolved to non-public IP address" }
+        }
+    }
+}
+
+/// Live RFC 3912 TCP WHOIS transport over `std.sys.Net`, `std.sys.Poll`, and `std.sys.Dns`.
+pub layer Transport.Live: Transport needs { std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    fn exchange(server: Server, query: str, options: ExchangeOptions) -> Vec<u8> fails { Error } {
+        validate_server(server)?
+        validate_query(query)?
+        let deadline_ns: u64 = std.u64.saturating_add(
+            std.perf.now_ns(),
+            options.timeout_ms.to_u64() * 1_000_000u64,
+        )
+        let addrs: Vec<std.sys.SocketAddr> = resolve_server_addrs(server)?
+        if options.address_scope is .PublicOnly {
+            validate_public_addrs(addrs.view_of(), server.host)?
+        }
+        let (fd, poller): (std.os.Fd, std.sys.Poller) = connect_tcp_deadline(addrs.view_of(), deadline_ns)?
+        let wire: str = "${query}\r\n"
+        let io_res: Result<Vec<u8>, Error> = try {
+            send_all_deadline(fd, mut poller, wire, deadline_ns)?
+            recv_all_deadline(fd, mut poller, options.max_response_bytes, deadline_ns)?
+        }
+        close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move fd)
+        io_res?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Mock Transport (`Transport.Mock`)
+// ---------------------------------------------------------------------------
+
+/// Configured outcome for a [[MockRule]].
+@derive(std.Eq, std.Show)
+pub enum MockOutcome {
+    Reply(Vec<u8>),
+    ReplyText(str),
+    Fail(Error),
+}
+
+/// One matching rule in a [[MockState]] stub table.
+@derive(std.Eq, std.Show)
+pub struct MockRule {
+    pub host: Option<str> = .None,
+    pub port: Option<u16> = .None,
+    pub query: Option<str> = .None,
+    pub outcome: MockOutcome,
+}
+
+/// One recorded exchange captured by [[Transport.Mock]].
+@derive(std.Eq, std.Show)
+pub struct RecordedExchange {
+    pub server: Server,
+    pub query: str,
+    pub options: ExchangeOptions,
+}
+
+/// Shared state backing [[Transport.Mock]] for deterministic offline tests.
+pub struct MockState {
+    pub rules: Vec<MockRule> = [],
+    pub recorded: Vec<RecordedExchange> = [],
+}
+
+/// Creates an empty [[MockState]].
+pub fn MockState.new() -> MockState {
+    MockState {}
+}
+
+/// Adds a text reply rule for a specific [[Server]] and `query`.
+pub fn MockState.on_server_query(mut m: MockState, server: Server, query: str, reply: str) {
+    m.rules.push(MockRule {
+        host: .Some(server.host.clone()),
+        port: .Some(server.port),
+        query: .Some(query.clone()),
+        outcome: .ReplyText(reply.clone()),
+    })
+}
+
+/// Adds a raw-bytes reply rule for a specific [[Server]] and `query`.
+pub fn MockState.on_server_bytes(mut m: MockState, server: Server, query: str, move reply: Vec<u8>) {
+    m.rules.push(MockRule {
+        host: .Some(server.host.clone()),
+        port: .Some(server.port),
+        query: .Some(query.clone()),
+        outcome: .Reply(move reply),
+    })
+}
+
+/// Adds a host-level text reply rule matching any query sent to `server`.
+pub fn MockState.on_server(mut m: MockState, server: Server, reply: str) {
+    m.rules.push(MockRule {
+        host: .Some(server.host.clone()),
+        port: .Some(server.port),
+        query: .None,
+        outcome: .ReplyText(reply.clone()),
+    })
+}
+
+/// Adds an error rule for `server`.
+pub fn MockState.on_server_error(mut m: MockState, server: Server, err: Error) {
+    m.rules.push(MockRule {
+        host: .Some(server.host.clone()),
+        port: .Some(server.port),
+        query: .None,
+        outcome: .Fail(err.clone()),
+    })
+}
+
+priv fn rule_matches(rule: MockRule, server: Server, query: str) -> bool {
+    if rule.host is .Some(h) {
+        if !std.text.eq_ignore_ascii_case(h, server.host) { return false }
+    }
+    if rule.port is .Some(p) {
+        if p != server.port { return false }
+    }
+    if rule.query is .Some(q) {
+        if q != query { return false }
+    }
+    true
+}
+
+priv fn mock_lookup(state: MockState, server: Server, query: str) -> MockOutcome {
+    for i in 0..state.rules.len() {
+        if rule_matches(state.rules[i], server, query) {
+            return state.rules[i].outcome.clone()
+        }
+    }
+    .Fail(.ConnectionClosed)
+}
+
+/// Deterministic in-memory [[Transport]] layer for offline referral, loop, timeout, and IRR tests.
+pub layer Transport.Mock(state: std.sync.Shared<std.sync.Mutex<MockState>>): Transport {
+    fn exchange(server: Server, query: str, options: ExchangeOptions) -> Vec<u8> fails { Error } {
+        validate_server(server)?
+        validate_query(query)?
+        let outcome: MockOutcome = std.sync.Shared.with_mutex(state, { mut st =>
+            st.recorded.push(RecordedExchange {
+                server: server.clone(),
+                query: query.clone(),
+                options,
+            })
+            mock_lookup(st, server, query)
+        })
+        match move outcome {
+            .Reply(bytes) => {
+                if bytes.len() > options.max_response_bytes {
+                    fail .ResponseTooLarge { limit: options.max_response_bytes }
+                }
+                move bytes
+            },
+            .ReplyText(text) => {
+                let raw: [u8] = text
+                if raw.len() > options.max_response_bytes {
+                    fail .ResponseTooLarge { limit: options.max_response_bytes }
+                }
+                std.bytes.of_str(text)
+            },
+            .Fail(err) => fail err,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Referral-Chasing WHOIS Client (`Client`)
+// ---------------------------------------------------------------------------
+
+/// High-level RFC 3912 WHOIS client with query sanitization, response parsing, and referral chasing.
+@derive(std.Eq, std.Show)
+pub struct Client {
+    pub config: Config = Config {},
+}
+
+/// Creates a [[Client]] with default IANA server, 10 s timeout, 1 MiB cap, and max 4 referrals.
+pub fn Client.new() -> Client {
+    Client {}
+}
+
+/// Creates a [[Client]] with explicit [[Config]].
+pub fn Client.with_config(config: Config) -> Client {
+    Client { config: config.clone() }
+}
+
+priv fn list_contains_str(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+/// Queries `c.config.default_server` for `query`, chasing referrals according to `c.config`.
+pub fn Client.query(c: Client, query: str) -> Response needs { Transport } fails { Error } {
+    c.query_server(c.config.default_server, query)?
+}
+
+/// Queries an explicit starting [[Server]] for `query`, chasing referrals according to `c.config`.
+pub fn Client.query_server(
+    c: Client,
+    server: Server,
+    query: str,
+) -> Response needs { Transport } fails { Error } {
+    validate_server(server)?
+    validate_query(query)?
+
+    let hops: Vec<Hop> = []
+    let visited: Vec<str> = []
+    let cur: Server = server.clone()
+    let referrals_followed: u32 = 0u32
+
+    loop {
+        let cur_key: str = cur.key()
+        visited.push(cur_key.clone())
+
+        // Caller-specified initial server (hop 0) is unrestricted; referral hops enforce `referral_scope`.
+        let hop_opts: ExchangeOptions = ExchangeOptions {
+            timeout_ms: c.config.timeout_ms,
+            max_response_bytes: c.config.max_response_bytes,
+            address_scope: if referrals_followed == 0u32 { .AllowPrivate } else { c.config.referral_scope },
+        }
+        let raw_bytes: Vec<u8> = Transport.exchange(cur, query, hop_opts)?
+        let text: str = std.text.from_utf8_lossy(raw_bytes.view_of())
+        hops.push(Hop { server: cur.clone(), query: query.clone(), raw: text.clone() })
+
+        if c.config.referrals is .Direct {
+            let parsed: ParsedFields = parse_fields(text)
+            return Response {
+                query: query.clone(),
+                server: cur,
+                raw: text,
+                hops,
+                parsed,
+            }
+        }
+
+        let .Some(next_srv) = extract_referral(text) else {
+            let parsed: ParsedFields = parse_fields(text)
+            return Response {
+                query: query.clone(),
+                server: cur,
+                raw: text,
+                hops,
+                parsed,
+            }
+        }
+
+        let next_key: str = next_srv.key()
+        // Authoritative registrars routinely repeat their own hostname in `Registrar WHOIS Server:`.
+        if next_key == cur_key {
+            let parsed: ParsedFields = parse_fields(text)
+            return Response {
+                query: query.clone(),
+                server: cur,
+                raw: text,
+                hops,
+                parsed,
+            }
+        }
+
+        if list_contains_str(visited.view_of(), next_key) {
+            fail .ReferralLoop { server: next_srv }
+        }
+        if referrals_followed >= c.config.max_referrals {
+            fail .TooManyReferrals { limit: c.config.max_referrals }
+        }
+        if c.config.referral_ports is .StandardOnly && next_srv.port != DEFAULT_PORT {
+            fail .InvalidServer {
+                detail: "WHOIS referral port ${next_srv.port} disallowed under StandardOnly policy",
+            }
+        }
+        if c.config.referral_scope is .PublicOnly {
+            if (try std.sys.IpAddr.parse(next_srv.host)) is .Ok(ip) {
+                if !is_public_global_ip(ip) {
+                    fail .InvalidServer {
+                        detail: "WHOIS referral target IP '${next_srv.host}' is not globally routable",
+                    }
+                }
+            }
+        }
+        referrals_followed += 1u32
+        cur = next_srv
+    }
+}
+
+/// Convenience WHOIS lookup using default [[Config]] (starting at `whois.iana.org`).
+pub fn query(text: str) -> Response needs { Transport } fails { Error } {
+    Client.new().query(text)?
+}
+
+/// Convenience WHOIS lookup against an explicit [[Server]] using default [[Config]].
+pub fn query_server(server: Server, text: str) -> Response needs { Transport } fails { Error } {
+    Client.new().query_server(server, text)?
+}

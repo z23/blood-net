@@ -1,0 +1,1780 @@
+/// Comprehensive unit and live loopback integration tests for `net.ntp`:
+/// - RFC 5905 timestamps (Era 0 & 2036 Era 1 rollover, wrapping signed diff), ShortFormat, clock math
+/// - RFC 5905 48B wire codec, KoD, RFC 7822 §7.5 Extension Fields, legacy MD5/SHA-1 MACs
+/// - FIPS 197 AES-128, RFC 4493 AES-128-CMAC, RFC 5297 Appendix A.1 & A.2 AES-SIV-CMAC-256 KATs
+/// - RFC 8915 §5 NTS protect/unprotect, §6 cookie sealing, redacted Show & secret wiping
+/// - RFC 8915 §4 NTS-KE record codec, critical-bit enforcement, coalesced TLS record staging
+/// - Live loopback NTS-KE TLS 1.3 (`NtsKeClient` <-> `NtsKeServer`, ALPN `"ntske/1"`, `tls.Unaudited`)
+/// - Live loopback UDP `Client` <-> `Server` (plain NTPv4, end-to-end NTS, spoofed originate_ts, KoD)
+/// - Mockable `service Ntp` (`Ntp.Live` and `Ntp.Mock`)
+namespace net.ntp
+
+// --- Test Helpers ---
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10u8 }
+    0u8
+}
+
+priv fn hex_to_vec(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() {
+        let hi: u8 = hex_nibble(raw[i])
+        let lo: u8 = hex_nibble(raw[i + 1u64])
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn hex_to_arr16(s: str) -> [u8; 16] {
+    let v: Vec<u8> = hex_to_vec(s)
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = v[i] }
+    out
+}
+
+priv fn hex_to_arr32(s: str) -> [u8; 32] {
+    let v: Vec<u8> = hex_to_vec(s)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    out
+}
+
+priv fn make_nts_test_certs() -> (Vec<u8>, Vec<u8>) needs { std.sys.Clock } fails { Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now.ns + 86_400_000_000_000i64 },
+    }
+    let ca_key: [u8; 32] = [0x51u8; 32]
+    let leaf_key: [u8; 32] = [0x62u8; 32]
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood-net nts test ca",
+        key: ca_key,
+        serial: [0x11u8; 16],
+        validity,
+    }) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        "127.0.0.1",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0x22u8; 16],
+    ) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    (move leaf_der, move ca_der)
+}
+
+priv fn make_nts_server_tls_cfg(leaf_der: [u8], ca_der: [u8], alpn: Vec<str>) -> tls.ServerConfig fails { Error } {
+    let leaf_key: [u8; 32] = [0x62u8; 32]
+    let skey: tls.ServerKey = tls.ServerKey.p256(leaf_key) catch {
+        e => fail .TlsError { detail: std.text.show(e) }
+    }
+    let id: tls.ServerIdentity = tls.ServerIdentity {
+        chain: [std.slice.to_vec(leaf_der), std.slice.to_vec(ca_der)],
+        key: move skey,
+        names: [],
+    }
+    tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+        alpn: alpn.clone(),
+    }
+}
+
+priv fn make_trust_store_from_der(ca_der: [u8]) -> tls.TrustStore fails { Error } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    move roots
+}
+
+// --- 1. RFC 5905 Timestamps, Era 0/1 Rollover, ShortFormat, & Clock Math ---
+
+test "rfc 5905 timestamps: lossless Unix <-> NTP conversions across Era 0 and 2036 Era 1 rollover" {
+    // Unix epoch 1970-01-01T00:00:00Z -> NTP Era 0 seconds = 2_208_988_800
+    let ts_unix0: Timestamp = Timestamp.from_unix_ns(0i64)
+    assert ts_unix0.seconds == 2_208_988_800u32
+    assert ts_unix0.fraction == 0u32
+    assert ts_unix0.to_unix_ns(ERA_0_BASE_UNIX) == 0i64
+
+    // Exact nanosecond round-trip across boundary fractional values in Era 0
+    let samples: Vec<i64> = [
+        1_767_225_600_000_000_000i64,
+        1_767_225_600_000_000_001i64,
+        1_767_225_600_123_456_789i64,
+        1_767_225_600_500_000_000i64,
+        1_767_225_600_999_999_999i64,
+        -1_000_000_000i64,
+        -1i64,
+    ]
+    for i in 0..samples.len() {
+        let orig: i64 = samples[i]
+        let ntp_ts: Timestamp = Timestamp.from_unix_ns(orig)
+        assert ntp_ts.to_unix_ns(ERA_0_BASE_UNIX) == orig
+    }
+
+    // Last nanosecond of Era 0 (2036-02-07T06:28:15.999999999Z)
+    let era0_last: i64 = 2_085_978_495_999_999_999i64
+    let ts_era0_last: Timestamp = Timestamp.from_unix_ns(era0_last)
+    assert ts_era0_last.seconds == 0xffff_ffffu32
+    assert ts_era0_last.to_unix_ns(ERA_0_BASE_UNIX) == era0_last
+    assert ts_era0_last.to_unix_ns_near(2_085_978_496i64) == era0_last
+
+    // Exact 2036 Era 1 rollover instant (2036-02-07T06:28:16.000000000Z)
+    let era1_start: i64 = 2_085_978_496_000_000_000i64
+    let ts_era1_start: Timestamp = Timestamp.from_unix_ns(era1_start)
+    assert ts_era1_start.seconds == 0u32
+    assert ts_era1_start.fraction == 0u32
+    assert ts_era1_start.to_unix_ns(ERA_1_BASE_UNIX) == era1_start
+    assert ts_era1_start.to_unix_ns_near(2_085_978_495i64) == era1_start
+
+    // Year 2050 in Era 1
+    let y2050: i64 = 2_524_608_000_987_654_321i64
+    let ts_2050: Timestamp = Timestamp.from_unix_ns(y2050)
+    assert ts_2050.to_unix_ns(ERA_1_BASE_UNIX) == y2050
+    assert ts_2050.to_unix_ns_near(2_500_000_000i64) == y2050
+
+    // Wrapping-safe 64-bit signed_diff_ns across 2036 rollover boundary
+    let before_roll: Timestamp = Timestamp { seconds: 0xffff_ffffu32, fraction: 0x8000_0000u32 }
+    let after_roll: Timestamp = Timestamp { seconds: 0x0000_0000u32, fraction: 0x8000_0000u32 }
+    assert Timestamp.signed_diff_ns(after_roll, before_roll) == 1_000_000_000i64
+    assert Timestamp.signed_diff_ns(before_roll, after_roll) == -1_000_000_000i64
+    assert Timestamp.signed_diff_ns(ts_era1_start, ts_era0_last) == 1i64
+    assert Timestamp.signed_diff_ns(ts_era0_last, ts_era1_start) == -1i64
+
+    // ShortFormat conversions
+    let sf_half: ShortFormat = ShortFormat { seconds: 0u16, fraction: 0x8000u16 }
+    assert sf_half.to_ns() == 500_000_000i64
+    assert ShortFormat.from_ns(500_000_000i64) == sf_half
+    let sf_125: ShortFormat = ShortFormat { seconds: 1u16, fraction: 0x4000u16 }
+    assert sf_125.to_ns() == 1_250_000_000i64
+    assert ShortFormat.from_ns(1_250_000_000i64) == sf_125
+    assert ShortFormat.from_ns(-50i64) == ShortFormat.zero()
+}
+
+test "rfc 5905 §8 compute_sample: exact offset, delay, root distance, and rollover invariance" {
+    // Server clock ahead by +50ms; one-way latency = 20ms (RTT = 40ms); server proc = 10ms.
+    let base: i64 = 1_767_225_600_000_000_000i64
+    let t1: Timestamp = Timestamp.from_unix_ns(base)
+    let t2: Timestamp = Timestamp.from_unix_ns(base + 70_000_000i64)
+    let t3: Timestamp = Timestamp.from_unix_ns(base + 80_000_000i64)
+    let t4: Timestamp = Timestamp.from_unix_ns(base + 50_000_000i64)
+    let s: Sample = compute_sample(t1, t2, t3, t4, 10_000_000i64, 5_000_000i64)
+    assert s.offset_ns == 50_000_000i64
+    assert s.delay_ns == 40_000_000i64
+    assert s.root_distance_ns == 30_000_000i64
+
+    // Negative offset: local clock ahead of server by 125ms; RTT = 20ms; server proc = 4ms.
+    let n1: Timestamp = Timestamp.from_unix_ns(base)
+    let n2: Timestamp = Timestamp.from_unix_ns(base - 115_000_000i64)
+    let n3: Timestamp = Timestamp.from_unix_ns(base - 111_000_000i64)
+    let n4: Timestamp = Timestamp.from_unix_ns(base + 24_000_000i64)
+    let sn: Sample = compute_sample(n1, n2, n3, n4, 0i64, 2_000_000i64)
+    assert sn.offset_ns == -125_000_000i64
+    assert sn.delay_ns == 20_000_000i64
+    assert sn.root_distance_ns == 12_000_000i64
+
+    // Straddling the 2036 Era 0 -> Era 1 rollover boundary
+    let roll_base: i64 = 2_085_978_495_980_000_000i64
+    let r1: Timestamp = Timestamp.from_unix_ns(roll_base)
+    let r2: Timestamp = Timestamp.from_unix_ns(roll_base + 30_000_000i64) // past rollover!
+    let r3: Timestamp = Timestamp.from_unix_ns(roll_base + 35_000_000i64)
+    let r4: Timestamp = Timestamp.from_unix_ns(roll_base + 25_000_000i64)
+    assert r1.seconds == 0xffff_ffffu32
+    assert r2.seconds == 0u32
+    let sr: Sample = compute_sample(r1, r2, r3, r4, 4_000_000i64, 1_000_000i64)
+    assert sr.offset_ns == 20_000_000i64
+    assert sr.delay_ns == 20_000_000i64
+    assert sr.root_distance_ns == 13_000_000i64
+}
+
+// --- 2. RFC 5905 Wire Codec, KoD, RFC 7822 §7.5 EFs, & Legacy MD5/SHA-1 MAC ---
+
+test "rfc 5905 header + rfc 7822 extension fields + KoD + legacy MD5 and SHA-1 MAC" {
+    let pkt: Packet = Packet {
+        li: .LastMinute61,
+        version: VERSION_4,
+        mode: .Server,
+        stratum: 1u8,
+        poll: 6i8,
+        precision: -20i8,
+        root_delay: ShortFormat.from_ns(2_500_000i64),
+        root_dispersion: ShortFormat.from_ns(1_250_000i64),
+        reference_id: ['G', 'P', 'S', 0u8],
+        reference_ts: Timestamp { seconds: 3_900_000_000u32, fraction: 0x1234_5678u32 },
+        originate_ts: Timestamp { seconds: 3_900_000_001u32, fraction: 0x8765_4321u32 },
+        receive_ts: Timestamp { seconds: 3_900_000_001u32, fraction: 0x9000_0000u32 },
+        transmit_ts: Timestamp { seconds: 3_900_000_001u32, fraction: 0x9100_0000u32 },
+    }
+    let wire48: Vec<u8> = encode_packet(pkt)?
+    assert wire48.len() == 48u64
+    assert wire48[0] == ((1u8 << 6u8) | (4u8 << 3u8) | 4u8)
+    assert wire48[1] == 1u8
+    assert wire48[2] == 6u8
+    assert wire48[3] == 236u8 // -20 in two's complement
+    let dec48: Packet = decode_packet(wire48.view_of())?
+    assert dec48 == pkt
+    assert dec48.kod_code() is .None
+
+    // KoD parsing for RATE, DENY, RSTR, INIT, and Other("NTSN")
+    let kod_pkt: Packet = Packet {
+        li: .Unsynchronized,
+        version: VERSION_4,
+        mode: .Server,
+        stratum: 0u8,
+        reference_id: KodCode.Rate.to_ref_id(),
+    }
+    assert kod_pkt.kod_code() == .Some(.Rate)
+    assert KodCode.from_ref_id(['D', 'E', 'N', 'Y']) == .Deny
+    assert KodCode.from_ref_id(['R', 'S', 'T', 'R']) == .Rstr
+    assert KodCode.from_ref_id(['I', 'N', 'I', 'T']) == .Init
+    assert KodCode.from_ref_id(['N', 'T', 'S', 'N']) == .Other { code: "NTSN" }
+
+    // RFC 7822 §7.5: non-last EF padded >= 16B, last EF without MAC padded >= 28B
+    let ef_pkt: Packet = Packet {
+        li: .NoWarning,
+        version: VERSION_4,
+        mode: .Client,
+        extensions: [
+            ExtensionField { field_type: 0x0101u16, body: [1u8, 2u8, 3u8] },
+            ExtensionField { field_type: 0x0202u16, body: [9u8, 8u8, 7u8, 6u8, 5u8] },
+        ],
+    }
+    let ef_wire: Vec<u8> = encode_packet(ef_pkt)?
+    assert ef_wire.len() == 48u64 + 16u64 + 28u64
+    let ef_dec: Packet = decode_packet(ef_wire.view_of())?
+    assert ef_dec.extensions.len() == 2u64
+    assert ef_dec.extensions[0].body.len() == 12u64
+    assert ef_dec.extensions[1].body.len() == 24u64
+    assert ef_dec.mac is .None
+
+    // Reject a hand-crafted 16-byte single EF without MAC (RFC 7822 §7.5 violation)
+    let bad_short_ef: Vec<u8> = wire48.clone()
+    bad_short_ef.push(0x01u8); bad_short_ef.push(0x04u8)
+    bad_short_ef.push(0x00u8); bad_short_ef.push(0x10u8)
+    for _ in 0..12u64 { bad_short_ef.push(0u8) }
+    assert (try decode_packet(bad_short_ef.view_of())) is .Err(.InvalidExtensionField { .. })
+
+    // Reject a non-last EF shorter than 16 bytes (12B EF followed by 28B EF)
+    let bad_nonlast_ef: Vec<u8> = wire48.clone()
+    bad_nonlast_ef.push(0x01u8); bad_nonlast_ef.push(0x01u8)
+    bad_nonlast_ef.push(0x00u8); bad_nonlast_ef.push(0x0cu8)
+    for _ in 0..8u64 { bad_nonlast_ef.push(0u8) }
+    bad_nonlast_ef.push(0x02u8); bad_nonlast_ef.push(0x02u8)
+    bad_nonlast_ef.push(0x00u8); bad_nonlast_ef.push(0x1cu8)
+    for _ in 0..24u64 { bad_nonlast_ef.push(0u8) }
+    assert (try decode_packet(bad_nonlast_ef.view_of())) is .Err(.InvalidExtensionField { .. })
+
+    // Reject non-4-byte aligned packet length
+    let bad_align: Vec<u8> = wire48.clone()
+    bad_align.push(0u8); bad_align.push(0u8)
+    assert (try decode_packet(bad_align.view_of())) is .Err(.InvalidExtensionField { .. })
+
+    // Strict RFC 5905 server reply validation checks (version, mode, originate, stratum, LI, rx/tx ts)
+    let vopts: ClientOptions = ClientOptions { server: std.sys.SocketAddr.localhost(PORT_NTP) }
+    let t1: Timestamp = Timestamp { seconds: 3_960_000_000u32, fraction: 1u32 }
+    let ok_reply: Packet = Packet {
+        li: .NoWarning,
+        version: VERSION_4,
+        mode: .Server,
+        stratum: 2u8,
+        originate_ts: t1,
+        receive_ts: Timestamp { seconds: 3_960_000_001u32, fraction: 1u32 },
+        transmit_ts: Timestamp { seconds: 3_960_000_001u32, fraction: 2u32 },
+    }
+    validate_server_reply(ok_reply, t1, vopts)?
+
+    let ok_v3: Packet = ok_reply.clone()
+    ok_v3.version = VERSION_3
+    validate_server_reply(ok_v3, t1, vopts)?
+
+    let bad_v2: Packet = ok_reply.clone()
+    bad_v2.version = 2u8
+    assert (try validate_server_reply(bad_v2, t1, vopts)) is .Err(.InvalidVersion { version: 2u8 })
+
+    let bad_v5: Packet = ok_reply.clone()
+    bad_v5.version = 5u8
+    assert (try validate_server_reply(bad_v5, t1, vopts)) is .Err(.InvalidVersion { version: 5u8 })
+
+    let bad_mode: Packet = ok_reply.clone()
+    bad_mode.mode = .Client
+    assert (try validate_server_reply(bad_mode, t1, vopts)) is .Err(.UnexpectedMode { .. })
+
+    let bad_orig: Packet = ok_reply.clone()
+    bad_orig.originate_ts = Timestamp { seconds: t1.seconds ^ 1u32, fraction: t1.fraction }
+    assert (try validate_server_reply(bad_orig, t1, vopts)) is .Err(.OriginateMismatch { .. })
+
+    let bad_stratum: Packet = ok_reply.clone()
+    bad_stratum.stratum = 16u8
+    assert (try validate_server_reply(bad_stratum, t1, vopts)) is .Err(.InvalidStratum { stratum: 16u8 })
+
+    let bad_li: Packet = ok_reply.clone()
+    bad_li.li = .Unsynchronized
+    assert (try validate_server_reply(bad_li, t1, vopts)) is .Err(.Unsynchronized)
+
+    let bad_rx: Packet = ok_reply.clone()
+    bad_rx.receive_ts = Timestamp.zero()
+    assert (try validate_server_reply(bad_rx, t1, vopts)) is .Err(.InvalidTimestamp)
+
+    let bad_tx: Packet = ok_reply.clone()
+    bad_tx.transmit_ts = Timestamp.zero()
+    assert (try validate_server_reply(bad_tx, t1, vopts)) is .Err(.InvalidTimestamp)
+
+    // RFC 7822 §7.5 regression: EF + 4-byte crypto-NAK pads final EF to >= 24B (24 + 4 = 28B)
+    // so decode_packet unambiguously decodes the EF first and the 4-byte crypto-NAK second.
+    let nak_ef1: Packet = Packet {
+        li: .NoWarning,
+        version: VERSION_4,
+        mode: .Server,
+        stratum: 2u8,
+        extensions: [ExtensionField { field_type: 0x0105u16, body: [1u8, 2u8, 3u8, 4u8] }],
+        mac: .Some(LegacyMac { key_id: 0u32, digest: [] }),
+    }
+    let nak_wire1: Vec<u8> = encode_packet(nak_ef1)?
+    assert nak_wire1.len() == HEADER_LEN + 24u64 + 4u64
+    let nak_dec1: Packet = decode_packet(nak_wire1.view_of())?
+    assert nak_dec1.extensions.len() == 1u64
+    assert nak_dec1.extensions[0].field_type == 0x0105u16
+    assert nak_dec1.extensions[0].body.len() == 20u64
+    assert nak_dec1.mac == .Some(LegacyMac { key_id: 0u32, digest: [] })
+
+    // 16B-body EF (20B raw -> padded to 24B) + 4B crypto-NAK (previously 20+4=24 collided with SHA-1!)
+    let nak_ef16: Packet = Packet {
+        li: .NoWarning,
+        version: VERSION_4,
+        mode: .Server,
+        stratum: 2u8,
+        extensions: [ExtensionField { field_type: 0x0206u16, body: Vec.filled(16u64, 0x5au8) }],
+        mac: .Some(LegacyMac { key_id: 9u32, digest: [] }),
+    }
+    let nak_wire16: Vec<u8> = encode_packet(nak_ef16)?
+    assert nak_wire16.len() == HEADER_LEN + 24u64 + 4u64
+    let nak_dec16: Packet = decode_packet(nak_wire16.view_of())?
+    assert nak_dec16.extensions.len() == 1u64
+    assert nak_dec16.mac == .Some(LegacyMac { key_id: 9u32, digest: [] })
+
+    // Two EFs (16B + 24B) + 4B crypto-NAK
+    let nak_ef2: Packet = Packet {
+        li: .NoWarning,
+        version: VERSION_4,
+        mode: .Client,
+        extensions: [
+            ExtensionField { field_type: 0x0101u16, body: [0x11u8, 0x22u8] },
+            ExtensionField { field_type: 0x0202u16, body: [0x33u8, 0x44u8] },
+        ],
+        mac: .Some(LegacyMac { key_id: 0u32, digest: [] }),
+    }
+    let nak_wire2: Vec<u8> = encode_packet(nak_ef2)?
+    assert nak_wire2.len() == HEADER_LEN + 16u64 + 24u64 + 4u64
+    let nak_dec2: Packet = decode_packet(nak_wire2.view_of())?
+    assert nak_dec2.extensions.len() == 2u64
+    assert nak_dec2.mac == .Some(LegacyMac { key_id: 0u32, digest: [] })
+
+    // Legacy MD5 MAC (20B) + Extension Field (>= 16B) sign & constant-time verify
+    let md5_key: [u8] = b"ntp-md5-test-key"
+    let mac_pkt: Packet = Packet {
+        li: .NoWarning,
+        version: VERSION_4,
+        mode: .Client,
+        transmit_ts: Timestamp { seconds: 3_950_000_000u32, fraction: 12345u32 },
+        extensions: [ExtensionField { field_type: 0x0105u16, body: Vec.filled(12u64, 0xaau8) }],
+    }
+    let signed_md5: Vec<u8> = sign_legacy_mac(mac_pkt, 7u32, .Md5, md5_key)?
+    assert signed_md5.len() == 48u64 + 16u64 + 20u64
+    let verified_md5: Packet = verify_legacy_mac(signed_md5.view_of(), 7u32, .Md5, md5_key)?
+    assert verified_md5.extensions.len() == 1u64
+    assert verified_md5.mac is .Some(LegacyMac { key_id: 7u32, .. })
+
+    // Tamper fails AuthFailed
+    let bad_md5: Vec<u8> = signed_md5.clone()
+    bad_md5[10] = bad_md5[10] ^ 0x01u8
+    assert (try verify_legacy_mac(bad_md5.view_of(), 7u32, .Md5, md5_key)) is .Err(.AuthFailed)
+
+    // Legacy SHA-1 MAC (24B) sign & verify (unambiguous with >= 28B last EF!)
+    let sha1_key: [u8] = b"ntp-sha1-test-key-20"
+    let signed_sha1: Vec<u8> = sign_legacy_mac(pkt, 42u32, .Sha1, sha1_key)?
+    assert signed_sha1.len() == 48u64 + 24u64
+    let verified_sha1: Packet = verify_legacy_mac(signed_sha1.view_of(), 42u32, .Sha1, sha1_key)?
+    assert verified_sha1.mac is .Some(LegacyMac { key_id: 42u32, .. })
+    assert (try verify_legacy_mac(signed_sha1.view_of(), 43u32, .Sha1, sha1_key)) is .Err(.AuthFailed)
+}
+
+// --- 3. FIPS 197 AES-128, RFC 4493 CMAC, & RFC 5297 Appendix A.1/A.2 AES-SIV-CMAC-256 KATs ---
+
+test "fips 197 aes-128, rfc 4493 cmac, and rfc 5297 appendix A.1 & A.2 aes-siv-cmac-256 KATs" {
+    // FIPS 197 Appendix C.1 AES-128
+    let fips_k: [u8; 16] = hex_to_arr16("000102030405060708090a0b0c0d0e0f")
+    let fips_pt: [u8; 16] = hex_to_arr16("00112233445566778899aabbccddeeff")
+    let fips_ct: [u8; 16] = hex_to_arr16("69c4e0d86a7b0430d8cdb78070b4c55a")
+    assert aes128_encrypt_block(fips_k, fips_pt) == fips_ct
+
+    // RFC 4493 §4 AES-128-CMAC test vectors (len = 0, 16, 40)
+    let cmac_k: [u8; 16] = hex_to_arr16("2b7e151628aed2a6abf7158809cf4f3c")
+    assert aes128_cmac(cmac_k, b"") == hex_to_arr16("bb1d6929e95937287fa37d129b756746")
+    let cmac_m16: Vec<u8> = hex_to_vec("6bc1bee22e409f96e93d7e117393172a")
+    assert aes128_cmac(cmac_k, cmac_m16.view_of()) == hex_to_arr16("070a16b46b4d4144f79bdd9dd04a287c")
+    let cmac_m40: Vec<u8> = hex_to_vec(
+        "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411",
+    )
+    assert aes128_cmac(cmac_k, cmac_m40.view_of()) == hex_to_arr16("dfa66747de9ae63030ca32611497c827")
+
+    // RFC 5297 Appendix A.1: Deterministic Authenticated Encryption Example (exact byte match!)
+    let a1_key: [u8; 32] = hex_to_arr32("fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
+    let a1_ad: Vec<Vec<u8>> = [hex_to_vec("101112131415161718191a1b1c1d1e1f2021222324252627")]
+    let a1_pt: Vec<u8> = hex_to_vec("112233445566778899aabbccddee")
+    let a1_want: Vec<u8> = hex_to_vec("85632d07c6e8f37f950acd320a2ecc9340c02b9690c4dc04daef7f6afe5c")
+
+    let a1_got: Vec<u8> = aes_siv_encrypt(a1_key, a1_ad, a1_pt.view_of())?
+    assert a1_got == a1_want
+    let a1_dec: Vec<u8> = aes_siv_decrypt(a1_key, a1_ad, a1_got.view_of())?
+    assert a1_dec == a1_pt
+
+    // Tamper checks on A.1: ciphertext bit flip, SIV tag bit flip, AD bit flip, wrong key
+    let bad_ct: Vec<u8> = a1_got.clone()
+    bad_ct[20] = bad_ct[20] ^ 0x01u8
+    assert (try aes_siv_decrypt(a1_key, a1_ad, bad_ct.view_of())) is .Err(.AuthFailed)
+
+    let bad_tag: Vec<u8> = a1_got.clone()
+    bad_tag[0] = bad_tag[0] ^ 0x80u8
+    assert (try aes_siv_decrypt(a1_key, a1_ad, bad_tag.view_of())) is .Err(.AuthFailed)
+
+    let bad_ad: Vec<Vec<u8>> = [hex_to_vec("101112131415161718191a1b1c1d1e1f2021222324252628")]
+    assert (try aes_siv_decrypt(a1_key, bad_ad, a1_got.view_of())) is .Err(.AuthFailed)
+
+    let bad_key: [u8; 32] = a1_key
+    bad_key[31] = bad_key[31] ^ 0x01u8
+    assert (try aes_siv_decrypt(bad_key, a1_ad, a1_got.view_of())) is .Err(.AuthFailed)
+
+    // RFC 5297 Appendix A.2: Nonce-Based Authenticated Encryption (multi-AD + multi-block CTR)
+    let a2_key: [u8; 32] = hex_to_arr32("7f7e7d7c7b7a79787776757473727170404142434445464748494a4b4c4d4e4f")
+    let a2_ad: Vec<Vec<u8>> = [
+        hex_to_vec("00112233445566778899aabbccddeeffdeaddadadeaddadaffeeddccbbaa99887766554433221100"),
+        hex_to_vec("102030405060708090a0"),
+        hex_to_vec("09f911029d74e35bd84156c5635688c0"),
+    ]
+    let a2_pt: [u8] = b"this is some plaintext to encrypt using SIV-AES"
+    let a2_want: Vec<u8> = hex_to_vec(
+        "7bdb6e3b432667eb06f4d14bff2fbd0fcb900f2fddbe404326601965c889bf17dba77ceb094fa663b7a3f748ba8af829ea64ad544a272e9c485b62a3fd5c0d",
+    )
+    let a2_got: Vec<u8> = aes_siv_encrypt(a2_key, a2_ad, a2_pt)?
+    assert a2_got == a2_want
+    let a2_dec: Vec<u8> = aes_siv_decrypt(a2_key, a2_ad, a2_got.view_of())?
+    assert a2_dec.view_of() == a2_pt
+
+    // Empty plaintext AEAD round-trip (used in NTS client requests)
+    let empty_ct: Vec<u8> = aes_siv_aead_seal(a1_key, [0x11u8; 16], b"ntp-header-ad", b"")?
+    assert empty_ct.len() == 16u64
+    let empty_pt: Vec<u8> = aes_siv_aead_open(a1_key, [0x11u8; 16], b"ntp-header-ad", empty_ct.view_of())?
+    assert empty_pt.is_empty()
+}
+
+// --- 4. RFC 8915 §5 NTS Packet Protect/Unprotect, §6 Cookies, Redacted Show, & Wipe ---
+
+test "rfc 8915 NTS protect/unprotect round-trip, cookie extraction, tamper rejection, and redaction" {
+    let keys: NtsKeys = NtsKeys { c2s: [0xa1u8; 32], s2c: [0xb2u8; 32] }
+    let cookie_key: NtsCookieKey = NtsCookieKey { key_id: 0x0102_0304u32, key: [0xc3u8; 32] }
+
+    // Redacted Show checks on key-bearing types
+    assert (try std.text.show(keys).find("<redacted>")) is .Ok(_)
+    assert (try std.text.show(cookie_key).find("<redacted>")) is .Ok(_)
+
+    // RFC 8915 §4.3 TLS Exporter context verification
+    assert nts_ekm_context(NTSKE_NEXT_PROTOCOL_NTPV4, NTSKE_AEAD_AES_SIV_CMAC_256, .ClientToServer)
+        == [0x00u8, 0x00u8, 0x00u8, 0x0fu8, 0x00u8]
+    assert nts_ekm_context(NTSKE_NEXT_PROTOCOL_NTPV4, NTSKE_AEAD_AES_SIV_CMAC_256, .ServerToClient)
+        == [0x00u8, 0x00u8, 0x00u8, 0x0fu8, 0x01u8]
+
+    // RFC 8915 §6 cookie sealing & unsealing
+    let cookie: Vec<u8> = seal_nts_cookie(cookie_key, NTSKE_AEAD_AES_SIV_CMAC_256, keys, [0x44u8; 16])?
+    assert cookie.len() == NTS_SEALED_COOKIE_LEN
+    let (alg, unsealed_keys): (u16, NtsKeys) = open_nts_cookie(cookie_key, cookie.view_of())?
+    assert alg == NTSKE_AEAD_AES_SIV_CMAC_256
+    assert unsealed_keys == keys
+
+    // Tampered cookie rejected
+    let bad_cookie: Vec<u8> = cookie.clone()
+    bad_cookie[50] = bad_cookie[50] ^ 0x01u8
+    assert (try open_nts_cookie(cookie_key, bad_cookie.view_of())) is .Err(.AuthFailed)
+
+    // Client request protect -> server unprotect_nts_request
+    let uid: [u8; 32] = [0x77u8; 32]
+    let req_pkt: Packet = Packet {
+        li: .NoWarning,
+        version: VERSION_4,
+        mode: .Client,
+        transmit_ts: Timestamp { seconds: 3_960_000_000u32, fraction: 0x4000_0000u32 },
+    }
+    let req_wire: Vec<u8> = protect_nts_packet(req_pkt, keys, uid, cookie.view_of(), 2u8, [0x99u8; 16])?
+    let (req_alg, req_keys, unp_req): (u16, NtsKeys, NtsRequestUnprotected) =
+        unprotect_nts_request(req_wire.view_of(), cookie_key)?
+    assert req_alg == NTSKE_AEAD_AES_SIV_CMAC_256
+    assert req_keys == keys
+    assert unp_req.placeholder_count == 2u8
+    assert unp_req.unique_id.view_of() == uid
+
+    // Server reply protect (carrying 3 new sealed cookies!) -> client unprotect_nts_packet
+    let c_new1: Vec<u8> = seal_nts_cookie(cookie_key, NTSKE_AEAD_AES_SIV_CMAC_256, keys, [0x11u8; 16])?
+    let c_new2: Vec<u8> = seal_nts_cookie(cookie_key, NTSKE_AEAD_AES_SIV_CMAC_256, keys, [0x22u8; 16])?
+    let c_new3: Vec<u8> = seal_nts_cookie(cookie_key, NTSKE_AEAD_AES_SIV_CMAC_256, keys, [0x33u8; 16])?
+    let reply_pkt: Packet = build_server_reply(
+        unp_req.packet,
+        Timestamp { seconds: 3_960_000_000u32, fraction: 0x5000_0000u32 },
+        Timestamp { seconds: 3_960_000_000u32, fraction: 0x5100_0000u32 },
+        1u8,
+        ['N', 'T', 'S', '1'],
+    )
+    let resp_wire: Vec<u8> = protect_nts_response(
+        reply_pkt,
+        keys,
+        uid,
+        [c_new1.clone(), c_new2.clone(), c_new3.clone()],
+        [0x88u8; 16],
+    )?
+    let unp_resp: NtsUnprotected = unprotect_nts_packet(resp_wire.view_of(), keys, uid)?
+    assert unp_resp.packet.stratum == 1u8
+    assert unp_resp.packet.originate_ts == req_pkt.transmit_ts
+    assert unp_resp.new_cookies.len() == 3u64
+    assert unp_resp.new_cookies[0] == c_new1
+    assert unp_resp.new_cookies[2] == c_new3
+
+    // Tampered AD (header stratum byte) fails AuthFailed
+    let bad_ad_wire: Vec<u8> = resp_wire.clone()
+    bad_ad_wire[1] = 2u8
+    assert (try unprotect_nts_packet(bad_ad_wire.view_of(), keys, uid)) is .Err(.AuthFailed)
+
+    // Tampered nonce byte fails AuthFailed
+    let bad_nonce_wire: Vec<u8> = resp_wire.clone()
+    // 48B header + 36B UID EF + 4B AEAD EF hdr + 4B lens = offset 92 is start of nonce
+    bad_nonce_wire[92] = bad_nonce_wire[92] ^ 0x01u8
+    assert (try unprotect_nts_packet(bad_nonce_wire.view_of(), keys, uid)) is .Err(.AuthFailed)
+
+    // Wrong expected Unique Identifier fails UniqueIdMismatch
+    let wrong_uid: [u8; 32] = [0x78u8; 32]
+    assert (try unprotect_nts_packet(resp_wire.view_of(), keys, wrong_uid)) is .Err(.UniqueIdMismatch)
+
+    // Session & keys secret wiping
+    let sess: NtsSession = NtsSession {
+        ntp_server: "127.0.0.1",
+        ntp_port: PORT_NTP,
+        aead_algorithm: NTSKE_AEAD_AES_SIV_CMAC_256,
+        keys,
+        cookies: [c_new1, c_new2],
+    }
+    assert (try std.text.show(sess).find("<redacted>")) is .Ok(_)
+    sess.wipe()
+    assert sess.cookie_count() == 0u64
+    assert sess.keys.c2s == [0u8; 32]
+    assert sess.keys.s2c == [0u8; 32]
+}
+
+// --- 5. RFC 8915 §4 NTS-KE Wire Codec, Critical Bit Enforcement, & Coalesced Framing ---
+
+test "rfc 8915 §4 NTS-KE record codec, critical bit validation, and coalesced pending_plain framing" {
+    let recs: Vec<NtsKeRecord> = [
+        .NextProtocol { protocols: [NTSKE_NEXT_PROTOCOL_NTPV4] },
+        .AeadAlgorithm { critical: false, algorithms: [NTSKE_AEAD_AES_SIV_CMAC_256] },
+        .NtpServer { critical: false, server: "time.example.test" },
+        .NtpPort { critical: false, port: 1230u16 },
+        .NewCookie { cookie: Vec.filled(16u64, 0x55u8) },
+        .Unknown { critical: false, record_type: 999u16, body: [1u8, 2u8, 3u8] },
+        .EndOfMessage,
+    ]
+    // Redacted Show on NewCookie
+    assert (try std.text.show(recs[4]).find("<redacted>")) is .Ok(_)
+
+    let wire: Vec<u8> = encode_ntske_records(recs)?
+    let (decoded, consumed): (Vec<NtsKeRecord>, u64) = decode_ntske_records(wire.view_of())?
+    assert consumed == wire.len()
+    assert decoded == recs
+
+    // Unknown record with C=1 MUST fail UnrecognizedCriticalRecord
+    let bad_crit_wire: Vec<u8> = encode_ntske_records([
+        .NextProtocol { protocols: [0u16] },
+        .Unknown { critical: true, record_type: 0x0555u16, body: [0xaa, 0xbb] },
+        .EndOfMessage,
+    ])?
+    assert (try decode_ntske_records(bad_crit_wire.view_of()))
+        is .Err(.UnrecognizedCriticalRecord { record_type: 0x0555u16 })
+
+    // Coalesced TLS record staging: two full NTS-KE messages delivered in ONE chunk!
+    let msg1: Vec<u8> = encode_ntske_records([
+        .NextProtocol { protocols: [0u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .EndOfMessage,
+    ])?
+    let msg2: Vec<u8> = encode_ntske_records([
+        .ErrorRecord { code: NTSKE_ERR_BAD_REQUEST },
+        .EndOfMessage,
+    ])?
+    let combined: Vec<u8> = msg1.clone()
+    for i in 0..msg2.len() { combined.push(msg2[i]) }
+
+    let framer: NtsKeFramer = NtsKeFramer.new()
+    framer.push(combined.view_of())?
+    let first: Option<Vec<NtsKeRecord>> = framer.next_message()?
+    assert first is .Some(_)
+    assert framer.buffered_len() == msg2.len()
+    let second: Option<Vec<NtsKeRecord>> = framer.next_message()?
+    assert second is .Some(_)
+    assert framer.buffered_len() == 0u64
+
+    // Byte-by-byte trickle staging
+    for i in 0..msg1.len() {
+        framer.push(msg1[i..(i + 1u64)])?
+        if i + 1u64 < msg1.len() {
+            assert framer.next_message()? is .None
+        }
+    }
+    assert framer.next_message()? is .Some(_)
+    assert framer.buffered_len() == 0u64
+
+    // Staging buffer cap enforcement (BufferOverflow)
+    let tiny_framer: NtsKeFramer = NtsKeFramer.with_max_len(8u64)
+    assert (try tiny_framer.push(msg1.view_of())) is .Err(.BufferOverflow)
+}
+
+// --- 6. Live Loopback NTS-KE TLS 1.3 (`NtsKeClient` <-> `NtsKeServer`, ALPN "ntske/1") ---
+
+priv struct TestNtsKeHandler {
+    pub cookie_key: NtsCookieKey,
+    pub session_keys: NtsKeys,
+    pub ntp_server: str,
+    pub ntp_port: u16,
+    pub cookie_count: u64,
+}
+
+priv impl NtsKeHandler for TestNtsKeHandler {
+    fn handle(mut h: TestNtsKeHandler, req: NtsKeRequest) -> NtsKeResponse fails { Error } {
+        let has_ntpv4: bool = false
+        for i in 0..req.next_protocols.len() {
+            if req.next_protocols[i] == NTSKE_NEXT_PROTOCOL_NTPV4 {
+                has_ntpv4 = true
+                break
+            }
+        }
+        if !has_ntpv4 { fail .UnsupportedNextProtocol }
+        let has_siv: bool = false
+        for i in 0..req.aead_algorithms.len() {
+            if req.aead_algorithms[i] == NTSKE_AEAD_AES_SIV_CMAC_256 {
+                has_siv = true
+                break
+            }
+        }
+        if !has_siv { fail .UnsupportedAeadAlgorithm }
+
+        let cookies: Vec<Vec<u8>> = Vec.with_capacity(h.cookie_count)
+        for i in 0..h.cookie_count {
+            let nonce: [u8; 16] = [(i.to_u8() + 1u8); 16]
+            let c: Vec<u8> = seal_nts_cookie(
+                h.cookie_key,
+                NTSKE_AEAD_AES_SIV_CMAC_256,
+                h.session_keys,
+                nonce,
+            )?
+            cookies.push(move c)
+        }
+        NtsKeResponse {
+            next_protocol: NTSKE_NEXT_PROTOCOL_NTPV4,
+            aead_algorithm: NTSKE_AEAD_AES_SIV_CMAC_256,
+            cookies,
+            ntp_server: .Some(h.ntp_server.clone()),
+            ntp_port: .Some(h.ntp_port),
+        }
+    }
+}
+
+test "live loopback NTS-KE TLS 1.3 (NtsKeClient <-> NtsKeServer, ALPN ntske/1, critical error, ALPN rejection)" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (leaf_der, ca_der): (Vec<u8>, Vec<u8>) = make_nts_test_certs()?
+        // Empty server ALPN defaults to ["ntske/1"] when require_alpn is true
+        let tls_cfg: tls.ServerConfig = make_nts_server_tls_cfg(leaf_der.view_of(), ca_der.view_of(), [])?
+        let srv: NtsKeServer = NtsKeServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            move tls_cfg,
+            NtsKeServerOptions { handshake_timeout_ms: 5000u32, connection_timeout_ms: 5000u32 },
+        )?
+        defer NtsKeServer.close(move srv)
+        let ke_port: u16 = srv.local_port()
+        let _srv_fd = srv.borrow_fd()
+
+        let cookie_key: NtsCookieKey = NtsCookieKey { key_id: 1001u32, key: [0xd1u8; 32] }
+        let exported_keys: NtsKeys = NtsKeys { c2s: [0xe2u8; 32], s2c: [0xf3u8; 32] }
+        let ke_handler: TestNtsKeHandler = TestNtsKeHandler {
+            cookie_key,
+            session_keys: exported_keys,
+            ntp_server: "127.0.0.1",
+            ntp_port: 12345u16,
+            cookie_count: 8u64,
+        }
+
+        // 1) Normal NTS-KE exchange over TLS 1.3 with mandatory ALPN "ntske/1"
+        let (srv_ok, cli_out) = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = make_trust_store_from_der(ca_der.view_of())?
+                let cli: NtsKeClient = NtsKeClient.connect_with_roots(
+                    NtsKeClientOptions {
+                        server: std.sys.SocketAddr.localhost(ke_port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 5000u32,
+                    },
+                    move roots,
+                )?
+                defer NtsKeClient.close(move cli)
+                let _cfd = cli.borrow_fd()
+                let a: Option<str> = cli.alpn()
+                let r: NtsKeResponse = cli.exchange(NtsKeRequest {})?
+                (a, r)
+            }
+            let accepted = try srv.accept_and_serve_one(mut ke_handler, 5000u32)
+            let c = cli_task.join()
+            (accepted, c)
+        }
+        assert srv_ok?
+        let (alpn_got, resp): (Option<str>, NtsKeResponse) = cli_out?
+        assert alpn_got == .Some(ALPN_NTSKE)
+        assert resp.next_protocol == NTSKE_NEXT_PROTOCOL_NTPV4
+        assert resp.aead_algorithm == NTSKE_AEAD_AES_SIV_CMAC_256
+        assert resp.ntp_server == .Some("127.0.0.1")
+        assert resp.ntp_port == .Some(12345u16)
+        assert resp.cookies.len() == 8u64
+        let session: NtsSession = resp.into_session("127.0.0.1", exported_keys)?
+        assert session.cookie_count() == 8u64
+        assert session.ntp_port == 12345u16
+
+        // 2) Unrecognized critical record from client triggers NTS-KE ErrorRecord(0)
+        let (crit_srv, crit_err) = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = make_trust_store_from_der(ca_der.view_of())?
+                let cli: NtsKeClient = NtsKeClient.connect_with_roots(
+                    NtsKeClientOptions {
+                        server: std.sys.SocketAddr.localhost(ke_port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 5000u32,
+                    },
+                    move roots,
+                )?
+                defer NtsKeClient.close(move cli)
+                try cli.exchange(NtsKeRequest {
+                    extra_records: [.Unknown { critical: true, record_type: 0x0777u16, body: [1u8, 2u8] }],
+                })
+            }
+            let accepted = try srv.accept_and_serve_one(mut ke_handler, 5000u32)
+            let c = cli_task.join()
+            (accepted, c)
+        }
+        assert crit_srv?
+        assert crit_err? is .Err(.NtsKeRemoteError { code: 0u16 })
+
+        // 3) ALPN mismatch: client offering "http/1.1" fails handshake/ALPN verification
+        let bad_alpn_res = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = make_trust_store_from_der(ca_der.view_of())?
+                let cres = try NtsKeClient.connect_with_roots(
+                    NtsKeClientOptions {
+                        server: std.sys.SocketAddr.localhost(ke_port),
+                        server_name: "127.0.0.1",
+                        alpn: ["http/1.1"],
+                        require_alpn: true,
+                        timeout_ms: 5000u32,
+                    },
+                    move roots,
+                )
+                let out: Result<u8, Error> = match move cres {
+                    .Ok(c) => {
+                        NtsKeClient.close(move c)
+                        Result.Ok(0u8)
+                    },
+                    .Err(e) => Result.Err(e),
+                }
+                out
+            }
+            let _ = match try srv.accept_and_serve_one(mut ke_handler, 5000u32) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            cli_task.join()
+        }
+        assert bad_alpn_res? is .Err(_)
+
+        // 4) Stream poisoning: after server closes stream on first exchange, subsequent exchange
+        // fails ConnectionClosed and leaves stream poisoned.
+        let poison_res = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = make_trust_store_from_der(ca_der.view_of())?
+                let cli: NtsKeClient = NtsKeClient.connect_with_roots(
+                    NtsKeClientOptions {
+                        server: std.sys.SocketAddr.localhost(ke_port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 5000u32,
+                    },
+                    move roots,
+                )?
+                defer NtsKeClient.close(move cli)
+                let _first: NtsKeResponse = cli.exchange(NtsKeRequest {})?
+                let second = try cli.exchange(NtsKeRequest {})
+                let third = try cli.exchange(NtsKeRequest {})
+                (second, third)
+            }
+            let accepted = try srv.accept_and_serve_one(mut ke_handler, 5000u32)
+            let c = cli_task.join()
+            (accepted, c)
+        }
+        assert poison_res.0?
+        let (p2, p3) = poison_res.1?
+        assert p2 is .Err(_)
+        assert p3 is .Err(.ConnectionClosed)
+    }
+}
+
+// --- 7. Live Loopback UDP Client <-> Server (Plain, End-to-End NTS, Spoofing, KoD, Ntp Service) ---
+
+@derive(Copy)
+priv struct ClockHandler {
+    pub stratum: u8 = 1u8,
+    pub ref_id: [u8; 4] = ['G', 'P', 'S', 0u8],
+}
+
+priv impl Handler for ClockHandler {
+    fn handle(mut h: ClockHandler, req: Packet, receive_ts: Timestamp, _peer: std.sys.SocketAddr) -> Packet {
+        let tx_ts: Timestamp = Timestamp.from_u64(receive_ts.to_u64() + 1000u64)
+        build_server_reply(req, receive_ts, tx_ts, h.stratum, h.ref_id)
+    }
+}
+
+@derive(Copy)
+priv struct SpoofedOriginateHandler {}
+
+priv impl Handler for SpoofedOriginateHandler {
+    fn handle(mut _h: SpoofedOriginateHandler, req: Packet, receive_ts: Timestamp, _peer: std.sys.SocketAddr) -> Packet {
+        let reply: Packet = build_server_reply(req, receive_ts, receive_ts, 2u8, ['L', 'O', 'C', 'L'])
+        reply.originate_ts = Timestamp { seconds: req.transmit_ts.seconds ^ 1u32, fraction: 0u32 }
+        reply
+    }
+}
+
+@derive(Copy)
+priv struct KodRateHandler {}
+
+priv impl Handler for KodRateHandler {
+    fn handle(mut _h: KodRateHandler, req: Packet, _receive_ts: Timestamp, _peer: std.sys.SocketAddr) -> Packet {
+        build_kod_reply(req, .Rate)
+    }
+}
+
+test "live loopback UDP Client <-> Server: plain NTPv4, end-to-end NTS, spoofed originate_ts, and KoD" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let ntp_srv: Server = Server.bind(std.sys.SocketAddr.localhost(0u16), ServerOptions {})?
+        defer Server.close(move ntp_srv)
+        let ntp_port: u16 = ntp_srv.local_port()
+        let _sfd = ntp_srv.borrow_fd()
+
+        // 1) Plain NTPv4 query <-> server (reusable Client with local_port & borrow_fd)
+        let clock_h: ClockHandler = ClockHandler {}
+        let (p_srv, p_cli) = scope {
+            let cli_task = fork {
+                let cli: Client = Client.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(ntp_port),
+                    timeout_ms: 5000u32,
+                })?
+                defer Client.close(move cli)
+                let _cfd = cli.borrow_fd()
+                assert cli.local_port()? != 0u16
+                cli.query()?
+            }
+            let s = try ntp_srv.serve_once(mut clock_h, 5000u32)
+            let c = cli_task.join()
+            (s, c)
+        }
+        assert p_srv?
+        let plain_res: QueryResult = p_cli?
+        assert plain_res.packet.mode is .Server
+        assert plain_res.packet.stratum == 1u8
+        assert plain_res.packet.originate_ts == plain_res.t1
+        assert plain_res.sample.delay_ns >= 0i64
+        assert plain_res.new_cookies_received == 0u64
+
+        // 2) End-to-end NTS: NTS-KE TLS 1.3 mints cookies -> UDP Client.query_nts <-> Server.serve_once_nts
+        let (leaf_der, ca_der): (Vec<u8>, Vec<u8>) = make_nts_test_certs()?
+        let tls_cfg: tls.ServerConfig = make_nts_server_tls_cfg(leaf_der.view_of(), ca_der.view_of(), [ALPN_NTSKE])?
+        let ke_srv: NtsKeServer = NtsKeServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            move tls_cfg,
+            NtsKeServerOptions {},
+        )?
+        defer NtsKeServer.close(move ke_srv)
+        let ke_port: u16 = ke_srv.local_port()
+
+        let cookie_key: NtsCookieKey = NtsCookieKey { key_id: 777u32, key: [0x2au8; 32] }
+        let nts_keys: NtsKeys = NtsKeys { c2s: [0x3bu8; 32], s2c: [0x4cu8; 32] }
+        let ke_h: TestNtsKeHandler = TestNtsKeHandler {
+            cookie_key,
+            session_keys: nts_keys,
+            ntp_server: "127.0.0.1",
+            ntp_port,
+            cookie_count: 4u64,
+        }
+        let (ke_srv_res, ke_cli_res) = scope {
+            let cli_task = fork {
+                let roots: tls.TrustStore = make_trust_store_from_der(ca_der.view_of())?
+                let ke_cli: NtsKeClient = NtsKeClient.connect_with_roots(
+                    NtsKeClientOptions {
+                        server: std.sys.SocketAddr.localhost(ke_port),
+                        server_name: "127.0.0.1",
+                        timeout_ms: 5000u32,
+                    },
+                    move roots,
+                )?
+                defer NtsKeClient.close(move ke_cli)
+                ke_cli.exchange(NtsKeRequest {})?
+            }
+            let s = try ke_srv.accept_and_serve_one(mut ke_h, 5000u32)
+            let c = cli_task.join()
+            (s, c)
+        }
+        assert ke_srv_res?
+        let ke_resp: NtsKeResponse = ke_cli_res?
+        let init_session: NtsSession = ke_resp.into_session("127.0.0.1", nts_keys)?
+        assert init_session.cookie_count() == 4u64
+
+        // Run two sequential NTS UDP queries on one reusable Client + one rotated-key NTSN query!
+        let rotated_key: NtsCookieKey = NtsCookieKey { key_id: 999u32, key: [0x99u8; 32] }
+        let (nts_s1, nts_s2, nts_s3, nts_cli_out) = scope {
+            let cli_task = fork {
+                let sess: NtsSession = init_session.clone()
+                let cli: Client = Client.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(ntp_port),
+                    timeout_ms: 5000u32,
+                })?
+                defer Client.close(move cli)
+                // Query 1: consumes 1 of 4 cookies, sends 4 placeholders -> receives 5 -> pool = 8
+                let r1: QueryResult = cli.query_nts(mut sess)?
+                let c1: u64 = sess.cookie_count()
+                // Query 2: consumes 1 of 8 cookies, sends 0 placeholders -> receives 1 -> pool = 8
+                let r2: QueryResult = cli.query_nts(mut sess)?
+                let c2: u64 = sess.cookie_count()
+                // Query 3 against rotated server cookie key -> RFC 8915 §5.7 NTSN KoD
+                let r3 = try cli.query_nts(mut sess)
+                sess.wipe()
+                (r1, c1, r2, c2, r3)
+            }
+            let s1 = try ntp_srv.serve_once_nts(mut clock_h, cookie_key, 5000u32)
+            let s2 = try ntp_srv.serve_once_nts(mut clock_h, cookie_key, 5000u32)
+            let s3 = try ntp_srv.serve_once_nts(mut clock_h, rotated_key, 5000u32)
+            let c = cli_task.join()
+            (s1, s2, s3, c)
+        }
+        assert nts_s1? && nts_s2? && nts_s3?
+        let (nts_r1, c1, nts_r2, c2, ntsn_res) = nts_cli_out?
+        assert nts_r1.packet.stratum == 1u8
+        assert nts_r1.packet.originate_ts == nts_r1.t1
+        assert nts_r1.new_cookies_received == 5u64
+        assert c1 == 8u64
+        assert nts_r2.new_cookies_received == 1u64
+        assert c2 == 8u64
+        assert ntsn_res is .Err(.KissOfDeath { code: .Other { code: "NTSN" } })
+
+        // 4) Spoofed originate_ts is silently discarded inside the receive loop -> times out if no genuine reply follows
+        let spoof_h: SpoofedOriginateHandler = SpoofedOriginateHandler {}
+        let (sp_srv, sp_cli) = scope {
+            let cli_task = fork {
+                let cli: Client = Client.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(ntp_port),
+                    timeout_ms: 150u32,
+                })?
+                defer Client.close(move cli)
+                try cli.query()
+            }
+            let s = try ntp_srv.serve_once(mut spoof_h, 5000u32)
+            let c = cli_task.join()
+            (s, c)
+        }
+        assert sp_srv?
+        assert sp_cli? is .Err(.Timeout)
+
+        // 5) KoD RATE MUST be rejected with KissOfDeath(Rate)
+        let kod_h: KodRateHandler = KodRateHandler {}
+        let (kd_srv, kd_cli) = scope {
+            let cli_task = fork {
+                let cli: Client = Client.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(ntp_port),
+                    timeout_ms: 5000u32,
+                })?
+                defer Client.close(move cli)
+                try cli.query()
+            }
+            let s = try ntp_srv.serve_once(mut kod_h, 5000u32)
+            let c = cli_task.join()
+            (s, c)
+        }
+        assert kd_srv?
+        assert kd_cli? is .Err(.KissOfDeath { code: .Rate })
+
+        // 6) High-level Ntp.Live service layer over loopback UDP server
+        provide { Ntp.Live } {
+            let (lv_srv, lv_cli) = scope {
+                let cli_task = fork {
+                    Ntp.query(ClientOptions {
+                        server: std.sys.SocketAddr.localhost(ntp_port),
+                        timeout_ms: 5000u32,
+                    })?
+                }
+                let s = try ntp_srv.serve_once(mut clock_h, 5000u32)
+                let c = cli_task.join()
+                (s, c)
+            }
+            assert lv_srv?
+            let live_res: QueryResult = lv_cli?
+            assert live_res.packet.stratum == 1u8
+        }
+    }
+}
+
+test "mockable service Ntp.Mock returns scripted QueryResult and KissOfDeath errors" {
+    let srv_ok: std.sys.SocketAddr = std.sys.SocketAddr.localhost(123u16)
+    let srv_deny: std.sys.SocketAddr = std.sys.SocketAddr.localhost(124u16)
+    let t: Timestamp = Timestamp.from_unix_ns(1_767_225_600_000_000_000i64)
+    let scripted: QueryResult = QueryResult {
+        packet: Packet {
+            li: .NoWarning,
+            version: VERSION_4,
+            mode: .Server,
+            stratum: 1u8,
+            reference_id: ['A', 'T', 'O', 'M'],
+            originate_ts: t,
+            receive_ts: t,
+            transmit_ts: t,
+        },
+        sample: Sample { offset_ns: 42_000i64, delay_ns: 1_500_000i64, root_distance_ns: 800_000i64 },
+        t1: t,
+        t2: t,
+        t3: t,
+        t4: t,
+    }
+    let rules: Vec<MockRule> = [
+        MockRule { server: .Some(srv_ok), result: .Ok(scripted.clone()) },
+        MockRule { server: .Some(srv_deny), result: .Err(.KissOfDeath { code: .Deny }) },
+    ]
+    provide { Ntp.Mock(rules) } {
+        let r: QueryResult = Ntp.query(ClientOptions { server: srv_ok })?
+        assert r == scripted
+        let d = try Ntp.query(ClientOptions { server: srv_deny })
+        assert d is .Err(.KissOfDeath { code: .Deny })
+        let to = try Ntp.query(ClientOptions { server: std.sys.SocketAddr.localhost(125u16) })
+        assert to is .Err(.Timeout)
+    }
+}
+
+// --- 8. Adversarial Review Regression Tests (Findings 1, 2, 4, 5, 6, 8, 9) ---
+
+priv fn build_custom_nts_request(
+    pkt: Packet,
+    keys: NtsKeys,
+    extra_efs: Vec<ExtensionField>,
+    nonce: [u8],
+) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    encode_header_into(pkt, mut out)?
+    for i in 0..extra_efs.len() {
+        encode_ef_into(extra_efs[i], MIN_EF_LEN, mut out)?
+    }
+    let ct: Vec<u8> = aes_siv_aead_seal(keys.c2s, nonce, out.view_of(), b"")?
+    let aead_body: Vec<u8> = build_nts_aead_ef_body(nonce, ct.view_of())?
+    encode_ef_into(
+        ExtensionField { field_type: EXT_NTS_AEAD, body: aead_body },
+        MIN_LAST_EF_NO_MAC_LEN,
+        mut out,
+    )?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_custom_nts_response(
+    pkt: Packet,
+    keys: NtsKeys,
+    clear_efs: Vec<ExtensionField>,
+    enc_plain: [u8],
+    nonce: [u8],
+) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    encode_header_into(pkt, mut out)?
+    for i in 0..clear_efs.len() {
+        encode_ef_into(clear_efs[i], MIN_EF_LEN, mut out)?
+    }
+    let ct: Vec<u8> = aes_siv_aead_seal(keys.s2c, nonce, out.view_of(), enc_plain)?
+    let aead_body: Vec<u8> = build_nts_aead_ef_body(nonce, ct.view_of())?
+    encode_ef_into(
+        ExtensionField { field_type: EXT_NTS_AEAD, body: aead_body },
+        MIN_LAST_EF_NO_MAC_LEN,
+        mut out,
+    )?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "regression: NTS EF edge cases, placeholder amplification guard, NTS-KE cardinality/warning, and low fixes" {
+    let keys: NtsKeys = NtsKeys { c2s: [0x1au8; 32], s2c: [0x2bu8; 32] }
+    let cookie_key: NtsCookieKey = NtsCookieKey { key_id: 42u32, key: [0x3cu8; 32] }
+    let uid: [u8; 32] = [0x4du8; 32]
+    let cookie: Vec<u8> = seal_nts_cookie(cookie_key, NTSKE_AEAD_AES_SIV_CMAC_256, keys, [0x5eu8; 16])?
+    let base_req: Packet = Packet {
+        li: .NoWarning,
+        version: VERSION_4,
+        mode: .Client,
+        transmit_ts: Timestamp { seconds: 3_960_000_000u32, fraction: 10u32 },
+    }
+    let base_resp: Packet = build_server_reply(
+        base_req,
+        Timestamp { seconds: 3_960_000_000u32, fraction: 20u32 },
+        Timestamp { seconds: 3_960_000_000u32, fraction: 30u32 },
+        1u8,
+        ['N', 'T', 'S', '1'],
+    )
+
+    // Finding 1 (unit): undersized EXT_NTS_COOKIE_PLACEHOLDER EFs (< NTS_SEALED_COOKIE_LEN) are NOT counted
+    let tiny_ph_efs: Vec<ExtensionField> = [
+        ExtensionField { field_type: EXT_NTS_UNIQUE_ID, body: copy_slice_to_vec(uid) },
+        ExtensionField { field_type: EXT_NTS_COOKIE, body: cookie.clone() },
+    ]
+    for _ in 0..7u64 {
+        tiny_ph_efs.push(ExtensionField {
+            field_type: EXT_NTS_COOKIE_PLACEHOLDER,
+            body: Vec.filled(12u64, 0u8),
+        })
+    }
+    let tiny_ph_wire: Vec<u8> = build_custom_nts_request(base_req, keys, tiny_ph_efs, [0x6fu8; 16])?
+    let (_, _, unp_tiny) = unprotect_nts_request(tiny_ph_wire.view_of(), cookie_key)?
+    assert unp_tiny.placeholder_count == 0u8
+
+    // Mix of 2 full-size (104B) and 3 undersized (12B) placeholders -> only 2 counted
+    let mix_ph_efs: Vec<ExtensionField> = [
+        ExtensionField { field_type: EXT_NTS_UNIQUE_ID, body: copy_slice_to_vec(uid) },
+        ExtensionField { field_type: EXT_NTS_COOKIE, body: cookie.clone() },
+        ExtensionField { field_type: EXT_NTS_COOKIE_PLACEHOLDER, body: Vec.filled(12u64, 0u8) },
+        ExtensionField { field_type: EXT_NTS_COOKIE_PLACEHOLDER, body: Vec.filled(NTS_SEALED_COOKIE_LEN, 0u8) },
+        ExtensionField { field_type: EXT_NTS_COOKIE_PLACEHOLDER, body: Vec.filled(40u64, 0u8) },
+        ExtensionField { field_type: EXT_NTS_COOKIE_PLACEHOLDER, body: Vec.filled(NTS_SEALED_COOKIE_LEN, 0u8) },
+        ExtensionField { field_type: EXT_NTS_COOKIE_PLACEHOLDER, body: Vec.filled(100u64, 0u8) },
+    ]
+    let mix_ph_wire: Vec<u8> = build_custom_nts_request(base_req, keys, mix_ph_efs, [0x70u8; 16])?
+    let (_, _, unp_mix) = unprotect_nts_request(mix_ph_wire.view_of(), cookie_key)?
+    assert unp_mix.placeholder_count == 2u8
+
+    // Finding 8: non-4-byte-aligned unique_id rejected in protect_nts_packet & protect_nts_response
+    let bad_uid33: Vec<u8> = Vec.filled(33u64, 0x77u8)
+    assert (try protect_nts_packet(base_req, keys, bad_uid33.view_of(), cookie.view_of(), 0u8, [0x11u8; 16]))
+        is .Err(.InvalidExtensionField { .. })
+    assert (try protect_nts_response(base_resp, keys, bad_uid33.view_of(), [cookie.clone()], [0x11u8; 16]))
+        is .Err(.InvalidExtensionField { .. })
+
+    // Finding 8: tampered EXT_NTS_UNIQUE_ID byte MUST report AuthFailed (AEAD checked BEFORE UniqueIdMismatch!)
+    let valid_resp_wire: Vec<u8> = protect_nts_response(base_resp, keys, uid, [cookie.clone()], [0x22u8; 16])?
+    let tampered_uid_wire: Vec<u8> = valid_resp_wire.clone()
+    // Header is 48B, UID EF header is 4B -> byte 52 is first byte of EXT_NTS_UNIQUE_ID body
+    tampered_uid_wire[52] = tampered_uid_wire[52] ^ 0xffu8
+    assert (try unprotect_nts_packet(tampered_uid_wire.view_of(), keys, uid)) is .Err(.AuthFailed)
+
+    // Finding 8: validly authenticated packet with duplicate EXT_NTS_UNIQUE_ID fails InvalidNtsPacket
+    let dup_uid_wire: Vec<u8> = build_custom_nts_response(
+        base_resp,
+        keys,
+        [
+            ExtensionField { field_type: EXT_NTS_UNIQUE_ID, body: copy_slice_to_vec(uid) },
+            ExtensionField { field_type: EXT_NTS_UNIQUE_ID, body: copy_slice_to_vec(uid) },
+        ],
+        b"",
+        [0x33u8; 16],
+    )?
+    assert (try unprotect_nts_packet(dup_uid_wire.view_of(), keys, uid)) is .Err(.InvalidNtsPacket { .. })
+
+    // Finding 8: validly authenticated packet with empty encrypted EXT_NTS_COOKIE (len 4, body 0) fails InvalidNtsPacket
+    let empty_enc_cookie: [u8; 4] = [0x02u8, 0x04u8, 0x00u8, 0x04u8]
+    let empty_cookie_wire: Vec<u8> = build_custom_nts_response(
+        base_resp,
+        keys,
+        [ExtensionField { field_type: EXT_NTS_UNIQUE_ID, body: copy_slice_to_vec(uid) }],
+        empty_enc_cookie,
+        [0x44u8; 16],
+    )?
+    assert (try unprotect_nts_packet(empty_cookie_wire.view_of(), keys, uid)) is .Err(.InvalidNtsPacket { .. })
+
+    // Finding 6: NTS-KE response cardinality, warning abort, empty fields, empty NextProtocol
+    assert (try parse_ntske_response([
+        .NextProtocol { protocols: [0u16] },
+        .NextProtocol { protocols: [0u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    assert (try parse_ntske_response([
+        .NextProtocol { protocols: [0u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    assert (try parse_ntske_response([
+        .NextProtocol { protocols: [0u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .NtpServer { critical: false, server: "a.example" },
+        .NtpServer { critical: false, server: "b.example" },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    assert (try parse_ntske_response([
+        .NextProtocol { protocols: [0u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .NtpPort { critical: false, port: 123u16 },
+        .NtpPort { critical: false, port: 124u16 },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    assert (try parse_ntske_response([
+        .NextProtocol { protocols: [0u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .WarningRecord { code: 0u16 },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    assert (try parse_ntske_response([
+        .NextProtocol { protocols: [0u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .NewCookie { cookie: [] },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    assert (try parse_ntske_response([
+        .NextProtocol { protocols: [0u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .NtpServer { critical: false, server: "" },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    assert (try parse_ntske_response([
+        .NextProtocol { protocols: [0u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .NtpPort { critical: false, port: 0u16 },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    assert (try parse_ntske_response([
+        .NextProtocol { protocols: [] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .EndOfMessage,
+    ])) is .Err(.UnsupportedNextProtocol)
+
+    assert (try parse_ntske_response([
+        .NextProtocol { protocols: [0u16] },
+        .AeadAlgorithm { critical: false, algorithms: [] },
+        .EndOfMessage,
+    ])) is .Err(.UnsupportedAeadAlgorithm)
+
+    // Finding 6: NTS-KE request rejects duplicate AeadAlgorithm & server-only records
+    assert (try parse_ntske_request([
+        .NextProtocol { protocols: [0u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .AeadAlgorithm { critical: false, algorithms: [15u16] },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    assert (try parse_ntske_request([
+        .NextProtocol { protocols: [0u16] },
+        .ErrorRecord { code: 1u16 },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    assert (try parse_ntske_request([
+        .NextProtocol { protocols: [0u16] },
+        .WarningRecord { code: 1u16 },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    assert (try parse_ntske_request([
+        .NextProtocol { protocols: [0u16] },
+        .NewCookie { cookie: Vec.filled(16u64, 0xaa) },
+        .EndOfMessage,
+    ])) is .Err(.InvalidNtsKeRecord { .. })
+
+    // Finding 9: build_tls_server_name rejects "." instead of empty Dns { name: "" }
+    let lo_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(PORT_NTS_KE)
+    assert (try build_tls_server_name(".", lo_addr)) is .Err(.TlsError { .. })
+    assert (try build_tls_server_name(" . ", lo_addr)) is .Err(.TlsError { .. })
+    let fqdn_sni: tls.ServerName = build_tls_server_name("Time.Example.COM.", lo_addr)?
+    assert fqdn_sni == tls.ServerName.Dns { name: "time.example.com" }
+
+    // Finding 9: compute_sample root_distance overflow-safe at std.i64.MAX
+    let t0: Timestamp = Timestamp.from_unix_ns(1_767_225_600_000_000_000i64)
+    let t_end: Timestamp = Timestamp.from_unix_ns(1_767_225_600_010_000_000i64)
+    let sat_sample: Sample = compute_sample(t0, t0, t0, t_end, std.i64.MAX, std.i64.MAX)
+    assert sat_sample.root_distance_ns == std.i64.MAX
+
+    // Finding 9: NtsSession.push_cookies caps at 8 and wipes/clears source buffer
+    let sess: NtsSession = NtsSession {
+        ntp_server: "127.0.0.1",
+        keys,
+        cookies: [],
+    }
+    let batch: Vec<Vec<u8>> = []
+    for _ in 0..10u64 { batch.push(Vec.filled(16u64, 0x99u8)) }
+    sess.push_cookies(mut batch)
+    assert sess.cookie_count() == MAX_NTS_COOKIES
+    assert batch.is_empty()
+    sess.wipe()
+}
+
+priv fn recv_raw_udp_once(
+    fd: std.os.Fd,
+    max_len: u64,
+    timeout_ms: u32,
+) -> (Vec<u8>, std.sys.SocketAddr) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = open_fd_poller(fd.borrow(), std.sys.Interest.of(.Readable))?
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_len)
+    loop {
+        if !wait_on_poller(mut poller, deadline_ns)? {
+            close_poller_quiet(mut poller)
+            fail .Timeout
+        }
+        rx.clear()
+        match try std.sys.Net.recv_from(fd, mut rx, max_len) {
+            .Ok(info) => {
+                close_poller_quiet(mut poller)
+                return (std.bytes.Bytes.into_vec(move rx), info.addr)
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(e) => {
+                close_poller_quiet(mut poller)
+                fail .Io(e)
+            },
+        }
+    }
+}
+
+priv fn send_and_recv_udp(
+    srv_addr: std.sys.SocketAddr,
+    payload: [u8],
+    max_len: u64,
+    timeout_ms: u32,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let cfd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch { e => fail .Io(e) }
+    if (try std.sys.Net.set_nonblocking(cfd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move cfd)
+        fail .Io(e)
+    }
+    if (try std.sys.Net.send_to(cfd, srv_addr, payload)) is .Err(e) {
+        std.sys.Net.close_quiet(move cfd)
+        fail .Io(e)
+    }
+    let res = try recv_raw_udp_once(cfd, max_len, timeout_ms)
+    std.sys.Net.close_quiet(move cfd)
+    match res {
+        .Ok((rep, _)) => rep,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn send_udp_fire_and_forget(
+    srv_addr: std.sys.SocketAddr,
+    payload: [u8],
+) needs { std.sys.Net } fails { Error } {
+    let cfd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch { e => fail .Io(e) }
+    let res = try std.sys.Net.send_to(cfd, srv_addr, payload)
+    std.sys.Net.close_quiet(move cfd)
+    if res is .Err(e) { fail .Io(e) }
+}
+
+test "regression: Finding 2(a) live UDP Client.query spoof/malformed/oversized resilience" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let raw_fd1: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move raw_fd1)
+        std.sys.Net.set_nonblocking(raw_fd1, true)?
+        let raw_port1: u16 = std.sys.Net.local_port(raw_fd1)?
+        let (srv1_res, q_res) = scope {
+            let cli_task = fork {
+                let cli: Client = Client.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(raw_port1),
+                    timeout_ms: 5000u32,
+                    max_packet_len: 128u64,
+                })?
+                defer Client.close(move cli)
+                cli.query()?
+            }
+            let sres: Result<bool, Error> = match try recv_raw_udp_once(raw_fd1, 512u64, 5000u32) {
+                .Ok((req_wire, peer)) => match try decode_packet(req_wire.view_of()) {
+                    .Ok(req_pkt) => {
+                        let now_ts: Timestamp = now_ntp_timestamp()
+                        // (i) malformed truncated garbage
+                        let _ = try std.sys.Net.send_to(raw_fd1, peer, b"short-junk")
+                        // (ii) oversized datagram (> max_packet_len = 128)
+                        let oversized: Vec<u8> = Vec.filled(200u64, 0u8)
+                        let _ = try std.sys.Net.send_to(raw_fd1, peer, oversized.view_of())
+                        // (iii) spoofed wrong-originate reply
+                        let spoof: Packet = build_server_reply(req_pkt, now_ts, now_ts, 2u8, ['B', 'A', 'D', '1'])
+                        spoof.originate_ts = Timestamp { seconds: req_pkt.transmit_ts.seconds ^ 1u32, fraction: 0u32 }
+                        if (try encode_packet(spoof)) is .Ok(spoof_wire) {
+                            let _ = try std.sys.Net.send_to(raw_fd1, peer, spoof_wire.view_of())
+                        }
+                        // (iv) genuine valid reply
+                        let good: Packet = build_server_reply(
+                            req_pkt,
+                            now_ts,
+                            Timestamp.from_u64(now_ts.to_u64() + 100u64),
+                            1u8,
+                            ['G', 'O', 'O', 'D'],
+                        )
+                        match try encode_packet(good) {
+                            .Ok(good_wire) => {
+                                let _ = try std.sys.Net.send_to(raw_fd1, peer, good_wire.view_of())
+                                Result.Ok(true)
+                            },
+                            .Err(e) => Result.Err(e),
+                        }
+                    },
+                    .Err(e) => Result.Err(e),
+                },
+                .Err(e) => Result.Err(e),
+            }
+            (sres, cli_task.join())
+        }
+        assert srv1_res?
+        let plain_ok: QueryResult = q_res?
+        assert plain_ok.packet.reference_id == ['G', 'O', 'O', 'D']
+    }
+}
+
+test "regression: Finding 2(b) & 4 live UDP Client.query_nts tamper resilience and NTPv3 rejection" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+    } {
+        let cookie_key: NtsCookieKey = NtsCookieKey { key_id: 505u32, key: [0x81u8; 32] }
+        let nts_keys: NtsKeys = NtsKeys { c2s: [0x82u8; 32], s2c: [0x83u8; 32] }
+        let init_cookies: Vec<Vec<u8>> = []
+        for i in 0..4u64 {
+            init_cookies.push(seal_nts_cookie(
+                cookie_key,
+                NTSKE_AEAD_AES_SIV_CMAC_256,
+                nts_keys,
+                [(i.to_u8() + 0x10u8); 16],
+            )?)
+        }
+
+        // Finding 2(b): Client.query_nts discards tampered/invalid-AEAD and spoofed-NTSN datagrams
+        // arriving right before the genuine NTS reply, succeeding cleanly WITHOUT burning the cookie!
+        let raw_fd2: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move raw_fd2)
+        std.sys.Net.set_nonblocking(raw_fd2, true)?
+        let raw_port2: u16 = std.sys.Net.local_port(raw_fd2)?
+        let (srv2_res, nts_res) = scope {
+            let cli_task = fork {
+                let sess: NtsSession = NtsSession {
+                    ntp_server: "127.0.0.1",
+                    ntp_port: raw_port2,
+                    aead_algorithm: NTSKE_AEAD_AES_SIV_CMAC_256,
+                    keys: nts_keys,
+                    cookies: init_cookies.clone(),
+                }
+                let cli: Client = Client.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(raw_port2),
+                    timeout_ms: 5000u32,
+                })?
+                defer Client.close(move cli)
+                let qr: QueryResult = cli.query_nts(mut sess)?
+                let count_after: u64 = sess.cookie_count()
+                sess.wipe()
+                (qr, count_after)
+            }
+            let sres: Result<bool, Error> = match try recv_raw_udp_once(raw_fd2, 2048u64, 5000u32) {
+                .Ok((req_wire, peer)) => match try unprotect_nts_request(req_wire.view_of(), cookie_key) {
+                    .Ok((_, _, unp_req)) => {
+                        let now_ts: Timestamp = now_ntp_timestamp()
+                        let rep_pkt: Packet = build_server_reply(
+                            unp_req.packet,
+                            now_ts,
+                            Timestamp.from_u64(now_ts.to_u64() + 100u64),
+                            1u8,
+                            ['N', 'T', 'S', '1'],
+                        )
+                        let repl_cookies: Vec<Vec<u8>> = []
+                        let seal_ok: bool = true
+                        for j in 0..5u64 {
+                            match try seal_nts_cookie(
+                                cookie_key,
+                                NTSKE_AEAD_AES_SIV_CMAC_256,
+                                nts_keys,
+                                [(j.to_u8() + 0x40u8); 16],
+                            ) {
+                                .Ok(c) => repl_cookies.push(move c),
+                                .Err(_) => { seal_ok = false; break },
+                            }
+                        }
+                        if !seal_ok {
+                            Result.Err(.AuthFailed)
+                        } else {
+                            match try protect_nts_response(
+                                rep_pkt,
+                                nts_keys,
+                                unp_req.unique_id.view_of(),
+                                repl_cookies,
+                                [0x55u8; 16],
+                            ) {
+                                .Ok(good_nts_wire) => {
+                                    // (i) tampered AEAD tag/ciphertext copy
+                                    let bad_aead_wire: Vec<u8> = good_nts_wire.clone()
+                                    let last_idx: u64 = bad_aead_wire.len() - 1u64
+                                    bad_aead_wire[last_idx] = bad_aead_wire[last_idx] ^ 0xffu8
+                                    let _ = try std.sys.Net.send_to(raw_fd2, peer, bad_aead_wire.view_of())
+                                    // (ii) spoofed NTSN KoD with wrong Unique ID
+                                    let fake_kod: Packet = build_kod_reply(unp_req.packet, .Other { code: "NTSN" })
+                                    fake_kod.extensions.push(ExtensionField {
+                                        field_type: EXT_NTS_UNIQUE_ID,
+                                        body: Vec.filled(32u64, 0xffu8),
+                                    })
+                                    if (try encode_packet(fake_kod)) is .Ok(fake_kod_wire) {
+                                        let _ = try std.sys.Net.send_to(raw_fd2, peer, fake_kod_wire.view_of())
+                                    }
+                                    // (iii) genuine NTS reply
+                                    let _ = try std.sys.Net.send_to(raw_fd2, peer, good_nts_wire.view_of())
+                                    Result.Ok(true)
+                                },
+                                .Err(e) => Result.Err(e),
+                            }
+                        }
+                    },
+                    .Err(e) => Result.Err(e),
+                },
+                .Err(e) => Result.Err(e),
+            }
+            (sres, cli_task.join())
+        }
+        assert srv2_res?
+        let (nts_qr, count_after) = nts_res?
+        assert nts_qr.new_cookies_received == 5u64
+        assert count_after == MAX_NTS_COOKIES
+
+        // Finding 4 (live): Client.query_nts rejects AEAD-authenticated NTPv3 reply with InvalidVersion
+        let raw_fd3: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move raw_fd3)
+        std.sys.Net.set_nonblocking(raw_fd3, true)?
+        let raw_port3: u16 = std.sys.Net.local_port(raw_fd3)?
+        let (srv3_res, v3_res) = scope {
+            let cli_task = fork {
+                let sess: NtsSession = NtsSession {
+                    ntp_server: "127.0.0.1",
+                    ntp_port: raw_port3,
+                    aead_algorithm: NTSKE_AEAD_AES_SIV_CMAC_256,
+                    keys: nts_keys,
+                    cookies: [init_cookies[0].clone()],
+                }
+                let cli: Client = Client.open(ClientOptions {
+                    server: std.sys.SocketAddr.localhost(raw_port3),
+                    timeout_ms: 5000u32,
+                })?
+                defer Client.close(move cli)
+                let res = try cli.query_nts(mut sess)
+                sess.wipe()
+                res
+            }
+            let sres: Result<bool, Error> = match try recv_raw_udp_once(raw_fd3, 2048u64, 5000u32) {
+                .Ok((req_wire, peer)) => match try unprotect_nts_request(req_wire.view_of(), cookie_key) {
+                    .Ok((_, _, unp_req)) => {
+                        let now_ts: Timestamp = now_ntp_timestamp()
+                        let v3_rep: Packet = build_server_reply(
+                            unp_req.packet,
+                            now_ts,
+                            Timestamp.from_u64(now_ts.to_u64() + 100u64),
+                            1u8,
+                            ['N', 'T', 'S', '3'],
+                        )
+                        v3_rep.version = VERSION_3
+                        match try protect_nts_response(
+                            v3_rep,
+                            nts_keys,
+                            unp_req.unique_id.view_of(),
+                            [init_cookies[0].clone()],
+                            [0x66u8; 16],
+                        ) {
+                            .Ok(v3_wire) => {
+                                let _ = try std.sys.Net.send_to(raw_fd3, peer, v3_wire.view_of())
+                                Result.Ok(true)
+                            },
+                            .Err(e) => Result.Err(e),
+                        }
+                    },
+                    .Err(e) => Result.Err(e),
+                },
+                .Err(e) => Result.Err(e),
+            }
+            (sres, cli_task.join())
+        }
+        assert srv3_res?
+        assert v3_res? is .Err(.InvalidVersion { version: VERSION_3 })
+    }
+}
+
+test "regression: Finding 1 & 5 live UDP Server.serve_once_nts amplification cap, partial NTS no-downgrade, and NTPv3 rejection" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+    } {
+        let cookie_key: NtsCookieKey = NtsCookieKey { key_id: 505u32, key: [0x81u8; 32] }
+        let nts_keys: NtsKeys = NtsKeys { c2s: [0x82u8; 32], s2c: [0x83u8; 32] }
+        let clock_h: ClockHandler = ClockHandler {}
+        let init_cookie: Vec<u8> = seal_nts_cookie(
+            cookie_key,
+            NTSKE_AEAD_AES_SIV_CMAC_256,
+            nts_keys,
+            [0x10u8; 16],
+        )?
+
+        let ntp_srv: Server = Server.bind(std.sys.SocketAddr.localhost(0u16), ServerOptions {})?
+        defer Server.close(move ntp_srv)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(ntp_srv.local_port())
+        let uid: [u8; 32] = [0x9au8; 32]
+        let base_req: Packet = Packet {
+            li: .NoWarning,
+            version: VERSION_4,
+            mode: .Client,
+            transmit_ts: Timestamp { seconds: 3_960_000_000u32, fraction: 123u32 },
+        }
+
+        // 4a) Undersized placeholders (7 x 12B) MUST NOT amplify response size > request size
+        let amp_efs: Vec<ExtensionField> = [
+            ExtensionField { field_type: EXT_NTS_UNIQUE_ID, body: copy_slice_to_vec(uid) },
+            ExtensionField { field_type: EXT_NTS_COOKIE, body: init_cookie.clone() },
+        ]
+        for _ in 0..7u64 {
+            amp_efs.push(ExtensionField { field_type: EXT_NTS_COOKIE_PLACEHOLDER, body: Vec.filled(12u64, 0u8) })
+        }
+        let amp_req_wire: Vec<u8> = build_custom_nts_request(base_req, nts_keys, amp_efs, [0x71u8; 16])?
+        let (amp_srv_ok, amp_rep_wire) = scope {
+            let cli_task = fork {
+                send_and_recv_udp(srv_addr, amp_req_wire.view_of(), 2048u64, 5000u32)?
+            }
+            let s = try ntp_srv.serve_once_nts(mut clock_h, cookie_key, 5000u32)
+            let c = cli_task.join()
+            (s, c)
+        }
+        assert amp_srv_ok?
+        let amp_rep: Vec<u8> = amp_rep_wire?
+        assert amp_rep.len() <= amp_req_wire.len()
+        let unp_amp: NtsUnprotected = unprotect_nts_packet(amp_rep.view_of(), nts_keys, uid)?
+        assert unp_amp.new_cookies.len() == 1u64
+
+        // 4b) Short 4-byte nonce request (220B) -> server trims replacement cookie so reply <= request (124B <= 220B)
+        let short_nonce_efs: Vec<ExtensionField> = [
+            ExtensionField { field_type: EXT_NTS_UNIQUE_ID, body: copy_slice_to_vec(uid) },
+            ExtensionField { field_type: EXT_NTS_COOKIE, body: init_cookie.clone() },
+        ]
+        let short_nonce_req: Vec<u8> = build_custom_nts_request(base_req, nts_keys, short_nonce_efs, [0x72u8; 4])?
+        let (sn_srv_ok, sn_rep_wire) = scope {
+            let cli_task = fork {
+                send_and_recv_udp(srv_addr, short_nonce_req.view_of(), 2048u64, 5000u32)?
+            }
+            let s = try ntp_srv.serve_once_nts(mut clock_h, cookie_key, 5000u32)
+            let c = cli_task.join()
+            (s, c)
+        }
+        assert sn_srv_ok?
+        let sn_rep: Vec<u8> = sn_rep_wire?
+        assert sn_rep.len() <= short_nonce_req.len()
+        let unp_sn: NtsUnprotected = unprotect_nts_packet(sn_rep.view_of(), nts_keys, uid)?
+        assert unp_sn.new_cookies.is_empty()
+
+        // 4c) Finding 5: Partial NTS request (UID + Cookie, NO AEAD) MUST NOT downgrade to plain NTP -> replies NTSN KoD
+        let partial_uid_pkt: Packet = Packet {
+            li: .NoWarning,
+            version: VERSION_4,
+            mode: .Client,
+            transmit_ts: Timestamp { seconds: 3_960_000_000u32, fraction: 456u32 },
+            extensions: [
+                ExtensionField { field_type: EXT_NTS_UNIQUE_ID, body: copy_slice_to_vec(uid) },
+                ExtensionField { field_type: EXT_NTS_COOKIE, body: init_cookie.clone() },
+            ],
+        }
+        let partial_uid_wire: Vec<u8> = encode_packet(partial_uid_pkt)?
+        let (pu_srv_ok, pu_rep_wire) = scope {
+            let cli_task = fork {
+                send_and_recv_udp(srv_addr, partial_uid_wire.view_of(), 2048u64, 5000u32)?
+            }
+            let s = try ntp_srv.serve_once_nts(mut clock_h, cookie_key, 5000u32)
+            let c = cli_task.join()
+            (s, c)
+        }
+        assert pu_srv_ok?
+        let pu_rep: Packet = decode_packet(pu_rep_wire?.view_of())?
+        assert pu_rep.kod_code() == .Some(.Other { code: "NTSN" })
+        assert extract_nts_unique_id(pu_rep) == .Some(copy_slice_to_vec(uid))
+
+        // 4d) Finding 5: Partial NTS request with ONLY EXT_NTS_COOKIE (no UID, no AEAD) -> rejected/dropped (no downgrade!)
+        let partial_cookie_only: Packet = Packet {
+            li: .NoWarning,
+            version: VERSION_4,
+            mode: .Client,
+            transmit_ts: Timestamp { seconds: 3_960_000_000u32, fraction: 789u32 },
+            extensions: [ExtensionField { field_type: EXT_NTS_COOKIE, body: init_cookie.clone() }],
+        }
+        let partial_cookie_wire: Vec<u8> = encode_packet(partial_cookie_only)?
+        let pc_srv_ok = scope {
+            let cli_task = fork {
+                send_udp_fire_and_forget(srv_addr, partial_cookie_wire.view_of())?
+            }
+            let s = try ntp_srv.serve_once_nts(mut clock_h, cookie_key, 120u32)
+            let _ = cli_task.join()
+            s
+        }
+        assert !(pc_srv_ok?)
+
+        // 4e) Finding 5: NTPv3 request with valid NTS EFs MUST be rejected/dropped by serve_once_nts
+        let v3_req_pkt: Packet = Packet {
+            li: .NoWarning,
+            version: VERSION_3,
+            mode: .Client,
+            transmit_ts: Timestamp { seconds: 3_960_000_000u32, fraction: 999u32 },
+        }
+        let v3_nts_wire: Vec<u8> = protect_nts_packet(
+            v3_req_pkt,
+            nts_keys,
+            uid,
+            init_cookie.view_of(),
+            0u8,
+            [0x73u8; 16],
+        )?
+        let v3_srv_ok = scope {
+            let cli_task = fork {
+                send_udp_fire_and_forget(srv_addr, v3_nts_wire.view_of())?
+            }
+            let s = try ntp_srv.serve_once_nts(mut clock_h, cookie_key, 120u32)
+            let _ = cli_task.join()
+            s
+        }
+        assert !(v3_srv_ok?)
+    }
+}

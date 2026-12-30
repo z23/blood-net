@@ -1,0 +1,388 @@
+/// Reusable linear UDP NTPv4 / NTS server ([[Server]]) and [[Handler]] trait
+/// (`namespace net.ntp`). Zero FFI, zero `std.Unsafe`.
+namespace net.ntp
+
+/// Request handler implemented by callers of [[Server]].
+pub trait Handler {
+    /// Processes a decoded client NTPv4 request `req` received at `receive_ts` from `peer`
+    /// and returns the NTPv4 server reply [[Packet]] (mode 4 or Kiss-o'-Death).
+    fn handle(mut h: Self, req: Packet, receive_ts: Timestamp, peer: std.sys.SocketAddr) -> Packet;
+}
+
+/// Builds a standard RFC 5905 mode-4 server reply copying `req.transmit_ts` into `originate_ts`.
+pub fn build_server_reply(
+    req: Packet,
+    receive_ts: Timestamp,
+    transmit_ts: Timestamp,
+    stratum: u8,
+    reference_id: [u8; 4],
+) -> Packet {
+    Packet {
+        li: .NoWarning,
+        version: req.version,
+        mode: .Server,
+        stratum,
+        poll: req.poll,
+        precision: -20i8,
+        root_delay: ShortFormat.zero(),
+        root_dispersion: ShortFormat.zero(),
+        reference_id,
+        reference_ts: receive_ts,
+        originate_ts: req.transmit_ts,
+        receive_ts,
+        transmit_ts,
+    }
+}
+
+/// Builds an RFC 5905 §7.4 Kiss-o'-Death (KoD) server reply (`stratum = 0`, `reference_id = code`,
+/// `originate_ts = req.transmit_ts`).
+pub fn build_kod_reply(req: Packet, code: KodCode) -> Packet {
+    Packet {
+        li: .Unsynchronized,
+        version: req.version,
+        mode: .Server,
+        stratum: 0u8,
+        poll: req.poll,
+        precision: 0i8,
+        root_delay: ShortFormat.zero(),
+        root_dispersion: ShortFormat.zero(),
+        reference_id: code.to_ref_id(),
+        reference_ts: Timestamp.zero(),
+        originate_ts: req.transmit_ts,
+        receive_ts: Timestamp.zero(),
+        transmit_ts: Timestamp.zero(),
+    }
+}
+
+/// Configuration for UDP NTP [[Server]].
+@derive(std.Eq, std.Show, Copy)
+pub struct ServerOptions {
+    /// Maximum accepted UDP datagram payload size in bytes.
+    pub max_packet_len: u64 = 1500u64,
+    /// Minimum accepted NTP version in client requests (default `3`).
+    pub min_version: u8 = VERSION_3,
+    /// Maximum accepted NTP version in client requests (default `4`).
+    pub max_version: u8 = VERSION_4,
+}
+
+/// Reusable linear UDP NTPv4 / NTS server holding a bound non-blocking socket and a persistent
+/// [[std.sys.Poller]]. Must be explicitly released via [[Server.close]].
+pub linear struct Server {
+    pub options: ServerOptions,
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv poll_interest: std.sys.Interest,
+    priv port: u16,
+}
+
+/// Binds a non-blocking UDP NTP [[Server]] on `addr` (port `0` selects an ephemeral port).
+pub fn Server.bind(
+    addr: std.sys.SocketAddr,
+    options: ServerOptions,
+) -> Server needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = std.sys.bind_udp(addr) catch { e => fail .Io(e) }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let port: u16 = match try std.sys.Net.local_port(fd) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io(e)
+        },
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    Server {
+        options,
+        fd,
+        poller,
+        poll_interest: init_interest,
+        port,
+    }
+}
+
+/// Returns the local UDP port bound by `s`.
+pub fn Server.local_port(s: Server) -> u16 { s.port }
+
+/// Borrows `s`'s underlying UDP socket descriptor.
+pub fn Server.borrow_fd(s: Server) -> std.os.BorrowedFd from { s } {
+    s.fd.borrow()
+}
+
+priv fn packet_has_nts_aead(pkt: Packet) -> bool {
+    for i in 0..pkt.extensions.len() {
+        if pkt.extensions[i].field_type == EXT_NTS_AEAD {
+            return true
+        }
+    }
+    false
+}
+
+priv fn packet_has_any_nts_ef(pkt: Packet) -> bool {
+    for i in 0..pkt.extensions.len() {
+        let ft: u16 = pkt.extensions[i].field_type
+        if ft == EXT_NTS_UNIQUE_ID
+            || ft == EXT_NTS_COOKIE
+            || ft == EXT_NTS_COOKIE_PLACEHOLDER
+            || ft == EXT_NTS_AEAD
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wipe_cookie_list(mut cookies: Vec<Vec<u8>>) {
+    for i in 0..cookies.len() {
+        std.crypto.Wipe.wipe_in_place(mut cookies[i])
+    }
+    cookies.clear()
+}
+
+priv fn mint_fresh_cookies(
+    cookie_key: NtsCookieKey,
+    aead_alg: u16,
+    keys: NtsKeys,
+    count: u64,
+) -> Vec<Vec<u8>> needs { std.sys.Random } fails { Error } {
+    let cap: u64 = if count > MAX_NTS_COOKIES { MAX_NTS_COOKIES } else { count }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        let nonce: [u8; 16] = random_nonce_16()?
+        let c: Vec<u8> = seal_nts_cookie(cookie_key, aead_alg, keys, nonce)?
+        std.crypto.Wipe.wipe_in_place(mut nonce)
+        out.push(move c)
+    }
+    out
+}
+
+/// Waits up to `timeout_ms` (cumulative deadline) for one plain NTPv4 mode-3 client request,
+/// dispatches it to `handler`, and sends the encoded reply. Returns `true` if a request was
+/// served, `false` on timeout.
+pub fn Server.serve_once<H: Handler>(
+    mut s: Server,
+    mut handler: H,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let cap: u64 = effective_udp_cap(s.options.max_packet_len)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap + 1u64)
+    loop {
+        let ready: bool = wait_fd_interest(
+            mut s.poller,
+            s.fd.borrow(),
+            mut s.poll_interest,
+            std.sys.Interest.of(.Readable),
+            deadline_ns,
+        )?
+        if !ready { return false }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_from(s.fd, mut rx, cap)
+        let info: std.sys.DatagramInfo = match recv_res {
+            .Ok(i) => i,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(e) => {
+                if is_msg_too_large(e) { continue }
+                fail .Io(e)
+            },
+        }
+        let receive_ts: Timestamp = now_ntp_timestamp()
+        if rx.len() > cap { continue }
+        let req: Packet = match try decode_packet(rx.view_of()) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        if !(req.mode is .Client)
+            || req.version < s.options.min_version
+            || req.version > s.options.max_version
+        {
+            continue
+        }
+        let reply: Packet = handler.handle(req, receive_ts, info.addr)
+        let reply_wire: Vec<u8> = encode_packet(reply)?
+        send_udp_deadline(
+            s.fd,
+            info.addr,
+            mut s.poller,
+            mut s.poll_interest,
+            reply_wire.view_of(),
+            deadline_ns,
+        )?
+        return true
+    }
+}
+
+/// Waits up to `timeout_ms` (cumulative deadline) for one NTPv4 or RFC 8915 NTS-authenticated
+/// mode-3 client request, verifies NTS cookies/AEAD with `cookie_key`, dispatches to `handler`,
+/// mints fresh replacement cookies (strictly capping response wire length `<= request_len` to
+/// prevent RFC 8915 §5.5 UDP amplification), and sends the protected (or plain) reply.
+///
+/// Any NTPv4 request carrying NTS extension fields is never downgraded to plain NTP: if cookie
+/// unsealing or AEAD fails and a valid single Unique Identifier (`>= 32` bytes) is present,
+/// replies with an RFC 8915 §5.7 `NTSN` Kiss-o'-Death echoing the Unique Identifier. Non-v4
+/// packets containing NTS extension fields are silently rejected. Returns `true` if a request
+/// was served, `false` on timeout.
+pub fn Server.serve_once_nts<H: Handler>(
+    mut s: Server,
+    mut handler: H,
+    cookie_key: NtsCookieKey,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let cap: u64 = effective_udp_cap(s.options.max_packet_len)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap + 1u64)
+    loop {
+        let ready: bool = wait_fd_interest(
+            mut s.poller,
+            s.fd.borrow(),
+            mut s.poll_interest,
+            std.sys.Interest.of(.Readable),
+            deadline_ns,
+        )?
+        if !ready { return false }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_from(s.fd, mut rx, cap)
+        let info: std.sys.DatagramInfo = match recv_res {
+            .Ok(i) => i,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(e) => {
+                if is_msg_too_large(e) { continue }
+                fail .Io(e)
+            },
+        }
+        let receive_ts: Timestamp = now_ntp_timestamp()
+        if rx.len() > cap { continue }
+        let raw_view: [u8] = rx.view_of()
+        let req_pkt: Packet = match try decode_packet(raw_view) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        if !(req_pkt.mode is .Client) {
+            continue
+        }
+
+        if !packet_has_any_nts_ef(req_pkt) {
+            if req_pkt.version < s.options.min_version || req_pkt.version > s.options.max_version {
+                continue
+            }
+            let reply: Packet = handler.handle(req_pkt, receive_ts, info.addr)
+            let reply_wire: Vec<u8> = encode_packet(reply)?
+            send_udp_deadline(
+                s.fd,
+                info.addr,
+                mut s.poller,
+                mut s.poll_interest,
+                reply_wire.view_of(),
+                deadline_ns,
+            )?
+            return true
+        }
+
+        // RFC 8915: NTS is only defined for NTPv4; never process NTPv3 NTS or downgrade to plain NTP.
+        if req_pkt.version != VERSION_4 {
+            continue
+        }
+
+        let unp_res = try unprotect_nts_request(raw_view, cookie_key)
+        match move unp_res {
+            .Ok((aead_alg, nts_keys, unp)) => {
+                let reply: Packet = handler.handle(unp.packet, receive_ts, info.addr)
+                let want_cookies: u64 = 1u64 + unp.placeholder_count.to_u64()
+                let cookies_res = try mint_fresh_cookies(cookie_key, aead_alg, nts_keys, want_cookies)
+                let new_cookies: Vec<Vec<u8>> = match cookies_res {
+                    .Ok(cs) => cs,
+                    .Err(e) => {
+                        nts_keys.wipe()
+                        fail e
+                    },
+                }
+                let reply_nonce: [u8; 16] = match try random_nonce_16() {
+                    .Ok(rn) => rn,
+                    .Err(e) => {
+                        wipe_cookie_list(mut new_cookies)
+                        nts_keys.wipe()
+                        fail e
+                    },
+                }
+
+                // RFC 8915 §5.5 / §5.7: strictly prevent UDP amplification (`reply_wire.len() <= raw_view.len()`).
+                let req_len: u64 = raw_view.len()
+                let reply_wire_res: Result<Vec<u8>, Error> = loop {
+                    let res = try protect_nts_response(
+                        reply,
+                        nts_keys,
+                        unp.unique_id.view_of(),
+                        new_cookies,
+                        reply_nonce,
+                    )
+                    match res {
+                        .Ok(w) => {
+                            if w.len() <= req_len {
+                                break Result.Ok(move w)
+                            }
+                            if new_cookies.is_empty() {
+                                break Result.Err(.PacketTooLarge { len: w.len(), max_len: req_len })
+                            }
+                            if (try new_cookies.pop()) is .Ok(dropped) {
+                                std.crypto.Wipe.wipe_in_place(mut dropped)
+                            }
+                        },
+                        .Err(e) => break Result.Err(e),
+                    }
+                }
+                std.crypto.Wipe.wipe_in_place(mut reply_nonce)
+                wipe_cookie_list(mut new_cookies)
+                nts_keys.wipe()
+
+                let reply_wire: Vec<u8> = match reply_wire_res {
+                    .Ok(w) => w,
+                    .Err(.PacketTooLarge { .. }) => continue,
+                    .Err(e) => fail e,
+                }
+                send_udp_deadline(
+                    s.fd,
+                    info.addr,
+                    mut s.poller,
+                    mut s.poll_interest,
+                    reply_wire.view_of(),
+                    deadline_ns,
+                )?
+                return true
+            },
+            .Err(_) => {
+                // RFC 8915 §5.7: reply with unauthenticated `NTSN` KoD only when a valid single
+                // Unique Identifier (`>= 32` bytes) is present and response does not amplify.
+                let .Some(uid) = extract_single_nts_unique_id(req_pkt) else { continue }
+                if uid.len() < 32u64 { continue }
+                let kod: Packet = build_kod_reply(req_pkt, .Other { code: "NTSN" })
+                kod.extensions.push(ExtensionField { field_type: EXT_NTS_UNIQUE_ID, body: uid })
+                let kod_wire: Vec<u8> = encode_packet(kod)?
+                if kod_wire.len() > raw_view.len() { continue }
+                send_udp_deadline(
+                    s.fd,
+                    info.addr,
+                    mut s.poller,
+                    mut s.poll_interest,
+                    kod_wire.view_of(),
+                    deadline_ns,
+                )?
+                return true
+            },
+        }
+    }
+}
+
+/// Closes `s`'s persistent poller and bound UDP socket.
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { options: _, fd, poller, poll_interest: _, port: _ } = move s
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
