@@ -16,6 +16,7 @@
 #define BLOOD_PCAP_ERR_NOSYS   (-5) /* ENOSYS / ENOTSUP / EAFNOSUPPORT */
 #define BLOOD_PCAP_ERR_NOMEM   (-6) /* ENOMEM / ENOBUFS */
 #define BLOOD_PCAP_ERR_NETDOWN (-7) /* ENETDOWN / ENETRESET */
+#define BLOOD_PCAP_ERR_CLOSED  (-8) /* closed or invalid generational handle */
 
 #define BLOOD_PCAP_MAX_SNAPLEN 262144u
 

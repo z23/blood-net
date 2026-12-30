@@ -514,3 +514,178 @@ test "encode_ng block list, explicit section_length, 1-byte NgReader streaming, 
     assert got == blocks
 }
 
+test "PCAPNG binary tsresol saturates cleanly without overflow trap or high-bit wrap" {
+    // Regression 1: rel_sec = u64.MAX, exp = 1, nsec = 999_999_999 -> sub >= unit, must saturate to u64.MAX without trapping.
+    let (hi1, lo1): (u32, u32) = timestamp_to_ng_raw(
+        Timestamp { sec: std.u64.MAX, nsec: 999_999_999u32 },
+        .Binary { exp: 1u8 },
+        0i64,
+    )
+    assert hi1 == 0xffff_ffffu32 && lo1 == 0xffff_ffffu32
+
+    // Regression 2: exp = 34 with modern Unix timestamp (~2^30.7 > max_rel = 2^30 - 1) must saturate instead of wrapping high bits!
+    let (hi2, lo2): (u32, u32) = timestamp_to_ng_raw(
+        Timestamp { sec: 1_766_800_000u64, nsec: 500_000_000u32 },
+        .Binary { exp: 34u8 },
+        0i64,
+    )
+    assert hi2 == 0xffff_ffffu32 && lo2 == 0xffff_ffffu32
+
+    // Exact boundary check: rel_sec == max_rel with sub < unit fits exactly; with sub >= unit saturates to u64.MAX.
+    let max_rel_1: u64 = std.u64.MAX >> 1u64
+    let (hi3, lo3): (u32, u32) = timestamp_to_ng_raw(
+        Timestamp { sec: max_rel_1, nsec: 500_000_000u32 },
+        .Binary { exp: 1u8 },
+        0i64,
+    )
+    assert hi3 == 0xffff_ffffu32 && lo3 == 0xffff_ffffu32 // (max_rel_1 << 1) | 1 == u64.MAX
+    let (hi4, lo4): (u32, u32) = timestamp_to_ng_raw(
+        Timestamp { sec: max_rel_1, nsec: 999_999_999u32 },
+        .Binary { exp: 1u8 },
+        0i64,
+    )
+    assert hi4 == 0xffff_ffffu32 && lo4 == 0xffff_ffffu32 // saturated, no wrap to 0!
+
+    // End-to-end encode/decode with exp = 34 modern timestamp saturates monotonically instead of wrapping backwards.
+    let w: NgWriter = NgWriter.new()
+    w.write_section_header(SectionHeader { endianness: .Little })?
+    let if0: u32 = w.write_interface(InterfaceDescription { tsresol: .Binary { exp: 34u8 } })?
+    w.write_packet(PacketRecord {
+        ts_sec: 1_766_800_000u64,
+        ts_nsec: 123_456_789u32,
+        orig_len: 4u32,
+        data: [1, 2, 3, 4],
+        interface_id: if0,
+    })?
+    let dec: NgFile = decode_ng(w.into_vec().view_of())?
+    let pkts: Vec<PacketRecord> = dec.packets()
+    assert pkts.len() == 1u64
+    assert pkts[0].ts_sec == (std.u64.MAX >> 34u64)
+}
+
+test "decode_ng handles thousands of blocks in O(N) time and rejects trailing partial bytes" {
+    let w: NgWriter = NgWriter.new()
+    w.write_section_header(SectionHeader { endianness: .Little })?
+    let if0: u32 = w.write_interface(InterfaceDescription { tsresol: .Decimal { exp: 9u8 } })?
+    for i in 0..2_000u64 {
+        w.write_packet(PacketRecord {
+            ts_sec: 1_766_800_000u64 + i,
+            ts_nsec: (i * 1000u64).to_u32(),
+            orig_len: 8u32,
+            data: sample_frame((i & 0xffu64).to_u8(), 8u64),
+            interface_id: if0,
+        })?
+    }
+    let wire: Vec<u8> = w.into_vec()
+    let decoded: NgFile = decode_ng(wire.view_of())?
+    let pkts: Vec<PacketRecord> = decoded.packets()
+    assert pkts.len() == 2_000u64
+    assert pkts[0].ts_sec == 1_766_800_000u64
+    assert pkts[1_999].ts_sec == 1_766_801_999u64
+
+    // Trailing partial bytes must still fail `.Truncated`.
+    let partial: Vec<u8> = wire.clone()
+    partial.push(0x06u8)
+    partial.push(0x00u8)
+    assert (try decode_ng(partial.view_of())) is .Err(.Truncated)
+}
+
+test "encoder and decoder strict validation: classic ts_nsec, SPB snaplen, incl_len > orig_len, decode_auto_with_limit" {
+    // 1. Classic PCAP encoder rejects ts_nsec >= 1_000_000_000.
+    let hdr_us: ClassicHeader = ClassicHeader { precision: .Microsecond }
+    let hdr_ns: ClassicHeader = ClassicHeader { precision: .Nanosecond }
+    let bad_ts_pkt: PacketRecord = PacketRecord {
+        ts_sec: 100u64,
+        ts_nsec: 1_000_000_000u32,
+        orig_len: 4u32,
+        data: [1, 2, 3, 4],
+        interface_id: 0u32,
+    }
+    assert (try encode_classic_packet(hdr_us, bad_ts_pkt)) is .Err(.ValueTooLarge)
+    assert (try encode_classic_packet(hdr_ns, bad_ts_pkt)) is .Err(.ValueTooLarge)
+    let bad_ts_pkt2: PacketRecord = PacketRecord {
+        ts_sec: 100u64,
+        ts_nsec: 2_500_000_000u32,
+        orig_len: 4u32,
+        data: [1, 2, 3, 4],
+        interface_id: 0u32,
+    }
+    assert (try encode_classic(hdr_ns, [bad_ts_pkt2])) is .Err(.ValueTooLarge)
+
+    // 2. NgWriter.write_simple_packet validates data.len() against interfaces[0].snaplen.
+    let w_spb: NgWriter = NgWriter.new()
+    w_spb.write_section_header(SectionHeader { endianness: .Little })?
+    let _ = w_spb.write_interface(InterfaceDescription { snaplen: 20u32 })?
+    // orig_len=50 with snaplen=20 requires data.len()==20
+    assert (try w_spb.write_simple_packet(SimplePacket { orig_len: 50u32, data: sample_frame(1u8, 50u64) }))
+        is .Err(.BadPacketLength { captured: 50u32, orig: 20u32 })
+    assert (try w_spb.write_simple_packet(SimplePacket { orig_len: 50u32, data: sample_frame(1u8, 10u64) }))
+        is .Err(.BadPacketLength { captured: 10u32, orig: 20u32 })
+    // orig_len=12 with snaplen=20 requires data.len()==12
+    assert (try w_spb.write_simple_packet(SimplePacket { orig_len: 12u32, data: sample_frame(1u8, 10u64) }))
+        is .Err(.BadPacketLength { captured: 10u32, orig: 12u32 })
+    w_spb.write_simple_packet(SimplePacket { orig_len: 50u32, data: sample_frame(1u8, 20u64) })?
+    w_spb.write_simple_packet(SimplePacket { orig_len: 12u32, data: sample_frame(2u8, 12u64) })?
+    let spb_dec: NgFile = decode_ng(w_spb.into_vec().view_of())?
+    assert spb_dec.packets().len() == 2u64
+
+    // snaplen=0 (unlimited) requires data.len()==orig_len
+    let w_spb0: NgWriter = NgWriter.new()
+    w_spb0.write_section_header(SectionHeader { endianness: .Little })?
+    let _ = w_spb0.write_interface(InterfaceDescription { snaplen: 0u32 })?
+    assert (try w_spb0.write_simple_packet(SimplePacket { orig_len: 10u32, data: sample_frame(1u8, 8u64) }))
+        is .Err(.BadPacketLength { captured: 8u32, orig: 10u32 })
+
+    // 3. Classic PCAP decoder rejects incl_len > orig_len (both batch and streaming).
+    let bad_classic: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_classic.push_bytes(encode_classic_header(hdr_us).view_of())
+    // ts_sec=1, ts_usec=0, incl_len=8, orig_len=4 + 8 payload bytes
+    bad_classic.push_bytes([1, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 4, 0, 0, 0])
+    bad_classic.push_bytes([0, 1, 2, 3, 4, 5, 6, 7])
+    let bad_classic_vec: Vec<u8> = bad_classic.into_vec()
+    assert (try decode_classic(bad_classic_vec.view_of())) is .Err(.BadPacketLength { captured: 8u32, orig: 4u32 })
+    let cr: ClassicReader = ClassicReader.new()
+    cr.push(bad_classic_vec.view_of())?
+    assert (try cr.next_packet()) is .Err(.BadPacketLength { captured: 8u32, orig: 4u32 })
+
+    // 4. PCAPNG EPB decoder rejects captured_len > orig_len (both batch and streaming).
+    let w_epb: NgWriter = NgWriter.new()
+    w_epb.write_section_header(SectionHeader { endianness: .Little })?
+    let epb_if: u32 = w_epb.write_interface(InterfaceDescription {})?
+    w_epb.write_packet(PacketRecord {
+        ts_sec: 1u64,
+        ts_nsec: 0u32,
+        orig_len: 8u32,
+        data: [0, 1, 2, 3, 4, 5, 6, 7],
+        interface_id: epb_if,
+    })?
+    let bad_epb: Vec<u8> = w_epb.into_vec()
+    // Minimal SHB=28, minimal IDB=20 -> EPB starts at 48; orig_len is at 48 + 8 + 16 = 72
+    bad_epb[72] = 4u8
+    assert (try decode_ng(bad_epb.view_of())) is .Err(.BadPacketLength { captured: 8u32, orig: 4u32 })
+    let nr: NgReader = NgReader.new()
+    nr.push(bad_epb.view_of())?
+    assert nr.next_block()? is .Some(.SectionHeader(_))
+    assert nr.next_block()? is .Some(.InterfaceDescription(_))
+    assert (try nr.next_block()) is .Err(.BadPacketLength { captured: 8u32, orig: 4u32 })
+
+    // 5. decode_auto_with_limit scales max_block_len when max_packet_len > DEFAULT_MAX_BLOCK_LEN (and saturates u32.MAX safely).
+    let big_len: u64 = DEFAULT_MAX_BLOCK_LEN.to_u64() + 64u64
+    let w_big: NgWriter = NgWriter.new()
+    w_big.write_section_header(SectionHeader { endianness: .Little })?
+    let big_if: u32 = w_big.write_interface(InterfaceDescription { snaplen: 0u32 })?
+    w_big.write_packet(PacketRecord {
+        ts_sec: 10u64,
+        ts_nsec: 0u32,
+        orig_len: big_len.to_u32(),
+        data: Vec.filled(big_len, 0x5au8),
+        interface_id: big_if,
+    })?
+    let big_wire: Vec<u8> = w_big.into_vec()
+    let big_cap: CaptureFile = decode_auto_with_limit(big_wire.view_of(), big_len.to_u32())?
+    assert big_cap.packets().len() == 1u64
+    assert big_cap.packets()[0].data.len() == big_len
+    let max_cap: CaptureFile = decode_auto_with_limit(big_wire.view_of(), std.u32.MAX)?
+    assert max_cap.packets().len() == 1u64
+}
+

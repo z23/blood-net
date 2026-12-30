@@ -14,7 +14,7 @@
 #endif
 
 /* TEMPORARY SHIM (anomalyco/blood#3972, GAP-NET-06): Windows Wintun gap stub. */
-int32_t blood_tuntap_open(
+int64_t blood_tuntap_open(
     uint8_t mode,
     const uint8_t *name_ptr,
     size_t name_len,
@@ -28,19 +28,17 @@ int32_t blood_tuntap_open(
     (void)out_name_buf;
     (void)out_name_cap;
     (void)out_name_len;
-    return -ENOSYS;
+    return -(int64_t)ENOSYS;
 }
 
 /* TEMPORARY SHIM (anomalyco/blood#3972, GAP-NET-06): Windows Wintun gap stub. */
 int64_t blood_tuntap_read(
-    int32_t fd,
-    uint8_t mode,
+    int64_t handle,
     uint8_t *buf_ptr,
     size_t buf_cap,
     int32_t timeout_ms
 ) {
-    (void)fd;
-    (void)mode;
+    (void)handle;
     (void)buf_ptr;
     (void)buf_cap;
     (void)timeout_ms;
@@ -49,18 +47,22 @@ int64_t blood_tuntap_read(
 
 /* TEMPORARY SHIM (anomalyco/blood#3972, GAP-NET-06): Windows Wintun gap stub. */
 int64_t blood_tuntap_write(
-    int32_t fd,
-    uint8_t mode,
+    int64_t handle,
     const uint8_t *buf_ptr,
     size_t buf_len,
     int32_t timeout_ms
 ) {
-    (void)fd;
-    (void)mode;
+    (void)handle;
     (void)buf_ptr;
     (void)buf_len;
     (void)timeout_ms;
     return -(int64_t)ENOSYS;
+}
+
+/* TEMPORARY SHIM (anomalyco/blood#3972, GAP-NET-06): Windows Wintun gap stub. */
+int32_t blood_tuntap_raw_fd(int64_t handle) {
+    (void)handle;
+    return -ENOSYS;
 }
 
 /* TEMPORARY SHIM (anomalyco/blood#3972, GAP-NET-06): Windows Wintun gap stub. */
@@ -71,7 +73,7 @@ int32_t blood_tuntap_mtu(const uint8_t *name_ptr, size_t name_len) {
 }
 
 /* TEMPORARY SHIM (anomalyco/blood#3972, GAP-NET-06): Windows Wintun gap stub. */
-int32_t blood_tuntap_close(int32_t fd) {
-    (void)fd;
+int32_t blood_tuntap_close(int64_t handle) {
+    (void)handle;
     return -ENOSYS;
 }
