@@ -1,4 +1,5 @@
-/// Deterministic sans-I/O BGP-4 finite state machine (RFC 4271 §8) and RFC 4271 §9.1.2
+/// Deterministic sans-I/O BGP-4 finite state machine (RFC 4271 §8, RFC 4724 GR, RFC 9494 LLGR,
+/// RFC 4271 §6.8 collision resolution), RFC 4456 Route Reflection, and RFC 4271 §9.1.2
 /// best-path decision comparator (`namespace net.bgp`). Pure `needs {}`, zero FFI.
 namespace net.bgp
 
@@ -13,6 +14,37 @@ pub enum SessionState {
     Established,
 }
 
+/// RFC 4271 §6.8 TCP connection collision resolution action.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum CollisionAction {
+    /// Keep the existing connection and close the incoming connection with `CEASE_COLLISION`.
+    KeepExisting,
+    /// Close the existing connection with `CEASE_COLLISION` and keep the incoming connection.
+    ReplaceWithIncoming,
+}
+
+/// Resolves an RFC 4271 §6.8 BGP connection collision between an existing and incoming connection.
+/// If either connection is already `Established`, keep the `Established` one; otherwise the peer
+/// with the higher 32-bit BGP Identifier keeps the connection it initiated (local active wins when
+/// `local_bgp_id > peer_bgp_id`, remote incoming wins when `peer_bgp_id > local_bgp_id`).
+pub fn resolve_collision(
+    local_bgp_id: std.sys.Ipv4Addr,
+    peer_bgp_id: std.sys.Ipv4Addr,
+    existing_state: SessionState,
+    existing_is_outbound: bool,
+) -> CollisionAction {
+    if existing_state is .Established {
+        return .KeepExisting
+    }
+    let local_bits: u32 = ipv4_bits(local_bgp_id)
+    let peer_bits: u32 = ipv4_bits(peer_bgp_id)
+    if existing_is_outbound {
+        if local_bits > peer_bits { .KeepExisting } else { .ReplaceWithIncoming }
+    } else {
+        if peer_bits > local_bits { .KeepExisting } else { .ReplaceWithIncoming }
+    }
+}
+
 /// Local BGP peer session configuration.
 @derive(std.Eq, std.Show)
 pub struct SessionConfig {
@@ -20,12 +52,20 @@ pub struct SessionConfig {
     pub peer_asn: u32,
     pub local_bgp_id: std.sys.Ipv4Addr,
     pub hold_time: u16 = 90,
+    /// RFC 4271 §8.2.2 ConnectRetryTimer interval in seconds (used in `Active -> Connect`).
+    pub connect_retry_secs: u16 = 30,
     pub families: Vec<AddressFamily> = [AddressFamily { afi: .Ipv4, safi: .Unicast }],
     pub enable_four_byte_asn: bool = true,
     pub enable_route_refresh: bool = true,
     pub enable_enhanced_rr: bool = true,
     pub enable_extended_message: bool = false,
     pub add_path: Vec<AddPathFamily> = [],
+    /// Optional RFC 4724 Graceful Restart restart time (`> 0` advertises GR capability).
+    pub graceful_restart_time: u16 = 0,
+    pub graceful_restart_state: bool = false,
+    pub graceful_restart_families: Vec<GracefulRestartFamily> = [],
+    /// Optional RFC 9494 Long-Lived Graceful Restart per-family capabilities.
+    pub llgr_families: Vec<LlgrFamily> = [],
 }
 
 /// Capabilities and timers negotiated upon entering `Established`.
@@ -42,6 +82,21 @@ pub struct NegotiatedSession {
     pub families: Vec<AddressFamily>,
     pub add_path_tx: Vec<AddressFamily>,
     pub add_path_rx: Vec<AddressFamily>,
+    pub peer_graceful_restart_time: u16 = 0,
+    pub peer_graceful_restart_families: Vec<GracefulRestartFamily> = [],
+    pub peer_llgr_families: Vec<LlgrFamily> = [],
+}
+
+/// Builds a [[DecodeOptions]] matching a negotiated BGP session.
+pub fn NegotiatedSession.decode_options(neg: NegotiatedSession) -> DecodeOptions {
+    let ap4: bool = has_family(neg.add_path_rx, AddressFamily { afi: .Ipv4, safi: .Unicast })
+    let ap6: bool = has_family(neg.add_path_rx, AddressFamily { afi: .Ipv6, safi: .Unicast })
+    DecodeOptions {
+        four_byte_asn: neg.four_byte_asn,
+        add_path_ipv4: ap4,
+        add_path_ipv6: ap6,
+        extended_message: neg.extended_message,
+    }
 }
 
 /// Output action emitted by [[Fsm]] for the caller's transport layer to execute.
@@ -51,9 +106,56 @@ pub enum FsmAction {
     StateChanged { from: SessionState, to: SessionState },
     PeerEstablished(NegotiatedSession),
     ReceivedUpdate(Message),
+    ReceivedEndOfRib(AddressFamily),
     ReceivedRouteRefresh { afi: Afi, safi: Safi, subtype: u8 },
     ReceivedNotification { code: u8, subcode: u8, data: Vec<u8> },
+    /// Signals the transport to preserve stale routes for `stale_timeout_ms` under RFC 4724 GR / RFC 9494 LLGR.
+    PreserveStaleRoutes { families: Vec<AddressFamily>, stale_timeout_ms: u64 },
+    /// Signals the transport to flush any stale routes retained from a prior Graceful Restart.
+    FlushStaleRoutes(AddressFamily),
+    /// Requests a new outbound TCP dial (after `ConnectRetryTimer` fires in `Active`).
+    Reconnect,
     CloseConnection,
+}
+
+/// Returns `Some(family)` when `msg` is an RFC 4724 §2 End-of-RIB (EoR) marker UPDATE.
+pub fn is_eor_update(msg: Message) -> Option<AddressFamily> {
+    let .Update { withdrawn, attrs, nlri } = msg else { return .None }
+    if !withdrawn.is_empty() || !nlri.is_empty() { return .None }
+    if attrs.is_empty() {
+        return .Some(AddressFamily { afi: .Ipv4, safi: .Unicast })
+    }
+    if attrs.len() == 1 {
+        match attrs[0] {
+            .MpUnreachNlri { afi, safi, withdrawn: w } => {
+                if w.is_empty() { return .Some(AddressFamily { afi, safi }) }
+            },
+            .MpUnreachRaw { afi, safi, raw_withdrawn } => {
+                if raw_withdrawn.is_empty() { return .Some(AddressFamily { afi, safi }) }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+/// Builds an RFC 4724 §2 End-of-RIB (EoR) marker UPDATE for `family`.
+pub fn build_eor_update(family: AddressFamily) -> Message {
+    if family.afi is .Ipv4 && family.safi is .Unicast {
+        return .Update { withdrawn: [], attrs: [], nlri: [] }
+    }
+    if (family.afi is .Ipv4 | .Ipv6) && (family.safi is .Unicast | .Multicast) {
+        return .Update {
+            withdrawn: [],
+            attrs: [.MpUnreachNlri { afi: family.afi, safi: family.safi, withdrawn: [] }],
+            nlri: [],
+        }
+    }
+    .Update {
+        withdrawn: [],
+        attrs: [.MpUnreachRaw { afi: family.afi, safi: family.safi, raw_withdrawn: [] }],
+        nlri: [],
+    }
 }
 
 /// Deterministic sans-I/O BGP-4 peer state machine.
@@ -61,8 +163,12 @@ pub struct Fsm {
     pub config: SessionConfig,
     pub state: SessionState,
     pub negotiated: Option<NegotiatedSession>,
+    pub eor_received: Vec<AddressFamily>,
     priv last_rx_ms: u64,
     priv last_tx_ms: u64,
+    priv connect_retry_at_ms: u64,
+    priv gr_stale_until_ms: Option<u64>,
+    priv gr_stale_families: Vec<AddressFamily>,
 }
 
 pub fn Fsm.new(config: SessionConfig) -> Fsm {
@@ -70,8 +176,12 @@ pub fn Fsm.new(config: SessionConfig) -> Fsm {
         config: config.clone(),
         state: .Idle,
         negotiated: .None,
+        eor_received: [],
         last_rx_ms: 0,
         last_tx_ms: 0,
+        connect_retry_at_ms: 0,
+        gr_stale_until_ms: .None,
+        gr_stale_families: [],
     }
 }
 
@@ -104,6 +214,16 @@ pub fn Fsm.build_open(fsm: Fsm) -> Message {
     if fsm.config.add_path.len() > 0 {
         caps.push(.AddPath(fsm.config.add_path.clone()))
     }
+    if fsm.config.graceful_restart_time > 0u16 || !fsm.config.graceful_restart_families.is_empty() {
+        caps.push(.GracefulRestart {
+            restart_state: fsm.config.graceful_restart_state,
+            restart_time: fsm.config.graceful_restart_time,
+            families: fsm.config.graceful_restart_families.clone(),
+        })
+    }
+    if !fsm.config.llgr_families.is_empty() {
+        caps.push(.LongLivedGracefulRestart(fsm.config.llgr_families.clone()))
+    }
     let open_asn: u16 = if fsm.config.local_asn > 65535 { AS_TRANS } else { fsm.config.local_asn.to_u16() }
     .Open {
         version: 4,
@@ -123,6 +243,17 @@ pub fn Fsm.start(mut fsm: Fsm) -> Vec<FsmAction> {
     out
 }
 
+/// Handles a failed outbound TCP connect attempt (`Connect -> Active`, arming `ConnectRetryTimer`).
+pub fn Fsm.connect_failed(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
+    let out: Vec<FsmAction> = []
+    if fsm.state is .Connect {
+        let retry_secs: u64 = if fsm.config.connect_retry_secs == 0u16 { 30u64 } else { fsm.config.connect_retry_secs.to_u64() }
+        fsm.connect_retry_at_ms = std.u64.saturating_add(now_ms, retry_secs * 1000u64)
+        fsm.transition(.Active, mut out)
+    }
+    out
+}
+
 /// Handles TCP connection established: sends `OPEN` and enters `OpenSent`.
 pub fn Fsm.tcp_connected(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
     let out: Vec<FsmAction> = []
@@ -130,14 +261,40 @@ pub fn Fsm.tcp_connected(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
     let open_msg: Message = fsm.build_open()
     fsm.last_rx_ms = now_ms
     fsm.last_tx_ms = now_ms
+    fsm.eor_received = []
     out.push(.Send(open_msg))
     fsm.transition(.OpenSent, mut out)
     out
 }
 
-/// Handles TCP transport loss: clears negotiated state and returns to `Idle`.
+/// Handles TCP transport loss: emits `PreserveStaleRoutes` when RFC 4724 Graceful Restart was
+/// negotiated with the peer, clears negotiated state, and returns to `Idle`.
 pub fn Fsm.tcp_disconnected(mut fsm: Fsm) -> Vec<FsmAction> {
+    fsm.tcp_disconnected_at(0)
+}
+
+/// Handles TCP transport loss at monotonic timestamp `now_ms`, arming RFC 4724 / RFC 9494 stale
+/// route preservation timers when the peer advertised Graceful Restart.
+pub fn Fsm.tcp_disconnected_at(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
     let out: Vec<FsmAction> = []
+    if fsm.state is .Established && fsm.negotiated is .Some(neg) && neg.peer_graceful_restart_time > 0u16 {
+        let stale_fams: Vec<AddressFamily> = []
+        for i in 0..neg.peer_graceful_restart_families.len() {
+            let f: AddressFamily = AddressFamily {
+                afi: neg.peer_graceful_restart_families[i].afi,
+                safi: neg.peer_graceful_restart_families[i].safi,
+            }
+            if has_family(neg.families, f) && !has_family(stale_fams, f) {
+                stale_fams.push(f)
+            }
+        }
+        if !stale_fams.is_empty() {
+            let gr_ms: u64 = neg.peer_graceful_restart_time.to_u64() * 1000u64
+            fsm.gr_stale_families = stale_fams.clone()
+            fsm.gr_stale_until_ms = .Some(std.u64.saturating_add(now_ms, gr_ms))
+            out.push(.PreserveStaleRoutes { families: stale_fams, stale_timeout_ms: gr_ms })
+        }
+    }
     fsm.negotiated = .None
     fsm.transition(.Idle, mut out)
     out
@@ -150,6 +307,8 @@ pub fn Fsm.shutdown(mut fsm: Fsm, code: u8, subcode: u8) -> Vec<FsmAction> {
         out.push(.Send(.Notification { code, subcode, data: [] }))
     }
     fsm.negotiated = .None
+    fsm.gr_stale_until_ms = .None
+    fsm.gr_stale_families = []
     out.push(.CloseConnection)
     fsm.transition(.Idle, mut out)
     out
@@ -160,6 +319,16 @@ priv fn has_family(list: Vec<AddressFamily>, fam: AddressFamily) -> bool {
         if list[i] == fam { return true }
     }
     false
+}
+
+priv fn remove_family(mut list: Vec<AddressFamily>, fam: AddressFamily) -> bool {
+    let kept: Vec<AddressFamily> = Vec.with_capacity(list.len())
+    let found: bool = false
+    for i in 0..list.len() {
+        if list[i] == fam { found = true } else { kept.push(list[i]) }
+    }
+    list = kept
+    found
 }
 
 @derive(Copy)
@@ -190,6 +359,9 @@ priv fn negotiate_open(
     let peer_ext: bool = false
     let peer_fams: Vec<AddressFamily> = []
     let peer_ap: Vec<AddPathFamily> = []
+    let peer_gr_time: u16 = 0u16
+    let peer_gr_fams: Vec<GracefulRestartFamily> = []
+    let peer_llgr_fams: Vec<LlgrFamily> = []
 
     for i in 0..peer_caps.len() {
         match peer_caps[i] {
@@ -203,6 +375,13 @@ priv fn negotiate_open(
             },
             .AddPath(aps) => {
                 for j in 0..aps.len() { peer_ap.push(aps[j]) }
+            },
+            .GracefulRestart { restart_time, families, .. } => {
+                peer_gr_time = restart_time
+                for j in 0..families.len() { peer_gr_fams.push(families[j]) }
+            },
+            .LongLivedGracefulRestart(llgrs) => {
+                for j in 0..llgrs.len() { peer_llgr_fams.push(llgrs[j]) }
             },
             _ => (),
         }
@@ -266,6 +445,9 @@ priv fn negotiate_open(
         families: common_fams,
         add_path_tx,
         add_path_rx,
+        peer_graceful_restart_time: peer_gr_time,
+        peer_graceful_restart_families: peer_gr_fams,
+        peer_llgr_families: peer_llgr_fams,
     }
 }
 
@@ -328,7 +510,20 @@ pub fn Fsm.on_message(mut fsm: Fsm, msg: Message, now_ms: u64) -> Vec<FsmAction>
         .Update { .. } => {
             if fsm.state is .Established {
                 fsm.last_rx_ms = now_ms
-                out.push(.ReceivedUpdate(msg.clone()))
+                if is_eor_update(msg) is .Some(fam) {
+                    if !has_family(fsm.eor_received, fam) {
+                        fsm.eor_received.push(fam)
+                    }
+                    out.push(.ReceivedEndOfRib(fam))
+                    if remove_family(mut fsm.gr_stale_families, fam) {
+                        out.push(.FlushStaleRoutes(fam))
+                        if fsm.gr_stale_families.is_empty() {
+                            fsm.gr_stale_until_ms = .None
+                        }
+                    }
+                } else {
+                    out.push(.ReceivedUpdate(msg.clone()))
+                }
             } else {
                 out.push(.Send(.Notification { code: NOTIF_FSM_ERROR, subcode: 0, data: [] }))
                 fsm.negotiated = .None
@@ -353,9 +548,27 @@ pub fn Fsm.on_message(mut fsm: Fsm, msg: Message, now_ms: u64) -> Vec<FsmAction>
 
 priv const OPEN_SENT_INITIAL_HOLD_SECS: u16 = 240
 
-/// Advances hold and keepalive timers at monotonic timestamp `now_ms`.
+/// Advances hold, keepalive, Active ConnectRetry, and Graceful Restart stale timers at `now_ms`.
 pub fn Fsm.on_tick(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
     let out: Vec<FsmAction> = []
+
+    // Flush any Graceful Restart stale routes whose restart timer has expired.
+    if fsm.gr_stale_until_ms is .Some(deadline) && now_ms >= deadline {
+        for i in 0..fsm.gr_stale_families.len() {
+            out.push(.FlushStaleRoutes(fsm.gr_stale_families[i]))
+        }
+        fsm.gr_stale_families = []
+        fsm.gr_stale_until_ms = .None
+    }
+
+    if fsm.state is .Active {
+        if now_ms >= fsm.connect_retry_at_ms {
+            fsm.transition(.Connect, mut out)
+            out.push(.Reconnect)
+        }
+        return out
+    }
+
     if !(fsm.state is .OpenSent | .OpenConfirm | .Established) { return out }
     // RFC 4271 §8: in OpenSent (before OPEN received), HoldTimer runs with a fixed large initial value (240s).
     let (hold_s, ka_s): (u16, u16) = match fsm.negotiated {
@@ -380,6 +593,64 @@ pub fn Fsm.on_tick(mut fsm: Fsm, now_ms: u64) -> Vec<FsmAction> {
         }
     }
     out
+}
+
+/// RFC 4456 Route Reflector peer classification.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ReflectorPeerRole {
+    Client,
+    NonClient,
+}
+
+/// Applies RFC 4456 Route Reflection checks & attribute updates when reflecting an iBGP `UPDATE`:
+/// - Enforces non-client -> non-client reflection prohibition (at least one side must be a client).
+/// - Rejects loops where `ORIGINATOR_ID == local_bgp_id` or `CLUSTER_LIST` already contains `cluster_id`.
+/// - Sets `ORIGINATOR_ID` to `from_peer_bgp_id` if absent and prepends `cluster_id` to `CLUSTER_LIST`.
+/// Returns `.None` if the update must not be reflected (loop detected or non-client to non-client).
+pub fn reflect_update(
+    upd: Message,
+    local_bgp_id: std.sys.Ipv4Addr,
+    cluster_id: std.sys.Ipv4Addr,
+    from_peer_bgp_id: std.sys.Ipv4Addr,
+    from_role: ReflectorPeerRole,
+    to_role: ReflectorPeerRole,
+) -> Option<Message> {
+    if from_role == .NonClient && to_role == .NonClient { return .None }
+    let .Update { withdrawn, attrs, nlri } = upd else { return .None }
+    let has_orig: bool = false
+    let has_cluster: bool = false
+    let new_attrs: Vec<PathAttr> = Vec.with_capacity(attrs.len() + 2)
+    for i in 0..attrs.len() {
+        match attrs[i] {
+            .OriginatorId(oid) => {
+                if oid == local_bgp_id { return .None }
+                has_orig = true
+                new_attrs.push(.OriginatorId(oid))
+            },
+            .ClusterList(cl) => {
+                for j in 0..cl.len() {
+                    if cl[j] == cluster_id { return .None }
+                }
+                has_cluster = true
+                let updated: Vec<std.sys.Ipv4Addr> = Vec.with_capacity(cl.len() + 1)
+                updated.push(cluster_id)
+                for j in 0..cl.len() { updated.push(cl[j]) }
+                new_attrs.push(.ClusterList(updated))
+            },
+            other => new_attrs.push(other.clone()),
+        }
+    }
+    let has_reach: bool = !nlri.is_empty()
+    if !has_reach {
+        for i in 0..attrs.len() {
+            if attrs[i] is .MpReachNlri { .. } | .MpReachRaw { .. } { has_reach = true }
+        }
+    }
+    if has_reach {
+        if !has_orig { new_attrs.push(.OriginatorId(from_peer_bgp_id)) }
+        if !has_cluster { new_attrs.push(.ClusterList([cluster_id])) }
+    }
+    .Some(.Update { withdrawn: withdrawn.clone(), attrs: new_attrs, nlri: nlri.clone() })
 }
 
 /// Computes the RFC 4271 §9.1.2.2(a) + RFC 5065 AS_PATH hop count
@@ -412,6 +683,27 @@ pub fn first_neighbor_asn(segs: Vec<AsSegment>) -> Option<u32> {
         }
     }
     .None
+}
+
+@derive(std.Eq, Copy)
+priv enum NeighborForMed {
+    LocalOrigin,
+    PeerAsn(u32),
+    AsSet,
+}
+
+priv fn neighbor_for_med(segs: Vec<AsSegment>) -> NeighborForMed {
+    for i in 0..segs.len() {
+        match segs[i].kind {
+            .AsSequence => {
+                if segs[i].asns.len() > 0 { return .PeerAsn(segs[i].asns[0]) }
+            },
+            .AsSet => return .AsSet,
+            .AsConfedSequence => (),
+            .AsConfedSet => (),
+        }
+    }
+    .LocalOrigin
 }
 
 /// Candidate BGP route metadata for RFC 4271 §9.1.2 + RFC 4456 best-path tie-breaking.
@@ -471,8 +763,14 @@ pub fn compare_best_path(a: RouteCandidate, b: RouteCandidate, always_compare_me
     if oa != ob {
         return if oa < ob { -1 } else { 1 }
     }
-    // 4. Lowest MED (when from the same neighboring AS or always_compare_med is set).
-    let same_nbr: bool = always_compare_med || first_neighbor_asn(a.as_path) == first_neighbor_asn(b.as_path)
+    // 4. Lowest MED (RFC 4271 §9.1.2.2(c): never compare across routes starting with AS_SET unless always_compare_med).
+    let na: NeighborForMed = neighbor_for_med(a.as_path)
+    let nb: NeighborForMed = neighbor_for_med(b.as_path)
+    let same_nbr: bool = always_compare_med || match (na, nb) {
+        (.PeerAsn(x), .PeerAsn(y)) => x == y,
+        (.LocalOrigin, .LocalOrigin) => true,
+        _ => false,
+    }
     if same_nbr && a.med != b.med {
         return if a.med < b.med { -1 } else { 1 }
     }

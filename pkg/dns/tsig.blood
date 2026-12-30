@@ -1,12 +1,20 @@
-/// RFC 8945 DNS Secret Key Transaction Authentication (TSIG) signing and constant-time
-/// verification (`namespace net.dns`). Pure `needs {}`, zero FFI.
+/// RFC 8945 DNS Secret Key Transaction Authentication (TSIG) signing, constant-time
+/// verification, BADTIME handling, and §5.3.1 multi-message TCP chaining (`namespace net.dns`).
+/// Pure `needs {}`, zero FFI.
 namespace net.dns
 
-/// RFC 8945 §5.3.2 TSIG error codes that appear in unsigned (`MAC Size = 0`) server error responses.
+/// RFC 8945 §5.3.2 TSIG error codes.
 pub const TSIG_ERROR_BADSIG: u16 = 16
 pub const TSIG_ERROR_BADKEY: u16 = 17
 pub const TSIG_ERROR_BADTIME: u16 = 18
 pub const TSIG_ERROR_BADTRUNC: u16 = 22
+
+/// RFC 8945 §5.3.1 maximum consecutive unsigned intermediate messages allowed in a multi-message
+/// TCP transfer (such as AXFR/IXFR) before a TSIG record is required.
+pub const TSIG_MAX_UNSIGNED_INTERMEDIATE: u64 = 100
+
+/// Cap on accumulated unsigned intermediate wire bytes inside a [[TsigChainVerifier]] (16 MiB).
+priv const TSIG_CHAIN_MAX_PENDING_BYTES: u64 = 16_777_216
 
 /// Supported RFC 8945 TSIG HMAC algorithms.
 @derive(std.Eq, std.Hash, std.Show, Copy)
@@ -53,6 +61,10 @@ pub struct TsigKey {
     pub name: str,
     pub algorithm: TsigAlgorithm = .HmacSha256,
     pub secret: Vec<u8>,
+}
+
+priv fn clone_tsig_key(k: TsigKey) -> TsigKey {
+    TsigKey { name: k.name.clone(), algorithm: k.algorithm, secret: k.secret.clone() }
 }
 
 priv fn tsig_hmac_md5(key: [u8], data: [u8]) -> Vec<u8> {
@@ -121,13 +133,49 @@ priv fn build_tsig_digest_input(
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Signs DNS message `msg` with RFC 8945 TSIG and returns `(signed_wire_bytes, mac)`.
-/// Pass `request_mac = .Some(mac)` when signing a response to a TSIG-signed request.
-pub fn sign_tsig_message(
+priv fn build_tsig_chain_digest_input(
+    prior_mac: [u8],
+    pending_unsigned: [u8],
+    current_unsigned: [u8],
+    time_signed: u64,
+    fudge: u16,
+) -> Vec<u8> fails { Error } {
+    if prior_mac.len() > 65535 { fail .BadTsig }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        2 + prior_mac.len() + pending_unsigned.len() + current_unsigned.len() + 8,
+    )
+    // RFC 8945 §5.3.1: Prior MAC + all intermediate unsigned messages + current message + Timers.
+    out.push_u16_be(prior_mac.len().to_u16())
+    out.push_bytes(prior_mac)
+    out.push_bytes(pending_unsigned)
+    out.push_bytes(current_unsigned)
+    push_u48_be(time_signed, mut out)
+    out.push_u16_be(fudge)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn append_tsig_record(unsigned: Vec<u8>, tsig_rec: Record) -> Vec<u8> fails { Error } {
+    let rec_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    encode_record(tsig_rec, mut rec_buf)?
+    let total: u64 = unsigned.len() + rec_buf.len()
+    if total > 65535 { fail .PacketTooLarge }
+    let out: Vec<u8> = Vec.with_capacity(total)
+    for i in 0..unsigned.len() { out.push(unsigned[i]) }
+    let arcount: u16 = std.bytes.load_u16_be(out.view_of(), 10)
+    if arcount == 65535u16 { fail .PacketTooLarge }
+    std.bytes.store_u16_be_slice(mut out.slice_mut(0, HEADER_LEN), 10, arcount + 1u16)
+    let rb: [u8] = rec_buf.view_of()
+    for i in 0..rb.len() { out.push(rb[i]) }
+    move out
+}
+
+priv fn sign_tsig_message_with_error(
     msg: Message,
     key: TsigKey,
     time_signed: u64,
     fudge: u16,
+    error: u16,
+    other_data: Vec<u8>,
     request_mac: Option<Vec<u8>>,
 ) -> (Vec<u8>, Vec<u8>) fails { Error } {
     if key.secret.len() == 0 { fail .BadTsig }
@@ -138,8 +186,8 @@ pub fn sign_tsig_message(
         key.algorithm,
         time_signed,
         fudge,
-        0u16,
-        [],
+        error,
+        other_data.view_of(),
         request_mac,
     )?
     let mac: Vec<u8> = compute_tsig_mac(key.algorithm, key.secret.view_of(), digest_in.view_of())
@@ -155,23 +203,76 @@ pub fn sign_tsig_message(
             fudge,
             mac: mac.clone(),
             original_id: msg.header.id,
-            error: 0u16,
+            error,
+            other_data: other_data.clone(),
+        },
+    }
+    let out: Vec<u8> = append_tsig_record(unsigned, tsig_rec)?
+    (move out, move mac)
+}
+
+/// Signs DNS message `msg` with RFC 8945 TSIG and returns `(signed_wire_bytes, mac)`.
+/// Pass `request_mac = .Some(mac)` when signing a response to a TSIG-signed request.
+pub fn sign_tsig_message(
+    msg: Message,
+    key: TsigKey,
+    time_signed: u64,
+    fudge: u16,
+    request_mac: Option<Vec<u8>>,
+) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    sign_tsig_message_with_error(msg, key, time_signed, fudge, 0u16, [], request_mac)?
+}
+
+/// Signs an RFC 8945 §5.2.3 `BADTIME` (18) server error response, echoing `client_time_signed`
+/// and carrying the server's 48-bit Unix timestamp in `other_data`, signed and chained to `request_mac`.
+pub fn sign_tsig_badtime_response(
+    msg: Message,
+    key: TsigKey,
+    client_time_signed: u64,
+    fudge: u16,
+    server_time: u64,
+    request_mac: Vec<u8>,
+) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let other_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6)
+    push_u48_be(server_time, mut other_buf)
+    let other_data: Vec<u8> = std.bytes.Bytes.into_vec(move other_buf)
+    sign_tsig_message_with_error(
+        msg,
+        key,
+        client_time_signed,
+        fudge,
+        TSIG_ERROR_BADTIME,
+        other_data,
+        .Some(request_mac.clone()),
+    )?
+}
+
+/// Builds an unsigned RFC 8945 §5.3.2 TSIG error response (`MAC Size = 0`) for `BADSIG`/`BADKEY`.
+pub fn build_unsigned_tsig_error(
+    msg: Message,
+    key_name: str,
+    alg_name: str,
+    time_signed: u64,
+    fudge: u16,
+    error: u16,
+) -> Vec<u8> fails { Error } {
+    let unsigned: Vec<u8> = encode_message(msg)?
+    let tsig_rec: Record = Record {
+        name: key_name.clone(),
+        rtype: .Tsig,
+        rclass: CLASS_ANY,
+        ttl: 0,
+        rdata: .Tsig {
+            algorithm: alg_name.clone(),
+            time_signed,
+            fudge,
+            mac: [],
+            original_id: msg.header.id,
+            error,
             other_data: [],
         },
     }
-    let rec_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64 + mac.len())
-    encode_record(tsig_rec, mut rec_buf)?
-
-    let total: u64 = unsigned.len() + rec_buf.len()
-    if total > 65535 { fail .PacketTooLarge }
-    let out: Vec<u8> = Vec.with_capacity(total)
-    for i in 0..unsigned.len() { out.push(unsigned[i]) }
-    let arcount: u16 = std.bytes.load_u16_be(out.view_of(), 10)
-    if arcount == 65535u16 { fail .PacketTooLarge }
-    std.bytes.store_u16_be_slice(mut out.slice_mut(0, HEADER_LEN), 10, arcount + 1u16)
-    let rb: [u8] = rec_buf.view_of()
-    for i in 0..rb.len() { out.push(rb[i]) }
-    (move out, move mac)
+    append_tsig_record(unsigned, tsig_rec)?
 }
 
 /// Finds the byte offset of the final RR in Additional (required by RFC 8945 §5.2 for TSIG).
@@ -200,8 +301,41 @@ priv fn find_last_additional_offset(wire: [u8]) -> u64 fails { Error } {
     off
 }
 
+priv fn check_tsig_mac_len(alg: TsigAlgorithm, mac_len: u64) fails { Error } {
+    let hash_len: u64 = alg.hash_len()
+    let half_len: u64 = hash_len / 2u64
+    let min_trunc: u64 = if half_len > 10u64 { half_len } else { 10u64 }
+    if mac_len > hash_len || mac_len < min_trunc {
+        fail .BadTsig
+    }
+}
+
+priv fn reconstruct_pre_tsig(wire: [u8], tsig_off: u64, original_id: u16) -> Vec<u8> fails { Error } {
+    let unsigned: Vec<u8> = copy_vec_slice(wire[0..tsig_off])
+    std.bytes.store_u16_be_slice(mut unsigned.slice_mut(0, HEADER_LEN), 0, original_id)
+    let arcount: u16 = std.bytes.load_u16_be(unsigned.view_of(), 10)
+    if arcount == 0 { fail .BadTsig }
+    std.bytes.store_u16_be_slice(mut unsigned.slice_mut(0, HEADER_LEN), 10, arcount - 1u16)
+    move unsigned
+}
+
+priv fn check_signed_response_error(is_response: bool, error: u16, other_data: [u8]) fails { Error } {
+    if !is_response || error == 0u16 { return }
+    if error == TSIG_ERROR_BADTIME {
+        if other_data.len() != 0 && other_data.len() != 6 { fail .BadTsig }
+        let server_time: Option<u64> = if other_data.len() == 6 {
+            .Some(load_u48_be(other_data, 0))
+        } else {
+            .None
+        }
+        fail .TsigBadTime { server_time }
+    }
+    fail .TsigError { code: error }
+}
+
 /// Verifies an RFC 8945 TSIG-signed DNS wire message in constant time, enforcing key name,
-/// algorithm, fudge time window (`|now_unix - time_signed| <= fudge`), and HMAC match.
+/// algorithm, signed `BADTIME` (18) / unsigned `BADSIG`/`BADKEY` error handling, MAC match,
+/// and fudge time window (`|now_unix - time_signed| <= fudge`).
 /// Returns `(decoded_message, verified_mac)`.
 pub fn verify_tsig_message(
     wire: [u8],
@@ -226,28 +360,17 @@ pub fn verify_tsig_message(
     if wire_alg != key.algorithm { fail .BadTsig }
 
     // RFC 8945 §5.3.2: unsigned error responses for BADSIG (16) and BADKEY (17) carry MAC Size = 0.
-    // Surface them via `Error.TsigError { code }` instead of rejecting them as truncated/BadTsig,
-    // without ever returning `.Ok` for an unsigned message.
     if mac.len() == 0 && msg.header.is_response && (error == TSIG_ERROR_BADSIG || error == TSIG_ERROR_BADKEY) {
         fail .TsigError { code: error }
     }
 
-    // RFC 8945 §5.2.2.1 MAC truncation validation: reject lengths > hash_len or < max(10, hash_len/2).
-    let hash_len: u64 = key.algorithm.hash_len()
-    let half_len: u64 = hash_len / 2u64
-    let min_trunc: u64 = if half_len > 10u64 { half_len } else { 10u64 }
-    if mac.len() > hash_len || mac.len() < min_trunc {
-        fail .BadTsig
-    }
+    // RFC 8945 §5.2.2.1 MAC truncation validation.
+    check_tsig_mac_len(key.algorithm, mac.len())?
 
     // Reconstruct pre-TSIG wire message: bytes[0..tsig_off], restore original_id and decrement ARCOUNT.
-    let unsigned: Vec<u8> = copy_vec_slice(wire[0..tsig_off])
-    std.bytes.store_u16_be_slice(mut unsigned.slice_mut(0, HEADER_LEN), 0, original_id)
-    let arcount: u16 = std.bytes.load_u16_be(unsigned.view_of(), 10)
-    if arcount == 0 { fail .BadTsig }
-    std.bytes.store_u16_be_slice(mut unsigned.slice_mut(0, HEADER_LEN), 10, arcount - 1u16)
+    let unsigned: Vec<u8> = reconstruct_pre_tsig(wire, tsig_off, original_id)?
 
-    // RFC 8945 §5.2 mandatory verification order: (1) key, (2) MAC (supporting valid truncation), (3) time.
+    // RFC 8945 §5.2 mandatory verification order: (1) key, (2) MAC, (3) error/time.
     let digest_in: Vec<u8> = build_tsig_digest_input(
         unsigned.view_of(),
         key.name,
@@ -263,9 +386,265 @@ pub fn verify_tsig_message(
     std.crypto.Wipe.wipe_in_place(mut expected)
     if !ok { fail .BadTsig }
 
+    // RFC 8945 §5.2.3: server BADTIME responses are MAC-authenticated and carry 6-byte server time.
+    check_signed_response_error(msg.header.is_response, error, other_data.view_of())?
+
     let diff: u64 = if now_unix >= time_signed { now_unix - time_signed } else { time_signed - now_unix }
     if diff > fudge.to_u64() { fail .BadTsig }
 
     let mac_out: Vec<u8> = mac.clone()
     (move msg, move mac_out)
+}
+
+/// Stateful RFC 8945 §5.3.1 multi-message TSIG signer (e.g. for AXFR/IXFR TCP responses).
+/// Message 1 uses full TSIG variables chained to `request_mac`; messages 2..N chain on the prior
+/// message's MAC with intermediate unsigned messages folded into the digest and timers-only trailer.
+pub struct TsigChainSigner {
+    priv key: TsigKey,
+    priv prev_mac: Vec<u8>,
+    priv pending_unsigned: std.bytes.Bytes,
+    priv message_index: u64,
+    priv unsigned_count: u64,
+}
+
+pub fn TsigChainSigner.new(key: TsigKey, request_mac: Vec<u8>) -> TsigChainSigner {
+    TsigChainSigner {
+        key: clone_tsig_key(key),
+        prev_mac: request_mac.clone(),
+        pending_unsigned: std.bytes.Bytes.new(),
+        message_index: 0,
+        unsigned_count: 0,
+    }
+}
+
+/// Encodes and optionally TSIG-signs the next message in a multi-message TCP transfer.
+/// Message 0 (the first response message) MUST have `include_tsig = true`.
+pub fn TsigChainSigner.sign_next(
+    mut s: TsigChainSigner,
+    msg: Message,
+    time_signed: u64,
+    fudge: u16,
+    include_tsig: bool,
+) -> Vec<u8> fails { Error } {
+    if s.key.secret.len() == 0 { fail .BadTsig }
+    if s.message_index == 0 {
+        if !include_tsig { fail .BadTsig }
+        let (wire, mac) = sign_tsig_message(msg, s.key, time_signed, fudge, .Some(s.prev_mac.clone()))?
+        s.prev_mac = move mac
+        s.pending_unsigned.clear()
+        s.message_index = 1
+        s.unsigned_count = 0
+        return move wire
+    }
+    let unsigned: Vec<u8> = encode_message(msg)?
+    if !include_tsig {
+        if s.unsigned_count >= TSIG_MAX_UNSIGNED_INTERMEDIATE { fail .BadTsig }
+        s.pending_unsigned.push_bytes(unsigned.view_of())
+        s.unsigned_count += 1
+        s.message_index += 1
+        return move unsigned
+    }
+    let digest_in: Vec<u8> = build_tsig_chain_digest_input(
+        s.prev_mac.view_of(),
+        s.pending_unsigned.view_of(),
+        unsigned.view_of(),
+        time_signed,
+        fudge,
+    )?
+    let mac: Vec<u8> = compute_tsig_mac(s.key.algorithm, s.key.secret.view_of(), digest_in.view_of())
+    let tsig_rec: Record = Record {
+        name: s.key.name.clone(),
+        rtype: .Tsig,
+        rclass: CLASS_ANY,
+        ttl: 0,
+        rdata: .Tsig {
+            algorithm: s.key.algorithm.wire_name(),
+            time_signed,
+            fudge,
+            mac: mac.clone(),
+            original_id: msg.header.id,
+            error: 0u16,
+            other_data: [],
+        },
+    }
+    let out: Vec<u8> = append_tsig_record(unsigned, tsig_rec)?
+    s.prev_mac = move mac
+    s.pending_unsigned.clear()
+    s.unsigned_count = 0
+    s.message_index += 1
+    move out
+}
+
+/// Stateful RFC 8945 §5.3.1 multi-message TSIG verifier for AXFR/IXFR TCP transfers.
+/// Enforces that message 1 carries a valid TSIG, up to [[TSIG_MAX_UNSIGNED_INTERMEDIATE]] (100)
+/// consecutive intermediate messages may omit TSIG, subsequent TSIGs chain on prior MAC + timers,
+/// and [[TsigChainVerifier.finish]] requires the final message to have been TSIG-signed.
+pub struct TsigChainVerifier {
+    priv key: TsigKey,
+    priv prev_mac: Vec<u8>,
+    priv pending_unsigned: std.bytes.Bytes,
+    priv message_index: u64,
+    priv unsigned_count: u64,
+    priv last_had_tsig: bool,
+}
+
+pub fn TsigChainVerifier.new(key: TsigKey, request_mac: Vec<u8>) -> TsigChainVerifier {
+    TsigChainVerifier {
+        key: clone_tsig_key(key),
+        prev_mac: request_mac.clone(),
+        pending_unsigned: std.bytes.Bytes.new(),
+        message_index: 0,
+        unsigned_count: 0,
+        last_had_tsig: false,
+    }
+}
+
+/// Verifies the next raw wire message in a multi-message TCP transfer and returns the decoded [[Message]].
+pub fn TsigChainVerifier.verify_next(
+    mut v: TsigChainVerifier,
+    wire: [u8],
+    now_unix: u64,
+) -> Message fails { Error } {
+    if v.key.secret.len() == 0 { fail .BadTsig }
+    if v.message_index == 0 {
+        let (msg, mac) = verify_tsig_message(wire, v.key, now_unix, .Some(v.prev_mac.clone()))?
+        v.prev_mac = move mac
+        v.pending_unsigned.clear()
+        v.message_index = 1
+        v.unsigned_count = 0
+        v.last_had_tsig = true
+        return move msg
+    }
+    let msg: Message = decode_message(wire)?
+    let has_tsig: bool = msg.additionals.len() > 0
+        && (msg.additionals[msg.additionals.len() - 1].rtype is .Tsig)
+    if !has_tsig {
+        v.unsigned_count += 1
+        if v.unsigned_count > TSIG_MAX_UNSIGNED_INTERMEDIATE { fail .BadTsig }
+        if wire.len() > TSIG_CHAIN_MAX_PENDING_BYTES
+            || v.pending_unsigned.len() > TSIG_CHAIN_MAX_PENDING_BYTES - wire.len()
+        {
+            fail .BufferOverflow
+        }
+        v.pending_unsigned.push_bytes(wire)
+        v.last_had_tsig = false
+        v.message_index += 1
+        return move msg
+    }
+
+    let tsig_off: u64 = find_last_additional_offset(wire)?
+    let last_rr: Record = clone_record(msg.additionals[msg.additionals.len() - 1])
+    if last_rr.rclass != CLASS_ANY || last_rr.ttl != 0 || !eq_domain_name(last_rr.name, v.key.name) {
+        fail .BadTsig
+    }
+    let .Tsig { algorithm, time_signed, fudge, mac, original_id, error, other_data } = last_rr.rdata else {
+        fail .BadTsig
+    }
+    let wire_alg: TsigAlgorithm = TsigAlgorithm.from_name(algorithm)?
+    if wire_alg != v.key.algorithm { fail .BadTsig }
+
+    if mac.len() == 0 && msg.header.is_response && (error == TSIG_ERROR_BADSIG || error == TSIG_ERROR_BADKEY) {
+        fail .TsigError { code: error }
+    }
+    check_tsig_mac_len(v.key.algorithm, mac.len())?
+
+    let unsigned: Vec<u8> = reconstruct_pre_tsig(wire, tsig_off, original_id)?
+    let digest_in: Vec<u8> = build_tsig_chain_digest_input(
+        v.prev_mac.view_of(),
+        v.pending_unsigned.view_of(),
+        unsigned.view_of(),
+        time_signed,
+        fudge,
+    )?
+    let expected: Vec<u8> = compute_tsig_mac(v.key.algorithm, v.key.secret.view_of(), digest_in.view_of())
+    let ok: bool = std.crypto.ct_eq(mac.view_of(), expected.view_of()[0..mac.len()])
+    std.crypto.Wipe.wipe_in_place(mut expected)
+    if !ok { fail .BadTsig }
+
+    check_signed_response_error(msg.header.is_response, error, other_data.view_of())?
+
+    let diff: u64 = if now_unix >= time_signed { now_unix - time_signed } else { time_signed - now_unix }
+    if diff > fudge.to_u64() { fail .BadTsig }
+
+    v.prev_mac = mac.clone()
+    v.pending_unsigned.clear()
+    v.unsigned_count = 0
+    v.last_had_tsig = true
+    v.message_index += 1
+    move msg
+}
+
+/// Completes a multi-message transfer verification, failing `.BadTsig` if the final message
+/// omitted a TSIG record or no messages were received (RFC 8945 §5.3.1).
+pub fn TsigChainVerifier.finish(v: TsigChainVerifier) fails { Error } {
+    if v.message_index == 0 || !v.last_had_tsig {
+        fail .BadTsig
+    }
+}
+
+/// Server-side RFC 8945 request verification outcome so DNS servers can emit exact
+/// `BADKEY`, `BADSIG`, or signed `BADTIME` error responses.
+priv enum ServerTsigCheck {
+    Unsigned { msg: Message },
+    Verified { msg: Message, key_idx: u64, req_mac: Vec<u8>, fudge: u16 },
+    BadKey { msg: Message, key_name: str, alg_name: str, time_signed: u64, fudge: u16 },
+    BadSig { msg: Message, key_idx: u64, time_signed: u64, fudge: u16 },
+    BadTime { msg: Message, key_idx: u64, req_mac: Vec<u8>, client_time: u64, fudge: u16 },
+}
+
+priv fn verify_server_tsig_request(
+    wire: [u8],
+    keys: [TsigKey],
+    now_unix: u64,
+) -> ServerTsigCheck fails { Error } {
+    let msg: Message = decode_message(wire)?
+    if msg.additionals.len() == 0 { return .Unsigned { msg } }
+    let last_rr: Record = clone_record(msg.additionals[msg.additionals.len() - 1])
+    if !(last_rr.rtype is .Tsig) { return .Unsigned { msg } }
+    if last_rr.rclass != CLASS_ANY || last_rr.ttl != 0 { fail .BadTsig }
+    let .Tsig { algorithm, time_signed, fudge, mac, original_id, error, other_data } = last_rr.rdata else {
+        fail .BadTsig
+    }
+    let key_idx_opt: Option<u64> = for i in 0..keys.len() {
+        if eq_domain_name(keys[i].name, last_rr.name) { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(key_idx) = key_idx_opt else {
+        return .BadKey { msg, key_name: last_rr.name.clone(), alg_name: algorithm.clone(), time_signed, fudge }
+    }
+    let key: TsigKey = keys[key_idx]
+    let wire_alg: TsigAlgorithm = match try TsigAlgorithm.from_name(algorithm) {
+        .Ok(a) => a,
+        .Err(_) => return .BadKey { msg, key_name: last_rr.name.clone(), alg_name: algorithm.clone(), time_signed, fudge },
+    }
+    if wire_alg != key.algorithm || key.secret.len() == 0 {
+        return .BadKey { msg, key_name: last_rr.name.clone(), alg_name: algorithm.clone(), time_signed, fudge }
+    }
+    if (try check_tsig_mac_len(key.algorithm, mac.len())) is .Err(_) {
+        return .BadSig { msg, key_idx, time_signed, fudge }
+    }
+    let tsig_off: u64 = find_last_additional_offset(wire)?
+    let unsigned: Vec<u8> = reconstruct_pre_tsig(wire, tsig_off, original_id)?
+    let digest_in: Vec<u8> = build_tsig_digest_input(
+        unsigned.view_of(),
+        key.name,
+        key.algorithm,
+        time_signed,
+        fudge,
+        error,
+        other_data.view_of(),
+        .None,
+    )?
+    let expected: Vec<u8> = compute_tsig_mac(key.algorithm, key.secret.view_of(), digest_in.view_of())
+    let ok: bool = std.crypto.ct_eq(mac.view_of(), expected.view_of()[0..mac.len()])
+    std.crypto.Wipe.wipe_in_place(mut expected)
+    if !ok {
+        return .BadSig { msg, key_idx, time_signed, fudge }
+    }
+    let diff: u64 = if now_unix >= time_signed { now_unix - time_signed } else { time_signed - now_unix }
+    if diff > fudge.to_u64() {
+        return .BadTime { msg, key_idx, req_mac: mac.clone(), client_time: time_signed, fudge }
+    }
+    .Verified { msg, key_idx, req_mac: mac.clone(), fudge }
 }

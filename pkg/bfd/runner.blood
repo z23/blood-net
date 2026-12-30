@@ -1,0 +1,517 @@
+/// Reusable persistent-poller BFD multi-session UDP runner (`Runner`, `namespace net.bfd`).
+/// Pure Blood over `std.sys.Net`, `std.sys.Poll`, `std.sys.Clock`, `std.sys.Random`. Zero FFI.
+namespace net.bfd
+
+priv const RUNNER_MAX_RX_BATCH: u64 = 64
+
+/// Peer socket address and optional authentication configuration for a session in [[Runner]].
+@derive(std.Eq)
+pub struct RunnerPeer {
+    pub local_disc: u32,
+    pub remote_addr: std.sys.SocketAddr,
+    pub tx_key: Option<AuthKey> = .None,
+    pub rx_chain: Option<KeyChain> = .None,
+}
+
+/// Reusable linear BFD event-loop runner combining a [[UdpEndpoint]], a HashDoS-safe
+/// [[SessionTable]], and ONE persistent `std.sys.Poller` reused across all RX/TX iterations.
+pub linear struct Runner {
+    priv endpoint: UdpEndpoint,
+    priv poller: std.sys.Poller,
+    priv events_buf: Vec<std.sys.PollEvent>,
+    priv rx_buf: std.bytes.Bytes,
+    pub table: SessionTable,
+    priv peers: Vec<RunnerPeer>,
+    pub jitter_enabled: bool,
+}
+
+priv fn random_seed16() -> [u8; 16] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64) catch {
+        std.os.Errno { code } => fail .Io { kind: .Other { code } }
+    }
+    if raw.len() < 16u64 { fail .Io { kind: .Invalid } }
+    let seed: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { seed[i] = raw[i] }
+    seed
+}
+
+priv fn random_u32() -> u32 needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(4u64) catch {
+        std.os.Errno { code } => fail .Io { kind: .Other { code } }
+    }
+    if raw.len() < 4u64 { fail .Io { kind: .Invalid } }
+    std.bytes.load_u32_be(raw.view_of(), 0u64)
+}
+
+/// Wraps an already-bound [[UdpEndpoint]] (allowing callers to apply GTSM socket options via
+/// [[UdpEndpoint.borrow_fd]] first) into a [[Runner]] with one persistent `std.sys.Poller`.
+pub fn Runner.from_endpoint(
+    move ep: UdpEndpoint,
+    seed: [u8; 16],
+) -> Runner needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let poller_res = try open_fd_poller(ep.borrow_fd())
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            UdpEndpoint.close(move ep)
+            fail e
+        },
+    }
+    Runner {
+        endpoint: move ep,
+        poller,
+        events_buf: Vec.with_capacity(8u64),
+        rx_buf: std.bytes.Bytes.with_capacity(1500u64),
+        table: SessionTable.with_seed(seed),
+        peers: [],
+        jitter_enabled: true,
+    }
+}
+
+/// Binds a [[Runner]] on `bind_addr` with a randomly seeded SipHash [[SessionTable]].
+pub fn Runner.bind(
+    bind_addr: std.sys.SocketAddr,
+) -> Runner needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let seed: [u8; 16] = random_seed16()?
+    let ep: UdpEndpoint = UdpEndpoint.bind(bind_addr)?
+    Runner.from_endpoint(move ep, seed)?
+}
+
+/// Binds a [[Runner]] on `local_ip` using an RFC 5881 §4 ephemeral source port (`49152..=65535`).
+pub fn Runner.bind_rfc5881(
+    local_ip: std.sys.IpAddr,
+) -> Runner needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let seed: [u8; 16] = random_seed16()?
+    let ep: UdpEndpoint = UdpEndpoint.bind_rfc5881(local_ip)?
+    Runner.from_endpoint(move ep, seed)?
+}
+
+/// Returns the local UDP port bound by `r`.
+pub fn Runner.local_port(r: Runner) -> u16 needs { std.sys.Net } fails { Error } {
+    r.endpoint.local_port()?
+}
+
+/// Borrows the underlying socket descriptor so callers can configure GTSM/interface socket options.
+pub fn Runner.borrow_fd(r: Runner) -> std.os.BorrowedFd from { r } {
+    r.endpoint.borrow_fd()
+}
+
+/// Enables or disables RFC 5880 §6.8.7 per-packet TX jitter on `r` (enabled by default).
+pub fn Runner.set_jitter(mut r: Runner, enabled: bool) {
+    r.jitter_enabled = enabled
+}
+
+priv fn runner_find_peer_idx(r: Runner, local_disc: u32) -> Option<u64> {
+    for i in 0..r.peers.len() {
+        if r.peers[i].local_disc == local_disc {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn runner_upsert_peer(mut r: Runner, move peer: RunnerPeer) {
+    if runner_find_peer_idx(r, peer.local_disc) is .Some(idx) {
+        r.peers[idx] = move peer
+    } else {
+        r.peers.push(move peer)
+    }
+}
+
+/// Registers an unauthenticated BFD session targeting `remote_addr` on `r`.
+pub fn Runner.add_session(
+    mut r: Runner,
+    config: SessionConfig,
+    remote_addr: std.sys.SocketAddr,
+) fails { Error } {
+    let sess: Session = Session.try_new(config)?
+    let disc: u32 = sess.local_disc
+    r.table.insert(sess)?
+    runner_upsert_peer(mut r, move RunnerPeer {
+        local_disc: disc,
+        remote_addr,
+        tx_key: .None,
+        rx_chain: .None,
+    })
+}
+
+/// Registers a single-key authenticated BFD session targeting `remote_addr` on `r`.
+pub fn Runner.add_authenticated_session(
+    mut r: Runner,
+    config: SessionConfig,
+    remote_addr: std.sys.SocketAddr,
+    key: AuthKey,
+    initial_tx_seq: u32,
+) fails { Error } {
+    let sess: Session = Session.try_new(config)?
+    sess.enable_auth(initial_tx_seq, auth_type_is_meticulous(key.auth_type))
+    let disc: u32 = sess.local_disc
+    r.table.insert(sess)?
+    let chain: KeyChain = KeyChain.new()
+    chain.add_key(key)
+    runner_upsert_peer(mut r, move RunnerPeer {
+        local_disc: disc,
+        remote_addr,
+        tx_key: .Some(key.clone()),
+        rx_chain: .Some(chain),
+    })
+}
+
+/// Registers a key-chain authenticated BFD session on `r` supporting zero-downtime key rotation.
+pub fn Runner.add_keychain_session(
+    mut r: Runner,
+    config: SessionConfig,
+    remote_addr: std.sys.SocketAddr,
+    tx_key: AuthKey,
+    rx_chain: KeyChain,
+    initial_tx_seq: u32,
+) fails { Error } {
+    let sess: Session = Session.try_new(config)?
+    sess.enable_auth(initial_tx_seq, auth_type_is_meticulous(tx_key.auth_type))
+    let disc: u32 = sess.local_disc
+    r.table.insert(sess)?
+    runner_upsert_peer(mut r, move RunnerPeer {
+        local_disc: disc,
+        remote_addr,
+        tx_key: .Some(tx_key.clone()),
+        rx_chain: .Some(rx_chain.clone()),
+    })
+}
+
+/// Rotates outbound TX key and inbound accepted [[KeyChain]] for session `local_disc` without
+/// disrupting its active replay sequence state.
+pub fn Runner.rotate_keys(
+    mut r: Runner,
+    local_disc: u32,
+    new_tx_key: AuthKey,
+    new_rx_chain: KeyChain,
+) fails { Error } {
+    let .Some(idx) = runner_find_peer_idx(r, local_disc) else {
+        fail .UnknownDiscriminator { disc: local_disc }
+    }
+    r.peers[idx].tx_key = .Some(new_tx_key.clone())
+    r.peers[idx].rx_chain = .Some(new_rx_chain.clone())
+}
+
+/// Removes session `local_disc` from `r`.
+pub fn Runner.remove_session(mut r: Runner, local_disc: u32) -> Option<Session> {
+    let kept: Vec<RunnerPeer> = Vec.with_capacity(r.peers.len())
+    for i in 0..r.peers.len() {
+        if r.peers[i].local_disc != local_disc {
+            kept.push(r.peers[i].clone())
+        }
+    }
+    r.peers = kept
+    r.table.remove(local_disc)
+}
+
+/// Returns a snapshot of session `local_disc`, if registered on `r`.
+pub fn Runner.session(r: Runner, local_disc: u32) -> Option<Session> {
+    r.table.get(local_disc)
+}
+
+priv fn runner_send_events(
+    mut r: Runner,
+    local_disc: u32,
+    mut sess: Session,
+    evs: Vec<SessionEvent>,
+    mut out: Vec<(u32, SessionEvent)>,
+) needs { std.sys.Net } fails { Error } {
+    let state_changed: bool = false
+    for j in 0..evs.len() {
+        if evs[j] is .StateChanged(_) {
+            state_changed = true
+        }
+    }
+    let peer_idx_opt: Option<u64> = runner_find_peer_idx(r, local_disc)
+    for j in 0..evs.len() {
+        if evs[j] is .Send(pkt) {
+            if peer_idx_opt is .Some(pidx) {
+                let dst: std.sys.SocketAddr = r.peers[pidx].remote_addr
+                if r.peers[pidx].tx_key is .Some(key) {
+                    let wire: Vec<u8> = sess.sign_packet(pkt, key, state_changed)?
+                    r.endpoint.send_raw(dst, wire.view_of())?
+                } else {
+                    r.endpoint.send_control(dst, pkt)?
+                }
+            }
+        }
+        out.push((local_disc, evs[j].clone()))
+    }
+}
+
+/// Initiates a Poll sequence on session `local_disc` and transmits the Poll packet immediately.
+pub fn Runner.start_poll(
+    mut r: Runner,
+    local_disc: u32,
+    new_min_tx_us: u32,
+    new_min_rx_us: u32,
+) -> Vec<(u32, SessionEvent)> needs { std.sys.Net } fails { Error } {
+    let .Some(cur) = r.table.get(local_disc) else {
+        fail .UnknownDiscriminator { disc: local_disc }
+    }
+    let sess: Session = cur
+    let evs: Vec<SessionEvent> = sess.start_poll(new_min_tx_us, new_min_rx_us)
+    let out: Vec<(u32, SessionEvent)> = []
+    runner_send_events(mut r, local_disc, mut sess, evs, mut out)?
+    r.table.insert(sess)?
+    out
+}
+
+/// Triggers a Demand-mode Poll/Final health check on `local_disc` and transmits it immediately.
+pub fn Runner.poll_demand(
+    mut r: Runner,
+    local_disc: u32,
+) -> Vec<(u32, SessionEvent)> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let .Some(cur) = r.table.get(local_disc) else {
+        fail .UnknownDiscriminator { disc: local_disc }
+    }
+    let now_us: u64 = std.sys.Clock.now() / 1000u64
+    let sess: Session = cur
+    let evs: Vec<SessionEvent> = sess.poll_demand_at(now_us)
+    let out: Vec<(u32, SessionEvent)> = []
+    runner_send_events(mut r, local_disc, mut sess, evs, mut out)?
+    r.table.insert(sess)?
+    out
+}
+
+/// Administratively brings session `local_disc` down and transmits the `AdminDown` notification.
+pub fn Runner.admin_down(
+    mut r: Runner,
+    local_disc: u32,
+) -> Vec<(u32, SessionEvent)> needs { std.sys.Net } fails { Error } {
+    let .Some(cur) = r.table.get(local_disc) else {
+        fail .UnknownDiscriminator { disc: local_disc }
+    }
+    let sess: Session = cur
+    let evs: Vec<SessionEvent> = sess.admin_down()
+    let out: Vec<(u32, SessionEvent)> = []
+    runner_send_events(mut r, local_disc, mut sess, evs, mut out)?
+    r.table.insert(sess)?
+    out
+}
+
+/// Re-enables an administratively down session `local_disc`.
+pub fn Runner.admin_up(
+    mut r: Runner,
+    local_disc: u32,
+) -> Vec<(u32, SessionEvent)> needs { std.sys.Net } fails { Error } {
+    let .Some(cur) = r.table.get(local_disc) else {
+        fail .UnknownDiscriminator { disc: local_disc }
+    }
+    let sess: Session = cur
+    let evs: Vec<SessionEvent> = sess.admin_up()
+    let out: Vec<(u32, SessionEvent)> = []
+    runner_send_events(mut r, local_disc, mut sess, evs, mut out)?
+    r.table.insert(sess)?
+    out
+}
+
+priv fn runner_resolve_fallback_disc(r: Runner, src: std.sys.SocketAddr) -> Option<u32> {
+    // Pass 1: exact SocketAddr match for an unbound Down session (ideal for loopback multi-session).
+    for i in 0..r.peers.len() {
+        if r.peers[i].remote_addr == src {
+            let disc: u32 = r.peers[i].local_disc
+            if r.table.get(disc) is .Some(Session { state: .Down, remote_disc: 0u32, .. }) {
+                return .Some(disc)
+            }
+        }
+    }
+    // Pass 2: IP-only match for RFC 5881 single-hop peers using random 49152..=65535 source ports.
+    let src_ip: std.sys.IpAddr = src.ip()
+    for i in 0..r.peers.len() {
+        if r.peers[i].remote_addr.ip() == src_ip {
+            let disc: u32 = r.peers[i].local_disc
+            if r.table.get(disc) is .Some(Session { state: .Down, remote_disc: 0u32, .. }) {
+                return .Some(disc)
+            }
+        }
+    }
+    .None
+}
+
+priv fn runner_tick_sessions(
+    mut r: Runner,
+    now_us: u64,
+    mut out: Vec<(u32, SessionEvent)>,
+) needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let discs: Vec<u32> = r.table.discriminators()
+    let rand_seed: u32 = if r.jitter_enabled { random_u32()? } else { 0u32 }
+    for i in 0..discs.len() {
+        let disc: u32 = discs[i]
+        if r.table.get(disc) is .Some(s) {
+            let sess: Session = s
+            let evs: Vec<SessionEvent> = if r.jitter_enabled {
+                let mixed: u64 = std.rand.splitmix_mix((rand_seed.to_u64() << 32u64) | disc.to_u64())
+                sess.tick_jittered(now_us, (mixed >> 32u64).to_u32())
+            } else {
+                sess.tick(now_us)
+            }
+            runner_send_events(mut r, disc, mut sess, evs, mut out)?
+            r.table.insert(sess)?
+        }
+    }
+}
+
+priv fn clamp_wait_ns(wait_ns: u64, deadline_us: u64, now_us: u64) -> u64 {
+    let rem_ns: u64 = if deadline_us <= now_us {
+        0u64
+    } else {
+        std.u64.saturating_mul(deadline_us - now_us, 1000u64)
+    }
+    if rem_ns < wait_ns { rem_ns } else { wait_ns }
+}
+
+priv fn runner_next_wait_ns(r: Runner, now_us: u64, max_wait_ns: u64) -> u64 {
+    let wait_ns: u64 = max_wait_ns
+    let discs: Vec<u32> = r.table.discriminators()
+    for i in 0..discs.len() {
+        if r.table.get(discs[i]) is .Some(sess) {
+            let suppress_tx: bool = sess.state == .Up && sess.remote_demand && !sess.poll_active
+            if !suppress_tx && sess.tx_interval_us() > 0u64 {
+                wait_ns = clamp_wait_ns(wait_ns, sess.next_tx_us, now_us)
+            }
+            if sess.state == .Up && sess.echo_active {
+                let echo_detect: u64 = sess.echo_detect_time_us()
+                if echo_detect > 0u64 && sess.last_echo_rx_us is .Some(last_echo) {
+                    wait_ns = clamp_wait_ns(wait_ns, std.u64.saturating_add(last_echo, echo_detect), now_us)
+                }
+            }
+            if sess.state == .Up && sess.local_demand {
+                if sess.poll_active && sess.demand_poll_started_us is .Some(started) {
+                    let detect: u64 = sess.detect_time_us()
+                    if detect > 0u64 {
+                        wait_ns = clamp_wait_ns(wait_ns, std.u64.saturating_add(started, detect), now_us)
+                    }
+                }
+            } else if sess.state == .Init || sess.state == .Up {
+                let detect: u64 = sess.detect_time_us()
+                if detect > 0u64 && sess.last_rx_us is .Some(last) {
+                    wait_ns = clamp_wait_ns(wait_ns, std.u64.saturating_add(last, detect), now_us)
+                }
+            }
+        }
+    }
+    wait_ns
+}
+
+priv fn runner_handle_datagram(
+    mut r: Runner,
+    src: std.sys.SocketAddr,
+    raw: [u8],
+    now_us: u64,
+    mut out: Vec<(u32, SessionEvent)>,
+) needs { std.sys.Net } fails { Error } {
+    let dec_res = try decode_control(raw)
+    let .Ok(pkt) = dec_res else { return }
+    if pkt.multipoint { return }
+
+    let target_disc: u32 = if pkt.your_discriminator != 0u32 {
+        pkt.your_discriminator
+    } else {
+        if !(pkt.state is .Down | .AdminDown) { return }
+        match runner_resolve_fallback_disc(r, src) {
+            .Some(d) => d,
+            .None => return,
+        }
+    }
+    let .Some(cur) = r.table.get(target_disc) else { return }
+    if pkt.your_discriminator == 0u32 && (cur.state != .Down || cur.remote_disc != 0u32) {
+        return
+    }
+
+    let sess: Session = cur
+    let evs: Vec<SessionEvent> = if runner_find_peer_idx(r, target_disc) is .Some(pidx) {
+        if r.peers[pidx].rx_chain is .Some(chain) {
+            match (try sess.receive_authenticated_keychain(raw, chain, now_us)) {
+                .Ok(e) => e,
+                .Err(_) => return,
+            }
+        } else if r.peers[pidx].tx_key is .Some(key) {
+            match (try sess.receive_authenticated(raw, key, now_us)) {
+                .Ok(e) => e,
+                .Err(_) => return,
+            }
+        } else {
+            sess.receive(pkt, now_us)
+        }
+    } else {
+        sess.receive(pkt, now_us)
+    }
+
+    runner_send_events(mut r, target_disc, mut sess, evs, mut out)?
+    r.table.insert(sess)?
+}
+
+/// Runs one non-blocking event-loop step on `r`, waiting up to `wait_ms` milliseconds on the
+/// persistent `std.sys.Poller`:
+/// 1. Ticks all sessions (transmitting periodic Control packets and handling timeouts),
+/// 2. Waits up to `min(wait_ms, next_session_deadline)` for UDP readability,
+/// 3. Drains up to 64 ready datagrams (authenticating, dispatching, and replying to Polls),
+/// 4. Flushes any immediate TX scheduled by state transitions (e.g. transition into `State.Up`).
+pub fn Runner.step(
+    mut r: Runner,
+    wait_ms: u32,
+) -> Vec<(u32, SessionEvent)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let out: Vec<(u32, SessionEvent)> = []
+    let now_us: u64 = std.sys.Clock.now() / 1000u64
+    runner_tick_sessions(mut r, now_us, mut out)?
+
+    let max_wait_ns: u64 = wait_ms.to_u64() * 1_000_000u64
+    let poll_ns: u64 = runner_next_wait_ns(r, now_us, max_wait_ns)
+    if poll_ns > 0u64 {
+        r.events_buf.clear()
+        let _ = std.sys.Poll.wait(mut r.poller, mut r.events_buf, .Some(poll_ns)) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+    }
+
+    let rx_now_us: u64 = std.sys.Clock.now() / 1000u64
+    let received_any: bool = false
+    for _ in 0..RUNNER_MAX_RX_BATCH {
+        let info_opt: Option<std.sys.DatagramInfo> = r.endpoint.try_recv_raw(mut r.rx_buf, 1500u64)?
+        let .Some(info) = info_opt else { break }
+        received_any = true
+        let raw: Vec<u8> = copy_slice(r.rx_buf.view_of(), 0u64, r.rx_buf.len())
+        runner_handle_datagram(mut r, info.addr, raw.view_of(), rx_now_us, mut out)?
+    }
+
+    if received_any {
+        let post_us: u64 = std.sys.Clock.now() / 1000u64
+        runner_tick_sessions(mut r, post_us, mut out)?
+    }
+    out
+}
+
+/// Drives `r` until session `local_disc` reaches `target_state` or cumulative `timeout_ms` elapses.
+pub fn Runner.drive_until(
+    mut r: Runner,
+    local_disc: u32,
+    target_state: State,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(std.sys.Clock.now(), timeout_ms.to_u64() * 1_000_000u64)
+    loop {
+        if r.session(local_disc) is .Some(s) {
+            if s.state == target_state { return true }
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        if now_ns >= deadline_ns { return false }
+        let rem_ms_u64: u64 = (deadline_ns - now_ns) / 1_000_000u64
+        let slice_ms: u32 = if rem_ms_u64 == 0u64 {
+            1u32
+        } else if rem_ms_u64 > 25u64 {
+            25u32
+        } else {
+            rem_ms_u64.to_u32()
+        }
+        let _ = r.step(slice_ms)?
+    }
+}
+
+/// Closes the persistent poller and UDP socket owned by `r`.
+pub fn Runner.close(move r: Runner) needs { std.sys.Net, std.sys.Poll } {
+    let Runner { endpoint, poller, .. } = move r
+    close_poller_quiet(mut poller)
+    UdpEndpoint.close(move endpoint)
+}

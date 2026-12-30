@@ -1,9 +1,11 @@
 /// Reusable linear BFD UDP endpoint (`UdpEndpoint`) and mockable `Bfd` UDP delivery service
-/// (`namespace net.bfd`).
+/// (`namespace net.bfd`). Pure Blood over `std.sys.Net`, `std.sys.Poll`, `std.sys.Random`.
 namespace net.bfd
 
-priv fn wait_readable_ns(fd: std.os.BorrowedFd, wait_ns: u64) -> bool needs { std.sys.Poll } fails { Error } {
-    let poller: std.sys.Poller = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+priv fn open_fd_poller(fd: std.os.BorrowedFd) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
     let reg_res = try std.sys.Poll.register_fd(
         mut poller,
         fd,
@@ -15,12 +17,13 @@ priv fn wait_readable_ns(fd: std.os.BorrowedFd, wait_ns: u64) -> bool needs { st
         if close_res is .Err(std.sys.IoError { kind: ck, .. }) { fail .Io { kind: ck } }
         fail .Io { kind }
     }
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
-    let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))
-    std.sys.Poll.close(mut poller) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
-    match wait_res {
-        .Ok(ready) => ready > 0,
-        .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+    poller
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(_) => (),
+        .Err(_) => (),
     }
 }
 
@@ -42,8 +45,54 @@ pub fn UdpEndpoint.bind(bind_addr: std.sys.SocketAddr) -> UdpEndpoint needs { st
     UdpEndpoint { fd }
 }
 
+/// Binds a non-blocking UDP endpoint on `local_ip` using a randomly chosen ephemeral source port
+/// strictly inside RFC 5881 §4's mandatory range `49152..=65535`, probing across the range until
+/// a free port succeeds.
+pub fn UdpEndpoint.bind_rfc5881(
+    local_ip: std.sys.IpAddr,
+) -> UdpEndpoint needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(2u64) catch {
+        std.os.Errno { code } => fail .Io { kind: .Other { code } }
+    }
+    if raw.len() < 2u64 { fail .Io { kind: .Invalid } }
+    let start: u64 = (std.bytes.load_u16_be(raw.view_of(), 0u64) & 0x3fffu16).to_u64()
+    let last_kind: std.sys.IoKind = .Exists
+    for attempt in 0..16384u64 {
+        let port: u16 = (RFC5881_SRC_PORT_MIN.to_u64() + ((start + attempt) & 0x3fffu64)).to_u16()
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.from_ip(local_ip, port)
+        match (try UdpEndpoint.bind(addr)) {
+            .Ok(ep) => return ep,
+            .Err(.Io { kind }) => {
+                if kind is .Denied | .NotPermitted | .Invalid | .NotFound {
+                    fail .Io { kind }
+                }
+                last_kind = kind
+            },
+            .Err(e) => fail e,
+        }
+    }
+    fail .Io { kind: last_kind }
+}
+
+/// Borrows the underlying socket descriptor so callers can configure OS socket options
+/// (e.g. `net.sockopt.set_ttl(fd, 255)`, `set_recv_ttl`, `bind_device`) for RFC 5881 GTSM
+/// without adding FFI to `net.bfd`.
+pub fn UdpEndpoint.borrow_fd(ep: UdpEndpoint) -> std.os.BorrowedFd from { ep } {
+    ep.fd.borrow()
+}
+
 pub fn UdpEndpoint.local_port(ep: UdpEndpoint) -> u16 needs { std.sys.Net } fails { Error } {
     std.sys.Net.local_port(ep.fd) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+}
+
+pub fn UdpEndpoint.send_raw(
+    ep: UdpEndpoint,
+    dst: std.sys.SocketAddr,
+    wire: [u8],
+) needs { std.sys.Net } fails { Error } {
+    let _ = std.sys.Net.send_to(ep.fd, dst, wire) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
 }
 
 pub fn UdpEndpoint.send_control(
@@ -52,9 +101,7 @@ pub fn UdpEndpoint.send_control(
     pkt: ControlPacket,
 ) needs { std.sys.Net } fails { Error } {
     let wire: Vec<u8> = encode_control(pkt)?
-    let _ = std.sys.Net.send_to(ep.fd, dst, wire.view_of()) catch {
-        std.sys.IoError { kind, .. } => fail .Io { kind }
-    }
+    ep.send_raw(dst, wire.view_of())?
 }
 
 pub fn UdpEndpoint.send_signed_control(
@@ -65,8 +112,39 @@ pub fn UdpEndpoint.send_signed_control(
     seq: u32,
 ) needs { std.sys.Net } fails { Error } {
     let wire: Vec<u8> = sign_control(pkt, key, seq)?
-    let _ = std.sys.Net.send_to(ep.fd, dst, wire.view_of()) catch {
-        std.sys.IoError { kind, .. } => fail .Io { kind }
+    ep.send_raw(dst, wire.view_of())?
+}
+
+priv fn recv_control_with_poller(
+    ep: UdpEndpoint,
+    mut poller: std.sys.Poller,
+    timeout_ms: u32,
+) -> Option<(std.sys.SocketAddr, Vec<u8>, ControlPacket)> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        rx.clear()
+        match (try std.sys.Net.recv_from(ep.fd, mut rx, 512u64)) {
+            .Ok(info) => {
+                let raw: Vec<u8> = copy_slice(rx.view_of(), 0u64, rx.len())
+                if (try decode_control(raw.view_of())) is .Ok(pkt) {
+                    return .Some((info.addr, move raw, move pkt))
+                }
+                if std.perf.now_ns() >= deadline_ns { return .None }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now: u64 = std.perf.now_ns()
+                if now >= deadline_ns { return .None }
+                let rem_ns: u64 = deadline_ns - now
+                events.clear()
+                let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+                    std.sys.IoError { kind, .. } => fail .Io { kind }
+                }
+                if ready == 0u64 && !poller.was_interrupted() { return .None }
+            },
+            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+        }
     }
 }
 
@@ -76,26 +154,10 @@ pub fn UdpEndpoint.recv_control(
     ep: UdpEndpoint,
     timeout_ms: u32,
 ) -> Option<(std.sys.SocketAddr, Vec<u8>, ControlPacket)> needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000)
-    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
-    loop {
-        let now: u64 = std.perf.now_ns()
-        if now >= deadline_ns { return .None }
-        if !wait_readable_ns(ep.fd.borrow(), deadline_ns - now)? { return .None }
-        rx.clear()
-        let recv_res = try std.sys.Net.recv_from(ep.fd, mut rx, 512)
-        let info: std.sys.DatagramInfo = match recv_res {
-            .Ok(i) => i,
-            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
-            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
-        }
-        let raw: Vec<u8> = copy_slice(rx.view_of(), 0, rx.len())
-        let dec_res = try decode_control(raw.view_of())
-        match dec_res {
-            .Ok(pkt) => return .Some((info.addr, move raw, move pkt)),
-            .Err(_) => continue,
-        }
-    }
+    let poller: std.sys.Poller = open_fd_poller(ep.fd.borrow())?
+    let res = try recv_control_with_poller(ep, mut poller, timeout_ms)
+    close_poller_quiet(mut poller)
+    res?
 }
 
 pub fn UdpEndpoint.send_echo(
@@ -104,8 +166,64 @@ pub fn UdpEndpoint.send_echo(
     pkt: EchoPacket,
 ) needs { std.sys.Net } fails { Error } {
     let wire: Vec<u8> = encode_echo(pkt)?
-    let _ = std.sys.Net.send_to(ep.fd, dst, wire.view_of()) catch {
-        std.sys.IoError { kind, .. } => fail .Io { kind }
+    ep.send_raw(dst, wire.view_of())?
+}
+
+priv fn recv_echo_with_poller(
+    ep: UdpEndpoint,
+    mut poller: std.sys.Poller,
+    timeout_ms: u32,
+) -> Option<(std.sys.SocketAddr, EchoPacket)> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1500u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        rx.clear()
+        match (try std.sys.Net.recv_from(ep.fd, mut rx, 1500u64)) {
+            .Ok(info) => {
+                if (try decode_echo(rx.view_of())) is .Ok(pkt) {
+                    return .Some((info.addr, move pkt))
+                }
+                if std.perf.now_ns() >= deadline_ns { return .None }
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now: u64 = std.perf.now_ns()
+                if now >= deadline_ns { return .None }
+                let rem_ns: u64 = deadline_ns - now
+                events.clear()
+                let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+                    std.sys.IoError { kind, .. } => fail .Io { kind }
+                }
+                if ready == 0u64 && !poller.was_interrupted() { return .None }
+            },
+            .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for one RFC 5880 §5 BFD Echo packet, returning `Some((src, echo))`
+/// or `.None` on timeout.
+pub fn UdpEndpoint.recv_echo(
+    ep: UdpEndpoint,
+    timeout_ms: u32,
+) -> Option<(std.sys.SocketAddr, EchoPacket)> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = open_fd_poller(ep.fd.borrow())?
+    let res = try recv_echo_with_poller(ep, mut poller, timeout_ms)
+    close_poller_quiet(mut poller)
+    res?
+}
+
+/// Non-blocking single datagram read into `rx_buf`, returning `Some(info)` or `.None` on `WouldBlock`.
+pub fn UdpEndpoint.try_recv_raw(
+    ep: UdpEndpoint,
+    mut rx_buf: std.bytes.Bytes,
+    max_bytes: u64,
+) -> Option<std.sys.DatagramInfo> needs { std.sys.Net } fails { Error } {
+    rx_buf.clear()
+    match (try std.sys.Net.recv_from(ep.fd, mut rx_buf, max_bytes)) {
+        .Ok(info) => .Some(info),
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => .None,
+        .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
     }
 }
 

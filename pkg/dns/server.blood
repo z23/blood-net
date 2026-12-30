@@ -1,0 +1,371 @@
+/// Reusable UDP and TCP DNS server primitives (`Handler` trait, `UdpServer`, `TcpServer`,
+/// `serve_udp_once`) with optional RFC 8945 TSIG request verification & response signing
+/// (`namespace net.dns`). Zero FFI.
+namespace net.dns
+
+/// Reusable request handler trait implemented by callers of [[UdpServer]] and [[TcpServer]].
+pub trait Handler {
+    /// Processes a decoded DNS request `req` from optional peer `peer` and returns the reply [[Message]].
+    fn handle(mut h: Self, req: Message, peer: Option<std.sys.SocketAddr>) -> Message;
+}
+
+/// Builds a standard DNS response [[Header]] mirroring `req`'s ID, opcode, and `RD` flag.
+pub fn reply_header(req: Message, rcode: Rcode, authoritative: bool) -> Header {
+    Header {
+        id: req.header.id,
+        is_response: true,
+        opcode: req.header.opcode,
+        authoritative,
+        truncated: false,
+        recursion_desired: req.header.recursion_desired,
+        recursion_available: false,
+        authentic_data: false,
+        checking_disabled: req.header.checking_disabled,
+        rcode,
+    }
+}
+
+/// Decodes `wire`, dispatches to `handler`, and encodes the response (with RFC 1035 compression).
+pub fn dispatch_wire_message<H: Handler>(
+    wire: [u8],
+    peer: Option<std.sys.SocketAddr>,
+    mut handler: H,
+) -> Vec<u8> fails { Error } {
+    let req: Message = decode_message(wire)?
+    let resp: Message = handler.handle(req, peer)
+    encode_message_compressed(resp)?
+}
+
+/// Verifies any RFC 8945 TSIG record on `wire` against `keys` at `now_unix`, dispatches valid
+/// requests to `handler`, and signs the response (or emits RFC 8945 `BADKEY`/`BADSIG`/`BADTIME`
+/// error responses as required by RFC 8945 §5.2).
+pub fn dispatch_wire_tsig<H: Handler>(
+    wire: [u8],
+    peer: Option<std.sys.SocketAddr>,
+    mut handler: H,
+    keys: [TsigKey],
+    now_unix: u64,
+) -> Vec<u8> fails { Error } {
+    match verify_server_tsig_request(wire, keys, now_unix)? {
+        .Unsigned { msg } => {
+            let resp: Message = handler.handle(msg, peer)
+            encode_message(resp)?
+        },
+        .Verified { msg, key_idx, req_mac, fudge } => {
+            let resp: Message = handler.handle(msg, peer)
+            let (signed, _) = sign_tsig_message(
+                resp,
+                keys[key_idx],
+                now_unix,
+                fudge,
+                .Some(req_mac),
+            )?
+            move signed
+        },
+        .BadKey { msg, key_name, alg_name, time_signed, fudge } => {
+            let err_resp: Message = Message {
+                header: reply_header(msg, .NotAuth, false),
+                questions: msg.questions,
+            }
+            build_unsigned_tsig_error(
+                err_resp,
+                key_name,
+                alg_name,
+                time_signed,
+                fudge,
+                TSIG_ERROR_BADKEY,
+            )?
+        },
+        .BadSig { msg, key_idx, time_signed, fudge } => {
+            let key: TsigKey = keys[key_idx]
+            let err_resp: Message = Message {
+                header: reply_header(msg, .NotAuth, false),
+                questions: msg.questions,
+            }
+            build_unsigned_tsig_error(
+                err_resp,
+                key.name,
+                key.algorithm.wire_name(),
+                time_signed,
+                fudge,
+                TSIG_ERROR_BADSIG,
+            )?
+        },
+        .BadTime { msg, key_idx, req_mac, client_time, fudge } => {
+            let err_resp: Message = Message {
+                header: reply_header(msg, .NotAuth, false),
+                questions: msg.questions,
+            }
+            let (signed, _) = sign_tsig_badtime_response(
+                err_resp,
+                keys[key_idx],
+                client_time,
+                fudge,
+                now_unix,
+                req_mac,
+            )?
+            move signed
+        },
+    }
+}
+
+/// Reusable linear UDP DNS server holding a bound non-blocking socket and persistent [[std.sys.Poller]].
+pub linear struct UdpServer {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+}
+
+/// Binds a non-blocking UDP DNS server on `addr` (port `0` selects an ephemeral port).
+pub fn UdpServer.bind(
+    addr: std.sys.SocketAddr,
+) -> UdpServer needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = std.sys.bind_udp(addr) catch { e => fail .Io(e) }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match try open_poller_for_fd(fd.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    UdpServer { fd, poller }
+}
+
+/// Returns the local bound UDP port of `s`.
+pub fn UdpServer.local_port(s: UdpServer) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(s.fd) catch { e => fail .Io(e) }
+}
+
+/// Waits up to `timeout_ms` for one UDP DNS request, dispatches it to `handler`, and sends the
+/// encoded reply back to the peer. Returns `true` if a datagram was handled, `false` on timeout.
+pub fn UdpServer.serve_once<H: Handler>(
+    mut s: UdpServer,
+    mut handler: H,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(
+        std.perf.now_ns(),
+        timeout_ms.to_u64() * 1_000_000,
+    )
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        if !wait_on_poller(mut s.poller, rem_ns)? { return false }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_from(s.fd, mut rx, 4096)
+        let info: std.sys.DatagramInfo = match recv_res {
+            .Ok(i) => i,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(e) => fail .Io(e),
+        }
+        let reply_wire: Vec<u8> = dispatch_wire_message(rx.view_of(), .Some(info.addr), mut handler)?
+        let _ = std.sys.Net.send_to(s.fd, info.addr, reply_wire.view_of()) catch { e => fail .Io(e) }
+        return true
+    }
+}
+
+/// Waits up to `timeout_ms` for one UDP DNS request with RFC 8945 TSIG verification and response
+/// signing using `keys`. Returns `true` if a datagram was handled, `false` on timeout.
+pub fn UdpServer.serve_once_tsig<H: Handler>(
+    mut s: UdpServer,
+    mut handler: H,
+    keys: [TsigKey],
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(
+        std.perf.now_ns(),
+        timeout_ms.to_u64() * 1_000_000,
+    )
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        if !wait_on_poller(mut s.poller, rem_ns)? { return false }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_from(s.fd, mut rx, 4096)
+        let info: std.sys.DatagramInfo = match recv_res {
+            .Ok(i) => i,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(e) => fail .Io(e),
+        }
+        let reply_wire: Vec<u8> = dispatch_wire_tsig(
+            rx.view_of(),
+            .Some(info.addr),
+            mut handler,
+            keys,
+            wall_unix_secs(),
+        )?
+        let _ = std.sys.Net.send_to(s.fd, info.addr, reply_wire.view_of()) catch { e => fail .Io(e) }
+        return true
+    }
+}
+
+pub fn UdpServer.close(move s: UdpServer) needs { std.sys.Net, std.sys.Poll } {
+    let UdpServer { fd, poller } = move s
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Convenience wrapper dispatching a single UDP request on `server` to `handler`.
+pub fn serve_udp_once<H: Handler>(
+    mut server: UdpServer,
+    mut handler: H,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    server.serve_once(mut handler, timeout_ms)?
+}
+
+/// Reusable linear TCP DNS server holding a non-blocking listening socket and persistent [[std.sys.Poller]].
+pub linear struct TcpServer {
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+}
+
+/// Binds a non-blocking TCP DNS listener on `addr` (port `0` selects an ephemeral port).
+pub fn TcpServer.bind(
+    addr: std.sys.SocketAddr,
+) -> TcpServer needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { e => fail .Io(e) }
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match try open_poller_for_fd(listener.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    TcpServer { listener, poller }
+}
+
+/// Returns the local bound TCP port of `s`.
+pub fn TcpServer.local_port(s: TcpServer) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(s.listener) catch { e => fail .Io(e) }
+}
+
+priv fn accept_tcp_deadline(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return .None }
+        let rem_ns: u64 = deadline_ns - now
+        if !wait_on_poller(mut poller, rem_ns)? { return .None }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(conn) => return .Some(move conn),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+/// Accepts one TCP DNS connection within `timeout_ms` and serves up to `max_requests`
+/// length-prefixed queries on that connection, returning the number of requests handled.
+pub fn TcpServer.serve_one_conn<H: Handler>(
+    mut s: TcpServer,
+    mut handler: H,
+    timeout_ms: u32,
+    max_requests: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(
+        std.perf.now_ns(),
+        timeout_ms.to_u64() * 1_000_000,
+    )
+    let .Some(conn) = accept_tcp_deadline(s.listener, mut s.poller, deadline_ns)? else {
+        return 0u64
+    }
+    let conn_poller: std.sys.Poller = match try open_poller_for_fd(conn.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let served: u64 = 0u64
+    let res: Result<u64, Error> = try {
+        while max_requests == 0 || served < max_requests {
+            let raw_res = try read_tcp_raw_deadline(conn, mut conn_poller, deadline_ns)
+            let raw: Vec<u8> = match raw_res {
+                .Ok(r) => r,
+                .Err(.ConnectionClosed) => break,
+                .Err(e) => fail e,
+            }
+            let reply_wire: Vec<u8> = dispatch_wire_message(raw.view_of(), .None, mut handler)?
+            let framed: Vec<u8> = frame_tcp_message(reply_wire.view_of())?
+            send_all_tcp_deadline(conn, mut conn_poller, framed.view_of(), deadline_ns)?
+            served += 1
+        }
+        served
+    }
+    close_poller_quiet(mut conn_poller)
+    std.sys.Net.close_quiet(move conn)
+    res?
+}
+
+/// Accepts one TCP DNS connection within `timeout_ms` and serves up to `max_requests`
+/// TSIG-authenticated length-prefixed queries using `keys`.
+pub fn TcpServer.serve_one_conn_tsig<H: Handler>(
+    mut s: TcpServer,
+    mut handler: H,
+    keys: [TsigKey],
+    timeout_ms: u32,
+    max_requests: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns: u64 = std.u64.saturating_add(
+        std.perf.now_ns(),
+        timeout_ms.to_u64() * 1_000_000,
+    )
+    let .Some(conn) = accept_tcp_deadline(s.listener, mut s.poller, deadline_ns)? else {
+        return 0u64
+    }
+    let conn_poller: std.sys.Poller = match try open_poller_for_fd(conn.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        },
+    }
+    let served: u64 = 0u64
+    let res: Result<u64, Error> = try {
+        while max_requests == 0 || served < max_requests {
+            let raw_res = try read_tcp_raw_deadline(conn, mut conn_poller, deadline_ns)
+            let raw: Vec<u8> = match raw_res {
+                .Ok(r) => r,
+                .Err(.ConnectionClosed) => break,
+                .Err(e) => fail e,
+            }
+            let reply_wire: Vec<u8> = dispatch_wire_tsig(
+                raw.view_of(),
+                .None,
+                mut handler,
+                keys,
+                wall_unix_secs(),
+            )?
+            let framed: Vec<u8> = frame_tcp_message(reply_wire.view_of())?
+            send_all_tcp_deadline(conn, mut conn_poller, framed.view_of(), deadline_ns)?
+            served += 1
+        }
+        served
+    }
+    close_poller_quiet(mut conn_poller)
+    std.sys.Net.close_quiet(move conn)
+    res?
+}
+
+pub fn TcpServer.close(move s: TcpServer) needs { std.sys.Net, std.sys.Poll } {
+    let TcpServer { listener, poller } = move s
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}

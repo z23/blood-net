@@ -59,6 +59,8 @@ pub struct SbfdInitiator {
     pub auth_replay: Option<AuthReplayState> = .None,
 }
 
+/// Creates a new S-BFD Initiator starting in `State.Down`.
+/// Prefer [[SbfdInitiator.try_new]] when validating untrusted discriminators and multipliers.
 pub fn SbfdInitiator.new(
     local_disc: u32,
     remote_sbfd_disc: u32,
@@ -83,9 +85,58 @@ pub fn SbfdInitiator.new(
     }
 }
 
+/// Validates discriminators (`!= 0`) and `detect_mult != 0` and creates an [[SbfdInitiator]].
+pub fn SbfdInitiator.try_new(
+    local_disc: u32,
+    remote_sbfd_disc: u32,
+    desired_min_tx_us: u32,
+    detect_mult: u8,
+) -> SbfdInitiator fails { Error } {
+    if local_disc == 0u32 || remote_sbfd_disc == 0u32 { fail .ZeroDiscriminator }
+    if detect_mult == 0u8 { fail .ZeroDetectMult }
+    SbfdInitiator.new(local_disc, remote_sbfd_disc, desired_min_tx_us, detect_mult)
+}
+
 /// Starts a Poll sequence on `init` (e.g. after updating timing parameters).
 pub fn SbfdInitiator.start_poll(mut init: SbfdInitiator) {
     init.poll_active = true
+}
+
+/// Administratively brings the S-BFD Initiator down (`State.AdminDown`).
+pub fn SbfdInitiator.admin_down(mut init: SbfdInitiator) -> Vec<SessionEvent> {
+    let events: Vec<SessionEvent> = []
+    init.poll_active = false
+    init.final_owed = false
+    init.last_rx_us = .None
+    if init.state != .AdminDown {
+        let prev: State = init.state
+        init.state = .AdminDown
+        init.local_diag = .AdminDown
+        events.push(.StateChanged(Transition { from: prev, to: .AdminDown, diag: .AdminDown }))
+    }
+    if init.local_disc != 0u32 && init.remote_sbfd_disc != 0u32 {
+        events.push(.Send(init.build_probe()))
+    }
+    events
+}
+
+/// Re-enables an administratively down S-BFD Initiator into `State.Down` and emits an initial probe.
+pub fn SbfdInitiator.admin_up(mut init: SbfdInitiator) -> Vec<SessionEvent> {
+    let events: Vec<SessionEvent> = []
+    if init.state == .AdminDown {
+        init.state = .Down
+        init.local_diag = .None
+        init.remote_admin_down = false
+        init.poll_active = true
+        init.final_owed = false
+        init.last_rx_us = .None
+        init.next_tx_us = 0
+        events.push(.StateChanged(Transition { from: .AdminDown, to: .Down, diag: .None }))
+        if init.local_disc != 0u32 && init.remote_sbfd_disc != 0u32 {
+            events.push(.Send(init.take_probe()))
+        }
+    }
+    events
 }
 
 pub fn SbfdInitiator.tx_interval_us(init: SbfdInitiator) -> u64 {
@@ -97,6 +148,11 @@ pub fn SbfdInitiator.tx_interval_us(init: SbfdInitiator) -> u64 {
         return SBFD_ADMIN_DOWN_MIN_TX_US
     }
     base
+}
+
+/// Negotiated S-BFD probe interval with RFC 5880 §6.8.7 uniform jitter applied.
+pub fn SbfdInitiator.jittered_tx_interval_us(init: SbfdInitiator, rand_u32: u32) -> u64 {
+    apply_tx_jitter(init.tx_interval_us(), init.detect_mult, rand_u32)
 }
 
 pub fn SbfdInitiator.detect_time_us(init: SbfdInitiator) -> u64 {
@@ -128,6 +184,13 @@ pub fn SbfdInitiator.build_probe(init: SbfdInitiator) -> ControlPacket {
     }
 }
 
+/// Validated variant of [[SbfdInitiator.build_probe]] rejecting zero discriminators or multiplier.
+pub fn SbfdInitiator.try_build_probe(init: SbfdInitiator) -> ControlPacket fails { Error } {
+    if init.local_disc == 0u32 || init.remote_sbfd_disc == 0u32 { fail .ZeroDiscriminator }
+    if init.detect_mult == 0u8 { fail .ZeroDetectMult }
+    init.build_probe()
+}
+
 /// Builds the next outbound S-BFD probe and clears any pending one-shot `final_owed` flag.
 pub fn SbfdInitiator.take_probe(mut init: SbfdInitiator) -> ControlPacket {
     let pkt: ControlPacket = init.build_probe()
@@ -138,6 +201,9 @@ pub fn SbfdInitiator.take_probe(mut init: SbfdInitiator) -> ControlPacket {
 /// Processes an inbound reflected S-BFD response at `now_us` per RFC 7880 §7.3.
 pub fn SbfdInitiator.receive(mut init: SbfdInitiator, pkt: ControlPacket, now_us: u64) -> Vec<SessionEvent> {
     let events: Vec<SessionEvent> = []
+    if init.local_disc == 0u32 || init.remote_sbfd_disc == 0u32 {
+        return events
+    }
     if pkt.your_discriminator != init.local_disc || pkt.my_discriminator != init.remote_sbfd_disc {
         return events
     }
@@ -197,7 +263,7 @@ pub fn SbfdInitiator.receive_authenticated(
     key: AuthKey,
     now_us: u64,
 ) -> Vec<SessionEvent> fails { Error } {
-    let meticulous: bool = key.auth_type is .MeticulousKeyedMd5 | .MeticulousKeyedSha1
+    let meticulous: bool = auth_type_is_meticulous(key.auth_type)
     let replay: AuthReplayState = match init.auth_replay {
         .Some(r) => r,
         .None => AuthReplayState.new(0u32, meticulous),
@@ -214,10 +280,37 @@ pub fn SbfdInitiator.receive_authenticated(
     init.receive(pkt, now_us)
 }
 
-/// Advances S-BFD Initiator timers at `now_us`: enforces RFC 5880 §6.8.1 `AuthSeqKnown` silence
-/// reset on `init.auth_replay`, checks detection expiry, and emits periodic probes.
-pub fn SbfdInitiator.tick(mut init: SbfdInitiator, now_us: u64) -> Vec<SessionEvent> {
+/// Verifies an authenticated S-BFD response against `chain` (zero-downtime key rotation)
+/// with replay protection on `init.auth_replay` and delivers it to `init`.
+pub fn SbfdInitiator.receive_authenticated_keychain(
+    mut init: SbfdInitiator,
+    wire: [u8],
+    chain: KeyChain,
+    now_us: u64,
+) -> Vec<SessionEvent> fails { Error } {
+    let replay: AuthReplayState = match init.auth_replay {
+        .Some(r) => r,
+        .None => AuthReplayState.new(0u32, true),
+    }
+    let pkt: ControlPacket = verify_control_keychain_with_replay(
+        wire,
+        chain,
+        mut replay,
+        init.detect_mult,
+        now_us,
+        init.detect_time_us(),
+    )?
+    init.auth_replay = .Some(replay)
+    init.receive(pkt, now_us)
+}
+
+priv fn sbfd_tick_inner(
+    mut init: SbfdInitiator,
+    now_us: u64,
+    rand_opt: Option<u32>,
+) -> Vec<SessionEvent> {
     let events: Vec<SessionEvent> = []
+    if init.local_disc == 0u32 || init.remote_sbfd_disc == 0u32 { return events }
     if init.auth_replay is .Some(r) {
         let replay: AuthReplayState = r
         let _ = replay.check_silence_reset(now_us, init.detect_time_us())
@@ -226,17 +319,32 @@ pub fn SbfdInitiator.tick(mut init: SbfdInitiator, now_us: u64) -> Vec<SessionEv
     if init.state == .AdminDown { return events }
     if init.state == .Up && init.last_rx_us is .Some(last) {
         let detect: u64 = init.detect_time_us()
-        if now_us >= last && (now_us - last) >= detect {
+        if detect > 0u64 && now_us >= last && (now_us - last) >= detect {
             init.state = .Down
             init.local_diag = .ControlDetectionTimeExpired
             init.last_rx_us = .None
             events.push(.StateChanged(Transition { from: .Up, to: .Down, diag: .ControlDetectionTimeExpired }))
         }
     }
-    let interval: u64 = init.tx_interval_us()
-    if interval > 0 && now_us >= init.next_tx_us {
-        init.next_tx_us = std.u64.saturating_add(now_us, interval)
+    let base_interval: u64 = init.tx_interval_us()
+    if base_interval > 0u64 && now_us >= init.next_tx_us {
+        let step_interval: u64 = match rand_opt {
+            .Some(r) => apply_tx_jitter(base_interval, init.detect_mult, r),
+            .None => base_interval,
+        }
+        init.next_tx_us = std.u64.saturating_add(now_us, step_interval)
         events.push(.Send(init.take_probe()))
     }
     events
+}
+
+/// Advances S-BFD Initiator timers deterministically at `now_us`: enforces RFC 5880 §6.8.1
+/// `AuthSeqKnown` silence reset on `init.auth_replay`, checks detection expiry, and emits probes.
+pub fn SbfdInitiator.tick(mut init: SbfdInitiator, now_us: u64) -> Vec<SessionEvent> {
+    sbfd_tick_inner(mut init, now_us, .None)
+}
+
+/// Advances S-BFD Initiator timers at `now_us` with RFC 5880 §6.8.7 uniform transmit jitter.
+pub fn SbfdInitiator.tick_jittered(mut init: SbfdInitiator, now_us: u64, rand_u32: u32) -> Vec<SessionEvent> {
+    sbfd_tick_inner(mut init, now_us, .Some(rand_u32))
 }

@@ -1,0 +1,472 @@
+/// RFC 4034 / RFC 5155 / RFC 6605 / RFC 8080 DNSSEC cryptographic verification:
+/// DS digest computation & verification, NSEC3 iterated SHA-1 hashing & base32hex encoding,
+/// canonical RRset wire serialization, and RRSIG signature verification for RSA-SHA256 (8),
+/// RSA-SHA512 (10), ECDSA-P256-SHA256 (13), ECDSA-P384-SHA384 (14), and Ed25519 (15).
+/// Pure `needs {}`, zero FFI.
+namespace net.dns
+
+/// DNSSEC algorithm numbers (IANA / RFC 4034 / RFC 5702 / RFC 6605 / RFC 8080).
+pub const DNSSEC_ALG_RSASHA256: u8 = 8
+pub const DNSSEC_ALG_RSASHA512: u8 = 10
+pub const DNSSEC_ALG_ECDSAP256SHA256: u8 = 13
+pub const DNSSEC_ALG_ECDSAP384SHA384: u8 = 14
+pub const DNSSEC_ALG_ED25519: u8 = 15
+
+/// DNSSEC DS digest type constants (RFC 4034 / RFC 4509 / RFC 6605).
+pub const DS_DIGEST_SHA1: u8 = 1
+pub const DS_DIGEST_SHA256: u8 = 2
+pub const DS_DIGEST_SHA384: u8 = 4
+
+/// DNSSEC NSEC3 hash algorithm constant (RFC 5155 §11).
+pub const NSEC3_HASH_SHA1: u8 = 1
+
+/// DNSKEY flag bits (RFC 4034 §2.1.1).
+pub const DNSKEY_FLAG_ZONE: u16 = 0x0100u16
+pub const DNSKEY_FLAG_SEP: u16 = 0x0001u16
+
+/// RFC 1982 32-bit serial number comparison `a <= b` (used for RRSIG inception/expiration checks).
+@overflow(wrap)
+pub fn rfc1982_le(a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let diff: u32 = b - a
+    (diff & 0x8000_0000u32) == 0u32
+}
+
+/// Computes the RFC 4034 §5.1.4 DS digest for `dnskey` at `owner` using `digest_type`
+/// (`1` = SHA-1, `2` = SHA-256, `4` = SHA-384).
+pub fn compute_ds_digest(owner: str, dnskey: Rdata, digest_type: u8) -> Vec<u8> fails { Error } {
+    let .Dnskey { flags, protocol, algorithm, public_key } = dnskey else {
+        fail .BadRdata
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64 + public_key.len())
+    encode_canonical_name(owner, mut buf)?
+    buf.push_u16_be(flags)
+    buf.push_byte(protocol)
+    buf.push_byte(algorithm)
+    buf.push_bytes(public_key.view_of())
+    let raw: [u8] = buf.view_of()
+    match digest_type {
+        1u8 => {
+            if raw.len() >= (1u64 << 61) { fail .PacketTooLarge }
+            copy_vec_slice(std.crypto.sha1(raw))
+        },
+        2u8 => copy_vec_slice(std.crypto.sha256(raw)),
+        4u8 => copy_vec_slice(std.crypto.sha384(raw)),
+        _ => fail .BadRdata,
+    }
+}
+
+/// Verifies that `ds` cryptographically authenticates `dnskey` at `owner` (RFC 4034 §5.1.4),
+/// checking protocol, algorithm, RFC 4034 Appendix B key tag, and constant-time digest equality.
+pub fn verify_ds(owner: str, dnskey: Rdata, ds: Rdata) -> bool {
+    let .Dnskey { flags, protocol, algorithm, public_key } = dnskey else { return false }
+    let .Ds { key_tag, algorithm: ds_alg, digest_type, digest } = ds else { return false }
+    if protocol != 3u8 || algorithm != ds_alg { return false }
+    if dnskey_key_tag(flags, protocol, algorithm, public_key.view_of()) != key_tag { return false }
+    let computed: Vec<u8> = match try compute_ds_digest(owner, dnskey, digest_type) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    std.crypto.ct_eq(computed.view_of(), digest.view_of())
+}
+
+/// Computes the RFC 5155 §5 NSEC3 iterated SHA-1 hash for `name`:
+/// `IH(salt, x, 0) = SHA1(canonical_wire(name) || salt)`,
+/// `IH(salt, x, k) = SHA1(IH(salt, x, k - 1) || salt)` for `k = 1..=iterations`.
+pub fn nsec3_hash(name: str, hash_alg: u8, iterations: u16, salt: [u8]) -> Vec<u8> fails { Error } {
+    if hash_alg != NSEC3_HASH_SHA1 { fail .BadRdata }
+    if salt.len() > 255 { fail .BadRdata }
+    let init: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64 + salt.len())
+    encode_canonical_name(name, mut init)?
+    init.push_bytes(salt)
+    let init_v: [u8] = init.view_of()
+    if init_v.len() >= (1u64 << 61) { fail .PacketTooLarge }
+    let digest: [u8; 20] = std.crypto.sha1(init_v)
+
+    let step: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20 + salt.len())
+    for _ in 0..iterations.to_u64() {
+        step.clear()
+        step.push_bytes(digest)
+        step.push_bytes(salt)
+        let sv: [u8] = step.view_of()
+        if sv.len() >= (1u64 << 61) { fail .PacketTooLarge }
+        digest = std.crypto.sha1(sv)
+    }
+    copy_vec_slice(digest)
+}
+
+/// Encodes an NSEC3 hash digest using RFC 4648 §7 Extended Hex Alphabet without padding
+/// (`0-9`, `A-V`), as used for NSEC3 owner labels per RFC 5155 §3.2.
+pub fn nsec3_base32hex(hash: [u8]) -> str {
+    std.enc.base32_str(hash, std.enc.Base32.HexNoPad)
+}
+
+/// Formats the full NSEC3 owner name `<base32hex(hash)>.<zone>` (RFC 5155 §3.2).
+pub fn nsec3_owner_name(hash: [u8], zone: str) -> str {
+    let label: str = nsec3_base32hex(hash)
+    if zone.is_empty() || zone == "." {
+        label
+    } else {
+        "${label}.${zone}"
+    }
+}
+
+/// Encodes RDATA into RFC 4034 §6.2 + RFC 6840 §5.1 canonical form (lowercasing embedded domain
+/// names in RFC 4034 §6.2-listed types only).
+priv fn encode_rdata_canonical(rdata: Rdata, mut out: std.bytes.Bytes) fails { Error } {
+    match rdata {
+        .Ns(name) | .Cname(name) | .Ptr(name) => encode_canonical_name(name, mut out)?,
+        .Mx { preference, exchange } => {
+            out.push_u16_be(preference)
+            encode_canonical_name(exchange, mut out)?
+        },
+        .Soa { mname, rname, serial, refresh, retry, expire, minimum } => {
+            encode_canonical_name(mname, mut out)?
+            encode_canonical_name(rname, mut out)?
+            out.push_u32_be(serial)
+            out.push_u32_be(refresh)
+            out.push_u32_be(retry)
+            out.push_u32_be(expire)
+            out.push_u32_be(minimum)
+        },
+        .Srv { priority, weight, port, target } => {
+            out.push_u16_be(priority)
+            out.push_u16_be(weight)
+            out.push_u16_be(port)
+            encode_canonical_name(target, mut out)?
+        },
+        .Naptr { order, preference, flags, service, regexp, replacement } => {
+            out.push_u16_be(order)
+            out.push_u16_be(preference)
+            encode_char_str(flags, mut out)?
+            encode_char_str(service, mut out)?
+            encode_char_str(regexp, mut out)?
+            encode_canonical_name(replacement, mut out)?
+        },
+        .Rrsig { type_covered, algorithm, labels, original_ttl, sig_expiration, sig_inception, key_tag, signer_name, signature } => {
+            out.push_u16_be(type_covered.to_u16())
+            out.push_byte(algorithm)
+            out.push_byte(labels)
+            out.push_u32_be(original_ttl)
+            out.push_u32_be(sig_expiration)
+            out.push_u32_be(sig_inception)
+            out.push_u16_be(key_tag)
+            encode_canonical_name(signer_name, mut out)?
+            out.push_bytes(signature.view_of())
+        },
+        _ => encode_rdata(rdata, mut out)?,
+    }
+}
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> std.Ordering {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+priv fn labels_equal_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+/// Returns `true` when `child` is equal to or a subdomain of `zone` (label-wise RFC 4343).
+priv fn is_subdomain_of(child: [Vec<u8>], zone: [Vec<u8>]) -> bool {
+    if zone.len() > child.len() { return false }
+    let offset: u64 = child.len() - zone.len()
+    for i in 0..zone.len() {
+        if !labels_equal_ci(child[offset + i].view_of(), zone[i].view_of()) { return false }
+    }
+    true
+}
+
+/// Counts RFC 4034 §3.1.3 labels (excluding root and any leading `*` wildcard label).
+priv fn rrsig_label_count(labels: [Vec<u8>]) -> u64 {
+    if labels.len() > 0 && labels[0].len() == 1 && labels[0][0] == '*' {
+        labels.len() - 1
+    } else {
+        labels.len()
+    }
+}
+
+/// Encodes the canonical RR owner wire name for RRSIG verification, synthesizing a leading `*`
+/// label when `sig_labels < owner_label_count` (RFC 4034 §5.3.1 wildcard expansion).
+priv fn encode_rrsig_owner_wire(
+    owner_labels: [Vec<u8>],
+    sig_labels: u8,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let eff_count: u64 = rrsig_label_count(owner_labels)
+    let want: u64 = sig_labels.to_u64()
+    if want > eff_count { fail .BadRdata }
+    if want < eff_count {
+        out.push_byte(1u8)
+        out.push_byte('*')
+    }
+    let start: u64 = owner_labels.len() - want
+    for i in start..owner_labels.len() {
+        out.push_byte(owner_labels[i].len().to_u8())
+        for j in 0..owner_labels[i].len() {
+            out.push_byte(ascii_lower_byte(owner_labels[i][j]))
+        }
+    }
+    out.push_byte(0u8)
+}
+
+/// Constructs the exact RFC 4034 §6.3 signed byte stream for `rrset` covered by `rrsig`:
+/// `RRSIG_RDATA (without signature) || canonical_RR(1) || canonical_RR(2) || ...` sorted by
+/// canonical RDATA bytes with duplicates removed.
+pub fn build_rrsig_signed_data(rrset: [Record], rrsig: Record) -> Vec<u8> fails { Error } {
+    if rrset.len() == 0 { fail .BadRdata }
+    let .Rrsig {
+        type_covered,
+        algorithm,
+        labels,
+        original_ttl,
+        sig_expiration,
+        sig_inception,
+        key_tag,
+        signer_name,
+        ..
+    } = rrsig.rdata else {
+        fail .BadRdata
+    }
+
+    let owner_labels: Vec<Vec<u8>> = parse_name_labels(rrset[0].name)?
+    let signer_labels: Vec<Vec<u8>> = parse_name_labels(signer_name)?
+    if !is_subdomain_of(owner_labels.view_of(), signer_labels.view_of()) { fail .BadRdata }
+
+    let owner_wire_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    encode_rrsig_owner_wire(owner_labels.view_of(), labels, mut owner_wire_buf)?
+    let owner_wire: [u8] = owner_wire_buf.view_of()
+
+    // Validate RRset homogeneity and encode canonical RDATA for each record.
+    let rdatas: Vec<Vec<u8>> = Vec.with_capacity(rrset.len())
+    for i in 0..rrset.len() {
+        if !eq_domain_name(rrset[i].name, rrset[0].name)
+            || rrset[i].rtype != type_covered
+            || rrset[i].rclass != rrsig.rclass
+        {
+            fail .BadRdata
+        }
+        let rbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_rdata_canonical(rrset[i].rdata, mut rbuf)?
+        if rbuf.len() > 65535 { fail .PacketTooLarge }
+        rdatas.push(std.bytes.Bytes.into_vec(move rbuf))
+    }
+
+    // RFC 4034 §6.3: sort canonical RDATA lexicographically by raw unsigned byte value.
+    rdatas.sort_by { a, b => cmp_bytes_lex(a.view_of(), b.view_of()) }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    // 1. RRSIG_RDATA prefix (excluding signature bytes).
+    out.push_u16_be(type_covered.to_u16())
+    out.push_byte(algorithm)
+    out.push_byte(labels)
+    out.push_u32_be(original_ttl)
+    out.push_u32_be(sig_expiration)
+    out.push_u32_be(sig_inception)
+    out.push_u16_be(key_tag)
+    encode_canonical_name(signer_name, mut out)?
+
+    // 2. Canonical RR(i) entries with identical RDATA deduplicated per RFC 4034 §6.3.
+    for i in 0..rdatas.len() {
+        if i > 0 && std.bytes.eq(rdatas[i].view_of(), rdatas[i - 1].view_of()) {
+            continue
+        }
+        out.push_bytes(owner_wire)
+        out.push_u16_be(type_covered.to_u16())
+        out.push_u16_be(rrsig.rclass)
+        out.push_u32_be(original_ttl)
+        out.push_u16_be(rdatas[i].len().to_u16())
+        out.push_bytes(rdatas[i].view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_der_integer(raw: [u8], mut out: std.bytes.Bytes) {
+    let start: u64 = 0
+    while start + 1 < raw.len() && raw[start] == 0u8 {
+        start += 1
+    }
+    let trimmed: [u8] = raw[start..raw.len()]
+    let need_pad: bool = trimmed.len() > 0 && (trimmed[0] & 0x80u8) != 0u8
+    let total_len: u64 = trimmed.len() + if need_pad { 1u64 } else { 0u64 }
+    out.push_byte(0x02u8)
+    out.push_byte(total_len.to_u8())
+    if need_pad { out.push_byte(0x00u8) }
+    out.push_bytes(trimmed)
+}
+
+/// Encodes an RFC 6605 fixed-width raw ECDSA signature `R || S` (`2 * coord_len` bytes) into
+/// strict DER `SEQUENCE { INTEGER R, INTEGER S }` for [[tls.ecdsa_verify]].
+pub fn ecdsa_raw_to_der(sig: [u8], coord_len: u64) -> Vec<u8> fails { Error } {
+    if coord_len == 0 || coord_len > 64 || sig.len() != coord_len * 2 { fail .BadRdata }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(coord_len * 2 + 8)
+    push_der_integer(sig[0..coord_len], mut body)
+    push_der_integer(sig[coord_len..coord_len * 2], mut body)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 3)
+    out.push_byte(0x30u8)
+    if body.len() < 128 {
+        out.push_byte(body.len().to_u8())
+    } else {
+        out.push_byte(0x81u8)
+        out.push_byte(body.len().to_u8())
+    }
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Converts a DER-encoded ECDSA signature (`SEQUENCE { INTEGER R, INTEGER S }`) into RFC 6605
+/// fixed-width raw `R || S` (`2 * coord_len` bytes).
+pub fn ecdsa_der_to_raw(der: [u8], coord_len: u64) -> Vec<u8> fails { Error } {
+    if der.len() < 8 || der[0] != 0x30u8 { fail .BadRdata }
+    let at: u64 = 1
+    let seq_len: u64 = if der[at] < 0x80u8 {
+        let l: u64 = der[at].to_u64()
+        at += 1
+        l
+    } else if der[at] == 0x81u8 && at + 1 < der.len() {
+        let l: u64 = der[at + 1].to_u64()
+        at += 2
+        l
+    } else {
+        fail .BadRdata
+    }
+    if at + seq_len != der.len() { fail .BadRdata }
+
+    let out: Vec<u8> = Vec.filled(coord_len * 2, 0u8)
+    for part in 0..2u64 {
+        if at + 2 > der.len() || der[at] != 0x02u8 { fail .BadRdata }
+        let ilen: u64 = der[at + 1].to_u64()
+        at += 2
+        if ilen == 0 || ilen > der.len() - at { fail .BadRdata }
+        let iv: [u8] = der[at..at + ilen]
+        at += ilen
+        let trim: u64 = 0
+        while trim < iv.len() && iv[trim] == 0u8 { trim += 1 }
+        let val: [u8] = iv[trim..iv.len()]
+        if val.len() > coord_len { fail .BadRdata }
+        let dst_off: u64 = part * coord_len + (coord_len - val.len())
+        for j in 0..val.len() { out[dst_off + j] = val[j] }
+    }
+    if at != der.len() { fail .BadRdata }
+    out
+}
+
+priv fn verify_rsa_dnskey(
+    public_key: [u8],
+    hash: tls.HashAlg,
+    digest: [u8],
+    signature: [u8],
+) -> bool {
+    if digest.len() != hash.len() { return false }
+    // RFC 3110 §2 RSA public key format: 1-byte or 3-byte exponent length + exponent + modulus.
+    if public_key.len() < 3 { return false }
+    let exp_len: u64 = 0
+    let exp_start: u64 = 0
+    if public_key[0] == 0u8 {
+        exp_len = std.bytes.load_u16_be(public_key, 1).to_u64()
+        exp_start = 3
+    } else {
+        exp_len = public_key[0].to_u64()
+        exp_start = 1
+    }
+    if exp_len == 0 || exp_start + exp_len >= public_key.len() { return false }
+    let e: [u8] = public_key[exp_start..exp_start + exp_len]
+    let n: [u8] = public_key[exp_start + exp_len..public_key.len()]
+    (try tls.rsa_pkcs1_verify(n, e, hash, digest, signature)).is_ok()
+}
+
+priv fn verify_ecdsa_dnskey(
+    curve: tls.Curve,
+    coord_len: u64,
+    public_key: [u8],
+    digest: [u8],
+    signature: [u8],
+) -> bool {
+    if public_key.len() != coord_len * 2 || signature.len() != coord_len * 2 { return false }
+    let point: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1 + coord_len * 2)
+    point.push_byte(0x04u8)
+    point.push_bytes(public_key)
+    let der_sig: Vec<u8> = match try ecdsa_raw_to_der(signature, coord_len) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    (try tls.ecdsa_verify(curve, point.view_of(), digest, der_sig.view_of())).is_ok()
+}
+
+/// Cryptographically verifies an RFC 4034 `RRSIG` over `rrset` using `dnskey` at `now_unix`,
+/// enforcing Zone Key flag, protocol 3, signer-name/key-tag/algorithm match, RFC 1982
+/// `sig_inception <= now_unix <= sig_expiration`, wildcard label bounds, and signature validity
+/// for algorithms 8 (`RSASHA256`), 10 (`RSASHA512`), 13 (`ECDSAP256SHA256`),
+/// 14 (`ECDSAP384SHA384`), and 15 (`ED25519`).
+pub fn verify_rrsig(rrset: [Record], rrsig: Record, dnskey: Record, now_unix: u32) -> bool {
+    let .Rrsig {
+        algorithm,
+        sig_expiration,
+        sig_inception,
+        key_tag,
+        signer_name,
+        signature,
+        ..
+    } = rrsig.rdata else {
+        return false
+    }
+    let .Dnskey {
+        flags,
+        protocol,
+        algorithm: key_alg,
+        public_key,
+    } = dnskey.rdata else {
+        return false
+    }
+
+    // RFC 4034 §5.3.1 pre-checks.
+    if protocol != 3u8 || (flags & DNSKEY_FLAG_ZONE) == 0u16 { return false }
+    if key_alg != algorithm || dnskey.rclass != rrsig.rclass { return false }
+    if !eq_domain_name(dnskey.name, signer_name) { return false }
+    if dnskey_key_tag(flags, protocol, key_alg, public_key.view_of()) != key_tag { return false }
+    if !rfc1982_le(sig_inception, now_unix) || !rfc1982_le(now_unix, sig_expiration) { return false }
+
+    let signed_data: Vec<u8> = match try build_rrsig_signed_data(rrset, rrsig) {
+        .Ok(d) => d,
+        .Err(_) => return false,
+    }
+    let sd: [u8] = signed_data.view_of()
+    let pk: [u8] = public_key.view_of()
+    let sig: [u8] = signature.view_of()
+
+    match algorithm {
+        8u8 => {
+            let digest: [u8; 32] = std.crypto.sha256(sd)
+            verify_rsa_dnskey(pk, .Sha256, digest, sig)
+        },
+        10u8 => {
+            let digest: [u8; 64] = std.crypto.sha512(sd)
+            verify_rsa_dnskey(pk, .Sha512, digest, sig)
+        },
+        13u8 => {
+            let digest: [u8; 32] = std.crypto.sha256(sd)
+            verify_ecdsa_dnskey(.P256, 32u64, pk, digest, sig)
+        },
+        14u8 => {
+            let digest: [u8; 48] = std.crypto.sha384(sd)
+            verify_ecdsa_dnskey(.P384, 48u64, pk, digest, sig)
+        },
+        15u8 => {
+            if pk.len() != 32 || sig.len() != 64 { return false }
+            let k32: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 { k32[i] = pk[i] }
+            std.crypto.ed25519_verify_bytes(k32, sd, sig) is .Valid
+        },
+        _ => false,
+    }
+}

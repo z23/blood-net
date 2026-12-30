@@ -1,0 +1,579 @@
+/// Full stub DNS resolver (`StubResolver`) with TTL-respecting `ResponseCache` (including RFC 2308
+/// negative SOA caching), `net.pool.EndpointPool` nameserver failover/rotation, `/etc/hosts`,
+/// `ndots`/`search` suffix expansion, and CNAME chain chasing with loop & max-depth protection
+/// (`namespace net.dns`). Zero FFI; works over `service Dns` (`Dns.Mock` or `Dns.Live`).
+namespace net.dns
+
+/// Default maximum cached entries in [[ResponseCache]].
+pub const DEFAULT_CACHE_MAX_ENTRIES: u64 = 1024
+
+/// Default maximum CNAME chase hops before failing [[Error.CnameLoop]].
+pub const DEFAULT_MAX_CNAME_DEPTH: u8 = 8
+
+/// Maximum positive/negative cache TTL cap in seconds (24 hours).
+priv const MAX_CACHE_TTL_SECS: u32 = 86_400
+
+priv struct CacheEntry {
+    msg: Message,
+    inserted_ns: u64,
+    expires_ns: u64,
+}
+
+/// Bounded in-memory DNS response cache respecting positive RRset TTLs and RFC 2308 negative
+/// SOA minimum TTLs.
+pub struct ResponseCache {
+    priv entries: Map<str, CacheEntry>,
+    priv max_entries: u64,
+}
+
+pub fn ResponseCache.new(max_entries: u64) -> ResponseCache {
+    ResponseCache {
+        entries: Map.new(),
+        max_entries,
+    }
+}
+
+pub fn ResponseCache.len(c: ResponseCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn ResponseCache.clear(mut c: ResponseCache) {
+    c.entries.clear()
+}
+
+priv fn normalize_cache_name(name: str) -> str {
+    let lo: str = std.text.ascii_lower_str(name)
+    let b: [u8] = lo
+    if has_unescaped_trailing_dot(b) {
+        std.text.from_utf8_slice(b[0..b.len() - 1]) catch { std.Malformed { .. } => lo }
+    } else {
+        lo
+    }
+}
+
+priv fn cache_key(name: str, qtype: RecordType) -> str {
+    let norm: str = normalize_cache_name(name)
+    "${norm}|${qtype.to_u16()}"
+}
+
+priv fn compute_cache_ttl(msg: Message) -> u32 {
+    if msg.header.truncated { return 0u32 }
+    match msg.header.rcode {
+        .NoError => {
+            if msg.answers.len() > 0 {
+                let min_ttl: u32 = MAX_CACHE_TTL_SECS
+                for i in 0..msg.answers.len() {
+                    if msg.answers[i].ttl < min_ttl { min_ttl = msg.answers[i].ttl }
+                }
+                return min_ttl
+            }
+            // RFC 2308 §5 NODATA negative caching: min(SOA RR TTL, SOA minimum field).
+            for i in 0..msg.authorities.len() {
+                if msg.authorities[i].rdata is .Soa { minimum, .. } {
+                    let t: u32 = if msg.authorities[i].ttl < minimum {
+                        msg.authorities[i].ttl
+                    } else {
+                        minimum
+                    }
+                    return if t < MAX_CACHE_TTL_SECS { t } else { MAX_CACHE_TTL_SECS }
+                }
+            }
+            0u32
+        },
+        .NxDomain => {
+            // RFC 2308 §5 NXDOMAIN negative caching: min(SOA RR TTL, SOA minimum field).
+            for i in 0..msg.authorities.len() {
+                if msg.authorities[i].rdata is .Soa { minimum, .. } {
+                    let t: u32 = if msg.authorities[i].ttl < minimum {
+                        msg.authorities[i].ttl
+                    } else {
+                        minimum
+                    }
+                    return if t < MAX_CACHE_TTL_SECS { t } else { MAX_CACHE_TTL_SECS }
+                }
+            }
+            0u32
+        },
+        _ => 0u32,
+    }
+}
+
+priv fn decrement_ttl(ttl: u32, elapsed_secs: u64) -> u32 {
+    if elapsed_secs >= ttl.to_u64() { 0u32 } else { (ttl.to_u64() - elapsed_secs).to_u32() }
+}
+
+priv fn clone_msg_with_age(msg: Message, elapsed_secs: u64) -> Message {
+    let out: Message = clone_message(msg)
+    for i in 0..out.answers.len() {
+        out.answers[i].ttl = decrement_ttl(out.answers[i].ttl, elapsed_secs)
+    }
+    for i in 0..out.authorities.len() {
+        out.authorities[i].ttl = decrement_ttl(out.authorities[i].ttl, elapsed_secs)
+    }
+    out
+}
+
+/// Looks up `(name, qtype)` at monotonic timestamp `now_ns`, returning a TTL-adjusted cached
+/// [[Message]] if fresh, or `.None` (evicting expired entries).
+pub fn ResponseCache.get(
+    mut c: ResponseCache,
+    name: str,
+    qtype: RecordType,
+    now_ns: u64,
+) -> Option<Message> {
+    if c.max_entries == 0 { return .None }
+    let key: str = cache_key(name, qtype)
+    let hit: Option<Message> = match c.entries.get_view(key) {
+        .Some(entry) => {
+            if now_ns >= entry.expires_ns {
+                .None
+            } else {
+                let elapsed: u64 = (now_ns - entry.inserted_ns) / 1_000_000_000u64
+                .Some(clone_msg_with_age(entry.msg, elapsed))
+            }
+        },
+        .None => return .None,
+    }
+    if hit.is_none() {
+        let _ = c.entries.shift_remove(key)
+    }
+    hit
+}
+
+priv fn evict_if_full(mut c: ResponseCache, now_ns: u64) {
+    if c.entries.len() < c.max_entries { return }
+    // First purge any expired entries.
+    let expired: Vec<str> = []
+    let keys: [str] = c.entries.keys_view()
+    for i in 0..keys.len() {
+        if c.entries.get_view(keys[i]) is .Some(e) && now_ns >= e.expires_ns {
+            expired.push(keys[i].clone())
+        }
+    }
+    for i in 0..expired.len() {
+        let _ = c.entries.shift_remove(expired[i])
+    }
+    // If still at capacity, evict oldest insertion-ordered entries.
+    while c.entries.len() >= c.max_entries {
+        let rem_keys: [str] = c.entries.keys_view()
+        if rem_keys.len() == 0 { break }
+        let oldest: str = rem_keys[0].clone()
+        let _ = c.entries.shift_remove(oldest)
+    }
+}
+
+/// Inserts `msg` into `c` at `now_ns` if it carries a positive TTL (or RFC 2308 negative SOA TTL).
+pub fn ResponseCache.put(
+    mut c: ResponseCache,
+    name: str,
+    qtype: RecordType,
+    msg: Message,
+    now_ns: u64,
+) {
+    if c.max_entries == 0 { return }
+    let ttl_secs: u32 = compute_cache_ttl(msg)
+    if ttl_secs == 0u32 { return }
+    let key: str = cache_key(name, qtype)
+    if !c.entries.contains(key) {
+        evict_if_full(mut c, now_ns)
+    }
+    let expires_ns: u64 = std.u64.saturating_add(now_ns, ttl_secs.to_u64() * 1_000_000_000u64)
+    c.entries.insert(
+        move key,
+        CacheEntry { msg: clone_message(msg), inserted_ns: now_ns, expires_ns },
+    )
+}
+
+priv fn count_dots(name: str) -> u64 {
+    let b: [u8] = name
+    let count: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '.' { count += 1 }
+    }
+    count
+}
+
+/// Expands `name` according to `/etc/resolv.conf` `ndots` and `search` domain rules.
+/// Trailing-dot FQDNs bypass search expansion; names with `dots >= ndots` try the literal name
+/// before search suffixes, while fewer dots try search suffixes first.
+pub fn expand_search_names(name: str, conf: ResolvConf) -> Vec<str> {
+    let b: [u8] = name
+    if b.len() == 0 || (b.len() == 1 && b[0] == '.') { return ["."] }
+    if has_unescaped_trailing_dot(b) {
+        let stripped: str = std.text.from_utf8_slice(b[0..b.len() - 1]) catch {
+            std.Malformed { .. } => name.clone()
+        }
+        return [stripped]
+    }
+    let dots: u64 = count_dots(name)
+    let out: Vec<str> = []
+    if dots >= conf.ndots.to_u64() {
+        out.push(name.clone())
+        for i in 0..conf.search.len() {
+            let s: str = conf.search[i]
+            if !s.is_empty() && s != "." { out.push("${name}.${s}") }
+        }
+    } else {
+        for i in 0..conf.search.len() {
+            let s: str = conf.search[i]
+            if !s.is_empty() && s != "." { out.push("${name}.${s}") }
+        }
+        out.push(name.clone())
+    }
+    out
+}
+
+/// Full DNS stub resolver supporting `/etc/hosts`, `ResolvConf` (`ndots`/`search`/`rotate`),
+/// [[net.pool.EndpointPool]] nameserver circuit-breaking/failover, TTL-aware [[ResponseCache]],
+/// and CNAME chain chasing with loop & depth protection.
+pub struct StubResolver {
+    pub conf: ResolvConf,
+    pub hosts: HostsTable,
+    pub cache: ResponseCache,
+    priv pool: net.pool.EndpointPool<std.sys.SocketAddr>,
+    pub max_cname_depth: u8 = DEFAULT_MAX_CNAME_DEPTH,
+    pub edns_udp_size: u16 = DEFAULT_EDNS_UDP_SIZE,
+    pub dnssec_ok: bool = false,
+    pub force_tcp: bool = false,
+    pub tcp_fallback: bool = true,
+}
+
+priv fn make_resolver_pool(
+    move endpoints: Vec<std.sys.SocketAddr>,
+    rotate: bool,
+) -> net.pool.EndpointPool<std.sys.SocketAddr> {
+    let strategy: net.pool.SelectionStrategy = if rotate {
+        net.pool.SelectionStrategy.RoundRobin
+    } else {
+        net.pool.SelectionStrategy.Priority
+    }
+    let cc: net.pool.CircuitConfig = net.pool.CircuitConfig {
+        failure_threshold: 2u32,
+        open_duration_ns: 10_000_000_000u64,
+        half_open_successes: 1u32,
+    }
+    net.pool.EndpointPool.new(move endpoints, strategy, cc)
+}
+
+/// Builds a [[StubResolver]] from parsed [[ResolvConf]] (using port 53 for each nameserver).
+pub fn StubResolver.new(conf: ResolvConf) -> StubResolver {
+    let eps: Vec<std.sys.SocketAddr> = Vec.with_capacity(conf.nameservers.len())
+    for i in 0..conf.nameservers.len() {
+        let sa: std.sys.SocketAddr = match conf.nameservers[i] {
+            .V4(v4) => std.sys.SocketAddr.v4(v4, PORT_DEFAULT),
+            .V6(v6) => std.sys.SocketAddr.v6(v6, PORT_DEFAULT),
+        }
+        eps.push(sa)
+    }
+    let rotate: bool = conf.rotate
+    let edns: u16 = if conf.edns0 { DEFAULT_EDNS_UDP_SIZE } else { DEFAULT_EDNS_UDP_SIZE }
+    StubResolver {
+        conf: ResolvConf {
+            nameservers: conf.nameservers.clone(),
+            nameserver_zones: conf.nameserver_zones.clone(),
+            search: conf.search.clone(),
+            ndots: conf.ndots,
+            timeout_secs: conf.timeout_secs,
+            attempts: conf.attempts,
+            rotate: conf.rotate,
+            edns0: conf.edns0,
+        },
+        hosts: HostsTable {},
+        cache: ResponseCache.new(DEFAULT_CACHE_MAX_ENTRIES),
+        pool: make_resolver_pool(move eps, rotate),
+        edns_udp_size: edns,
+    }
+}
+
+/// Builds a [[StubResolver]] with explicit upstream socket endpoints (e.g. non-53 loopback ports),
+/// `conf`, `/etc/hosts` table, and response cache capacity.
+pub fn StubResolver.with_endpoints(
+    move endpoints: Vec<std.sys.SocketAddr>,
+    conf: ResolvConf,
+    hosts: HostsTable,
+    cache_max_entries: u64,
+) -> StubResolver {
+    let rotate: bool = conf.rotate
+    StubResolver {
+        conf: ResolvConf {
+            nameservers: conf.nameservers.clone(),
+            nameserver_zones: conf.nameserver_zones.clone(),
+            search: conf.search.clone(),
+            ndots: conf.ndots,
+            timeout_secs: conf.timeout_secs,
+            attempts: conf.attempts,
+            rotate: conf.rotate,
+            edns0: conf.edns0,
+        },
+        hosts: HostsTable { entries: hosts.entries.clone() },
+        cache: ResponseCache.new(cache_max_entries),
+        pool: make_resolver_pool(move endpoints, rotate),
+    }
+}
+
+/// Attaches a parsed `/etc/hosts` [[HostsTable]] to `r`.
+pub fn StubResolver.set_hosts(mut r: StubResolver, hosts: HostsTable) {
+    r.hosts = HostsTable { entries: hosts.entries.clone() }
+}
+
+priv fn hosts_lookup_msg(hosts: HostsTable, name: str, qtype: RecordType) -> Option<Message> {
+    match qtype {
+        .A => {
+            let addrs: Vec<std.sys.Ipv4Addr> = hosts.lookup_v4(name)
+            if addrs.is_empty() { return .None }
+            let answers: Vec<Record> = Vec.with_capacity(addrs.len())
+            for i in 0..addrs.len() {
+                answers.push(Record {
+                    name: name.clone(),
+                    rtype: .A,
+                    rclass: CLASS_IN,
+                    ttl: 0,
+                    rdata: .A(addrs[i]),
+                })
+            }
+            .Some(Message {
+                header: Header { id: 0, is_response: true, authoritative: true, rcode: .NoError },
+                questions: [Question { name: name.clone(), qtype: .A, qclass: CLASS_IN }],
+                answers,
+            })
+        },
+        .Aaaa => {
+            let addrs: Vec<std.sys.Ipv6Addr> = hosts.lookup_v6(name)
+            if addrs.is_empty() { return .None }
+            let answers: Vec<Record> = Vec.with_capacity(addrs.len())
+            for i in 0..addrs.len() {
+                answers.push(Record {
+                    name: name.clone(),
+                    rtype: .Aaaa,
+                    rclass: CLASS_IN,
+                    ttl: 0,
+                    rdata: .Aaaa(addrs[i]),
+                })
+            }
+            .Some(Message {
+                header: Header { id: 0, is_response: true, authoritative: true, rcode: .NoError },
+                questions: [Question { name: name.clone(), qtype: .Aaaa, qclass: CLASS_IN }],
+                answers,
+            })
+        },
+        _ => .None,
+    }
+}
+
+priv fn query_upstream_once(
+    mut r: StubResolver,
+    name: str,
+    qtype: RecordType,
+) -> Message needs { Dns, std.sys.Clock } fails { Error } {
+    let now_ns: u64 = std.sys.Clock.now()
+    if r.cache.get(name, qtype, now_ns) is .Some(cached) {
+        return cached
+    }
+    if r.pool.len() == 0 { fail .NoNameservers }
+    let indices: Vec<u64> = r.pool.candidate_indices(now_ns, now_ns)
+    let timeout_ms: u32 = if r.conf.timeout_secs == 0 { 5000u32 } else { r.conf.timeout_secs.to_u32() * 1000u32 }
+    let attempts: u8 = if r.conf.attempts == 0 { 1u8 } else { r.conf.attempts }
+
+    let last_err: Option<Error> = .None
+    let last_bad_resp: Option<Message> = .None
+    for i in 0..indices.len() {
+        let idx: u64 = indices[i]
+        let ep: std.sys.SocketAddr = r.pool.endpoints()[idx]
+        let opts: QueryOptions = QueryOptions {
+            server: ep,
+            timeout_ms,
+            attempts,
+            edns_udp_size: r.edns_udp_size,
+            dnssec_ok: r.dnssec_ok,
+            recursion_desired: true,
+            tcp_fallback: r.tcp_fallback,
+            force_tcp: r.force_tcp,
+        }
+        match try Dns.query(opts, name, qtype) {
+            .Ok(resp) => {
+                if resp.header.rcode is .ServFail | .Refused {
+                    r.pool.mark_failure(idx, now_ns)
+                    last_bad_resp = .Some(move resp)
+                    continue
+                }
+                r.pool.mark_success(idx, now_ns)
+                r.cache.put(name, qtype, resp, now_ns)
+                return resp
+            },
+            .Err(e) => {
+                r.pool.mark_failure(idx, now_ns)
+                last_err = .Some(e)
+            },
+        }
+    }
+    if last_bad_resp is .Some(resp) { return resp }
+    if last_err is .Some(e) { fail e }
+    fail .NoNameservers
+}
+
+priv fn find_cname_target(answers: [Record], owner: str) -> Option<(Record, str)> {
+    for i in 0..answers.len() {
+        if answers[i].rtype is .Cname && eq_domain_name(answers[i].name, owner) {
+            if answers[i].rdata is .Cname(target) {
+                return .Some((clone_record(answers[i]), target.clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_matching_rr(answers: [Record], owner: str, qtype: RecordType) -> bool {
+    for i in 0..answers.len() {
+        if answers[i].rtype == qtype && eq_domain_name(answers[i].name, owner) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn name_in_list(list: [str], target: str) -> bool {
+    for i in 0..list.len() {
+        if eq_domain_name(list[i], target) { return true }
+    }
+    false
+}
+
+priv fn resolve_candidate_with_cnames(
+    mut r: StubResolver,
+    candidate: str,
+    qtype: RecordType,
+) -> Message needs { Dns, std.sys.Clock } fails { Error } {
+    if hosts_lookup_msg(r.hosts, candidate, qtype) is .Some(hm) {
+        return hm
+    }
+    if qtype is .Cname | .Any {
+        return query_upstream_once(mut r, candidate, qtype)?
+    }
+
+    let current: str = candidate.clone()
+    let visited: Vec<str> = [candidate.clone()]
+    let collected_cnames: Vec<Record> = []
+    let depth: u8 = 0u8
+
+    loop {
+        if depth > 0u8 {
+            if hosts_lookup_msg(r.hosts, current, qtype) is .Some(hm) {
+                let merged: Vec<Record> = clone_records(collected_cnames)
+                for i in 0..hm.answers.len() { merged.push(clone_record(hm.answers[i])) }
+                return Message {
+                    header: hm.header,
+                    questions: [Question { name: candidate.clone(), qtype, qclass: CLASS_IN }],
+                    answers: merged,
+                }
+            }
+        }
+        let msg: Message = query_upstream_once(mut r, current, qtype)?
+        if !(msg.header.rcode is .NoError) {
+            if collected_cnames.is_empty() { return msg }
+            let merged: Vec<Record> = clone_records(collected_cnames)
+            for i in 0..msg.answers.len() { merged.push(clone_record(msg.answers[i])) }
+            return Message {
+                header: msg.header,
+                questions: [Question { name: candidate.clone(), qtype, qclass: CLASS_IN }],
+                answers: merged,
+                authorities: msg.authorities,
+                additionals: msg.additionals,
+            }
+        }
+
+        // Walk any in-packet CNAME hops starting at `current`, enforcing loop & max-depth bounds.
+        let followed_here: bool = false
+        loop {
+            if has_matching_rr(msg.answers.view_of(), current, qtype) { break }
+            let .Some((cname_rec, target)) = find_cname_target(msg.answers.view_of(), current) else {
+                break
+            }
+            if name_in_list(visited.view_of(), target) { fail .CnameLoop }
+            if depth >= r.max_cname_depth { fail .CnameLoop }
+            depth += 1u8
+            collected_cnames.push(move cname_rec)
+            visited.push(target.clone())
+            current = move target
+            followed_here = true
+        }
+
+        if has_matching_rr(msg.answers.view_of(), current, qtype) {
+            if collected_cnames.is_empty() { return msg }
+            let merged: Vec<Record> = clone_records(collected_cnames)
+            for i in 0..msg.answers.len() {
+                if msg.answers[i].rtype == qtype && eq_domain_name(msg.answers[i].name, current) {
+                    merged.push(clone_record(msg.answers[i]))
+                }
+            }
+            return Message {
+                header: msg.header,
+                questions: [Question { name: candidate.clone(), qtype, qclass: CLASS_IN }],
+                answers: merged,
+                authorities: msg.authorities,
+                additionals: msg.additionals,
+            }
+        }
+
+        if !followed_here {
+            // NODATA (no CNAME and no matching RR).
+            if collected_cnames.is_empty() { return msg }
+            let merged: Vec<Record> = clone_records(collected_cnames)
+            for i in 0..msg.answers.len() { merged.push(clone_record(msg.answers[i])) }
+            return Message {
+                header: msg.header,
+                questions: [Question { name: candidate.clone(), qtype, qclass: CLASS_IN }],
+                answers: merged,
+                authorities: msg.authorities,
+                additionals: msg.additionals,
+            }
+        }
+        // We followed at least one CNAME whose target was not included in `msg.answers`; chase it!
+    }
+}
+
+/// Resolves `(name, qtype)` using `/etc/hosts`, `ndots`/`search` expansion, TTL response caching,
+/// nameserver failover, and CNAME chain chasing.
+pub fn StubResolver.resolve(
+    mut r: StubResolver,
+    name: str,
+    qtype: RecordType,
+) -> Message needs { Dns, std.sys.Clock } fails { Error } {
+    let candidates: Vec<str> = expand_search_names(name, r.conf)
+    let last_resp: Option<Message> = .None
+    for i in 0..candidates.len() {
+        let resp: Message = resolve_candidate_with_cnames(mut r, candidates[i], qtype)?
+        if resp.header.rcode is .NxDomain && i + 1 < candidates.len() {
+            last_resp = .Some(move resp)
+            continue
+        }
+        return resp
+    }
+    if last_resp is .Some(resp) { return resp }
+    Message { header: Header { id: 0, is_response: true, rcode: .NxDomain } }
+}
+
+/// Convenience IPv4 lookup returning all resolved `A` addresses for `name`.
+pub fn StubResolver.lookup_v4(
+    mut r: StubResolver,
+    name: str,
+) -> Vec<std.sys.Ipv4Addr> needs { Dns, std.sys.Clock } fails { Error } {
+    let msg: Message = r.resolve(name, .A)?
+    let out: Vec<std.sys.Ipv4Addr> = []
+    for i in 0..msg.answers.len() {
+        if msg.answers[i].rdata is .A(ip) { out.push(ip) }
+    }
+    out
+}
+
+/// Convenience IPv6 lookup returning all resolved `AAAA` addresses for `name`.
+pub fn StubResolver.lookup_v6(
+    mut r: StubResolver,
+    name: str,
+) -> Vec<std.sys.Ipv6Addr> needs { Dns, std.sys.Clock } fails { Error } {
+    let msg: Message = r.resolve(name, .Aaaa)?
+    let out: Vec<std.sys.Ipv6Addr> = []
+    for i in 0..msg.answers.len() {
+        if msg.answers[i].rdata is .Aaaa(ip) { out.push(ip) }
+    }
+    out
+}
