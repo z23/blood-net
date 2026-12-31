@@ -1,8 +1,8 @@
 # Upstream `anomalyco/blood` Standard Library & Core Package Gaps
 
-This file tracks networking, socket, TLS, cryptographic, and gRPC capabilities needed across all **55 packages** in `z23/blood-net` (Waves 0–4D) that are currently absent from Blood `0.0.28`.
+This file tracks networking, socket, TLS, cryptographic, and gRPC capabilities needed across all **55 packages** in `z23/blood-net` (Waves 0–4D) that are currently absent from Blood `0.0.29`.
 
-Note: Blood `0.0.28` introduced the swappable `tls.Tls` capability and native AWS-LC backends (`tls.awslc`, `crypto.awslc`) with TLS 1.3 client and server support, replacing `tls.openssl` / `crypto.openssl`. The gaps below reflect what remains missing after `0.0.28`.
+Note: Blood `0.0.28` introduced the swappable `tls.Tls` capability and native AWS-LC backends (`tls.awslc`, `crypto.awslc`) with TLS 1.3 client and server support, replacing `tls.openssl` / `crypto.openssl`, and Blood `0.0.29` added RSA/P-256/P-384 ops to `crypto.Crypto`. The gaps below reflect what remains missing as of `0.0.29`.
 
 Every temporary C11 FFI shim in `blood-net` (`pkg/icmp`, `pkg/netlink`, `pkg/sockopt`, `pkg/pcap/io`, `pkg/tuntap`) links to an upstream `anomalyco/blood` issue below so shims can be retired cleanly as Blood's standard library expands.
 
