@@ -1,0 +1,577 @@
+/// Unopinionated OpenConfig gRIBI gRPC server adapter and in-memory reference handler
+/// (`namespace net.gribi`).
+///
+/// Implement [[Handler]] for your router/RIB backend and wrap it via [[register_routes]] or
+/// [[Server.new]] to serve `/gribi.gRIBI/{Modify,Get,Flush}` over `grpc.ServerConnection`.
+namespace net.gribi
+
+/// Backend callbacks for serving `/gribi.gRIBI/{Modify,Get,Flush}`.
+pub trait Handler {
+    /// Validates incoming gRPC call metadata (e.g. `username`/`password`). Fails `grpc.Status` to reject.
+    fn authenticate(mut h: Self, metadata: grpc.Metadata) fails { grpc.Status }
+    /// Handles one incoming [[ModifyRequest]] frame on a `/gribi.gRIBI/Modify` bidirectional stream.
+    ///
+    /// `session_id` uniquely identifies the active `Modify` stream on the connection.
+    fn modify(mut h: Self, session_id: u64, req: ModifyRequest) -> Vec<ModifyResponse> fails { grpc.Status }
+    /// Notifies the handler when a `/gribi.gRIBI/Modify` stream closes or cancels.
+    fn modify_closed(mut h: Self, session_id: u64)
+    /// Handles `/gribi.gRIBI/Get`, returning one or more [[GetResponse]] chunks to stream back.
+    fn get(mut h: Self, req: GetRequest) -> Vec<GetResponse> fails { grpc.Status }
+    /// Handles unary `/gribi.gRIBI/Flush`.
+    fn flush(mut h: Self, req: FlushRequest) -> FlushResponse fails { grpc.Status }
+}
+
+/// Returns the list of gRPC full method paths served by [[Server]].
+pub fn supported_routes() -> Vec<str> {
+    [RPC_MODIFY, RPC_GET, RPC_FLUSH]
+}
+
+/// Adapts any [[Handler]] into a `grpc.ServerHandler` serving `/gribi.gRIBI/{Modify,Get,Flush}`.
+pub struct Server<H: Handler> {
+    pub handler: H,
+    priv active_modify_sessions: Vec<u64>,
+}
+
+/// Wraps `handler` in a [[Server]] ready for `grpc.ServerConnection`.
+pub fn Server.new<H: Handler>(move handler: H) -> Server<H> {
+    Server { handler, active_modify_sessions: [] }
+}
+
+/// Registers the OpenConfig gRIBI routes (`/gribi.gRIBI/{Modify,Get,Flush}`) for `handler`,
+/// returning a `grpc.ServerHandler` adapter for `grpc.ServerConnection`.
+pub fn register_routes<H: Handler>(move handler: H) -> Server<H> {
+    Server.new(move handler)
+}
+
+/// Accepts one incoming TCP peer socket as an HTTP/2 `grpc.ServerConnection` driving `server`.
+pub fn Server.accept<H: Handler>(
+    move server: Server<H>,
+    move peer: std.os.Fd,
+) -> grpc.ServerConnection<Server<H>>
+    needs { std.sys.Net, std.sys.Poll }
+    fails { Error } {
+    let socket: http.H2Socket = http.H2Socket.accept(move peer, http.H2Config.streaming()) catch {
+        e => fail .Grpc { code: .Internal, message: std.text.show(e) }
+    }
+    grpc.ServerConnection.new(move socket, move server)
+}
+
+/// Accepts one incoming TCP peer socket and polls the resulting gRPC HTTP/2 connection until
+/// clean shutdown or `timeout_ns` elapses. Returns `true` if the connection closed cleanly.
+pub fn Server.serve_connection<H: Handler>(
+    move server: Server<H>,
+    move peer: std.os.Fd,
+    timeout_ns: u64,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let conn = server.accept(move peer)?
+    let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+    while !conn.is_closed() {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { break }
+        let step: u64 = std.u64.saturating_add(now, 2_000_000u64)
+        let wait_until: u64 = if step < deadline { step } else { deadline }
+        conn.poll(wait_until)
+    }
+    let clean: bool = conn.is_closed()
+    conn.close()
+    clean
+}
+
+priv fn count_modify_request_arms(req: ModifyRequest) -> u64 {
+    let count: u64 = 0
+    if !req.operations.is_empty() { count += 1u64 }
+    if req.params is .Some(_) { count += 1u64 }
+    if req.election_id is .Some(_) { count += 1u64 }
+    count
+}
+
+priv fn track_modify_session(mut active: Vec<u64>, session_id: u64) {
+    for i in 0..active.len() {
+        if active[i] == session_id { return }
+    }
+    active.push(session_id)
+}
+
+priv fn remove_modify_session(mut active: Vec<u64>, session_id: u64) -> bool {
+    for i in 0..active.len() {
+        if active[i] == session_id {
+            let _ = active.swap_remove(i) catch { std.NotFound => return false }
+            return true
+        }
+    }
+    false
+}
+
+impl<H: Handler> grpc.ServerHandler for Server<H> {
+    fn start(mut server: Server<H>, mut call: grpc.ServerCall) fails { grpc.Status } {
+        let p: str = call.path()
+        if p != RPC_MODIFY && p != RPC_GET && p != RPC_FLUSH {
+            fail grpc.Status.unimplemented("unknown gRIBI RPC")
+        }
+        let meta: grpc.Metadata = call.metadata()
+        server.handler.authenticate(meta)?
+        if p == RPC_MODIFY {
+            track_modify_session(mut server.active_modify_sessions, call.id().to_u64())
+        }
+    }
+
+    fn message(mut server: Server<H>, mut call: grpc.ServerCall, payload: Vec<u8>) fails { grpc.Status } {
+        let p: str = call.path()
+        if p == RPC_MODIFY {
+            let sid: u64 = call.id().to_u64()
+            let res: Result<(), grpc.Status> = try {
+                let req: ModifyRequest = decode_modify_request(payload.view_of()) catch {
+                    e => fail grpc.Status.invalid_argument(std.text.show(e))
+                }
+                if count_modify_request_arms(req) > 1u64 {
+                    fail grpc.Status.invalid_argument(
+                        "ModifyRequest may set at most one of operation, params, or election_id",
+                    )
+                }
+                let replies: Vec<ModifyResponse> = server.handler.modify(sid, req)?
+                for i in 0..replies.len() {
+                    call.send_message(encode_modify_response(replies[i]))?
+                }
+                .Ok(())
+            } catch { st => .Err(st) }
+            if res is .Err(st) {
+                if remove_modify_session(mut server.active_modify_sessions, sid) {
+                    server.handler.modify_closed(sid)
+                }
+                fail st
+            }
+            return
+        }
+        if p == RPC_GET {
+            let req: GetRequest = decode_get_request(payload.view_of()) catch {
+                e => fail grpc.Status.invalid_argument(std.text.show(e))
+            }
+            let chunks: Vec<GetResponse> = server.handler.get(req)?
+            for i in 0..chunks.len() {
+                call.send_message(encode_get_response(chunks[i]))?
+            }
+            call.finish(grpc.Status.ok())
+            return
+        }
+        if p == RPC_FLUSH {
+            let req: FlushRequest = decode_flush_request(payload.view_of()) catch {
+                e => fail grpc.Status.invalid_argument(std.text.show(e))
+            }
+            let resp: FlushResponse = server.handler.flush(req)?
+            call.send_message(encode_flush_response(resp))?
+            call.finish(grpc.Status.ok())
+            return
+        }
+        fail grpc.Status.unimplemented("unknown gRIBI RPC")
+    }
+
+    fn half_close(mut server: Server<H>, mut call: grpc.ServerCall) fails { grpc.Status } {
+        if call.is_closed() { return }
+        if call.path() == RPC_MODIFY {
+            let sid: u64 = call.id().to_u64()
+            if remove_modify_session(mut server.active_modify_sessions, sid) {
+                server.handler.modify_closed(sid)
+            }
+            call.finish(grpc.Status.ok())
+            return
+        }
+        call.finish(grpc.Status.invalid_argument("missing gRIBI request message"))
+    }
+
+    fn cancel(mut server: Server<H>, mut call: grpc.ServerCall, _cause: grpc.CancelCause) {
+        if call.path() == RPC_MODIFY {
+            let sid: u64 = call.id().to_u64()
+            if remove_modify_session(mut server.active_modify_sessions, sid) {
+                server.handler.modify_closed(sid)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ready-to-use In-Memory Handler backed by ElectionTracker + AftStore
+// ---------------------------------------------------------------------------
+
+priv fn attach_modify_rpc_error(code: grpc.Code, message: str, reason: ModifyRpcErrorReason) -> grpc.Status {
+    let base: grpc.Status = grpc.Status.new(code, message)
+    let wire: Vec<u8> = encode_modify_rpc_error(ModifyRpcError { reason })
+    let details: grpc.Status.Details = grpc.Status.Details {
+        code: code.to_u8().to_i32(),
+        message: message.clone(),
+        details: [grpc.Status.Detail { type_url: TYPE_URL_MODIFY_RPC_ERROR, value: wire }],
+    }
+    grpc.Status.with_details(move base, details) catch { st => st }
+}
+
+priv fn attach_flush_error(code: grpc.Code, message: str, reason: FlushErrorReason) -> grpc.Status {
+    let base: grpc.Status = grpc.Status.new(code, message)
+    let wire: Vec<u8> = encode_flush_response_error(FlushResponseError { status: reason })
+    let details: grpc.Status.Details = grpc.Status.Details {
+        code: code.to_u8().to_i32(),
+        message: message.clone(),
+        details: [grpc.Status.Detail { type_url: TYPE_URL_FLUSH_RESPONSE_ERROR, value: wire }],
+    }
+    grpc.Status.with_details(move base, details) catch { st => st }
+}
+
+priv fn flush_error_code(reason: FlushErrorReason) -> grpc.Code {
+    match reason {
+        .NoSuchNetworkInstance | .InvalidElectionId | .UnspecifiedNetworkInstance | .InvalidNetworkInstance => .InvalidArgument,
+        .NotPrimary | .ElectionIdInAllPrimary | .UnspecifiedElectionBehavior => .FailedPrecondition,
+        .Unspecified | .Unknown(_) => .Internal,
+    }
+}
+
+@derive(std.Eq, std.Hash, std.Show)
+priv enum EntryKey {
+    NextHop { ni: str, index: u64 },
+    NextHopGroup { ni: str, id: u64 },
+    Ipv4 { ni: str, prefix: str },
+    Ipv6 { ni: str, prefix: str },
+    Mpls { ni: str, label: MplsLabel },
+    Mac { ni: str, mac_address: str },
+    BackupActivation { ni: str, next_hop_group: u64 },
+}
+
+priv fn entry_key_of(ni: str, payload: AftPayload) -> EntryKey {
+    match payload {
+        .NextHop(nh) => .NextHop { ni: ni.clone(), index: nh.index },
+        .NextHopGroup(nhg) => .NextHopGroup { ni: ni.clone(), id: nhg.id },
+        .Ipv4(v4) => .Ipv4 { ni: ni.clone(), prefix: v4.prefix.clone() },
+        .Ipv6(v6) => .Ipv6 { ni: ni.clone(), prefix: v6.prefix.clone() },
+        .Mpls(m) => .Mpls { ni: ni.clone(), label: m.label },
+        .Mac(mac) => .Mac { ni: ni.clone(), mac_address: mac.mac_address.clone() },
+        .BackupActivation(ba) => .BackupActivation { ni: ni.clone(), next_hop_group: ba.next_hop_group },
+    }
+}
+
+priv fn entry_key_ni(key: EntryKey) -> str {
+    match key {
+        .NextHop { ni, .. }
+        | .NextHopGroup { ni, .. }
+        | .Ipv4 { ni, .. }
+        | .Ipv6 { ni, .. }
+        | .Mpls { ni, .. }
+        | .Mac { ni, .. }
+        | .BackupActivation { ni, .. } => ni.clone(),
+    }
+}
+
+priv fn entry_key_stub_payload(key: EntryKey) -> AftPayload {
+    match key {
+        .NextHop { index, .. } => .NextHop(NextHop { index }),
+        .NextHopGroup { id, .. } => .NextHopGroup(NextHopGroup { id }),
+        .Ipv4 { prefix, .. } => .Ipv4(Ipv4Entry { prefix: prefix.clone() }),
+        .Ipv6 { prefix, .. } => .Ipv6(Ipv6Entry { prefix: prefix.clone() }),
+        .Mpls { label, .. } => .Mpls(MplsEntry { label }),
+        .Mac { mac_address, .. } => .Mac(MacEntry { mac_address: mac_address.clone() }),
+        .BackupActivation { next_hop_group, .. } => .BackupActivation(BackupActivation { next_hop_group }),
+    }
+}
+
+priv fn add_owner(mut owners: std.OrderedMap<EntryKey, Vec<u64>>, key: EntryKey, session_id: u64) {
+    let list: Vec<u64> = owners.remove(key.clone()) ?? []
+    let found: bool = for i in 0..list.len() {
+        if list[i] == session_id {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        list.push(session_id)
+    }
+    owners.insert(key.clone(), move list)
+}
+
+priv fn remove_session_from_owners(mut owners: std.OrderedMap<EntryKey, Vec<u64>>, session_id: u64) {
+    let keys: Vec<EntryKey> = owners.keys()
+    for i in 0..keys.len() {
+        let k: EntryKey = keys[i].clone()
+        if owners.remove(k.clone()) is .Some(list) {
+            let kept: Vec<u64> = []
+            for j in 0..list.len() {
+                if list[j] != session_id {
+                    kept.push(list[j])
+                }
+            }
+            owners.insert(move k, move kept)
+        }
+    }
+}
+
+priv fn prune_missing_owners(mut owners: std.OrderedMap<EntryKey, Vec<u64>>, store: AftStore) {
+    let keys: Vec<EntryKey> = owners.keys()
+    for i in 0..keys.len() {
+        let k: EntryKey = keys[i]
+        if !store.contains_entry(entry_key_ni(k), entry_key_stub_payload(k)) {
+            let _ = owners.remove(k)
+        }
+    }
+}
+
+priv fn delete_unowned_entries(mut store: AftStore, mut owners: std.OrderedMap<EntryKey, Vec<u64>>) {
+    let keys: Vec<EntryKey> = owners.keys()
+    let nhg_candidates: Vec<EntryKey> = []
+    let nh_candidates: Vec<EntryKey> = []
+
+    // Pass 1: delete unowned leaf entries (BackupActivation, Ipv4, Ipv6, Mpls, Mac).
+    for i in 0..keys.len() {
+        let k: EntryKey = keys[i]
+        let is_unowned: bool = match owners.get_view(k) {
+            .Some(list) => list.is_empty(),
+            .None => false,
+        }
+        if !is_unowned { continue }
+        match k {
+            .NextHop { .. } => nh_candidates.push(k.clone()),
+            .NextHopGroup { .. } => nhg_candidates.push(k.clone()),
+            _ => {
+                if store.delete_entry_if_unreferenced(entry_key_ni(k), entry_key_stub_payload(k)) {
+                    let _ = owners.remove(k)
+                }
+            },
+        }
+    }
+
+    // Pass 2: delete unowned NextHopGroups in reverse backup_next_hop_group dependency order.
+    let progress: bool = true
+    while progress {
+        progress = false
+        let remaining: Vec<EntryKey> = []
+        for i in 0..nhg_candidates.len() {
+            let k: EntryKey = nhg_candidates[i]
+            if store.delete_entry_if_unreferenced(entry_key_ni(k), entry_key_stub_payload(k)) {
+                let _ = owners.remove(k)
+                progress = true
+            } else {
+                remaining.push(k.clone())
+            }
+        }
+        nhg_candidates = move remaining
+    }
+
+    // Pass 3: delete unowned NextHops that are no longer referenced by any remaining NextHopGroup.
+    for i in 0..nh_candidates.len() {
+        let k: EntryKey = nh_candidates[i]
+        if store.delete_entry_if_unreferenced(entry_key_ni(k), entry_key_stub_payload(k)) {
+            let _ = owners.remove(k)
+        }
+    }
+}
+
+/// Deterministic in-memory [[Handler]] backed by [[ElectionTracker]] and [[AftStore]].
+///
+/// Suitable for controller validation, protocol conformance tests, and embedded simulators.
+pub struct InMemoryHandler {
+    pub election: ElectionTracker,
+    pub store: AftStore,
+    pub credentials: Option<Credentials> = .None,
+    /// Maximum number of [[AftEntry]] records packed into each streamed [[GetResponse]] frame.
+    pub get_chunk_size: u64 = 64,
+    priv next_timestamp_ns: i64 = 1_000_000_000,
+    priv entry_owners: std.OrderedMap<EntryKey, Vec<u64>>,
+}
+
+/// Creates a new [[InMemoryHandler]] with fresh [[ElectionTracker]] and [[AftStore]].
+pub fn InMemoryHandler.new() -> InMemoryHandler {
+    InMemoryHandler {
+        election: ElectionTracker.new(),
+        store: AftStore.new(),
+        credentials: .None,
+        get_chunk_size: 64,
+        next_timestamp_ns: 1_000_000_000,
+        entry_owners: std.OrderedMap.new(),
+    }
+}
+
+/// Attaches required metadata [[Credentials]] to `h`.
+pub fn InMemoryHandler.with_credentials(move h: InMemoryHandler, credentials: Credentials) -> InMemoryHandler {
+    InMemoryHandler { credentials: .Some(credentials.clone()), ..move h }
+}
+
+/// Zeroizes any stored credential secrets in `h`.
+pub fn InMemoryHandler.wipe(mut h: InMemoryHandler) {
+    let old: Option<Credentials> = std.mem.replace(mut h.credentials, .None)
+    if old is .Some(creds) {
+        let tmp: Credentials = creds
+        std.crypto.Wipe.wipe_in_place(mut tmp)
+    }
+}
+
+/// Configures the number of [[AftEntry]] items sent per server-streamed [[GetResponse]] chunk.
+pub fn InMemoryHandler.with_get_chunk_size(move h: InMemoryHandler, chunk_size: u64) -> InMemoryHandler {
+    let clamped: u64 = if chunk_size == 0u64 { 1u64 } else { chunk_size }
+    InMemoryHandler { get_chunk_size: clamped, ..move h }
+}
+
+priv fn next_ts(mut h: InMemoryHandler) -> i64 {
+    let ts: i64 = h.next_timestamp_ns
+    h.next_timestamp_ns += 1_000i64
+    ts
+}
+
+impl Handler for InMemoryHandler {
+    fn authenticate(mut h: InMemoryHandler, metadata: grpc.Metadata) fails { grpc.Status } {
+        let .Some(expected) = h.credentials else { return }
+        let got_user_str: str = metadata.get("username") ?? ""
+        let got_pass_str: str = metadata.get("password") ?? ""
+        let got_user: [u8] = got_user_str
+        let exp_user: [u8] = expected.username
+        let got_pass: [u8] = got_pass_str
+        let exp_pass: [u8] = expected.password_bytes()
+        let user_ok: bool = std.crypto.ct_eq(got_user, exp_user)
+        let pass_ok: bool = std.crypto.ct_eq(got_pass, exp_pass)
+        if !(user_ok && pass_ok) {
+            fail grpc.Status.unauthenticated("invalid gRIBI credentials")
+        }
+    }
+
+    fn modify(mut h: InMemoryHandler, session_id: u64, req: ModifyRequest) -> Vec<ModifyResponse> fails { grpc.Status } {
+        if count_modify_request_arms(req) > 1u64 {
+            fail grpc.Status.invalid_argument(
+                "ModifyRequest may set at most one of operation, params, or election_id",
+            )
+        }
+        if req.params is .Some(p) {
+            let res: SessionParamsResult = h.election.negotiate_params(session_id, p) catch {
+                ef => match ef {
+                    .ModifyRpc { reason, message } => {
+                        let code: grpc.Code = if reason == .UnsupportedParams {
+                            .Unimplemented
+                        } else {
+                            .FailedPrecondition
+                        }
+                        fail attach_modify_rpc_error(code, message, reason)
+                    },
+                    .InvalidElectionId { message } => fail grpc.Status.invalid_argument(message),
+                }
+            }
+            return [ModifyResponse { session_params_result: .Some(res) }]
+        }
+        if req.election_id is .Some(eid) {
+            let highest: Uint128 = h.election.update_election_id(session_id, eid) catch {
+                ef => match ef {
+                    .ModifyRpc { reason, message } => fail attach_modify_rpc_error(.FailedPrecondition, message, reason),
+                    .InvalidElectionId { message } => fail grpc.Status.invalid_argument(message),
+                }
+            }
+            return [ModifyResponse { election_id: .Some(highest) }]
+        }
+        if !req.operations.is_empty() {
+            h.election.lock_session_params(session_id)
+            let ack_type: AckType = h.election.params().ack_type
+            let results: Vec<AftResult> = []
+            for i in 0..req.operations.len() {
+                let op: AftOperation = req.operations[i]
+                let ts: i64 = next_ts(mut h)
+                let auth: Result<(), Error> = try {
+                    h.election.authorize_operation(session_id, op.election_id)?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                match auth {
+                    .Ok(_) => {
+                        let op_kind: Operation = op.op
+                        let ni: str = op.network_instance.clone()
+                        let key_opt: Option<EntryKey> = match op.entry {
+                            .Some(payload) => .Some(entry_key_of(ni, payload)),
+                            .None => .None,
+                        }
+                        let applied: AftResult = h.store.apply_operation(op, ack_type, ts)
+                        if (applied.status == .RibProgrammed || applied.status == .FibProgrammed) {
+                            if key_opt is .Some(k) {
+                                match op_kind {
+                                    .Add | .Replace => add_owner(mut h.entry_owners, k, session_id),
+                                    .Delete => { let _ = h.entry_owners.remove(k) },
+                                    _ => (),
+                                }
+                            }
+                        }
+                        results.push(applied)
+                    },
+                    .Err(e) => {
+                        let msg: str = match e {
+                            .Election { detail } => detail,
+                            other => std.text.show(other),
+                        }
+                        results.push(AftResult {
+                            id: op.id,
+                            status: .Failed,
+                            timestamp_ns: ts,
+                            error_details: .Some(AftErrorDetails { error_message: msg }),
+                        })
+                    },
+                }
+            }
+            return [ModifyResponse { results }]
+        }
+        []
+    }
+
+    fn modify_closed(mut h: InMemoryHandler, session_id: u64) {
+        let was_primary: bool = h.election.is_primary(session_id)
+        let active: SessionParameters = h.election.params()
+        remove_session_from_owners(mut h.entry_owners, session_id)
+        if active.persistence == .Delete {
+            if active.redundancy == .AllPrimary {
+                delete_unowned_entries(mut h.store, mut h.entry_owners)
+            } else if was_primary {
+                h.store.clear()
+                h.entry_owners.clear()
+            }
+        }
+        h.election.remove_session(session_id, h.store.entry_count() == 0u64)
+    }
+
+    fn get(mut h: InMemoryHandler, req: GetRequest) -> Vec<GetResponse> fails { grpc.Status } {
+        let entries: Vec<AftEntry> = h.store.get(req, h.election.params().ack_type) catch {
+            e => match e {
+                .Grpc { code, message, .. } => fail grpc.Status.new(code, message),
+                other => fail grpc.Status.invalid_argument(std.text.show(other)),
+            }
+        }
+        if entries.is_empty() {
+            return []
+        }
+        let chunk_size: u64 = if h.get_chunk_size == 0u64 { 1u64 } else { h.get_chunk_size }
+        let out: Vec<GetResponse> = []
+        let idx: u64 = 0
+        while idx < entries.len() {
+            let batch: Vec<AftEntry> = []
+            let end: u64 = idx + chunk_size
+            let limit: u64 = if end < entries.len() { end } else { entries.len() }
+            while idx < limit {
+                batch.push(entries[idx].clone())
+                idx += 1u64
+            }
+            out.push(GetResponse { entries: move batch })
+        }
+        out
+    }
+
+    fn flush(mut h: InMemoryHandler, req: FlushRequest) -> FlushResponse fails { grpc.Status } {
+        h.election.validate_flush(req.election) catch {
+            fe => fail attach_flush_error(
+                flush_error_code(fe.status),
+                std.text.show(fe.status),
+                fe.status,
+            )
+        }
+        let ts: i64 = next_ts(mut h)
+        let resp: FlushResponse = h.store.flush(req.network_instance, ts) catch {
+            fe => fail attach_flush_error(
+                flush_error_code(fe.status),
+                std.text.show(fe.status),
+                fe.status,
+            )
+        }
+        match req.network_instance {
+            .All => h.entry_owners.clear(),
+            .Name(_) => prune_missing_owners(mut h.entry_owners, h.store),
+            .Unspecified => (),
+        }
+        resp
+    }
+}

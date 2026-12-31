@@ -1,0 +1,3537 @@
+/// Sans-I/O IKEv2 state machine (`Sa`, `ChildSa`, `SaConfig`, `ProposalSelector`) implementing
+/// `IKE_SA_INIT`, `IKE_AUTH`, `CREATE_CHILD_SA` (Child SA rekey with optional PFS DH + IKE SA
+/// rekey), and `INFORMATIONAL` (DPD liveness + Delete) per RFC 7296 / RFC 7427 (`namespace net.ike`).
+/// Zero FFI, zero `std.Unsafe`.
+namespace net.ike
+
+// --- Proposal Suites & Negotiation ---
+
+/// Complete AEAD cipher suite for an IKE SA.
+@derive(std.Eq, std.Show, Copy)
+pub struct SaSuite {
+    pub encr: EncrAlg,
+    pub prf: PrfAlg,
+    pub dh: DhGroup,
+}
+
+/// Complete AEAD cipher suite for an ESP/AH Child SA.
+@derive(std.Eq, std.Show, Copy)
+pub struct ChildSuite {
+    pub protocol: ProtocolId = .Esp,
+    pub encr: EncrAlg,
+    pub esn: EsnMode = .NoEsn,
+    pub pfs_dh: Option<DhGroup> = .None,
+}
+
+/// Controls whether Diffie-Hellman (PFS) transforms may appear in Child SA proposals.
+/// RFC 7296 §1.2 forbids DH transforms in `IKE_AUTH` `SAi2`/`SAr2`.
+@derive(std.Eq, std.Show, Copy)
+pub enum PfsMode {
+    /// `IKE_AUTH` initial Child SA: DH transforms MUST NOT be included or accepted.
+    Forbidden,
+    /// `CREATE_CHILD_SA`: DH transforms are permitted/negotiated per policy and offer.
+    Allowed,
+}
+
+/// Expected SPI format on an IKE SA proposal (`IKE_SA_INIT` vs `CREATE_CHILD_SA` IKE rekey).
+@derive(std.Eq, std.Show, Copy)
+pub enum SaSpiMode {
+    /// `IKE_SA_INIT`: RFC 7296 §3.3.1 requires an empty SPI (`spi_size == 0`).
+    InitEmpty,
+    /// `CREATE_CHILD_SA` IKE SA rekey: RFC 7296 §2.18 requires an 8-byte non-zero SPI.
+    RekeySpi8,
+}
+
+/// Selected IKE SA proposal, matched suite, and optional 8-byte peer rekey SPI.
+@derive(std.Eq)
+pub struct SelectedSaProposal {
+    pub proposal: Proposal,
+    pub suite: SaSuite,
+    pub peer_spi: Option<[u8; 8]>,
+}
+
+impl std.Show for SelectedSaProposal {
+    fn show(s: SelectedSaProposal, mut out: str) {
+        out.push("SelectedSaProposal { proposal: ${s.proposal}, suite: ${s.suite}, has_peer_spi: ${s.peer_spi is .Some(_)} }")
+    }
+}
+
+/// Selected Child SA proposal and matched suite.
+@derive(std.Eq, std.Show)
+pub struct SelectedChildProposal {
+    pub proposal: Proposal,
+    pub suite: ChildSuite,
+    pub peer_spi: [u8; 4],
+}
+
+/// Configured proposal policy and RFC 7296 §2.7 proposal selector.
+@derive(std.Eq, std.Show)
+pub struct ProposalSelector {
+    pub sa_suites: Vec<SaSuite>,
+    pub child_suites: Vec<ChildSuite>,
+}
+
+/// Default modern AEAD proposal policy (ChaCha20-Poly1305 / AES-256-GCM-16, SHA-256/384,
+/// Curve25519 / ECP-256 / MODP-2048).
+pub fn ProposalSelector.default_aead() -> ProposalSelector {
+    ProposalSelector {
+        sa_suites: [
+            SaSuite { encr: .ChaCha20Poly1305, prf: .HmacSha256, dh: .Curve25519 },
+            SaSuite { encr: .AesGcm16Key256, prf: .HmacSha256, dh: .Ecp256 },
+            SaSuite { encr: .AesGcm16Key256, prf: .HmacSha384, dh: .Ecp384 },
+            SaSuite { encr: .AesGcm16Key256, prf: .HmacSha256, dh: .Modp2048 },
+        ],
+        child_suites: [
+            ChildSuite { protocol: .Esp, encr: .ChaCha20Poly1305, esn: .NoEsn, pfs_dh: .None },
+            ChildSuite { protocol: .Esp, encr: .AesGcm16Key256, esn: .NoEsn, pfs_dh: .None },
+            ChildSuite { protocol: .Esp, encr: .AesGcm16Key128, esn: .NoEsn, pfs_dh: .None },
+        ],
+    }
+}
+
+/// Builds an `SA` payload offering `sel.sa_suites` (with optional 8-byte `rekey_spi` for IKE rekey).
+pub fn ProposalSelector.build_sa_offer(sel: ProposalSelector, rekey_spi: Vec<u8>) -> SaPayload {
+    let proposals: Vec<Proposal> = Vec.with_capacity(sel.sa_suites.len())
+    for i in 0..sel.sa_suites.len() {
+        let s: SaSuite = sel.sa_suites[i]
+        proposals.push(Proposal {
+            proposal_num: (i + 1u64).to_u8(),
+            protocol_id: .Ike,
+            spi: rekey_spi.clone(),
+            transforms: [
+                Transform.encr(s.encr),
+                Transform.prf(s.prf),
+                Transform.dh(s.dh),
+            ],
+        })
+    }
+    SaPayload { proposals }
+}
+
+/// Builds an `SA` payload offering `sel.child_suites` with local 4-byte ESP/AH `spi`, optional
+/// `pfs_dh` override, and explicit `pfs_mode` (`.Forbidden` omits DH transforms per RFC 7296 §1.2).
+pub fn ProposalSelector.build_child_offer(
+    sel: ProposalSelector,
+    spi: [u8; 4],
+    pfs_dh: Option<DhGroup>,
+    pfs_mode: PfsMode,
+) -> SaPayload {
+    let spi_vec: Vec<u8> = [spi[0], spi[1], spi[2], spi[3]]
+    let proposals: Vec<Proposal> = Vec.with_capacity(sel.child_suites.len())
+    for i in 0..sel.child_suites.len() {
+        let cs: ChildSuite = sel.child_suites[i]
+        let transforms: Vec<Transform> = [
+            Transform.encr(cs.encr),
+            Transform.esn(cs.esn),
+        ]
+        if pfs_mode is .Allowed {
+            let eff_dh: Option<DhGroup> = match cs.pfs_dh {
+                .Some(policy_g) => .Some(policy_g),
+                .None => pfs_dh,
+            }
+            if eff_dh is .Some(g) {
+                transforms.push(Transform.dh(g))
+            }
+        }
+        proposals.push(Proposal {
+            proposal_num: (i + 1u64).to_u8(),
+            protocol_id: cs.protocol,
+            spi: spi_vec.clone(),
+            transforms,
+        })
+    }
+    SaPayload { proposals }
+}
+
+priv fn transform_matches_encr_strict(t: Transform, want: EncrAlg) -> bool {
+    if !(t.transform_type is .Encr) { return false }
+    match want {
+        .AesGcm16Key128 => {
+            t.transform_id == 20u16
+                && t.attributes.len() == 1u64
+                && (t.attributes[0].format is .Tv)
+                && t.attributes[0].as_key_length() == .Some(128u16)
+        },
+        .AesGcm16Key256 => {
+            t.transform_id == 20u16
+                && t.attributes.len() == 1u64
+                && (t.attributes[0].format is .Tv)
+                && t.attributes[0].as_key_length() == .Some(256u16)
+        },
+        .ChaCha20Poly1305 => {
+            if t.transform_id != 28u16 { return false }
+            if t.attributes.is_empty() { return true }
+            t.attributes.len() == 1u64
+                && (t.attributes[0].format is .Tv)
+                && t.attributes[0].as_key_length() == .Some(256u16)
+        },
+    }
+}
+
+priv fn transform_matches_prf_strict(t: Transform, want: PrfAlg) -> bool {
+    (t.transform_type is .Prf)
+        && t.attributes.is_empty()
+        && PrfAlg.from_u16(t.transform_id) == .Some(want)
+}
+
+priv fn transform_matches_dh_strict(t: Transform, want: DhGroup) -> bool {
+    (t.transform_type is .Dh)
+        && t.attributes.is_empty()
+        && DhGroup.from_u16(t.transform_id) == .Some(want)
+}
+
+priv fn transform_matches_esn_strict(t: Transform, want: EsnMode) -> bool {
+    (t.transform_type is .Esn)
+        && t.attributes.is_empty()
+        && EsnMode.from_u16(t.transform_id) == .Some(want)
+}
+
+priv fn proposal_has_encr(p: Proposal, want: EncrAlg) -> bool {
+    for i in 0..p.transforms.len() {
+        if transform_matches_encr_strict(p.transforms[i], want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proposal_has_prf(p: Proposal, want: PrfAlg) -> bool {
+    for i in 0..p.transforms.len() {
+        if transform_matches_prf_strict(p.transforms[i], want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proposal_has_dh(p: Proposal, want: DhGroup) -> bool {
+    for i in 0..p.transforms.len() {
+        if transform_matches_dh_strict(p.transforms[i], want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proposal_has_any_dh(p: Proposal) -> bool {
+    for i in 0..p.transforms.len() {
+        if p.transforms[i].transform_type is .Dh {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proposal_has_esn(p: Proposal, want: EsnMode) -> bool {
+    for i in 0..p.transforms.len() {
+        if transform_matches_esn_strict(p.transforms[i], want) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proposal_has_any_esn(p: Proposal) -> bool {
+    for i in 0..p.transforms.len() {
+        if p.transforms[i].transform_type is .Esn {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proposal_has_any_prf(p: Proposal) -> bool {
+    for i in 0..p.transforms.len() {
+        if p.transforms[i].transform_type is .Prf {
+            return true
+        }
+    }
+    false
+}
+
+priv fn proposal_has_invalid_integ(p: Proposal) -> bool {
+    for i in 0..p.transforms.len() {
+        let t: Transform = p.transforms[i]
+        if (t.transform_type is .Integ) && (t.transform_id != 0u16 || !t.attributes.is_empty()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_nonzero_spi8(spi: [u8]) -> Option<[u8; 8]> {
+    if spi.len() != 8u64 { return .None }
+    let out: [u8; 8] = [
+        spi[0], spi[1], spi[2], spi[3], spi[4], spi[5], spi[6], spi[7],
+    ]
+    if is_zero_spi8(out) { return .None }
+    .Some(out)
+}
+
+priv fn parse_nonzero_spi4(spi: [u8]) -> Option<[u8; 4]> {
+    if spi.len() != 4u64 { return .None }
+    let out: [u8; 4] = [spi[0], spi[1], spi[2], spi[3]]
+    if is_zero_spi4(out) { return .None }
+    .Some(out)
+}
+
+/// Selects the highest-priority local [[SaSuite]] accepted by `offered`, echoing the matched
+/// proposal number per RFC 7296 §2.7, enforcing `spi_mode` (`.InitEmpty` requires empty SPI on
+/// `IKE_SA_INIT`; `.RekeySpi8` requires an 8-byte non-zero SPI on IKE rekey), and storing the
+/// matched proposal's `peer_spi` directly in [[SelectedSaProposal]].
+pub fn ProposalSelector.select_sa(
+    sel: ProposalSelector,
+    offered: SaPayload,
+    responder_spi: Vec<u8>,
+    spi_mode: SaSpiMode,
+) -> SelectedSaProposal fails { Error } {
+    match spi_mode {
+        .InitEmpty => {
+            if !responder_spi.is_empty() { fail .InvalidSpi }
+        },
+        .RekeySpi8 => {
+            if parse_nonzero_spi8(responder_spi.view_of()) is .None { fail .InvalidSpi }
+        },
+    }
+    for si in 0..sel.sa_suites.len() {
+        let suite: SaSuite = sel.sa_suites[si]
+        for pi in 0..offered.proposals.len() {
+            let p: Proposal = offered.proposals[pi]
+            if p.proposal_num == 0u8 || !(p.protocol_id is .Ike) { continue }
+            let peer_spi: Option<[u8; 8]> = match spi_mode {
+                .InitEmpty => {
+                    if !p.spi.is_empty() { continue }
+                    .None
+                },
+                .RekeySpi8 => {
+                    let .Some(s8) = parse_nonzero_spi8(p.spi.view_of()) else { continue }
+                    .Some(s8)
+                },
+            }
+            // AEAD IKE proposals must not require a non-zero INTEG transform or ESN.
+            if proposal_has_invalid_integ(p) || proposal_has_any_esn(p) { continue }
+            if proposal_has_encr(p, suite.encr)
+                && proposal_has_prf(p, suite.prf)
+                && proposal_has_dh(p, suite.dh)
+            {
+                return SelectedSaProposal {
+                    proposal: Proposal {
+                        proposal_num: p.proposal_num,
+                        protocol_id: .Ike,
+                        spi: responder_spi.clone(),
+                        transforms: [
+                            Transform.encr(suite.encr),
+                            Transform.prf(suite.prf),
+                            Transform.dh(suite.dh),
+                        ],
+                    },
+                    suite,
+                    peer_spi,
+                }
+            }
+        }
+    }
+    fail .NoProposalChosen
+}
+
+/// Validates that a peer's selected `SAr` contains exactly one proposal whose `proposal_num` maps
+/// to the matched offered [[SaSuite]], obeys `spi_mode`, and contains an exact single transform per
+/// required transform type (no duplicates, no extra/unknown transforms or unexpected attributes,
+/// and no non-NONE INTEG with AEAD).
+pub fn ProposalSelector.verify_selected_sa(
+    sel: ProposalSelector,
+    selected: SaPayload,
+    spi_mode: SaSpiMode,
+) -> (SaSuite, Option<[u8; 8]>) fails { Error } {
+    if selected.proposals.len() != 1u64 {
+        fail .NoProposalChosen
+    }
+    let p: Proposal = selected.proposals[0]
+    if p.proposal_num == 0u8 || !(p.protocol_id is .Ike) {
+        fail .NoProposalChosen
+    }
+    let idx: u64 = (p.proposal_num - 1u8).to_u64()
+    if idx >= sel.sa_suites.len() {
+        fail .NoProposalChosen
+    }
+    let peer_spi: Option<[u8; 8]> = match spi_mode {
+        .InitEmpty => {
+            if !p.spi.is_empty() { fail .InvalidSpi }
+            .None
+        },
+        .RekeySpi8 => {
+            let .Some(s8) = parse_nonzero_spi8(p.spi.view_of()) else { fail .InvalidSpi }
+            .Some(s8)
+        },
+    }
+    let suite: SaSuite = sel.sa_suites[idx]
+    let encr_count: u64 = 0u64
+    let prf_count: u64 = 0u64
+    let dh_count: u64 = 0u64
+    let integ_count: u64 = 0u64
+    for i in 0..p.transforms.len() {
+        let t: Transform = p.transforms[i]
+        match t.transform_type {
+            .Encr => {
+                if encr_count > 0u64 || !transform_matches_encr_strict(t, suite.encr) {
+                    fail .NoProposalChosen
+                }
+                encr_count += 1u64
+            },
+            .Prf => {
+                if prf_count > 0u64 || !transform_matches_prf_strict(t, suite.prf) {
+                    fail .NoProposalChosen
+                }
+                prf_count += 1u64
+            },
+            .Dh => {
+                if dh_count > 0u64 || !transform_matches_dh_strict(t, suite.dh) {
+                    fail .NoProposalChosen
+                }
+                dh_count += 1u64
+            },
+            .Integ => {
+                if integ_count > 0u64 || t.transform_id != 0u16 || !t.attributes.is_empty() {
+                    fail .NoProposalChosen
+                }
+                integ_count += 1u64
+            },
+            .Esn => fail .NoProposalChosen,
+        }
+    }
+    if encr_count != 1u64 || prf_count != 1u64 || dh_count != 1u64 {
+        fail .NoProposalChosen
+    }
+    (suite, peer_spi)
+}
+
+/// Selects the highest-priority local [[ChildSuite]] matching `offered`, rejecting zero peer SPIs
+/// and enforcing `pfs_mode` (`.Forbidden` rejects DH transforms in `IKE_AUTH` per RFC 7296 §1.2).
+pub fn ProposalSelector.select_child(
+    sel: ProposalSelector,
+    offered: SaPayload,
+    responder_spi: [u8; 4],
+    pfs_mode: PfsMode,
+) -> SelectedChildProposal fails { Error } {
+    if is_zero_spi4(responder_spi) {
+        fail .InvalidSpi
+    }
+    let spi_vec: Vec<u8> = [
+        responder_spi[0],
+        responder_spi[1],
+        responder_spi[2],
+        responder_spi[3],
+    ]
+    for si in 0..sel.child_suites.len() {
+        let cs: ChildSuite = sel.child_suites[si]
+        for pi in 0..offered.proposals.len() {
+            let p: Proposal = offered.proposals[pi]
+            if p.proposal_num == 0u8 || p.protocol_id != cs.protocol { continue }
+            let .Some(peer_spi) = parse_nonzero_spi4(p.spi.view_of()) else { continue }
+            if proposal_has_invalid_integ(p) || proposal_has_any_prf(p) { continue }
+            if !proposal_has_encr(p, cs.encr) || !proposal_has_esn(p, cs.esn) { continue }
+
+            let chosen_dh: Option<DhGroup> = match pfs_mode {
+                .Forbidden => {
+                    if proposal_has_any_dh(p) { continue }
+                    .None
+                },
+                .Allowed => {
+                    match cs.pfs_dh {
+                        .Some(want_dh) => {
+                            if !proposal_has_dh(p, want_dh) { continue }
+                            .Some(want_dh)
+                        },
+                        .None => {
+                            if proposal_has_any_dh(p) {
+                                let found: Option<DhGroup> = .None
+                                for ti in 0..p.transforms.len() {
+                                    let tr: Transform = p.transforms[ti]
+                                    if (tr.transform_type is .Dh) && tr.attributes.is_empty() {
+                                        if DhGroup.from_u16(tr.transform_id) is .Some(g) {
+                                            found = .Some(g)
+                                            break
+                                        }
+                                    }
+                                }
+                                if found is .None { continue }
+                                found
+                            } else {
+                                .None
+                            }
+                        },
+                    }
+                },
+            }
+
+            let transforms: Vec<Transform> = [
+                Transform.encr(cs.encr),
+                Transform.esn(cs.esn),
+            ]
+            if chosen_dh is .Some(g) {
+                transforms.push(Transform.dh(g))
+            }
+            return SelectedChildProposal {
+                proposal: Proposal {
+                    proposal_num: p.proposal_num,
+                    protocol_id: cs.protocol,
+                    spi: spi_vec,
+                    transforms,
+                },
+                suite: ChildSuite {
+                    protocol: cs.protocol,
+                    encr: cs.encr,
+                    esn: cs.esn,
+                    pfs_dh: chosen_dh,
+                },
+                peer_spi,
+            }
+        }
+    }
+    fail .NoProposalChosen
+}
+
+/// Validates a peer's selected `SAr2` / `CREATE_CHILD_SA` Child SA proposal against `sel`,
+/// verifying `proposal_num` maps to the matched offered suite, non-zero 4-byte peer SPI, exact
+/// single transform per required type, and PFS DH agreement with both policy and `expected_pfs_dh`.
+pub fn ProposalSelector.verify_selected_child(
+    sel: ProposalSelector,
+    selected: SaPayload,
+    pfs_mode: PfsMode,
+    expected_pfs_dh: Option<DhGroup>,
+) -> (ChildSuite, [u8; 4]) fails { Error } {
+    if selected.proposals.len() != 1u64 {
+        fail .NoProposalChosen
+    }
+    let p: Proposal = selected.proposals[0]
+    if p.proposal_num == 0u8 {
+        fail .NoProposalChosen
+    }
+    let idx: u64 = (p.proposal_num - 1u8).to_u64()
+    if idx >= sel.child_suites.len() {
+        fail .NoProposalChosen
+    }
+    let .Some(peer_spi) = parse_nonzero_spi4(p.spi.view_of()) else {
+        fail .InvalidSpi
+    }
+    let cs: ChildSuite = sel.child_suites[idx]
+    if p.protocol_id != cs.protocol {
+        fail .NoProposalChosen
+    }
+    let encr_count: u64 = 0u64
+    let esn_count: u64 = 0u64
+    let dh_count: u64 = 0u64
+    let integ_count: u64 = 0u64
+    let chosen_dh: Option<DhGroup> = .None
+    for i in 0..p.transforms.len() {
+        let t: Transform = p.transforms[i]
+        match t.transform_type {
+            .Encr => {
+                if encr_count > 0u64 || !transform_matches_encr_strict(t, cs.encr) {
+                    fail .NoProposalChosen
+                }
+                encr_count += 1u64
+            },
+            .Esn => {
+                if esn_count > 0u64 || !transform_matches_esn_strict(t, cs.esn) {
+                    fail .NoProposalChosen
+                }
+                esn_count += 1u64
+            },
+            .Dh => {
+                if pfs_mode is .Forbidden {
+                    fail .NoProposalChosen
+                }
+                if dh_count > 0u64 || !t.attributes.is_empty() {
+                    fail .NoProposalChosen
+                }
+                let .Some(g) = DhGroup.from_u16(t.transform_id) else {
+                    fail .NoProposalChosen
+                }
+                chosen_dh = .Some(g)
+                dh_count += 1u64
+            },
+            .Integ => {
+                if integ_count > 0u64 || t.transform_id != 0u16 || !t.attributes.is_empty() {
+                    fail .NoProposalChosen
+                }
+                integ_count += 1u64
+            },
+            .Prf => fail .NoProposalChosen,
+        }
+    }
+    if encr_count != 1u64 || esn_count != 1u64 {
+        fail .NoProposalChosen
+    }
+    match pfs_mode {
+        .Forbidden => {
+            if chosen_dh is .Some(_) { fail .NoProposalChosen }
+        },
+        .Allowed => {
+            if cs.pfs_dh is .Some(policy_g) {
+                if chosen_dh != .Some(policy_g) { fail .NoProposalChosen }
+            }
+            if chosen_dh != expected_pfs_dh {
+                fail .NoProposalChosen
+            }
+        },
+    }
+    (
+        ChildSuite {
+            protocol: cs.protocol,
+            encr: cs.encr,
+            esn: cs.esn,
+            pfs_dh: chosen_dh,
+        },
+        peer_spi,
+    )
+}
+
+// --- Child SA & SA Configuration ---
+
+/// Established ESP/AH Child SA holding SPIs, narrowed traffic selectors, and derived keys.
+/// Keying material is redacted in [[std.Show]].
+@derive(std.Eq)
+pub struct ChildSa {
+    pub protocol: ProtocolId,
+    pub initiator_spi: [u8; 4],
+    pub responder_spi: [u8; 4],
+    pub encr: EncrAlg,
+    pub esn: EsnMode,
+    pub ts_initiator: Vec<TrafficSelector>,
+    pub ts_responder: Vec<TrafficSelector>,
+    pub keys: ChildKeys,
+}
+
+impl std.Show for ChildSa {
+    fn show(c: ChildSa, mut s: str) {
+        s.push("ChildSa { protocol: ${c.protocol}, encr: ${c.encr}, keys: [REDACTED] }")
+    }
+}
+
+pub fn ChildSa.wipe(mut c: ChildSa) {
+    c.keys.wipe()
+}
+
+/// Rotating stateless `COOKIE` secret supporting versioned grace-window verification (RFC 7296 §2.6).
+///
+/// Generated cookies are prefixed with the 4-byte big-endian `version` followed by the 32-byte
+/// HMAC-SHA256 tag (36 bytes total). During rotation, cookies minted under `previous` remain valid
+/// until the next rotation replaces or clears `previous`. Secrets are redacted in [[std.Show]].
+@derive(std.Eq)
+pub struct CookieSecret {
+    pub version: u32 = 1u32,
+    pub current: Vec<u8> = [],
+    pub previous_version: u32 = 0u32,
+    pub previous: Vec<u8> = [],
+}
+
+impl std.Show for CookieSecret {
+    fn show(cs: CookieSecret, mut s: str) {
+        s.push("CookieSecret { version: ${cs.version}, has_previous: ${!cs.previous.is_empty()}, secrets: [REDACTED] }")
+    }
+}
+
+/// Creates a version-1 [[CookieSecret]] with `secret` as the active key.
+pub fn CookieSecret.new(secret: Vec<u8>) -> CookieSecret {
+    CookieSecret {
+        version: 1u32,
+        current: secret.clone(),
+        previous_version: 0u32,
+        previous: [],
+    }
+}
+
+/// Returns `true` when `cs` has a non-empty active signing secret.
+pub fn CookieSecret.is_enabled(cs: CookieSecret) -> bool {
+    !cs.current.is_empty()
+}
+
+/// Rotates `cs` to `new_secret`, promoting `current` into the grace-window `previous` slot and
+/// securely wiping any displaced older secret.
+pub fn CookieSecret.rotate(mut cs: CookieSecret, new_secret: Vec<u8>) {
+    let old_prev: Vec<u8> = std.mem.replace(mut cs.previous, [])
+    std.crypto.Wipe.wipe_in_place(mut old_prev)
+    let prev_cur: Vec<u8> = std.mem.replace(mut cs.current, new_secret.clone())
+    cs.previous = prev_cur
+    cs.previous_version = cs.version
+    cs.version = if cs.version == std.u32.MAX { 1u32 } else { cs.version + 1u32 }
+}
+
+/// Wipes and removes the grace-window `previous` cookie secret.
+pub fn CookieSecret.clear_previous(mut cs: CookieSecret) {
+    let old_prev: Vec<u8> = std.mem.replace(mut cs.previous, [])
+    std.crypto.Wipe.wipe_in_place(mut old_prev)
+    cs.previous_version = 0u32
+}
+
+/// Securely wipes both active and previous cookie secrets.
+pub fn CookieSecret.wipe(mut cs: CookieSecret) {
+    std.crypto.Wipe.wipe_in_place(mut cs.current)
+    std.crypto.Wipe.wipe_in_place(mut cs.previous)
+    cs.current.clear()
+    cs.previous.clear()
+    cs.previous_version = 0u32
+}
+
+/// Generates a 36-byte versioned stateless `COOKIE` (`be32(version) || HMAC-SHA256(...)`).
+pub fn CookieSecret.generate_cookie(
+    cs: CookieSecret,
+    ni: [u8],
+    spi_i: [u8; 8],
+    peer_addr: Option<std.sys.SocketAddr>,
+) -> Vec<u8> {
+    compute_versioned_cookie(cs.version, cs.current.view_of(), ni, spi_i, peer_addr)
+}
+
+/// Verifies a 36-byte versioned stateless `COOKIE` against `current` or grace-window `previous`
+/// in constant time.
+pub fn CookieSecret.verify_cookie(
+    cs: CookieSecret,
+    cookie: [u8],
+    ni: [u8],
+    spi_i: [u8; 8],
+    peer_addr: Option<std.sys.SocketAddr>,
+) -> bool {
+    if cookie.len() != 36u64 { return false }
+    let ver: u32 = (cookie[0].to_u32() << 24u32)
+        | (cookie[1].to_u32() << 16u32)
+        | (cookie[2].to_u32() << 8u32)
+        | cookie[3].to_u32()
+    if !cs.current.is_empty() && ver == cs.version {
+        let expected: Vec<u8> = compute_versioned_cookie(
+            cs.version,
+            cs.current.view_of(),
+            ni,
+            spi_i,
+            peer_addr,
+        )
+        let ok: bool = std.crypto.ct_eq(cookie, expected.view_of())
+        std.crypto.Wipe.wipe_in_place(mut expected)
+        return ok
+    }
+    if !cs.previous.is_empty() && ver == cs.previous_version {
+        let expected: Vec<u8> = compute_versioned_cookie(
+            cs.previous_version,
+            cs.previous.view_of(),
+            ni,
+            spi_i,
+            peer_addr,
+        )
+        let ok: bool = std.crypto.ct_eq(cookie, expected.view_of())
+        std.crypto.Wipe.wipe_in_place(mut expected)
+        return ok
+    }
+    false
+}
+
+/// Long-lived configuration for an IKEv2 [[Sa]] peer (Initiator or Responder).
+/// Secrets are redacted in [[std.Show]] and wiped via [[SaConfig.wipe]].
+pub struct SaConfig {
+    pub local_id: IdPayload,
+    /// If `.Some`, the peer's `IDi`/`IDr` payload MUST exactly match this identity.
+    pub expected_peer_id: Option<IdPayload> = .None,
+    pub local_auth: AuthCredential,
+    pub peer_auth: PeerAuthKey,
+    pub selector: ProposalSelector,
+    /// Local traffic selectors (`TSi` when initiating, matched against `TSr` when responding).
+    pub local_ts: Vec<TrafficSelector>,
+    /// Remote traffic selectors (`TSr` when initiating, matched against `TSi` when responding).
+    pub remote_ts: Vec<TrafficSelector>,
+    /// Optional `CP(CFG_REQUEST)` sent by Initiator in `IKE_AUTH`.
+    pub cp_request: Option<CpPayload> = .None,
+    /// Optional `CP(CFG_REPLY)` returned by Responder when Initiator sends `CFG_REQUEST`.
+    pub cp_reply: Option<CpPayload> = .None,
+    /// Non-empty secret enables RFC 7296 §2.6 stateless `COOKIE` DoS protection on Responder.
+    pub cookie_secret: Vec<u8> = [],
+    /// Optional rotating versioned [[CookieSecret]] (takes precedence over `cookie_secret` when enabled).
+    pub cookie_keyring: Option<CookieSecret> = .None,
+    /// Include and check RFC 7296 §2.23 `NAT_DETECTION_SOURCE_IP` / `DESTINATION_IP` hashes.
+    pub nat_detection: bool = true,
+}
+
+impl std.Show for SaConfig {
+    fn show(cfg: SaConfig, mut s: str) {
+        let ck_on: bool = cfg.cookie_enabled()
+        s.push("SaConfig { local_id: ${cfg.local_id}, local_auth: ${cfg.local_auth}, peer_auth: ${cfg.peer_auth}, cookie_enabled: ${ck_on} }")
+    }
+}
+
+/// Returns `true` if stateless `COOKIE` protection is enabled via `cookie_keyring` or `cookie_secret`.
+pub fn SaConfig.cookie_enabled(config: SaConfig) -> bool {
+    match config.cookie_keyring {
+        .Some(kr) => kr.is_enabled(),
+        .None => !config.cookie_secret.is_empty(),
+    }
+}
+
+/// Rotates the Responder's stateless `COOKIE` secret, retaining the prior secret in the grace window.
+pub fn SaConfig.rotate_cookie_secret(mut config: SaConfig, new_secret: Vec<u8>) {
+    let old_kr: Option<CookieSecret> = std.mem.replace(mut config.cookie_keyring, .None)
+    match move old_kr {
+        .Some(kr) => {
+            kr.rotate(new_secret)
+            config.cookie_keyring = .Some(kr)
+        },
+        .None => {
+            if !config.cookie_secret.is_empty() {
+                let prev_bytes: Vec<u8> = std.mem.replace(mut config.cookie_secret, [])
+                let kr: CookieSecret = CookieSecret.new(prev_bytes)
+                kr.rotate(new_secret)
+                config.cookie_keyring = .Some(kr)
+            } else {
+                config.cookie_keyring = .Some(CookieSecret.new(new_secret))
+            }
+        },
+    }
+}
+
+pub fn SaConfig.wipe(mut config: SaConfig) {
+    config.local_auth.wipe()
+    config.peer_auth.wipe()
+    std.crypto.Wipe.wipe_in_place(mut config.cookie_secret)
+    config.cookie_secret.clear()
+    let old_kr: Option<CookieSecret> = std.mem.replace(mut config.cookie_keyring, .None)
+    match move old_kr {
+        .Some(kr) => kr.wipe(),
+        .None => (),
+    }
+}
+
+// --- State Machine Outcome Enums ---
+
+/// Lifecycle state of an IKEv2 [[Sa]].
+@derive(std.Eq, std.Show, Copy)
+pub enum SaState {
+    Idle,
+    InitSent,
+    InitResponded,
+    AuthSent,
+    Established,
+    Closed,
+}
+
+/// Outcome for Initiator after processing an `IKE_SA_INIT` response.
+@derive(std.Eq, std.Show)
+pub enum InitResponseAction {
+    /// Responder issued a DoS `COOKIE`; caller should call `build_ike_sa_init` again.
+    RetryWithCookie { cookie: Vec<u8> },
+    /// Responder requested a different DH group via `INVALID_KE_PAYLOAD`; caller should install a
+    /// matching [[DhKeyPair]] via `switch_dh_keypair` and call `build_ike_sa_init` again.
+    RetryWithDhGroup { group: DhGroup },
+    /// `IKE_SA_INIT` completed and `KeySchedule` is derived; proceed to `build_ike_auth`.
+    ReadyForAuth,
+}
+
+/// Outcome for Responder after handling an `IKE_SA_INIT` request.
+@derive(std.Eq, std.Show)
+pub enum ResponderInitOutcome {
+    /// Stateless challenge (`COOKIE` or `INVALID_KE_PAYLOAD`) sent; remain in `Idle` awaiting retry.
+    ChallengeReply { wire: Vec<u8> },
+    /// Unrecoverable init rejection (e.g. `NO_PROPOSAL_CHOSEN`); send `wire` and abort.
+    Rejected { wire: Vec<u8>, reason: Error },
+    /// Accepted `IKE_SA_INIT`, derived `KeySchedule`, transitioned to `InitResponded`.
+    Proceed { wire: Vec<u8> },
+}
+
+/// Outcome for Responder after handling an `IKE_AUTH` request.
+@derive(std.Eq, std.Show)
+pub enum ResponderAuthOutcome {
+    /// Authenticated peer, created initial [[ChildSa]], transitioned to `Established`.
+    Established { wire: Vec<u8>, child: ChildSa },
+    /// Sent encrypted error notify (e.g., `AUTHENTICATION_FAILED`, `TS_UNACCEPTABLE`).
+    Rejected { wire: Vec<u8>, reason: Error },
+}
+
+/// Pending `CREATE_CHILD_SA` exchange state tracked by the initiator of that exchange.
+priv enum PendingCreateChild {
+    None,
+    ChildRekey {
+        old_spi: [u8; 4],
+        new_spi: [u8; 4],
+        ni: Vec<u8>,
+        pfs_dh: Option<DhKeyPair>,
+    },
+    IkeRekey {
+        new_spi_i: [u8; 8],
+        ni: Vec<u8>,
+        dh: DhKeyPair,
+    },
+}
+
+/// Outcome for Responder handling an incoming `CREATE_CHILD_SA` request.
+pub enum CreateChildRequestOutcome {
+    CreatedChild { wire: Vec<u8>, child: ChildSa },
+    RekeyedSa { wire: Vec<u8>, new_sa: Sa },
+    Rejected { wire: Vec<u8>, reason: Error },
+}
+
+/// Outcome for Initiator processing a `CREATE_CHILD_SA` response.
+pub enum CreateChildResponseOutcome {
+    CreatedChild(ChildSa),
+    RekeyedSa(Sa),
+}
+
+/// Outcome for Responder handling an incoming `INFORMATIONAL` request.
+@derive(std.Eq)
+pub enum InformationalRequestOutcome {
+    /// Dead Peer Detection (empty `SK` request) acknowledged.
+    Dpd { wire: Vec<u8> },
+    /// Peer deleted one or more ESP/AH Child SAs.
+    DeletedChildren { wire: Vec<u8>, spis: Vec<[u8; 4]> },
+    /// Peer closed the IKE SA (`Delete(IKE)`).
+    DeletedSa { wire: Vec<u8> },
+    /// Request rejected with an encrypted error notify (e.g. `UNSUPPORTED_CRITICAL_PAYLOAD`).
+    Rejected { wire: Vec<u8>, reason: Error },
+}
+
+impl std.Show for InformationalRequestOutcome {
+    fn show(o: InformationalRequestOutcome, mut s: str) {
+        match o {
+            .Dpd { .. } => s.push("InformationalRequestOutcome.Dpd"),
+            .DeletedChildren { spis, .. } => {
+                s.push("InformationalRequestOutcome.DeletedChildren(${spis.len()})")
+            },
+            .DeletedSa { .. } => s.push("InformationalRequestOutcome.DeletedSa"),
+            .Rejected { reason, .. } => {
+                s.push("InformationalRequestOutcome.Rejected(${reason})")
+            },
+        }
+    }
+}
+
+/// Outcome for Initiator processing an `INFORMATIONAL` response.
+@derive(std.Eq)
+pub enum InformationalResponseOutcome {
+    DpdAck,
+    DeletedChildren { spis: Vec<[u8; 4]> },
+    DeletedSa,
+}
+
+impl std.Show for InformationalResponseOutcome {
+    fn show(o: InformationalResponseOutcome, mut s: str) {
+        match o {
+            .DpdAck => s.push("InformationalResponseOutcome.DpdAck"),
+            .DeletedChildren { spis } => {
+                s.push("InformationalResponseOutcome.DeletedChildren(${spis.len()})")
+            },
+            .DeletedSa => s.push("InformationalResponseOutcome.DeletedSa"),
+        }
+    }
+}
+
+// --- IKEv2 Sans-I/O Security Association State Machine ---
+
+/// Sans-I/O IKEv2 Security Association state machine (RFC 7296).
+///
+/// Tracks SPIs, negotiated [[SaSuite]], derived [[KeySchedule]], strict per-direction `message_id`
+/// sequencing, strictly monotonic AEAD IVs, NAT detection flags, active [[ChildSa]] entries, and
+/// optional assigned `CP` configuration. Call [[Sa.wipe]] before dropping to zeroize secrets.
+pub struct Sa {
+    pub role: Role,
+    pub state: SaState,
+    pub initiator_spi: [u8; 8],
+    pub responder_spi: [u8; 8],
+    pub suite: Option<SaSuite>,
+    pub keys: Option<KeySchedule>,
+    pub next_outbound_msg_id: u32,
+    pub next_inbound_msg_id: u32,
+    pub local_behind_nat: bool,
+    pub peer_behind_nat: bool,
+    pub peer_id: Option<IdPayload>,
+    pub assigned_config: Option<CpPayload>,
+    pub child_sas: Vec<ChildSa>,
+    pub config: SaConfig,
+    priv pending_outbound_msg_id: Option<u32>,
+    priv outbound_iv_counter: u64,
+    priv ni: Vec<u8>,
+    priv nr: Vec<u8>,
+    priv msg1_wire: Vec<u8>,
+    priv msg2_wire: Vec<u8>,
+    priv dh_keypair: Option<DhKeyPair>,
+    priv cookie: Vec<u8>,
+    priv pending_initial_child_spi: Option<[u8; 4]>,
+    priv pending_create_child: PendingCreateChild,
+    priv pending_informational_close: bool,
+    priv pending_delete_child_protocol: ProtocolId,
+    priv pending_delete_child_spis: Vec<[u8; 4]>,
+    priv last_inbound_req_msg_id: Option<u32>,
+    priv last_inbound_req_wire: Vec<u8>,
+    priv last_inbound_resp_wire: Vec<u8>,
+}
+
+impl std.Show for Sa {
+    fn show(sa: Sa, mut s: str) {
+        s.push("Sa { role: ${sa.role}, state: ${sa.state}, out_id: ${sa.next_outbound_msg_id}, in_id: ${sa.next_inbound_msg_id}, children: ${sa.child_sas.len()} }")
+    }
+}
+
+priv fn wipe_opt_dh(mut opt: Option<DhKeyPair>) {
+    let old: Option<DhKeyPair> = std.mem.replace(mut opt, .None)
+    match move old {
+        .Some(kp) => kp.wipe(),
+        .None => (),
+    }
+}
+
+priv fn wipe_pending_create(mut p: PendingCreateChild) {
+    let old: PendingCreateChild = std.mem.replace(mut p, .None)
+    match move old {
+        .None => (),
+        .ChildRekey { ni, pfs_dh, .. } => {
+            std.crypto.Wipe.wipe_in_place(mut ni)
+            wipe_opt_dh(mut pfs_dh)
+        },
+        .IkeRekey { ni, dh, .. } => {
+            std.crypto.Wipe.wipe_in_place(mut ni)
+            dh.wipe()
+        },
+    }
+}
+
+/// Wipes all cryptographic material held by `sa` and marks it `.Closed`.
+pub fn Sa.wipe(mut sa: Sa) {
+    let old_keys: Option<KeySchedule> = std.mem.replace(mut sa.keys, .None)
+    match move old_keys {
+        .Some(ks) => ks.wipe(),
+        .None => (),
+    }
+    for i in 0..sa.child_sas.len() {
+        sa.child_sas[i].wipe()
+    }
+    sa.child_sas.clear()
+    wipe_opt_dh(mut sa.dh_keypair)
+    std.crypto.Wipe.wipe_in_place(mut sa.ni)
+    std.crypto.Wipe.wipe_in_place(mut sa.nr)
+    sa.ni.clear()
+    sa.nr.clear()
+    sa.msg1_wire.clear()
+    sa.msg2_wire.clear()
+    sa.cookie.clear()
+    wipe_pending_create(mut sa.pending_create_child)
+    sa.pending_outbound_msg_id = .None
+    sa.pending_informational_close = false
+    sa.pending_delete_child_spis.clear()
+    sa.last_inbound_req_msg_id = .None
+    sa.last_inbound_req_wire.clear()
+    sa.last_inbound_resp_wire.clear()
+    sa.config.wipe()
+    sa.state = .Closed
+}
+
+priv fn Sa.close_and_wipe_keys(mut sa: Sa) {
+    let old_keys: Option<KeySchedule> = std.mem.replace(mut sa.keys, .None)
+    match move old_keys {
+        .Some(ks) => ks.wipe(),
+        .None => (),
+    }
+    sa.wipe_handshake_cache()
+    wipe_pending_create(mut sa.pending_create_child)
+    sa.pending_outbound_msg_id = .None
+    sa.pending_informational_close = false
+    sa.pending_delete_child_spis.clear()
+    sa.state = .Closed
+}
+
+/// Rotates `sa`'s stateless Responder `COOKIE` secret, retaining the prior secret in the grace window.
+pub fn Sa.rotate_cookie_secret(mut sa: Sa, new_secret: Vec<u8>) {
+    sa.config.rotate_cookie_secret(new_secret)
+}
+
+/// Returns `true` if `sa` has an unacknowledged outbound `CREATE_CHILD_SA` or `INFORMATIONAL`
+/// exchange currently in flight.
+pub fn Sa.has_pending_outbound(sa: Sa) -> bool {
+    sa.pending_outbound_msg_id is .Some(_)
+}
+
+/// Aborts an in-flight outbound `CREATE_CHILD_SA` or `INFORMATIONAL` exchange after timeout or
+/// transport failure, wiping any ephemeral DH private keys/nonces and unwedging `sa`.
+pub fn Sa.abort_pending_outbound(mut sa: Sa) {
+    sa.pending_outbound_msg_id = .None
+    wipe_pending_create(mut sa.pending_create_child)
+    sa.pending_informational_close = false
+    sa.pending_delete_child_spis.clear()
+}
+
+priv fn Sa.complete_outbound_create_child(mut sa: Sa, msg_id: u32) {
+    sa.pending_outbound_msg_id = .None
+    sa.next_outbound_msg_id = msg_id + 1u32
+    wipe_pending_create(mut sa.pending_create_child)
+}
+
+priv fn Sa.cache_inbound_reply(mut sa: Sa, msg_id: u32, req_raw: [u8], resp_wire: [u8]) {
+    sa.last_inbound_req_msg_id = .Some(msg_id)
+    sa.last_inbound_req_wire = req_raw.to_vec()
+    sa.last_inbound_resp_wire = resp_wire.to_vec()
+}
+
+/// Returns `true` when `raw` matches the exact original `IKE_SA_INIT` request wire bytes
+/// stored on a Responder in `.InitResponded` (RFC 7296 §2.1).
+pub fn Sa.is_exact_init_retransmit(sa: Sa, raw: [u8]) -> bool {
+    !sa.msg1_wire.is_empty() && std.bytes.eq(raw, sa.msg1_wire.view_of())
+}
+
+/// If `raw` is an exact retransmission of the immediately preceding authenticated inbound
+/// request (`message_id == next_inbound_msg_id - 1`), returns the cached encrypted wire reply
+/// for RFC 7296 §2.1 retransmission without re-executing the state transition.
+pub fn Sa.cached_retransmit_reply(sa: Sa, raw: [u8]) -> Option<Vec<u8>> {
+    if sa.next_inbound_msg_id == 0u32 { return .None }
+    let .Some(cached_id) = sa.last_inbound_req_msg_id else { return .None }
+    if cached_id != sa.next_inbound_msg_id - 1u32 { return .None }
+    if sa.last_inbound_req_wire.is_empty() || sa.last_inbound_resp_wire.is_empty() {
+        return .None
+    }
+    let hdr: Header = match try decode_header(raw) {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    let peer_is_initiator: bool = !(sa.role is .Initiator)
+    if hdr.initiator_spi != sa.initiator_spi
+        || hdr.responder_spi != sa.responder_spi
+        || hdr.flags.initiator != peer_is_initiator
+        || hdr.flags.response
+        || hdr.message_id != cached_id
+    {
+        return .None
+    }
+    if !std.bytes.eq(raw, sa.last_inbound_req_wire.view_of()) {
+        return .None
+    }
+    .Some(sa.last_inbound_resp_wire.clone())
+}
+
+priv fn Sa.wipe_handshake_cache(mut sa: Sa) {
+    wipe_opt_dh(mut sa.dh_keypair)
+    std.crypto.Wipe.wipe_in_place(mut sa.ni)
+    std.crypto.Wipe.wipe_in_place(mut sa.nr)
+    sa.ni.clear()
+    sa.nr.clear()
+    sa.msg1_wire.clear()
+    sa.msg2_wire.clear()
+    sa.cookie.clear()
+}
+
+/// Creates a deterministic sans-I/O Initiator [[Sa]] with caller-supplied SPI, nonce, and DH pair.
+pub fn Sa.new_initiator(
+    move config: SaConfig,
+    initiator_spi: [u8; 8],
+    nonce: Vec<u8>,
+    move dh: DhKeyPair,
+) -> Sa fails { Error } {
+    if config.selector.sa_suites.is_empty() || config.selector.child_suites.is_empty() {
+        config.wipe()
+        dh.wipe()
+        fail .Malformed { detail: "ProposalSelector must configure at least one SA and Child suite" }
+    }
+    if is_zero_spi8(initiator_spi) {
+        config.wipe()
+        dh.wipe()
+        fail .InvalidSpi
+    }
+    if nonce.len() < MIN_NONCE_LEN || nonce.len() > MAX_NONCE_LEN {
+        config.wipe()
+        dh.wipe()
+        fail .InvalidNonceLength { len: nonce.len() }
+    }
+    Sa {
+        role: .Initiator,
+        state: .Idle,
+        initiator_spi,
+        responder_spi: [0u8; 8],
+        suite: .None,
+        keys: .None,
+        next_outbound_msg_id: 0u32,
+        next_inbound_msg_id: 0u32,
+        local_behind_nat: false,
+        peer_behind_nat: false,
+        peer_id: .None,
+        assigned_config: .None,
+        child_sas: [],
+        config,
+        pending_outbound_msg_id: .None,
+        outbound_iv_counter: 1u64,
+        ni: nonce.clone(),
+        nr: [],
+        msg1_wire: [],
+        msg2_wire: [],
+        dh_keypair: .Some(dh),
+        cookie: [],
+        pending_initial_child_spi: .None,
+        pending_create_child: .None,
+        pending_informational_close: false,
+        pending_delete_child_protocol: .Esp,
+        pending_delete_child_spis: [],
+        last_inbound_req_msg_id: .None,
+        last_inbound_req_wire: [],
+        last_inbound_resp_wire: [],
+    }
+}
+
+/// Creates an Initiator [[Sa]] using CSPRNG SPI, 32-byte nonce, and DH keypair for the first
+/// configured [[SaSuite]] in `config.selector`.
+pub fn Sa.new_initiator_random(
+    move config: SaConfig,
+) -> Sa needs { std.sys.Random } fails { Error } {
+    if config.selector.sa_suites.is_empty() {
+        config.wipe()
+        fail .Malformed { detail: "ProposalSelector must configure at least one SA suite" }
+    }
+    let spi_i: [u8; 8] = match try random_nonzero_spi8() {
+        .Ok(s) => s,
+        .Err(e) => {
+            config.wipe()
+            fail e
+        },
+    }
+    let nonce: Vec<u8> = match try random_exact(32u64) {
+        .Ok(n) => n,
+        .Err(e) => {
+            config.wipe()
+            fail e
+        },
+    }
+    let dh: DhKeyPair = match try DhKeyPair.generate(config.selector.sa_suites[0].dh) {
+        .Ok(k) => k,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut nonce)
+            config.wipe()
+            fail e
+        },
+    }
+    Sa.new_initiator(move config, spi_i, nonce, move dh)?
+}
+
+/// Creates a Responder [[Sa]] waiting for an `IKE_SA_INIT` request.
+pub fn Sa.new_responder(move config: SaConfig) -> Sa fails { Error } {
+    if config.selector.sa_suites.is_empty() || config.selector.child_suites.is_empty() {
+        config.wipe()
+        fail .Malformed { detail: "ProposalSelector must configure at least one SA and Child suite" }
+    }
+    Sa {
+        role: .Responder,
+        state: .Idle,
+        initiator_spi: [0u8; 8],
+        responder_spi: [0u8; 8],
+        suite: .None,
+        keys: .None,
+        next_outbound_msg_id: 0u32,
+        next_inbound_msg_id: 0u32,
+        local_behind_nat: false,
+        peer_behind_nat: false,
+        peer_id: .None,
+        assigned_config: .None,
+        child_sas: [],
+        config,
+        pending_outbound_msg_id: .None,
+        outbound_iv_counter: 1u64,
+        ni: [],
+        nr: [],
+        msg1_wire: [],
+        msg2_wire: [],
+        dh_keypair: .None,
+        cookie: [],
+        pending_initial_child_spi: .None,
+        pending_create_child: .None,
+        pending_informational_close: false,
+        pending_delete_child_protocol: .Esp,
+        pending_delete_child_spis: [],
+        last_inbound_req_msg_id: .None,
+        last_inbound_req_wire: [],
+        last_inbound_resp_wire: [],
+    }
+}
+
+/// Replaces the Initiator's ephemeral DH keypair (e.g. after receiving `INVALID_KE_PAYLOAD`),
+/// wiping the previous private key.
+pub fn Sa.switch_dh_keypair(mut sa: Sa, move dh: DhKeyPair) fails { Error } {
+    if !(sa.role is .Initiator) || !((sa.state is .Idle) || (sa.state is .InitSent)) {
+        dh.wipe()
+        fail .InvalidState { detail: "switch_dh_keypair only valid on Initiator before IKE_AUTH" }
+    }
+    wipe_opt_dh(mut sa.dh_keypair)
+    sa.dh_keypair = .Some(dh)
+}
+
+// --- Internal helpers ---
+
+priv fn is_zero_spi8(spi: [u8; 8]) -> bool {
+    let acc: u8 = 0u8
+    for i in 0..8u64 { acc = acc | spi[i] }
+    acc == 0u8
+}
+
+priv fn is_zero_spi4(spi: [u8; 4]) -> bool {
+    (spi[0] | spi[1] | spi[2] | spi[3]) == 0u8
+}
+
+priv fn random_nonzero_spi8() -> [u8; 8] needs { std.sys.Random } fails { Error } {
+    for _ in 0..16u64 {
+        let raw: Vec<u8> = random_exact(8u64)?
+        let spi: [u8; 8] = [
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]
+        if !is_zero_spi8(spi) {
+            return spi
+        }
+    }
+    fail .InvalidSpi
+}
+
+priv fn random_nonzero_spi4() -> [u8; 4] needs { std.sys.Random } fails { Error } {
+    for _ in 0..16u64 {
+        let raw: Vec<u8> = random_exact(4u64)?
+        let spi: [u8; 4] = [raw[0], raw[1], raw[2], raw[3]]
+        if !is_zero_spi4(spi) {
+            return spi
+        }
+    }
+    fail .InvalidSpi
+}
+
+priv fn Sa.next_iv(mut sa: Sa) -> [u8; 8] fails { Error } {
+    let ctr: u64 = sa.outbound_iv_counter
+    if ctr == std.u64.MAX {
+        fail .InvalidState { detail: "AEAD IV counter exhausted; rekey required" }
+    }
+    sa.outbound_iv_counter = ctr + 1u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_be(ctr)
+    let v: [u8] = b.view_of()
+    [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]
+}
+
+priv fn Sa.outbound_flags(sa: Sa, is_response: bool) -> Flags {
+    Flags {
+        initiator: sa.role is .Initiator,
+        version: false,
+        response: is_response,
+    }
+}
+
+priv fn Sa.outbound_encr_key(sa: Sa) -> (EncrAlg, Vec<u8>) fails { Error } {
+    let .Some(ks) = sa.keys else { fail .InvalidState { detail: "keys not yet derived" } }
+    match sa.role {
+        .Initiator => (ks.encr, ks.sk_ei.clone()),
+        .Responder => (ks.encr, ks.sk_er.clone()),
+    }
+}
+
+priv fn Sa.inbound_encr_key(sa: Sa) -> (EncrAlg, Vec<u8>) fails { Error } {
+    let .Some(ks) = sa.keys else { fail .InvalidState { detail: "keys not yet derived" } }
+    match sa.role {
+        .Initiator => (ks.encr, ks.sk_er.clone()),
+        .Responder => (ks.encr, ks.sk_ei.clone()),
+    }
+}
+
+priv fn Sa.encrypt_inner(
+    mut sa: Sa,
+    exchange: ExchangeType,
+    is_response: bool,
+    message_id: u32,
+    inner: [PayloadEnvelope],
+) -> Vec<u8> fails { Error } {
+    let (encr, sk_e): (EncrAlg, Vec<u8>) = sa.outbound_encr_key()?
+    let iv: [u8; 8] = sa.next_iv()?
+    let hdr: Header = Header {
+        initiator_spi: sa.initiator_spi,
+        responder_spi: sa.responder_spi,
+        next_payload: PAYLOAD_SK,
+        version: VERSION_2,
+        exchange_type: exchange,
+        flags: sa.outbound_flags(is_response),
+        message_id,
+        length: 0u32,
+    }
+    let res = try encrypt_sk_message(hdr, [], inner, encr, sk_e.view_of(), iv)
+    std.crypto.Wipe.wipe_in_place(mut sk_e)
+    res?
+}
+
+/// Peeks the DH group requested in an incoming encrypted `CREATE_CHILD_SA` request (if any)
+/// so live transports can pre-generate a matching ephemeral [[DhKeyPair]].
+pub fn Sa.peek_create_child_dh_group(sa: Sa, raw: [u8]) -> Option<DhGroup> fails { Error } {
+    let dec: DecryptedMessage = sa.decrypt_incoming(
+        raw,
+        .CreateChildSa,
+        false,
+        sa.next_inbound_msg_id,
+    )?
+    for i in 0..dec.inner_payloads.len() {
+        if dec.inner_payloads[i].payload is .Ke(k) {
+            return DhGroup.from_u16(k.dh_group)
+        }
+    }
+    .None
+}
+
+priv fn Sa.decrypt_incoming(
+    sa: Sa,
+    raw: [u8],
+    expected_exchange: ExchangeType,
+    expect_response: bool,
+    expected_msg_id: u32,
+) -> DecryptedMessage fails { Error } {
+    let hdr: Header = decode_header(raw)?
+    if hdr.initiator_spi != sa.initiator_spi || hdr.responder_spi != sa.responder_spi {
+        fail .InvalidSpi
+    }
+    if hdr.exchange_type != expected_exchange {
+        fail .InvalidExchange { expected: expected_exchange, got: hdr.exchange_type }
+    }
+    let peer_is_initiator: bool = !(sa.role is .Initiator)
+    if hdr.flags.initiator != peer_is_initiator || hdr.flags.response != expect_response {
+        fail .Malformed { detail: "unexpected IKE header flags for peer role/direction" }
+    }
+    if hdr.message_id != expected_msg_id {
+        fail .InvalidMessageId { expected: expected_msg_id, got: hdr.message_id }
+    }
+    if hdr.next_payload != PAYLOAD_SK {
+        fail .Malformed { detail: "unencrypted payloads preceding SK are forbidden" }
+    }
+    let (encr, sk_e): (EncrAlg, Vec<u8>) = sa.inbound_encr_key()?
+    let res = try decrypt_sk_message(raw, encr, sk_e.view_of())
+    std.crypto.Wipe.wipe_in_place(mut sk_e)
+    res?
+}
+
+priv fn compute_versioned_cookie(
+    version: u32,
+    secret: [u8],
+    ni: [u8],
+    spi_i: [u8; 8],
+    peer_addr: Option<std.sys.SocketAddr>,
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + 2u64 + ni.len() + 8u64 + 17u64)
+    b.push_u32_be(version)
+    b.push_u16_be(ni.len().to_u16())
+    b.push_bytes(ni)
+    b.push_bytes(spi_i)
+    match peer_addr {
+        .Some(.V4 { ip, .. }) => {
+            b.push_byte(4u8)
+            b.push_bytes(ip.octets())
+        },
+        .Some(.V6 { ip, .. }) => {
+            b.push_byte(6u8)
+            b.push_bytes(ip.octets())
+        },
+        .None => b.push_byte(0u8),
+    }
+    let tag: [u8; 32] = std.crypto.hmac_sha256(secret, b.view_of())
+    let out: Vec<u8> = Vec.with_capacity(36u64)
+    out.push((version >> 24u32).to_u8())
+    out.push(((version >> 16u32) & 0xFFu32).to_u8())
+    out.push(((version >> 8u32) & 0xFFu32).to_u8())
+    out.push((version & 0xFFu32).to_u8())
+    for i in 0..32u64 { out.push(tag[i]) }
+    std.crypto.Wipe.wipe_in_place(mut tag)
+    out
+}
+
+priv fn SaConfig.verify_or_issue_cookie(
+    cfg: SaConfig,
+    got_cookie: Option<Vec<u8>>,
+    ni: [u8],
+    spi_i: [u8; 8],
+    peer_addr: Option<std.sys.SocketAddr>,
+) -> Option<Vec<u8>> {
+    match cfg.cookie_keyring {
+        .Some(kr) => {
+            if !kr.is_enabled() { return .None }
+            let ok: bool = match got_cookie {
+                .Some(c) => kr.verify_cookie(c.view_of(), ni, spi_i, peer_addr),
+                .None => false,
+            }
+            if ok { .None } else { .Some(kr.generate_cookie(ni, spi_i, peer_addr)) }
+        },
+        .None => {
+            if cfg.cookie_secret.is_empty() { return .None }
+            let expected: Vec<u8> = compute_versioned_cookie(
+                1u32,
+                cfg.cookie_secret.view_of(),
+                ni,
+                spi_i,
+                peer_addr,
+            )
+            let ok: bool = match got_cookie {
+                .Some(c) => std.crypto.ct_eq(c.view_of(), expected.view_of()),
+                .None => false,
+            }
+            if ok {
+                std.crypto.Wipe.wipe_in_place(mut expected)
+                .None
+            } else {
+                .Some(expected)
+            }
+        },
+    }
+}
+
+priv fn push_nat_notifies(
+    mut payloads: Vec<PayloadEnvelope>,
+    spi_i: [u8; 8],
+    spi_r: [u8; 8],
+    local_addr: Option<std.sys.SocketAddr>,
+    peer_addr: Option<std.sys.SocketAddr>,
+) {
+    if local_addr is .Some(la) {
+        let h_src: [u8; 20] = compute_nat_detection_hash(spi_i, spi_r, la)
+        let v: Vec<u8> = Vec.with_capacity(20u64)
+        for i in 0..20u64 { v.push(h_src[i]) }
+        payloads.push(PayloadEnvelope.normal(.Notify(NotifyPayload.status(
+            NOTIFY_NAT_DETECTION_SOURCE_IP,
+            move v,
+        ))))
+    }
+    if peer_addr is .Some(pa) {
+        let h_dst: [u8; 20] = compute_nat_detection_hash(spi_i, spi_r, pa)
+        let v: Vec<u8> = Vec.with_capacity(20u64)
+        for i in 0..20u64 { v.push(h_dst[i]) }
+        payloads.push(PayloadEnvelope.normal(.Notify(NotifyPayload.status(
+            NOTIFY_NAT_DETECTION_DESTINATION_IP,
+            move v,
+        ))))
+    }
+}
+
+priv fn evaluate_nat_detection(
+    payloads: [PayloadEnvelope],
+    spi_i: [u8; 8],
+    spi_r: [u8; 8],
+    local_addr: Option<std.sys.SocketAddr>,
+    peer_addr: Option<std.sys.SocketAddr>,
+) -> (bool, bool) {
+    let saw_src: bool = false
+    let src_matched: bool = false
+    let saw_dst: bool = false
+    let dst_matched: bool = false
+
+    let expected_peer: Option<[u8; 20]> = match peer_addr {
+        .Some(pa) => .Some(compute_nat_detection_hash(spi_i, spi_r, pa)),
+        .None => .None,
+    }
+    let expected_local: Option<[u8; 20]> = match local_addr {
+        .Some(la) => .Some(compute_nat_detection_hash(spi_i, spi_r, la)),
+        .None => .None,
+    }
+
+    for i in 0..payloads.len() {
+        if payloads[i].payload is .Notify(n) {
+            if n.notify_type == NOTIFY_NAT_DETECTION_SOURCE_IP {
+                saw_src = true
+                if expected_peer is .Some(ep) {
+                    if n.data.len() == 20u64 && std.bytes.eq(n.data.view_of(), ep) {
+                        src_matched = true
+                    }
+                }
+            } else if n.notify_type == NOTIFY_NAT_DETECTION_DESTINATION_IP {
+                saw_dst = true
+                if expected_local is .Some(el) {
+                    if n.data.len() == 20u64 && std.bytes.eq(n.data.view_of(), el) {
+                        dst_matched = true
+                    }
+                }
+            }
+        }
+    }
+
+    let local_nat: bool = saw_dst && (expected_local is .Some(_)) && !dst_matched
+    let peer_nat: bool = saw_src && (expected_peer is .Some(_)) && !src_matched
+    (local_nat, peer_nat)
+}
+
+priv fn uses_rfc7427_sig(cred: AuthCredential) -> bool {
+    match cred {
+        .Ed25519 { .. } | .EcdsaP256DigitalSig { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn sig_hash_algorithms_notify() -> PayloadEnvelope {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u16_be(SIG_HASH_SHA256)
+    b.push_u16_be(SIG_HASH_SHA384)
+    b.push_u16_be(SIG_HASH_SHA512)
+    b.push_u16_be(SIG_HASH_IDENTITY)
+    PayloadEnvelope.normal(.Notify(NotifyPayload.status(
+        NOTIFY_SIGNATURE_HASH_ALGORITHMS,
+        std.bytes.Bytes.into_vec(move b),
+    )))
+}
+
+// --- Initiator IKE_SA_INIT & IKE_AUTH ---
+
+/// Builds the Initiator `IKE_SA_INIT` request wire message (`message_id = 0`, `I` flag set).
+pub fn Sa.build_ike_sa_init(
+    mut sa: Sa,
+    local_addr: Option<std.sys.SocketAddr>,
+    peer_addr: Option<std.sys.SocketAddr>,
+) -> Vec<u8> fails { Error } {
+    if !(sa.role is .Initiator) || !((sa.state is .Idle) || (sa.state is .InitSent)) {
+        fail .InvalidState { detail: "build_ike_sa_init requires Initiator in Idle or InitSent" }
+    }
+    let .Some(kp) = sa.dh_keypair else {
+        fail .InvalidState { detail: "missing ephemeral DH keypair" }
+    }
+    let payloads: Vec<PayloadEnvelope> = []
+    // RFC 7296 §2.6: COOKIE Notify MUST be the first payload when present.
+    if !sa.cookie.is_empty() {
+        payloads.push(PayloadEnvelope.normal(.Notify(NotifyPayload.status(
+            NOTIFY_COOKIE,
+            sa.cookie.clone(),
+        ))))
+    }
+    let sa_offer: SaPayload = sa.config.selector.build_sa_offer([])
+    payloads.push(PayloadEnvelope.normal(.Sa(sa_offer)))
+    payloads.push(PayloadEnvelope.normal(.Ke(KePayload {
+        dh_group: kp.group.to_u16(),
+        key_exchange_data: kp.public_key.clone(),
+    })))
+    payloads.push(PayloadEnvelope.normal(.Nonce(sa.ni.clone())))
+    if sa.config.nat_detection {
+        push_nat_notifies(mut payloads, sa.initiator_spi, [0u8; 8], local_addr, peer_addr)
+    }
+    if uses_rfc7427_sig(sa.config.local_auth) {
+        payloads.push(sig_hash_algorithms_notify())
+    }
+    let msg: Message = Message {
+        header: Header {
+            initiator_spi: sa.initiator_spi,
+            responder_spi: [0u8; 8],
+            next_payload: PAYLOAD_NONE,
+            version: VERSION_2,
+            exchange_type: .IkeSaInit,
+            flags: sa.outbound_flags(false),
+            message_id: 0u32,
+            length: 0u32,
+        },
+        payloads,
+    }
+    let wire: Vec<u8> = encode_message(msg)?
+    sa.msg1_wire = wire.clone()
+    sa.state = .InitSent
+    sa.pending_outbound_msg_id = .Some(0u32)
+    wire
+}
+
+/// Processes a Responder's `IKE_SA_INIT` response on the Initiator.
+/// Handles `COOKIE` challenges, `INVALID_KE_PAYLOAD` group redirects, NAT detection, and
+/// `SKEYSEED`/`KeySchedule` derivation.
+pub fn Sa.process_ike_sa_init_response(
+    mut sa: Sa,
+    raw: [u8],
+    local_addr: Option<std.sys.SocketAddr>,
+    peer_addr: Option<std.sys.SocketAddr>,
+) -> InitResponseAction fails { Error } {
+    if !(sa.role is .Initiator) || !(sa.state is .InitSent) {
+        fail .InvalidState { detail: "process_ike_sa_init_response requires Initiator in InitSent" }
+    }
+    let msg: Message = decode_message(raw)?
+    if msg.header.exchange_type != .IkeSaInit {
+        fail .InvalidExchange { expected: .IkeSaInit, got: msg.header.exchange_type }
+    }
+    if msg.header.flags.initiator || !msg.header.flags.response {
+        fail .Malformed { detail: "IKE_SA_INIT response must have I=0, R=1" }
+    }
+    if msg.header.message_id != 0u32 {
+        fail .InvalidMessageId { expected: 0u32, got: msg.header.message_id }
+    }
+    if msg.header.initiator_spi != sa.initiator_spi {
+        fail .InvalidSpi
+    }
+
+    // Check Notify payloads for COOKIE, INVALID_KE_PAYLOAD, or error notifications.
+    let sar1: Option<SaPayload> = .None
+    let ker: Option<KePayload> = .None
+    let nr_opt: Option<Vec<u8>> = .None
+    for i in 0..msg.payloads.len() {
+        match msg.payloads[i].payload {
+            .Notify(n) => {
+                if n.notify_type == NOTIFY_COOKIE {
+                    if !is_zero_spi8(msg.header.responder_spi) {
+                        fail .InvalidSpi
+                    }
+                    if n.data.is_empty() || n.data.len() > 64u64 {
+                        fail .Malformed { detail: "invalid COOKIE length" }
+                    }
+                    sa.cookie = n.data.clone()
+                    return .RetryWithCookie { cookie: n.data.clone() }
+                }
+                if n.notify_type == NOTIFY_INVALID_KE_PAYLOAD {
+                    if !is_zero_spi8(msg.header.responder_spi) {
+                        fail .InvalidSpi
+                    }
+                    if n.data.len() != 2u64 {
+                        fail .Malformed { detail: "INVALID_KE_PAYLOAD must contain 2-byte DH group" }
+                    }
+                    let g_raw: u16 = (n.data[0].to_u16() << 8u16) | n.data[1].to_u16()
+                    let .Some(group) = DhGroup.from_u16(g_raw) else {
+                        fail .InvalidKePayload { preferred_group: g_raw }
+                    }
+                    let offered_group: bool = for si in 0..sa.config.selector.sa_suites.len() {
+                        if sa.config.selector.sa_suites[si].dh == group {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !offered_group {
+                        fail .InvalidKePayload { preferred_group: g_raw }
+                    }
+                    let .Some(kp) = sa.dh_keypair else {
+                        fail .InvalidState { detail: "missing DH keypair" }
+                    }
+                    if group == kp.group {
+                        fail .InvalidKePayload { preferred_group: g_raw }
+                    }
+                    return .RetryWithDhGroup { group }
+                }
+                if is_error_notify(n.notify_type) {
+                    fail .RemoteNotify { notify_type: n.notify_type }
+                }
+            },
+            .Sa(s) => sar1 = .Some(s.clone()),
+            .Ke(k) => ker = .Some(k.clone()),
+            .Nonce(n) => nr_opt = .Some(n.clone()),
+            _ => (),
+        }
+    }
+
+    if is_zero_spi8(msg.header.responder_spi) {
+        fail .InvalidSpi
+    }
+    let .Some(sa_sel) = sar1 else { fail .Malformed { detail: "missing SAr1 in IKE_SA_INIT" } }
+    let .Some(ke_r) = ker else { fail .Malformed { detail: "missing KEr in IKE_SA_INIT" } }
+    let .Some(nr) = nr_opt else { fail .Malformed { detail: "missing Nr in IKE_SA_INIT" } }
+
+    let (suite, _): (SaSuite, Option<[u8; 8]>) =
+        sa.config.selector.verify_selected_sa(sa_sel, .InitEmpty)?
+    let .Some(kp) = sa.dh_keypair else { fail .InvalidState { detail: "missing DH keypair" } }
+    if ke_r.dh_group != suite.dh.to_u16() || kp.group != suite.dh {
+        fail .InvalidKePayload { preferred_group: suite.dh.to_u16() }
+    }
+
+    let shared: Vec<u8> = kp.compute_shared(ke_r.key_exchange_data.view_of())?
+    let ks_res = try derive_keys(
+        suite.prf,
+        suite.encr,
+        sa.ni.view_of(),
+        nr.view_of(),
+        shared.view_of(),
+        sa.initiator_spi,
+        msg.header.responder_spi,
+    )
+    std.crypto.Wipe.wipe_in_place(mut shared)
+    let ks: KeySchedule = ks_res?
+
+    // Wipe ephemeral DH private key immediately after deriving SKEYSEED.
+    wipe_opt_dh(mut sa.dh_keypair)
+
+    if sa.config.nat_detection {
+        let (ln, pn): (bool, bool) = evaluate_nat_detection(
+            msg.payloads.view_of(),
+            sa.initiator_spi,
+            msg.header.responder_spi,
+            local_addr,
+            peer_addr,
+        )
+        sa.local_behind_nat = ln
+        sa.peer_behind_nat = pn
+    }
+
+    sa.responder_spi = msg.header.responder_spi
+    sa.suite = .Some(suite)
+    sa.keys = .Some(ks)
+    sa.nr = nr
+    sa.msg2_wire = raw.to_vec()
+    sa.next_outbound_msg_id = 1u32
+    sa.pending_outbound_msg_id = .None
+    .ReadyForAuth
+}
+
+/// Builds the encrypted Initiator `IKE_AUTH` request (`message_id = 1`, `I` flag set).
+pub fn Sa.build_ike_auth(mut sa: Sa, child_spi: [u8; 4]) -> Vec<u8> fails { Error } {
+    if !(sa.role is .Initiator) || !(sa.state is .InitSent) {
+        fail .InvalidState { detail: "build_ike_auth requires completed IKE_SA_INIT" }
+    }
+    if is_zero_spi4(child_spi) {
+        fail .InvalidSpi
+    }
+    let .Some(suite) = sa.suite else { fail .InvalidState { detail: "suite not negotiated" } }
+    let .Some(ks) = sa.keys else { fail .InvalidState { detail: "keys not derived" } }
+
+    let signed_octets: Vec<u8> = build_signed_octets(
+        suite.prf,
+        sa.msg1_wire.view_of(),
+        sa.nr.view_of(),
+        ks.sk_pi.view_of(),
+        sa.config.local_id,
+    )
+    let auth: AuthPayload = compute_auth_payload(
+        suite.prf,
+        sa.config.local_auth,
+        signed_octets.view_of(),
+    )?
+    std.crypto.Wipe.wipe_in_place(mut signed_octets)
+
+    let inner: Vec<PayloadEnvelope> = [
+        PayloadEnvelope.normal(.Idi(sa.config.local_id.clone())),
+        PayloadEnvelope.normal(.Auth(auth)),
+    ]
+    if sa.config.cp_request is .Some(cp_req) {
+        inner.push(PayloadEnvelope.normal(.Cp(cp_req.clone())))
+    }
+    let sai2: SaPayload = sa.config.selector.build_child_offer(child_spi, .None, .Forbidden)
+    inner.push(PayloadEnvelope.normal(.Sa(sai2)))
+    inner.push(PayloadEnvelope.normal(.Tsi(TsPayload { selectors: sa.config.local_ts.clone() })))
+    inner.push(PayloadEnvelope.normal(.Tsr(TsPayload { selectors: sa.config.remote_ts.clone() })))
+
+    let wire: Vec<u8> = sa.encrypt_inner(.IkeAuth, false, 1u32, inner.view_of())?
+    sa.pending_initial_child_spi = .Some(child_spi)
+    sa.pending_outbound_msg_id = .Some(1u32)
+    sa.state = .AuthSent
+    wire
+}
+
+/// Processes the Responder's encrypted `IKE_AUTH` response on the Initiator, verifying responder
+/// identity and `AUTH`, deriving the initial [[ChildSa]], and transitioning to `.Established`.
+pub fn Sa.process_ike_auth_response(mut sa: Sa, raw: [u8]) -> ChildSa fails { Error } {
+    if !(sa.role is .Initiator) || !(sa.state is .AuthSent) {
+        fail .InvalidState { detail: "process_ike_auth_response requires Initiator in AuthSent" }
+    }
+    let dec: DecryptedMessage = sa.decrypt_incoming(raw, .IkeAuth, true, 1u32)?
+    let .Some(suite) = sa.suite else { fail .InvalidState { detail: "missing suite" } }
+    let .Some(ks) = sa.keys else { fail .InvalidState { detail: "missing keys" } }
+    let .Some(init_child_spi) = sa.pending_initial_child_spi else {
+        fail .InvalidState { detail: "missing pending initial child SPI" }
+    }
+
+    let idr_opt: Option<IdPayload> = .None
+    let auth_opt: Option<AuthPayload> = .None
+    let sar2_opt: Option<SaPayload> = .None
+    let tsi_opt: Option<TsPayload> = .None
+    let tsr_opt: Option<TsPayload> = .None
+    let cp_opt: Option<CpPayload> = .None
+
+    for i in 0..dec.inner_payloads.len() {
+        match dec.inner_payloads[i].payload {
+            .Notify(n) => {
+                if n.notify_type == NOTIFY_AUTHENTICATION_FAILED {
+                    fail .AuthenticationFailed
+                }
+                if n.notify_type == NOTIFY_TS_UNACCEPTABLE {
+                    fail .TsUnacceptable
+                }
+                if n.notify_type == NOTIFY_NO_PROPOSAL_CHOSEN {
+                    fail .NoProposalChosen
+                }
+                if is_error_notify(n.notify_type) {
+                    fail .RemoteNotify { notify_type: n.notify_type }
+                }
+            },
+            .Idr(id) => idr_opt = .Some(id.clone()),
+            .Auth(a) => auth_opt = .Some(a.clone()),
+            .Sa(s) => sar2_opt = .Some(s.clone()),
+            .Tsi(ts) => tsi_opt = .Some(ts.clone()),
+            .Tsr(ts) => tsr_opt = .Some(ts.clone()),
+            .Cp(cp) => cp_opt = .Some(cp.clone()),
+            _ => (),
+        }
+    }
+
+    let .Some(idr) = idr_opt else { fail .Malformed { detail: "missing IDr in IKE_AUTH response" } }
+    let .Some(auth) = auth_opt else { fail .AuthenticationFailed }
+    if sa.config.expected_peer_id is .Some(want_id) {
+        if idr != want_id {
+            fail .PeerIdMismatch
+        }
+    }
+
+    let resp_signed: Vec<u8> = build_signed_octets(
+        suite.prf,
+        sa.msg2_wire.view_of(),
+        sa.ni.view_of(),
+        ks.sk_pr.view_of(),
+        idr,
+    )
+    let auth_res = try verify_auth_payload(
+        suite.prf,
+        sa.config.peer_auth,
+        resp_signed.view_of(),
+        auth,
+    )
+    std.crypto.Wipe.wipe_in_place(mut resp_signed)
+    auth_res?
+
+    let .Some(sar2) = sar2_opt else { fail .NoProposalChosen }
+    let .Some(tsi) = tsi_opt else { fail .TsUnacceptable }
+    let .Some(tsr) = tsr_opt else { fail .TsUnacceptable }
+    let (child_suite, resp_child_spi): (ChildSuite, [u8; 4]) =
+        sa.config.selector.verify_selected_child(sar2, .Forbidden, .None)?
+
+    // Strictly verify every returned TS selector is valid and contained within our policy.
+    if !ts_is_subset(tsi.selectors.view_of(), sa.config.local_ts.view_of())
+        || !ts_is_subset(tsr.selectors.view_of(), sa.config.remote_ts.view_of())
+    {
+        fail .TsUnacceptable
+    }
+
+    let child_keys: ChildKeys = derive_child_keys(
+        suite.prf,
+        ks.sk_d.view_of(),
+        [],
+        sa.ni.view_of(),
+        sa.nr.view_of(),
+        child_suite.encr.sk_len(),
+        0u64,
+    )?
+    let child: ChildSa = ChildSa {
+        protocol: child_suite.protocol,
+        initiator_spi: init_child_spi,
+        responder_spi: resp_child_spi,
+        encr: child_suite.encr,
+        esn: child_suite.esn,
+        ts_initiator: tsi.selectors,
+        ts_responder: tsr.selectors,
+        keys: child_keys,
+    }
+
+    sa.peer_id = .Some(idr)
+    sa.assigned_config = cp_opt
+    sa.child_sas.push(child.clone())
+    sa.pending_initial_child_spi = .None
+    sa.pending_outbound_msg_id = .None
+    sa.next_outbound_msg_id = 2u32
+    sa.next_inbound_msg_id = 0u32
+    sa.state = .Established
+    sa.wipe_handshake_cache()
+    child
+}
+
+// --- Responder IKE_SA_INIT & IKE_AUTH ---
+
+priv fn encode_init_notify_reply(
+    spi_i: [u8; 8],
+    move notify: NotifyPayload,
+) -> Vec<u8> fails { Error } {
+    encode_message(Message {
+        header: Header {
+            initiator_spi: spi_i,
+            responder_spi: [0u8; 8],
+            next_payload: PAYLOAD_NONE,
+            version: VERSION_2,
+            exchange_type: .IkeSaInit,
+            flags: Flags { initiator: false, version: false, response: true },
+            message_id: 0u32,
+            length: 0u32,
+        },
+        payloads: [PayloadEnvelope.normal(.Notify(notify))],
+    })?
+}
+
+priv struct ValidatedInitReq {
+    msg: Message,
+    selected: SelectedSaProposal,
+    kei: KePayload,
+    ni: Vec<u8>,
+}
+
+priv enum PreInitOutcome {
+    Ready(ValidatedInitReq),
+    Reply(ResponderInitOutcome),
+}
+
+priv fn Sa.prevalidate_ike_sa_init(
+    sa: Sa,
+    raw: [u8],
+    peer_addr: Option<std.sys.SocketAddr>,
+) -> PreInitOutcome fails { Error } {
+    if !(sa.role is .Responder) || !(sa.state is .Idle) {
+        fail .InvalidState { detail: "handle_ike_sa_init_request requires Responder in Idle" }
+    }
+    let hdr: Header = decode_header(raw)?
+    if hdr.exchange_type != .IkeSaInit {
+        fail .InvalidExchange { expected: .IkeSaInit, got: hdr.exchange_type }
+    }
+    if !hdr.flags.initiator || hdr.flags.response {
+        fail .Malformed { detail: "IKE_SA_INIT request must have I=1, R=0" }
+    }
+    if hdr.message_id != 0u32 {
+        fail .InvalidMessageId { expected: 0u32, got: hdr.message_id }
+    }
+    if is_zero_spi8(hdr.initiator_spi) || !is_zero_spi8(hdr.responder_spi) {
+        fail .InvalidSpi
+    }
+
+    let msg_res = try decode_message(raw)
+    let msg: Message = match msg_res {
+        .Ok(m) => m.clone(),
+        .Err(.UnsupportedCriticalPayload { payload_type }) => {
+            let wire: Vec<u8> = encode_init_notify_reply(
+                hdr.initiator_spi,
+                move NotifyPayload.status(NOTIFY_UNSUPPORTED_CRITICAL_PAYLOAD, [payload_type]),
+            )?
+            return .Reply(.Rejected {
+                wire,
+                reason: .UnsupportedCriticalPayload { payload_type },
+            })
+        },
+        .Err(e) => fail e,
+    }
+
+    let sai1_opt: Option<SaPayload> = .None
+    let kei_opt: Option<KePayload> = .None
+    let ni_opt: Option<Vec<u8>> = .None
+    let got_cookie: Option<Vec<u8>> = .None
+
+    for i in 0..msg.payloads.len() {
+        match msg.payloads[i].payload {
+            .Sa(s) => sai1_opt = .Some(s.clone()),
+            .Ke(k) => kei_opt = .Some(k.clone()),
+            .Nonce(n) => ni_opt = .Some(n.clone()),
+            .Notify(n) => {
+                if n.notify_type == NOTIFY_COOKIE && i == 0u64 {
+                    got_cookie = .Some(n.data.clone())
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let .Some(sai1) = sai1_opt else {
+        fail .Malformed { detail: "missing SAi1 in IKE_SA_INIT" }
+    }
+    let .Some(kei) = kei_opt else {
+        fail .Malformed { detail: "missing KEi in IKE_SA_INIT" }
+    }
+    let .Some(ni) = ni_opt else {
+        fail .Malformed { detail: "missing Ni in IKE_SA_INIT" }
+    }
+
+    // Stateless RFC 7296 §2.6 COOKIE check BEFORE any DH generation or SPI allocation.
+    if sa.config.verify_or_issue_cookie(
+        got_cookie,
+        ni.view_of(),
+        msg.header.initiator_spi,
+        peer_addr,
+    ) is .Some(fresh_cookie) {
+        let wire: Vec<u8> = encode_init_notify_reply(
+            msg.header.initiator_spi,
+            move NotifyPayload.status(NOTIFY_COOKIE, move fresh_cookie),
+        )?
+        return .Reply(.ChallengeReply { wire })
+    }
+
+    let selected: SelectedSaProposal =
+        match try sa.config.selector.select_sa(sai1, [], .InitEmpty) {
+            .Ok(s) => s,
+            .Err(_) => {
+                let wire: Vec<u8> = encode_init_notify_reply(
+                    msg.header.initiator_spi,
+                    move NotifyPayload.error(NOTIFY_NO_PROPOSAL_CHOSEN),
+                )?
+                return .Reply(.Rejected { wire, reason: .NoProposalChosen })
+            },
+        }
+
+    // Check KEi DH group against selected suite BEFORE any DH generation or SPI allocation.
+    if kei.dh_group != selected.suite.dh.to_u16() {
+        let g: u16 = selected.suite.dh.to_u16()
+        let g_bytes: Vec<u8> = [(g >> 8u16).to_u8(), (g & 0xFFu16).to_u8()]
+        let wire: Vec<u8> = encode_init_notify_reply(
+            msg.header.initiator_spi,
+            move NotifyPayload.status(NOTIFY_INVALID_KE_PAYLOAD, move g_bytes),
+        )?
+        return .Reply(.ChallengeReply { wire })
+    }
+
+    .Ready(ValidatedInitReq { msg, selected, kei, ni })
+}
+
+priv fn Sa.finish_ike_sa_init(
+    mut sa: Sa,
+    raw: [u8],
+    move validated: ValidatedInitReq,
+    local_addr: Option<std.sys.SocketAddr>,
+    peer_addr: Option<std.sys.SocketAddr>,
+    responder_spi: [u8; 8],
+    responder_nonce: Vec<u8>,
+    move kp: DhKeyPair,
+) -> ResponderInitOutcome fails { Error } {
+    if kp.group != validated.selected.suite.dh {
+        kp.wipe()
+        fail .InvalidKeyExchange { detail: "Responder DH keypair group mismatches selected suite" }
+    }
+
+    let shared_res = try kp.compute_shared(validated.kei.key_exchange_data.view_of())
+    let ker_pub: Vec<u8> = kp.public_key.clone()
+    kp.wipe()
+    let shared: Vec<u8> = shared_res?
+
+    let ks_res = try derive_keys(
+        validated.selected.suite.prf,
+        validated.selected.suite.encr,
+        validated.ni.view_of(),
+        responder_nonce.view_of(),
+        shared.view_of(),
+        validated.msg.header.initiator_spi,
+        responder_spi,
+    )
+    std.crypto.Wipe.wipe_in_place(mut shared)
+    let ks: KeySchedule = ks_res?
+
+    if sa.config.nat_detection {
+        let (ln, pn): (bool, bool) = evaluate_nat_detection(
+            validated.msg.payloads.view_of(),
+            validated.msg.header.initiator_spi,
+            [0u8; 8],
+            local_addr,
+            peer_addr,
+        )
+        sa.local_behind_nat = ln
+        sa.peer_behind_nat = pn
+    }
+
+    let resp_payloads: Vec<PayloadEnvelope> = [
+        PayloadEnvelope.normal(.Sa(SaPayload { proposals: [validated.selected.proposal] })),
+        PayloadEnvelope.normal(.Ke(KePayload {
+            dh_group: validated.selected.suite.dh.to_u16(),
+            key_exchange_data: ker_pub,
+        })),
+        PayloadEnvelope.normal(.Nonce(responder_nonce.clone())),
+    ]
+    if sa.config.nat_detection {
+        push_nat_notifies(
+            mut resp_payloads,
+            validated.msg.header.initiator_spi,
+            responder_spi,
+            local_addr,
+            peer_addr,
+        )
+    }
+    if uses_rfc7427_sig(sa.config.local_auth) {
+        resp_payloads.push(sig_hash_algorithms_notify())
+    }
+
+    let wire: Vec<u8> = encode_message(Message {
+        header: Header {
+            initiator_spi: validated.msg.header.initiator_spi,
+            responder_spi,
+            next_payload: PAYLOAD_NONE,
+            version: VERSION_2,
+            exchange_type: .IkeSaInit,
+            flags: sa.outbound_flags(true),
+            message_id: 0u32,
+            length: 0u32,
+        },
+        payloads: resp_payloads,
+    })?
+
+    sa.initiator_spi = validated.msg.header.initiator_spi
+    sa.responder_spi = responder_spi
+    sa.suite = .Some(validated.selected.suite)
+    sa.keys = .Some(ks)
+    sa.ni = validated.ni
+    sa.nr = responder_nonce.clone()
+    sa.msg1_wire = raw.to_vec()
+    sa.msg2_wire = wire.clone()
+    sa.next_inbound_msg_id = 1u32
+    sa.state = .InitResponded
+    .Proceed { wire }
+}
+
+/// Handles an incoming `IKE_SA_INIT` request on a Responder [[Sa]] with caller-supplied
+/// `responder_spi`, `responder_nonce`, and optional `dh_keypair` (whose group must match the
+/// negotiated suite's DH group when proceeding).
+pub fn Sa.handle_ike_sa_init_request(
+    mut sa: Sa,
+    raw: [u8],
+    local_addr: Option<std.sys.SocketAddr>,
+    peer_addr: Option<std.sys.SocketAddr>,
+    responder_spi: [u8; 8],
+    responder_nonce: Vec<u8>,
+    move dh_keypair: Option<DhKeyPair>,
+) -> ResponderInitOutcome fails { Error } {
+    if is_zero_spi8(responder_spi) {
+        wipe_opt_dh(mut dh_keypair)
+        fail .InvalidSpi
+    }
+    if responder_nonce.len() < MIN_NONCE_LEN || responder_nonce.len() > MAX_NONCE_LEN {
+        wipe_opt_dh(mut dh_keypair)
+        fail .InvalidNonceLength { len: responder_nonce.len() }
+    }
+    let pre: PreInitOutcome = match try sa.prevalidate_ike_sa_init(raw, peer_addr) {
+        .Ok(p) => p,
+        .Err(e) => {
+            wipe_opt_dh(mut dh_keypair)
+            fail e
+        },
+    }
+    match move pre {
+        .Reply(outcome) => {
+            wipe_opt_dh(mut dh_keypair)
+            outcome
+        },
+        .Ready(validated) => {
+            let .Some(kp) = dh_keypair else {
+                fail .InvalidState { detail: "missing Responder DH keypair for selected group" }
+            }
+            sa.finish_ike_sa_init(
+                raw,
+                move validated,
+                local_addr,
+                peer_addr,
+                responder_spi,
+                responder_nonce,
+                move kp,
+            )?
+        },
+    }
+}
+
+/// CSPRNG-assisted `IKE_SA_INIT` responder handler that verifies header flags, stateless `COOKIE`,
+/// proposal match, and `KEi` DH group BEFORE generating any DH keypair, SPI, or nonce.
+pub fn Sa.handle_ike_sa_init_random(
+    mut sa: Sa,
+    raw: [u8],
+    local_addr: Option<std.sys.SocketAddr>,
+    peer_addr: Option<std.sys.SocketAddr>,
+) -> ResponderInitOutcome needs { std.sys.Random } fails { Error } {
+    let pre: PreInitOutcome = sa.prevalidate_ike_sa_init(raw, peer_addr)?
+    match move pre {
+        .Reply(outcome) => outcome,
+        .Ready(validated) => {
+            let kp: DhKeyPair = DhKeyPair.generate(validated.selected.suite.dh)?
+            let spi_r: [u8; 8] = match try random_nonzero_spi8() {
+                .Ok(s) => s,
+                .Err(e) => {
+                    kp.wipe()
+                    fail e
+                },
+            }
+            let nr: Vec<u8> = match try random_exact(32u64) {
+                .Ok(n) => n,
+                .Err(e) => {
+                    kp.wipe()
+                    fail e
+                },
+            }
+            sa.finish_ike_sa_init(
+                raw,
+                move validated,
+                local_addr,
+                peer_addr,
+                spi_r,
+                nr,
+                move kp,
+            )?
+        },
+    }
+}
+
+priv fn Sa.reject_ike_auth(
+    mut sa: Sa,
+    notify: NotifyPayload,
+    reason: Error,
+) -> ResponderAuthOutcome fails { Error } {
+    let wire_res = try sa.encrypt_inner(
+        .IkeAuth,
+        true,
+        1u32,
+        [PayloadEnvelope.normal(.Notify(notify.clone()))],
+    )
+    sa.close_and_wipe_keys()
+    let wire: Vec<u8> = wire_res?
+    .Rejected { wire, reason: reason.clone() }
+}
+
+/// Handles the Initiator's encrypted `IKE_AUTH` request (`message_id = 1`) on the Responder.
+pub fn Sa.handle_ike_auth_request(
+    mut sa: Sa,
+    raw: [u8],
+    child_spi: [u8; 4],
+) -> ResponderAuthOutcome fails { Error } {
+    if !(sa.role is .Responder) || !(sa.state is .InitResponded) {
+        fail .InvalidState { detail: "handle_ike_auth_request requires Responder in InitResponded" }
+    }
+    if is_zero_spi4(child_spi) {
+        fail .InvalidSpi
+    }
+    let dec: DecryptedMessage = match try sa.decrypt_incoming(raw, .IkeAuth, false, 1u32) {
+        .Ok(d) => d,
+        .Err(.UnsupportedCriticalPayload { payload_type }) => {
+            return sa.reject_ike_auth(
+                NotifyPayload.status(NOTIFY_UNSUPPORTED_CRITICAL_PAYLOAD, [payload_type]),
+                .UnsupportedCriticalPayload { payload_type },
+            )?
+        },
+        .Err(e) => fail e,
+    }
+    let .Some(suite) = sa.suite else { fail .InvalidState { detail: "missing suite" } }
+    let .Some(ks) = sa.keys else { fail .InvalidState { detail: "missing keys" } }
+
+    let idi_opt: Option<IdPayload> = .None
+    let auth_opt: Option<AuthPayload> = .None
+    let sai2_opt: Option<SaPayload> = .None
+    let tsi_opt: Option<TsPayload> = .None
+    let tsr_opt: Option<TsPayload> = .None
+    let saw_cp_req: bool = false
+
+    for i in 0..dec.inner_payloads.len() {
+        match dec.inner_payloads[i].payload {
+            .Idi(id) => idi_opt = .Some(id.clone()),
+            .Auth(a) => auth_opt = .Some(a.clone()),
+            .Sa(s) => sai2_opt = .Some(s.clone()),
+            .Tsi(ts) => tsi_opt = .Some(ts.clone()),
+            .Tsr(ts) => tsr_opt = .Some(ts.clone()),
+            .Cp(cp) => {
+                if cp.cfg_type is .Request {
+                    saw_cp_req = true
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let .Some(idi) = idi_opt else {
+        return sa.reject_ike_auth(
+            NotifyPayload.error(NOTIFY_INVALID_SYNTAX),
+            .Malformed { detail: "missing IDi in IKE_AUTH" },
+        )?
+    }
+    let .Some(auth) = auth_opt else {
+        return sa.reject_ike_auth(
+            NotifyPayload.error(NOTIFY_AUTHENTICATION_FAILED),
+            .AuthenticationFailed,
+        )?
+    }
+
+    if sa.config.expected_peer_id is .Some(want_id) {
+        if idi != want_id {
+            return sa.reject_ike_auth(
+                NotifyPayload.error(NOTIFY_AUTHENTICATION_FAILED),
+                .PeerIdMismatch,
+            )?
+        }
+    }
+
+    let init_signed: Vec<u8> = build_signed_octets(
+        suite.prf,
+        sa.msg1_wire.view_of(),
+        sa.nr.view_of(),
+        ks.sk_pi.view_of(),
+        idi,
+    )
+    let auth_res = try verify_auth_payload(
+        suite.prf,
+        sa.config.peer_auth,
+        init_signed.view_of(),
+        auth,
+    )
+    std.crypto.Wipe.wipe_in_place(mut init_signed)
+    if auth_res is .Err(_) {
+        return sa.reject_ike_auth(
+            NotifyPayload.error(NOTIFY_AUTHENTICATION_FAILED),
+            .AuthenticationFailed,
+        )?
+    }
+
+    let .Some(sai2) = sai2_opt else {
+        return sa.reject_ike_auth(
+            NotifyPayload.error(NOTIFY_NO_PROPOSAL_CHOSEN),
+            .NoProposalChosen,
+        )?
+    }
+    let .Some(tsi) = tsi_opt else {
+        return sa.reject_ike_auth(
+            NotifyPayload.error(NOTIFY_TS_UNACCEPTABLE),
+            .TsUnacceptable,
+        )?
+    }
+    let .Some(tsr) = tsr_opt else {
+        return sa.reject_ike_auth(
+            NotifyPayload.error(NOTIFY_TS_UNACCEPTABLE),
+            .TsUnacceptable,
+        )?
+    }
+
+    let sel_child: SelectedChildProposal =
+        match try sa.config.selector.select_child(sai2, child_spi, .Forbidden) {
+            .Ok(sc) => sc,
+            .Err(_) => {
+                return sa.reject_ike_auth(
+                    NotifyPayload.error(NOTIFY_NO_PROPOSAL_CHOSEN),
+                    .NoProposalChosen,
+                )?
+            },
+        }
+
+    // Narrow TSi against responder's remote_ts and TSr against responder's local_ts.
+    let narrowed_tsi: Vec<TrafficSelector> = match try narrow_traffic_selectors(
+        tsi.selectors.view_of(),
+        sa.config.remote_ts.view_of(),
+    ) {
+        .Ok(v) => v,
+        .Err(_) => {
+            return sa.reject_ike_auth(
+                NotifyPayload.error(NOTIFY_TS_UNACCEPTABLE),
+                .TsUnacceptable,
+            )?
+        },
+    }
+    let narrowed_tsr: Vec<TrafficSelector> = match try narrow_traffic_selectors(
+        tsr.selectors.view_of(),
+        sa.config.local_ts.view_of(),
+    ) {
+        .Ok(v) => v,
+        .Err(_) => {
+            return sa.reject_ike_auth(
+                NotifyPayload.error(NOTIFY_TS_UNACCEPTABLE),
+                .TsUnacceptable,
+            )?
+        },
+    }
+
+    let resp_signed: Vec<u8> = build_signed_octets(
+        suite.prf,
+        sa.msg2_wire.view_of(),
+        sa.ni.view_of(),
+        ks.sk_pr.view_of(),
+        sa.config.local_id,
+    )
+    let resp_auth: AuthPayload = compute_auth_payload(
+        suite.prf,
+        sa.config.local_auth,
+        resp_signed.view_of(),
+    )?
+    std.crypto.Wipe.wipe_in_place(mut resp_signed)
+
+    let child_keys: ChildKeys = derive_child_keys(
+        suite.prf,
+        ks.sk_d.view_of(),
+        [],
+        sa.ni.view_of(),
+        sa.nr.view_of(),
+        sel_child.suite.encr.sk_len(),
+        0u64,
+    )?
+    let child: ChildSa = ChildSa {
+        protocol: sel_child.suite.protocol,
+        initiator_spi: sel_child.peer_spi,
+        responder_spi: child_spi,
+        encr: sel_child.suite.encr,
+        esn: sel_child.suite.esn,
+        ts_initiator: narrowed_tsi.clone(),
+        ts_responder: narrowed_tsr.clone(),
+        keys: child_keys,
+    }
+
+    let resp_inner: Vec<PayloadEnvelope> = [
+        PayloadEnvelope.normal(.Idr(sa.config.local_id.clone())),
+        PayloadEnvelope.normal(.Auth(resp_auth)),
+    ]
+    if saw_cp_req {
+        if sa.config.cp_reply is .Some(cp_rep) {
+            resp_inner.push(PayloadEnvelope.normal(.Cp(cp_rep.clone())))
+        }
+    }
+    resp_inner.push(PayloadEnvelope.normal(.Sa(SaPayload { proposals: [sel_child.proposal] })))
+    resp_inner.push(PayloadEnvelope.normal(.Tsi(TsPayload { selectors: narrowed_tsi })))
+    resp_inner.push(PayloadEnvelope.normal(.Tsr(TsPayload { selectors: narrowed_tsr })))
+
+    let wire: Vec<u8> = sa.encrypt_inner(.IkeAuth, true, 1u32, resp_inner.view_of())?
+    sa.peer_id = .Some(idi)
+    sa.child_sas.push(child.clone())
+    sa.next_inbound_msg_id = 2u32
+    sa.next_outbound_msg_id = 0u32
+    sa.state = .Established
+    sa.wipe_handshake_cache()
+    sa.cache_inbound_reply(1u32, raw, wire.view_of())
+    .Established { wire, child }
+}
+
+// --- CREATE_CHILD_SA (Child SA Rekey with optional PFS DH + IKE SA Rekey) ---
+
+/// Builds an encrypted `CREATE_CHILD_SA` request to rekey a Child SA (optionally with PFS DH).
+pub fn Sa.build_rekey_child_sa(
+    mut sa: Sa,
+    old_child_spi: [u8; 4],
+    new_child_spi: [u8; 4],
+    nonce: Vec<u8>,
+    move pfs_dh: Option<DhKeyPair>,
+) -> Vec<u8> fails { Error } {
+    if !(sa.state is .Established) {
+        wipe_opt_dh(mut pfs_dh)
+        fail .InvalidState { detail: "build_rekey_child_sa requires Established SA" }
+    }
+    if sa.pending_outbound_msg_id is .Some(_) {
+        wipe_opt_dh(mut pfs_dh)
+        fail .InvalidState { detail: "another outbound exchange is already in flight" }
+    }
+    if is_zero_spi4(new_child_spi) {
+        wipe_opt_dh(mut pfs_dh)
+        fail .InvalidSpi
+    }
+    if nonce.len() < MIN_NONCE_LEN || nonce.len() > MAX_NONCE_LEN {
+        wipe_opt_dh(mut pfs_dh)
+        fail .InvalidNonceLength { len: nonce.len() }
+    }
+
+    let pfs_group: Option<DhGroup> = match pfs_dh {
+        .Some(kp) => .Some(kp.group),
+        .None => .None,
+    }
+    let inner: Vec<PayloadEnvelope> = []
+    if !is_zero_spi4(old_child_spi) {
+        let rekey_proto: ProtocolId = if sa.config.selector.child_suites.is_empty() {
+            .Esp
+        } else {
+            sa.config.selector.child_suites[0].protocol
+        }
+        for i in 0..sa.child_sas.len() {
+            if sa.child_sas[i].initiator_spi == old_child_spi
+                || sa.child_sas[i].responder_spi == old_child_spi
+            {
+                rekey_proto = sa.child_sas[i].protocol
+                break
+            }
+        }
+        inner.push(PayloadEnvelope.normal(.Notify(NotifyPayload {
+            protocol_id: rekey_proto.to_u8(),
+            notify_type: NOTIFY_REKEY_SA,
+            spi: [old_child_spi[0], old_child_spi[1], old_child_spi[2], old_child_spi[3]],
+            data: [],
+        })))
+    }
+    let sa_offer: SaPayload = sa.config.selector.build_child_offer(
+        new_child_spi,
+        pfs_group,
+        .Allowed,
+    )
+    inner.push(PayloadEnvelope.normal(.Sa(sa_offer)))
+    inner.push(PayloadEnvelope.normal(.Nonce(nonce.clone())))
+    if pfs_dh is .Some(kp) {
+        inner.push(PayloadEnvelope.normal(.Ke(KePayload {
+            dh_group: kp.group.to_u16(),
+            key_exchange_data: kp.public_key.clone(),
+        })))
+    }
+    inner.push(PayloadEnvelope.normal(.Tsi(TsPayload { selectors: sa.config.local_ts.clone() })))
+    inner.push(PayloadEnvelope.normal(.Tsr(TsPayload { selectors: sa.config.remote_ts.clone() })))
+
+    let msg_id: u32 = sa.next_outbound_msg_id
+    let wire_res = try sa.encrypt_inner(.CreateChildSa, false, msg_id, inner.view_of())
+    let wire: Vec<u8> = match wire_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            wipe_opt_dh(mut pfs_dh)
+            fail e
+        },
+    }
+    sa.pending_outbound_msg_id = .Some(msg_id)
+    sa.pending_create_child = .ChildRekey {
+        old_spi: old_child_spi,
+        new_spi: new_child_spi,
+        ni: nonce.clone(),
+        pfs_dh,
+    }
+    wire
+}
+
+/// Builds an encrypted `CREATE_CHILD_SA` request to rekey the IKE SA itself (RFC 7296 §2.18).
+pub fn Sa.build_rekey_ike_sa(
+    mut sa: Sa,
+    new_spi_i: [u8; 8],
+    nonce: Vec<u8>,
+    move dh: DhKeyPair,
+) -> Vec<u8> fails { Error } {
+    if !(sa.state is .Established) {
+        dh.wipe()
+        fail .InvalidState { detail: "build_rekey_ike_sa requires Established SA" }
+    }
+    if sa.pending_outbound_msg_id is .Some(_) {
+        dh.wipe()
+        fail .InvalidState { detail: "another outbound exchange is already in flight" }
+    }
+    if is_zero_spi8(new_spi_i) {
+        dh.wipe()
+        fail .InvalidSpi
+    }
+    if nonce.len() < MIN_NONCE_LEN || nonce.len() > MAX_NONCE_LEN {
+        dh.wipe()
+        fail .InvalidNonceLength { len: nonce.len() }
+    }
+
+    let spi_vec: Vec<u8> = [
+        new_spi_i[0], new_spi_i[1], new_spi_i[2], new_spi_i[3],
+        new_spi_i[4], new_spi_i[5], new_spi_i[6], new_spi_i[7],
+    ]
+    let sa_offer: SaPayload = sa.config.selector.build_sa_offer(spi_vec)
+    let inner: Vec<PayloadEnvelope> = [
+        PayloadEnvelope.normal(.Sa(sa_offer)),
+        PayloadEnvelope.normal(.Nonce(nonce.clone())),
+        PayloadEnvelope.normal(.Ke(KePayload {
+            dh_group: dh.group.to_u16(),
+            key_exchange_data: dh.public_key.clone(),
+        })),
+    ]
+    let msg_id: u32 = sa.next_outbound_msg_id
+    let wire_res = try sa.encrypt_inner(.CreateChildSa, false, msg_id, inner.view_of())
+    let wire: Vec<u8> = match wire_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            dh.wipe()
+            fail e
+        },
+    }
+    sa.pending_outbound_msg_id = .Some(msg_id)
+    sa.pending_create_child = .IkeRekey {
+        new_spi_i,
+        ni: nonce.clone(),
+        dh,
+    }
+    wire
+}
+
+priv fn Sa.reject_create_child(
+    mut sa: Sa,
+    msg_id: u32,
+    req_raw: [u8],
+    notify: NotifyPayload,
+    reason: Error,
+) -> CreateChildRequestOutcome fails { Error } {
+    let wire: Vec<u8> = sa.encrypt_inner(
+        .CreateChildSa,
+        true,
+        msg_id,
+        [PayloadEnvelope.normal(.Notify(notify.clone()))],
+    )?
+    sa.next_inbound_msg_id = msg_id + 1u32
+    sa.cache_inbound_reply(msg_id, req_raw, wire.view_of())
+    .Rejected { wire, reason: reason.clone() }
+}
+
+priv enum CreateChildValidated {
+    Child(ChildSa),
+    Ike {
+        new_suite: SaSuite,
+        new_spi_i: [u8; 8],
+        new_spi_r: [u8; 8],
+        new_ks: KeySchedule,
+    },
+}
+
+/// Handles an incoming `CREATE_CHILD_SA` request on an established [[Sa]], supporting both
+/// Child SA creation/rekey (with optional PFS DH) and IKE SA rekey (RFC 7296 §2.17–§2.18).
+pub fn Sa.handle_create_child_sa_request(
+    mut sa: Sa,
+    raw: [u8],
+    new_child_spi: [u8; 4],
+    new_ike_spi: [u8; 8],
+    responder_nonce: Vec<u8>,
+    move dh_keypair: Option<DhKeyPair>,
+) -> CreateChildRequestOutcome fails { Error } {
+    if !(sa.state is .Established) {
+        wipe_opt_dh(mut dh_keypair)
+        fail .InvalidState { detail: "handle_create_child_sa_request requires Established SA" }
+    }
+    if responder_nonce.len() < MIN_NONCE_LEN || responder_nonce.len() > MAX_NONCE_LEN {
+        wipe_opt_dh(mut dh_keypair)
+        fail .InvalidNonceLength { len: responder_nonce.len() }
+    }
+    let msg_id: u32 = sa.next_inbound_msg_id
+    let dec: DecryptedMessage = match try sa.decrypt_incoming(raw, .CreateChildSa, false, msg_id) {
+        .Ok(d) => d,
+        .Err(.UnsupportedCriticalPayload { payload_type }) => {
+            wipe_opt_dh(mut dh_keypair)
+            return sa.reject_create_child(
+                msg_id,
+                raw,
+                NotifyPayload.status(NOTIFY_UNSUPPORTED_CRITICAL_PAYLOAD, [payload_type]),
+                .UnsupportedCriticalPayload { payload_type },
+            )?
+        },
+        .Err(e) => {
+            wipe_opt_dh(mut dh_keypair)
+            fail e
+        },
+    }
+    let .Some(cur_suite) = sa.suite else {
+        wipe_opt_dh(mut dh_keypair)
+        fail .InvalidState { detail: "missing suite" }
+    }
+    let .Some(cur_ks) = sa.keys else {
+        wipe_opt_dh(mut dh_keypair)
+        fail .InvalidState { detail: "missing keys" }
+    }
+
+    let sa_opt: Option<SaPayload> = .None
+    let ke_opt: Option<KePayload> = .None
+    let ni_opt: Option<Vec<u8>> = .None
+    let tsi_opt: Option<TsPayload> = .None
+    let tsr_opt: Option<TsPayload> = .None
+    for i in 0..dec.inner_payloads.len() {
+        match dec.inner_payloads[i].payload {
+            .Sa(s) => sa_opt = .Some(s.clone()),
+            .Ke(k) => ke_opt = .Some(k.clone()),
+            .Nonce(n) => ni_opt = .Some(n.clone()),
+            .Tsi(ts) => tsi_opt = .Some(ts.clone()),
+            .Tsr(ts) => tsr_opt = .Some(ts.clone()),
+            _ => (),
+        }
+    }
+
+    let .Some(sa_req) = sa_opt else {
+        wipe_opt_dh(mut dh_keypair)
+        return sa.reject_create_child(
+            msg_id,
+            raw,
+            NotifyPayload.error(NOTIFY_INVALID_SYNTAX),
+            .Malformed { detail: "missing SA in CREATE_CHILD_SA" },
+        )?
+    }
+    let .Some(ni) = ni_opt else {
+        wipe_opt_dh(mut dh_keypair)
+        return sa.reject_create_child(
+            msg_id,
+            raw,
+            NotifyPayload.error(NOTIFY_INVALID_SYNTAX),
+            .Malformed { detail: "missing Ni in CREATE_CHILD_SA" },
+        )?
+    }
+
+    // Distinguish IKE SA rekey (protocol_id == Ike) from Child SA create/rekey (ESP/AH).
+    let is_ike_rekey: bool = !sa_req.proposals.is_empty() && (sa_req.proposals[0].protocol_id is .Ike)
+    if is_ike_rekey {
+        if is_zero_spi8(new_ike_spi) {
+            wipe_opt_dh(mut dh_keypair)
+            fail .InvalidSpi
+        }
+        let spi_r_vec: Vec<u8> = [
+            new_ike_spi[0], new_ike_spi[1], new_ike_spi[2], new_ike_spi[3],
+            new_ike_spi[4], new_ike_spi[5], new_ike_spi[6], new_ike_spi[7],
+        ]
+        // select_sa(.RekeySpi8) enforces non-zero 8-byte SPI and stores peer_spi directly.
+        let sel: SelectedSaProposal =
+            match try sa.config.selector.select_sa(sa_req, spi_r_vec, .RekeySpi8) {
+                .Ok(s) => s,
+                .Err(_) => {
+                    wipe_opt_dh(mut dh_keypair)
+                    return sa.reject_create_child(
+                        msg_id,
+                        raw,
+                        NotifyPayload.error(NOTIFY_NO_PROPOSAL_CHOSEN),
+                        .NoProposalChosen,
+                    )?
+                },
+            }
+        let .Some(peer_new_spi) = sel.peer_spi else {
+            wipe_opt_dh(mut dh_keypair)
+            fail .InvalidSpi
+        }
+        let .Some(kei) = ke_opt else {
+            wipe_opt_dh(mut dh_keypair)
+            return sa.reject_create_child(
+                msg_id,
+                raw,
+                NotifyPayload.error(NOTIFY_INVALID_SYNTAX),
+                .Malformed { detail: "missing KEi in IKE SA rekey" },
+            )?
+        }
+        if kei.dh_group != sel.suite.dh.to_u16() {
+            wipe_opt_dh(mut dh_keypair)
+            let g: u16 = sel.suite.dh.to_u16()
+            return sa.reject_create_child(
+                msg_id,
+                raw,
+                NotifyPayload.status(
+                    NOTIFY_INVALID_KE_PAYLOAD,
+                    [(g >> 8u16).to_u8(), (g & 0xFFu16).to_u8()],
+                ),
+                .InvalidKePayload { preferred_group: g },
+            )?
+        }
+        let .Some(kp) = dh_keypair else {
+            fail .InvalidState { detail: "missing DH keypair for IKE SA rekey" }
+        }
+        if kp.group != sel.suite.dh {
+            kp.wipe()
+            fail .InvalidKeyExchange { detail: "DH keypair group mismatch for IKE rekey" }
+        }
+        let shared_res = try kp.compute_shared(kei.key_exchange_data.view_of())
+        let ker_pub: Vec<u8> = kp.public_key.clone()
+        kp.wipe()
+        let shared: Vec<u8> = shared_res?
+
+        let new_ks_res = try derive_rekey_keys(
+            cur_suite.prf,
+            sel.suite.prf,
+            sel.suite.encr,
+            cur_ks.sk_d.view_of(),
+            shared.view_of(),
+            ni.view_of(),
+            responder_nonce.view_of(),
+            peer_new_spi,
+            new_ike_spi,
+        )
+        std.crypto.Wipe.wipe_in_place(mut shared)
+        let new_ks: KeySchedule = new_ks_res?
+
+        let resp_inner: Vec<PayloadEnvelope> = [
+            PayloadEnvelope.normal(.Sa(SaPayload { proposals: [sel.proposal] })),
+            PayloadEnvelope.normal(.Nonce(responder_nonce.clone())),
+            PayloadEnvelope.normal(.Ke(KePayload {
+                dh_group: sel.suite.dh.to_u16(),
+                key_exchange_data: ker_pub,
+            })),
+        ]
+        let wire: Vec<u8> = sa.encrypt_inner(.CreateChildSa, true, msg_id, resp_inner.view_of())?
+        sa.next_inbound_msg_id = msg_id + 1u32
+        sa.cache_inbound_reply(msg_id, raw, wire.view_of())
+
+        // RFC 7296 §2.18: transfer all active Child SAs onto the replacement IKE SA.
+        let transferred_children: Vec<ChildSa> = std.mem.replace(mut sa.child_sas, [])
+        let new_sa: Sa = Sa {
+            role: .Responder,
+            state: .Established,
+            initiator_spi: peer_new_spi,
+            responder_spi: new_ike_spi,
+            suite: .Some(sel.suite),
+            keys: .Some(new_ks),
+            next_outbound_msg_id: 0u32,
+            next_inbound_msg_id: 0u32,
+            local_behind_nat: sa.local_behind_nat,
+            peer_behind_nat: sa.peer_behind_nat,
+            peer_id: sa.peer_id.clone(),
+            assigned_config: sa.assigned_config.clone(),
+            child_sas: transferred_children,
+            config: SaConfig {
+                local_id: sa.config.local_id.clone(),
+                expected_peer_id: sa.config.expected_peer_id.clone(),
+                local_auth: sa.config.local_auth.clone(),
+                peer_auth: sa.config.peer_auth.clone(),
+                selector: sa.config.selector.clone(),
+                local_ts: sa.config.local_ts.clone(),
+                remote_ts: sa.config.remote_ts.clone(),
+                cp_request: sa.config.cp_request.clone(),
+                cp_reply: sa.config.cp_reply.clone(),
+                cookie_secret: sa.config.cookie_secret.clone(),
+                cookie_keyring: sa.config.cookie_keyring.clone(),
+                nat_detection: sa.config.nat_detection,
+            },
+            pending_outbound_msg_id: .None,
+            outbound_iv_counter: 1u64,
+            ni: [],
+            nr: [],
+            msg1_wire: [],
+            msg2_wire: [],
+            dh_keypair: .None,
+            cookie: [],
+            pending_initial_child_spi: .None,
+            pending_create_child: .None,
+            pending_informational_close: false,
+            pending_delete_child_protocol: .Esp,
+            pending_delete_child_spis: [],
+            last_inbound_req_msg_id: .None,
+            last_inbound_req_wire: [],
+            last_inbound_resp_wire: [],
+        }
+        return .RekeyedSa { wire, new_sa }
+    }
+
+    // Child SA create/rekey path.
+    if is_zero_spi4(new_child_spi) {
+        wipe_opt_dh(mut dh_keypair)
+        fail .InvalidSpi
+    }
+    let .Some(tsi) = tsi_opt else {
+        wipe_opt_dh(mut dh_keypair)
+        return sa.reject_create_child(
+            msg_id,
+            raw,
+            NotifyPayload.error(NOTIFY_TS_UNACCEPTABLE),
+            .TsUnacceptable,
+        )?
+    }
+    let .Some(tsr) = tsr_opt else {
+        wipe_opt_dh(mut dh_keypair)
+        return sa.reject_create_child(
+            msg_id,
+            raw,
+            NotifyPayload.error(NOTIFY_TS_UNACCEPTABLE),
+            .TsUnacceptable,
+        )?
+    }
+    let sel_child: SelectedChildProposal =
+        match try sa.config.selector.select_child(sa_req, new_child_spi, .Allowed) {
+            .Ok(sc) => sc,
+            .Err(_) => {
+                wipe_opt_dh(mut dh_keypair)
+                return sa.reject_create_child(
+                    msg_id,
+                    raw,
+                    NotifyPayload.error(NOTIFY_NO_PROPOSAL_CHOSEN),
+                    .NoProposalChosen,
+                )?
+            },
+        }
+    let narrowed_tsi: Vec<TrafficSelector> = match try narrow_traffic_selectors(
+        tsi.selectors.view_of(),
+        sa.config.remote_ts.view_of(),
+    ) {
+        .Ok(v) => v,
+        .Err(_) => {
+            wipe_opt_dh(mut dh_keypair)
+            return sa.reject_create_child(
+                msg_id,
+                raw,
+                NotifyPayload.error(NOTIFY_TS_UNACCEPTABLE),
+                .TsUnacceptable,
+            )?
+        },
+    }
+    let narrowed_tsr: Vec<TrafficSelector> = match try narrow_traffic_selectors(
+        tsr.selectors.view_of(),
+        sa.config.local_ts.view_of(),
+    ) {
+        .Ok(v) => v,
+        .Err(_) => {
+            wipe_opt_dh(mut dh_keypair)
+            return sa.reject_create_child(
+                msg_id,
+                raw,
+                NotifyPayload.error(NOTIFY_TS_UNACCEPTABLE),
+                .TsUnacceptable,
+            )?
+        },
+    }
+
+    let pfs_shared: Vec<u8> = []
+    let ker_opt: Option<KePayload> = .None
+    if sel_child.suite.pfs_dh is .Some(pfs_g) {
+        let .Some(kei) = ke_opt else {
+            wipe_opt_dh(mut dh_keypair)
+            let g: u16 = pfs_g.to_u16()
+            return sa.reject_create_child(
+                msg_id,
+                raw,
+                NotifyPayload.status(
+                    NOTIFY_INVALID_KE_PAYLOAD,
+                    [(g >> 8u16).to_u8(), (g & 0xFFu16).to_u8()],
+                ),
+                .InvalidKePayload { preferred_group: g },
+            )?
+        }
+        if kei.dh_group != pfs_g.to_u16() {
+            wipe_opt_dh(mut dh_keypair)
+            let g: u16 = pfs_g.to_u16()
+            return sa.reject_create_child(
+                msg_id,
+                raw,
+                NotifyPayload.status(
+                    NOTIFY_INVALID_KE_PAYLOAD,
+                    [(g >> 8u16).to_u8(), (g & 0xFFu16).to_u8()],
+                ),
+                .InvalidKePayload { preferred_group: g },
+            )?
+        }
+        let .Some(kp) = dh_keypair else {
+            fail .InvalidState { detail: "missing PFS DH keypair for CREATE_CHILD_SA" }
+        }
+        if kp.group != pfs_g {
+            kp.wipe()
+            fail .InvalidKeyExchange { detail: "PFS DH keypair group mismatch" }
+        }
+        let sh_res = try kp.compute_shared(kei.key_exchange_data.view_of())
+        let pub_k: Vec<u8> = kp.public_key.clone()
+        kp.wipe()
+        pfs_shared = sh_res?
+        ker_opt = .Some(KePayload {
+            dh_group: pfs_g.to_u16(),
+            key_exchange_data: pub_k,
+        })
+    } else if dh_keypair is .Some(kp) {
+        kp.wipe()
+    }
+
+    let ck_res = try derive_child_keys(
+        cur_suite.prf,
+        cur_ks.sk_d.view_of(),
+        pfs_shared.view_of(),
+        ni.view_of(),
+        responder_nonce.view_of(),
+        sel_child.suite.encr.sk_len(),
+        0u64,
+    )
+    std.crypto.Wipe.wipe_in_place(mut pfs_shared)
+    let child_keys: ChildKeys = ck_res?
+
+    let child: ChildSa = ChildSa {
+        protocol: sel_child.suite.protocol,
+        initiator_spi: sel_child.peer_spi,
+        responder_spi: new_child_spi,
+        encr: sel_child.suite.encr,
+        esn: sel_child.suite.esn,
+        ts_initiator: narrowed_tsi.clone(),
+        ts_responder: narrowed_tsr.clone(),
+        keys: child_keys,
+    }
+
+    let resp_inner: Vec<PayloadEnvelope> = [
+        PayloadEnvelope.normal(.Sa(SaPayload { proposals: [sel_child.proposal] })),
+        PayloadEnvelope.normal(.Nonce(responder_nonce.clone())),
+    ]
+    if ker_opt is .Some(ker) {
+        resp_inner.push(PayloadEnvelope.normal(.Ke(ker)))
+    }
+    resp_inner.push(PayloadEnvelope.normal(.Tsi(TsPayload { selectors: narrowed_tsi })))
+    resp_inner.push(PayloadEnvelope.normal(.Tsr(TsPayload { selectors: narrowed_tsr })))
+
+    let wire: Vec<u8> = sa.encrypt_inner(.CreateChildSa, true, msg_id, resp_inner.view_of())?
+    sa.next_inbound_msg_id = msg_id + 1u32
+    sa.cache_inbound_reply(msg_id, raw, wire.view_of())
+    sa.child_sas.push(child.clone())
+    .CreatedChild { wire, child }
+}
+
+/// Processes a peer's `CREATE_CHILD_SA` response corresponding to the active pending exchange.
+pub fn Sa.process_create_child_sa_response(
+    mut sa: Sa,
+    raw: [u8],
+) -> CreateChildResponseOutcome fails { Error } {
+    if !(sa.state is .Established) {
+        fail .InvalidState { detail: "process_create_child_sa_response requires Established SA" }
+    }
+    let .Some(msg_id) = sa.pending_outbound_msg_id else {
+        fail .InvalidState { detail: "no pending CREATE_CHILD_SA exchange" }
+    }
+    let dec: DecryptedMessage = sa.decrypt_incoming(raw, .CreateChildSa, true, msg_id)?
+    let .Some(cur_suite) = sa.suite else { fail .InvalidState { detail: "missing suite" } }
+    let .Some(cur_ks) = sa.keys else { fail .InvalidState { detail: "missing keys" } }
+
+    let sa_opt: Option<SaPayload> = .None
+    let ke_opt: Option<KePayload> = .None
+    let nr_opt: Option<Vec<u8>> = .None
+    let tsi_opt: Option<TsPayload> = .None
+    let tsr_opt: Option<TsPayload> = .None
+    for i in 0..dec.inner_payloads.len() {
+        match dec.inner_payloads[i].payload {
+            .Notify(n) => {
+                if n.notify_type == NOTIFY_INVALID_KE_PAYLOAD && n.data.len() == 2u64 {
+                    let g: u16 = (n.data[0].to_u16() << 8u16) | n.data[1].to_u16()
+                    sa.complete_outbound_create_child(msg_id)
+                    fail .InvalidKePayload { preferred_group: g }
+                }
+                if n.notify_type == NOTIFY_NO_PROPOSAL_CHOSEN {
+                    sa.complete_outbound_create_child(msg_id)
+                    fail .NoProposalChosen
+                }
+                if n.notify_type == NOTIFY_TS_UNACCEPTABLE {
+                    sa.complete_outbound_create_child(msg_id)
+                    fail .TsUnacceptable
+                }
+                if is_error_notify(n.notify_type) {
+                    sa.complete_outbound_create_child(msg_id)
+                    fail .RemoteNotify { notify_type: n.notify_type }
+                }
+            },
+            .Sa(s) => sa_opt = .Some(s.clone()),
+            .Ke(k) => ke_opt = .Some(k.clone()),
+            .Nonce(n) => nr_opt = .Some(n.clone()),
+            .Tsi(ts) => tsi_opt = .Some(ts.clone()),
+            .Tsr(ts) => tsr_opt = .Some(ts.clone()),
+            _ => (),
+        }
+    }
+
+    // Validate the entire authenticated response BEFORE consuming pending_create_child, then
+    // always clear pending_outbound_msg_id and wipe ephemeral DH secrets so the SA never wedges.
+    let validated_res: std.Result<CreateChildValidated, Error> = try {
+        let .Some(sa_sel) = sa_opt else {
+            fail .Malformed { detail: "missing SA in CREATE_CHILD_SA response" }
+        }
+        let .Some(nr) = nr_opt else {
+            fail .Malformed { detail: "missing Nr in CREATE_CHILD_SA response" }
+        }
+        match sa.pending_create_child {
+            .None => fail .InvalidState { detail: "no pending CREATE_CHILD_SA state" },
+            .ChildRekey { new_spi, ni, pfs_dh, .. } => {
+                let expected_pfs: Option<DhGroup> = match pfs_dh {
+                    .Some(kp) => .Some(kp.group),
+                    .None => .None,
+                }
+                let (child_suite, resp_spi): (ChildSuite, [u8; 4]) =
+                    sa.config.selector.verify_selected_child(sa_sel, .Allowed, expected_pfs)?
+                let .Some(tsi) = tsi_opt else { fail .TsUnacceptable }
+                let .Some(tsr) = tsr_opt else { fail .TsUnacceptable }
+                if !ts_is_subset(tsi.selectors.view_of(), sa.config.local_ts.view_of())
+                    || !ts_is_subset(tsr.selectors.view_of(), sa.config.remote_ts.view_of())
+                {
+                    fail .TsUnacceptable
+                }
+                let pfs_shared: Vec<u8> = match (pfs_dh, ke_opt) {
+                    (.Some(kp), .Some(ker)) => {
+                        if child_suite.pfs_dh != .Some(kp.group)
+                            || ker.dh_group != kp.group.to_u16()
+                        {
+                            fail .InvalidKePayload { preferred_group: kp.group.to_u16() }
+                        }
+                        kp.compute_shared(ker.key_exchange_data.view_of())?
+                    },
+                    (.Some(_), .None) => {
+                        fail .Malformed { detail: "missing KEr for PFS Child SA" }
+                    },
+                    (.None, .Some(_)) => {
+                        fail .Malformed { detail: "unexpected KEr when PFS was not offered" }
+                    },
+                    (.None, .None) => {
+                        if child_suite.pfs_dh is .Some(_) {
+                            fail .NoProposalChosen
+                        }
+                        []
+                    },
+                }
+                let ck_res = try derive_child_keys(
+                    cur_suite.prf,
+                    cur_ks.sk_d.view_of(),
+                    pfs_shared.view_of(),
+                    ni.view_of(),
+                    nr.view_of(),
+                    child_suite.encr.sk_len(),
+                    0u64,
+                )
+                std.crypto.Wipe.wipe_in_place(mut pfs_shared)
+                let child_keys: ChildKeys = ck_res?
+                .Child(ChildSa {
+                    protocol: child_suite.protocol,
+                    initiator_spi: new_spi,
+                    responder_spi: resp_spi,
+                    encr: child_suite.encr,
+                    esn: child_suite.esn,
+                    ts_initiator: tsi.selectors,
+                    ts_responder: tsr.selectors,
+                    keys: child_keys,
+                })
+            },
+            .IkeRekey { new_spi_i, ni, dh } => {
+                let (new_suite, peer_spi_opt): (SaSuite, Option<[u8; 8]>) =
+                    sa.config.selector.verify_selected_sa(sa_sel, .RekeySpi8)?
+                let .Some(new_spi_r) = peer_spi_opt else { fail .InvalidSpi }
+                let .Some(ker) = ke_opt else {
+                    fail .Malformed { detail: "missing KEr in IKE SA rekey response" }
+                }
+                if ker.dh_group != dh.group.to_u16() || new_suite.dh != dh.group {
+                    fail .InvalidKePayload { preferred_group: new_suite.dh.to_u16() }
+                }
+                let shared: Vec<u8> = dh.compute_shared(ker.key_exchange_data.view_of())?
+                let new_ks_res = try derive_rekey_keys(
+                    cur_suite.prf,
+                    new_suite.prf,
+                    new_suite.encr,
+                    cur_ks.sk_d.view_of(),
+                    shared.view_of(),
+                    ni.view_of(),
+                    nr.view_of(),
+                    new_spi_i,
+                    new_spi_r,
+                )
+                std.crypto.Wipe.wipe_in_place(mut shared)
+                let new_ks: KeySchedule = new_ks_res?
+                .Ike { new_suite, new_spi_i, new_spi_r, new_ks }
+            },
+        }
+    }
+
+    sa.complete_outbound_create_child(msg_id)
+    match validated_res {
+        .Err(e) => fail e,
+        .Ok(.Child(child)) => {
+            sa.child_sas.push(child.clone())
+            .CreatedChild(child)
+        },
+        .Ok(.Ike { new_suite, new_spi_i, new_spi_r, new_ks }) => {
+            // RFC 7296 §2.18: transfer all active Child SAs onto the replacement IKE SA.
+            let transferred_children: Vec<ChildSa> = std.mem.replace(mut sa.child_sas, [])
+            let new_sa: Sa = Sa {
+                role: .Initiator,
+                state: .Established,
+                initiator_spi: new_spi_i,
+                responder_spi: new_spi_r,
+                suite: .Some(new_suite),
+                keys: .Some(new_ks),
+                next_outbound_msg_id: 0u32,
+                next_inbound_msg_id: 0u32,
+                local_behind_nat: sa.local_behind_nat,
+                peer_behind_nat: sa.peer_behind_nat,
+                peer_id: sa.peer_id.clone(),
+                assigned_config: sa.assigned_config.clone(),
+                child_sas: transferred_children,
+                config: SaConfig {
+                    local_id: sa.config.local_id.clone(),
+                    expected_peer_id: sa.config.expected_peer_id.clone(),
+                    local_auth: sa.config.local_auth.clone(),
+                    peer_auth: sa.config.peer_auth.clone(),
+                    selector: sa.config.selector.clone(),
+                    local_ts: sa.config.local_ts.clone(),
+                    remote_ts: sa.config.remote_ts.clone(),
+                    cp_request: sa.config.cp_request.clone(),
+                    cp_reply: sa.config.cp_reply.clone(),
+                    cookie_secret: sa.config.cookie_secret.clone(),
+                    cookie_keyring: sa.config.cookie_keyring.clone(),
+                    nat_detection: sa.config.nat_detection,
+                },
+                pending_outbound_msg_id: .None,
+                outbound_iv_counter: 1u64,
+                ni: [],
+                nr: [],
+                msg1_wire: [],
+                msg2_wire: [],
+                dh_keypair: .None,
+                cookie: [],
+                pending_initial_child_spi: .None,
+                pending_create_child: .None,
+                pending_informational_close: false,
+                pending_delete_child_protocol: .Esp,
+                pending_delete_child_spis: [],
+                last_inbound_req_msg_id: .None,
+                last_inbound_req_wire: [],
+                last_inbound_resp_wire: [],
+            }
+            .RekeyedSa(new_sa)
+        },
+    }
+}
+
+// --- INFORMATIONAL (DPD Liveness & Delete) ---
+
+/// Builds an empty encrypted `INFORMATIONAL` request (RFC 7296 §1.4 / §2.4 Dead Peer Detection).
+pub fn Sa.build_dpd_request(mut sa: Sa) -> Vec<u8> fails { Error } {
+    if !(sa.state is .Established) {
+        fail .InvalidState { detail: "build_dpd_request requires Established SA" }
+    }
+    if sa.pending_outbound_msg_id is .Some(_) {
+        fail .InvalidState { detail: "another outbound exchange is already in flight" }
+    }
+    let msg_id: u32 = sa.next_outbound_msg_id
+    let wire: Vec<u8> = sa.encrypt_inner(.Informational, false, msg_id, [])?
+    sa.pending_outbound_msg_id = .Some(msg_id)
+    sa.pending_informational_close = false
+    sa.pending_delete_child_spis.clear()
+    wire
+}
+
+/// Builds an encrypted `INFORMATIONAL` request carrying `Delete(protocol, spis)` for ESP or AH.
+pub fn Sa.build_delete_child_request_with_protocol(
+    mut sa: Sa,
+    protocol: ProtocolId,
+    spis: Vec<[u8; 4]>,
+) -> Vec<u8> fails { Error } {
+    if !(sa.state is .Established) {
+        fail .InvalidState { detail: "build_delete_child_request requires Established SA" }
+    }
+    if sa.pending_outbound_msg_id is .Some(_) {
+        fail .InvalidState { detail: "another outbound exchange is already in flight" }
+    }
+    if protocol is .Ike {
+        fail .Malformed { detail: "use build_delete_sa_request for IKE SA deletion" }
+    }
+    if spis.is_empty() || spis.len() > MAX_DELETE_SPIS {
+        fail .Malformed { detail: "Delete child request requires 1..=64 SPIs" }
+    }
+    let raw_spis: Vec<Vec<u8>> = Vec.with_capacity(spis.len())
+    for i in 0..spis.len() {
+        let s: [u8; 4] = spis[i]
+        raw_spis.push([s[0], s[1], s[2], s[3]])
+    }
+    let msg_id: u32 = sa.next_outbound_msg_id
+    let wire: Vec<u8> = sa.encrypt_inner(
+        .Informational,
+        false,
+        msg_id,
+        [PayloadEnvelope.normal(.Delete(DeletePayload {
+            protocol_id: protocol,
+            spi_size: 4u8,
+            spis: raw_spis,
+        }))],
+    )?
+    sa.pending_outbound_msg_id = .Some(msg_id)
+    sa.pending_informational_close = false
+    sa.pending_delete_child_protocol = protocol
+    sa.pending_delete_child_spis = spis.clone()
+    wire
+}
+
+/// Builds an encrypted `INFORMATIONAL` request carrying `Delete(ESP, spis)`.
+pub fn Sa.build_delete_child_request(mut sa: Sa, spis: Vec<[u8; 4]>) -> Vec<u8> fails { Error } {
+    sa.build_delete_child_request_with_protocol(.Esp, spis)?
+}
+
+/// Builds an encrypted `INFORMATIONAL` request carrying `Delete(IKE)` to close this SA.
+pub fn Sa.build_delete_sa_request(mut sa: Sa) -> Vec<u8> fails { Error } {
+    if !(sa.state is .Established) {
+        fail .InvalidState { detail: "build_delete_sa_request requires Established SA" }
+    }
+    if sa.pending_outbound_msg_id is .Some(_) {
+        fail .InvalidState { detail: "another outbound exchange is already in flight" }
+    }
+    let msg_id: u32 = sa.next_outbound_msg_id
+    let wire: Vec<u8> = sa.encrypt_inner(
+        .Informational,
+        false,
+        msg_id,
+        [PayloadEnvelope.normal(.Delete(DeletePayload {
+            protocol_id: .Ike,
+            spi_size: 0u8,
+            spis: [],
+        }))],
+    )?
+    sa.pending_outbound_msg_id = .Some(msg_id)
+    sa.pending_informational_close = true
+    sa.pending_delete_child_spis.clear()
+    wire
+}
+
+priv fn blank_child_sa() -> ChildSa {
+    ChildSa {
+        protocol: .Esp,
+        initiator_spi: [0u8; 4],
+        responder_spi: [0u8; 4],
+        encr: .ChaCha20Poly1305,
+        esn: .NoEsn,
+        ts_initiator: [],
+        ts_responder: [],
+        keys: ChildKeys {
+            encr_i_to_r: [],
+            integ_i_to_r: [],
+            encr_r_to_i: [],
+            integ_r_to_i: [],
+        },
+    }
+}
+
+priv fn Sa.remove_children_by_spi(
+    mut sa: Sa,
+    protocol: ProtocolId,
+    target_spis: [[u8; 4]],
+) -> Vec<[u8; 4]> {
+    let matched_peer_spis: Vec<[u8; 4]> = []
+    let existing: Vec<ChildSa> = std.mem.replace(mut sa.child_sas, [])
+    let kept: Vec<ChildSa> = []
+    for i in 0..existing.len() {
+        let hit: bool = false
+        if existing[i].protocol == protocol {
+            for j in 0..target_spis.len() {
+                if existing[i].initiator_spi == target_spis[j]
+                    || existing[i].responder_spi == target_spis[j]
+                {
+                    hit = true
+                    // Return our local inbound SPI for the matching Child SA (RFC 7296 §1.4.1).
+                    let counterpart: [u8; 4] = if existing[i].initiator_spi == target_spis[j] {
+                        existing[i].responder_spi
+                    } else {
+                        existing[i].initiator_spi
+                    }
+                    matched_peer_spis.push(counterpart)
+                    break
+                }
+            }
+        }
+        if hit {
+            existing[i].wipe()
+        } else {
+            // Move surviving ChildSa out via std.mem.replace so no unwiped ChildKeys copy remains.
+            kept.push(std.mem.replace(mut existing[i], blank_child_sa()))
+        }
+    }
+    sa.child_sas = kept
+    matched_peer_spis
+}
+
+priv fn push_delete_payload_if_nonempty(
+    mut resp_inner: Vec<PayloadEnvelope>,
+    protocol: ProtocolId,
+    spis: [[u8; 4]],
+) {
+    if spis.is_empty() { return }
+    let raw_spis: Vec<Vec<u8>> = Vec.with_capacity(spis.len())
+    for i in 0..spis.len() {
+        let s: [u8; 4] = spis[i]
+        raw_spis.push([s[0], s[1], s[2], s[3]])
+    }
+    resp_inner.push(PayloadEnvelope.normal(.Delete(DeletePayload {
+        protocol_id: protocol,
+        spi_size: 4u8,
+        spis: raw_spis,
+    })))
+}
+
+/// Handles an incoming `INFORMATIONAL` request (DPD empty SK, `Delete(ESP/AH)`, or `Delete(IKE)`),
+/// strictly validating `message_id` sequencing and producing the encrypted response wire bytes.
+pub fn Sa.handle_informational_request(
+    mut sa: Sa,
+    raw: [u8],
+) -> InformationalRequestOutcome fails { Error } {
+    if !(sa.state is .Established) {
+        fail .InvalidState { detail: "handle_informational_request requires Established SA" }
+    }
+    let msg_id: u32 = sa.next_inbound_msg_id
+    let dec: DecryptedMessage = match try sa.decrypt_incoming(raw, .Informational, false, msg_id) {
+        .Ok(d) => d,
+        .Err(.UnsupportedCriticalPayload { payload_type }) => {
+            let wire: Vec<u8> = sa.encrypt_inner(
+                .Informational,
+                true,
+                msg_id,
+                [PayloadEnvelope.normal(.Notify(NotifyPayload.status(
+                    NOTIFY_UNSUPPORTED_CRITICAL_PAYLOAD,
+                    [payload_type],
+                )))],
+            )?
+            sa.next_inbound_msg_id = msg_id + 1u32
+            sa.cache_inbound_reply(msg_id, raw, wire.view_of())
+            return .Rejected {
+                wire,
+                reason: .UnsupportedCriticalPayload { payload_type },
+            }
+        },
+        .Err(e) => fail e,
+    }
+
+    let delete_ike: bool = false
+    let delete_esp_spis: Vec<[u8; 4]> = []
+    let delete_ah_spis: Vec<[u8; 4]> = []
+    for i in 0..dec.inner_payloads.len() {
+        if dec.inner_payloads[i].payload is .Delete(d) {
+            match d.protocol_id {
+                .Ike => delete_ike = true,
+                .Esp => {
+                    for j in 0..d.spis.len() {
+                        if d.spis[j].len() == 4u64 {
+                            let s: [u8] = d.spis[j].view_of()
+                            delete_esp_spis.push([s[0], s[1], s[2], s[3]])
+                        }
+                    }
+                },
+                .Ah => {
+                    for j in 0..d.spis.len() {
+                        if d.spis[j].len() == 4u64 {
+                            let s: [u8] = d.spis[j].view_of()
+                            delete_ah_spis.push([s[0], s[1], s[2], s[3]])
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    if delete_ike {
+        let wire: Vec<u8> = sa.encrypt_inner(.Informational, true, msg_id, [])?
+        sa.next_inbound_msg_id = msg_id + 1u32
+        sa.cache_inbound_reply(msg_id, raw, wire.view_of())
+        sa.close_and_wipe_keys()
+        return .DeletedSa { wire }
+    }
+
+    if !delete_esp_spis.is_empty() || !delete_ah_spis.is_empty() {
+        let resp_inner: Vec<PayloadEnvelope> = []
+        let all_deleted: Vec<[u8; 4]> = []
+        if !delete_esp_spis.is_empty() {
+            let resp_esp: Vec<[u8; 4]> = sa.remove_children_by_spi(.Esp, delete_esp_spis.view_of())
+            push_delete_payload_if_nonempty(mut resp_inner, .Esp, resp_esp.view_of())
+            for i in 0..delete_esp_spis.len() {
+                all_deleted.push(delete_esp_spis[i])
+            }
+        }
+        if !delete_ah_spis.is_empty() {
+            let resp_ah: Vec<[u8; 4]> = sa.remove_children_by_spi(.Ah, delete_ah_spis.view_of())
+            push_delete_payload_if_nonempty(mut resp_inner, .Ah, resp_ah.view_of())
+            for i in 0..delete_ah_spis.len() {
+                all_deleted.push(delete_ah_spis[i])
+            }
+        }
+        let wire: Vec<u8> = sa.encrypt_inner(.Informational, true, msg_id, resp_inner.view_of())?
+        sa.next_inbound_msg_id = msg_id + 1u32
+        sa.cache_inbound_reply(msg_id, raw, wire.view_of())
+        return .DeletedChildren { wire, spis: all_deleted }
+    }
+
+    // Empty SK or informational status -> DPD liveness reply.
+    let wire: Vec<u8> = sa.encrypt_inner(.Informational, true, msg_id, [])?
+    sa.next_inbound_msg_id = msg_id + 1u32
+    sa.cache_inbound_reply(msg_id, raw, wire.view_of())
+    .Dpd { wire }
+}
+
+/// Processes a peer's encrypted `INFORMATIONAL` response (DPD ack, Child Delete ack, or SA close).
+pub fn Sa.process_informational_response(
+    mut sa: Sa,
+    raw: [u8],
+) -> InformationalResponseOutcome fails { Error } {
+    if !(sa.state is .Established) {
+        fail .InvalidState { detail: "process_informational_response requires Established SA" }
+    }
+    let .Some(msg_id) = sa.pending_outbound_msg_id else {
+        fail .InvalidState { detail: "no pending INFORMATIONAL exchange" }
+    }
+    let dec: DecryptedMessage = sa.decrypt_incoming(raw, .Informational, true, msg_id)?
+    let was_close: bool = sa.pending_informational_close
+    let pending_del_proto: ProtocolId = sa.pending_delete_child_protocol
+    let pending_del_spis: Vec<[u8; 4]> = std.mem.replace(mut sa.pending_delete_child_spis, [])
+    sa.pending_outbound_msg_id = .None
+    sa.pending_informational_close = false
+    sa.next_outbound_msg_id = msg_id + 1u32
+
+    if was_close {
+        sa.close_and_wipe_keys()
+        return .DeletedSa
+    }
+
+    let ack_esp_spis: Vec<[u8; 4]> = []
+    let ack_ah_spis: Vec<[u8; 4]> = []
+    for i in 0..dec.inner_payloads.len() {
+        if dec.inner_payloads[i].payload is .Delete(d) {
+            match d.protocol_id {
+                .Esp => {
+                    for j in 0..d.spis.len() {
+                        if d.spis[j].len() == 4u64 {
+                            let s: [u8] = d.spis[j].view_of()
+                            ack_esp_spis.push([s[0], s[1], s[2], s[3]])
+                        }
+                    }
+                },
+                .Ah => {
+                    for j in 0..d.spis.len() {
+                        if d.spis[j].len() == 4u64 {
+                            let s: [u8] = d.spis[j].view_of()
+                            ack_ah_spis.push([s[0], s[1], s[2], s[3]])
+                        }
+                    }
+                },
+                .Ike => (),
+            }
+        }
+    }
+    if !ack_esp_spis.is_empty() || !ack_ah_spis.is_empty() {
+        let all_acks: Vec<[u8; 4]> = []
+        if !ack_esp_spis.is_empty() {
+            let _rem_esp: Vec<[u8; 4]> = sa.remove_children_by_spi(.Esp, ack_esp_spis.view_of())
+            for i in 0..ack_esp_spis.len() { all_acks.push(ack_esp_spis[i]) }
+        }
+        if !ack_ah_spis.is_empty() {
+            let _rem_ah: Vec<[u8; 4]> = sa.remove_children_by_spi(.Ah, ack_ah_spis.view_of())
+            for i in 0..ack_ah_spis.len() { all_acks.push(ack_ah_spis[i]) }
+        }
+        if !pending_del_spis.is_empty() {
+            let _rem_pend: Vec<[u8; 4]> =
+                sa.remove_children_by_spi(pending_del_proto, pending_del_spis.view_of())
+        }
+        return .DeletedChildren { spis: all_acks }
+    }
+    if !pending_del_spis.is_empty() {
+        let _rem_pend: Vec<[u8; 4]> =
+            sa.remove_children_by_spi(pending_del_proto, pending_del_spis.view_of())
+        return .DeletedChildren { spis: pending_del_spis }
+    }
+    .DpdAck
+}

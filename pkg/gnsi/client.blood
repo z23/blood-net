@@ -1,0 +1,1143 @@
+/// OpenConfig gNSI v1 gRPC client over `grpc.Channel` with explicit `tls.Tls` capability
+/// (`namespace net.gnsi`).
+///
+/// Provides unary RPCs, `AcctzStream.RecordSubscribe` server streaming, deprecated
+/// `Acctz.RecordSubscribe` bidirectional streaming, low-level linear bidirectional rotation
+/// stream handles, and high-level atomic Upload -> Verify -> Finalize rotation helpers that
+/// abort and roll back automatically if verification fails.
+namespace net.gnsi
+
+priv fn map_grpc_err(st: grpc.Status) -> Error {
+    .Grpc { code: st.code, message: st.message.clone() }
+}
+
+priv fn attach_credentials(
+    move opts: grpc.CallOptions,
+    creds: Option<Credentials>,
+) -> grpc.CallOptions fails { Error } {
+    let .Some(c) = creds else { return move opts }
+    let meta: grpc.Metadata = opts.metadata
+    if !c.username.is_empty() {
+        meta.append("username", c.username) catch { st => fail map_grpc_err(st) }
+    }
+    if !c.password.is_empty() {
+        let pw: str = c.password.to_str()?
+        meta.append("password", pw) catch { st => fail map_grpc_err(st) }
+    }
+    if !c.bearer_token.is_empty() {
+        let tok: str = c.bearer_token.to_str()?
+        meta.append("authorization", "Bearer ${tok}") catch { st => fail map_grpc_err(st) }
+    }
+    grpc.CallOptions { deadline: opts.deadline, compression: opts.compression, metadata: meta }
+}
+
+/// Reusable OpenConfig gNSI client backed by a single HTTP/2 `grpc.Channel`.
+pub struct Client {
+    priv channel: grpc.Channel,
+    priv credentials: Option<Credentials>,
+    priv decode_options: DecodeOptions,
+    priv client_id: u64,
+}
+
+/// Wraps an already-opened `grpc.Channel` with optional authentication metadata and decode limits.
+pub fn Client.new(
+    move channel: grpc.Channel,
+    credentials: Option<Credentials> = .None,
+    decode_options: DecodeOptions = DecodeOptions {},
+) -> Client {
+    let tag: u64 = std.perf.now_ns() | 1u64
+    Client { channel, credentials: credentials.clone(), decode_options, client_id: tag }
+}
+
+/// Opens a gNSI client connection according to `config` with explicit `tls.Tls` capability.
+pub fn Client.connect(config: ClientConfig) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { Error } {
+    if config.timeout_ms == 0u64 {
+        fail .InvalidConfig { detail: "timeout_ms must be > 0" }
+    }
+    if config.max_message_bytes == 0u64 {
+        fail .InvalidConfig { detail: "max_message_bytes must be > 0" }
+    }
+    let url: http.Url = http.parse_url(config.target_uri) catch {
+        _ => fail .InvalidConfig { detail: "invalid target_uri: ${config.target_uri}" }
+    }
+    let ch_cfg: grpc.ChannelConfig = match url.scheme {
+        .Https => {
+            let roots: tls.TrustStore = match config.ca_pem {
+                .Some(pem) => {
+                    if pem.is_empty() {
+                        fail .InvalidConfig { detail: "ca_pem must not be empty" }
+                    }
+                    let store: tls.TrustStore = tls.TrustStore.from_pem(pem.view_of()) catch {
+                        e => fail .InvalidConfig { detail: "invalid ca_pem: ${std.text.show(e)}" }
+                    }
+                    if store.len() == 0u64 {
+                        fail .InvalidConfig { detail: "ca_pem contains no valid trust anchor certificates" }
+                    }
+                    store
+                },
+                .None => tls.TrustStore.system() catch {
+                    e => fail .InvalidConfig { detail: "failed to load system trust roots: ${std.text.show(e)}" }
+                },
+            }
+            grpc.ChannelConfig.tls_url(move url, move roots) catch { st => fail map_grpc_err(st) }
+        },
+        .Http => {
+            if config.ca_pem is .Some(_) {
+                fail .InvalidConfig { detail: "ca_pem requires an https:// target_uri" }
+            }
+            grpc.ChannelConfig.cleartext_url(move url) catch { st => fail map_grpc_err(st) }
+        },
+    }
+    let ch_cfg2: grpc.ChannelConfig = if config.allow_private_ips {
+        ch_cfg.with_private_ips()
+    } else {
+        move ch_cfg
+    }
+    let limits: grpc.EnvelopeLimits = grpc.EnvelopeLimits {
+        max_recv_message_bytes: config.max_message_bytes,
+        max_send_message_bytes: config.max_message_bytes,
+    }
+    let ch_cfg3: grpc.ChannelConfig = ch_cfg2
+        .with_connect_timeout_ms(config.timeout_ms)
+        .with_default_timeout_ms(config.timeout_ms)
+        .with_envelope_limits(limits)
+    let ch: grpc.Channel = grpc.Channel.open(move ch_cfg3) catch { st => fail map_grpc_err(st) }
+    let dec_opts: DecodeOptions = DecodeOptions {
+        max_message_bytes: config.max_message_bytes,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_fields: DEFAULT_MAX_FIELDS,
+        max_repeated_items: DEFAULT_MAX_REPEATED_ITEMS,
+    }
+    Client.new(move ch, config.credentials, dec_opts)
+}
+
+/// Wipes any stored credential secrets and closes the underlying HTTP/2 `grpc.Channel`.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Client { channel, credentials, .. } = move c
+    match move credentials {
+        .Some(creds) => creds.wipe(),
+        .None => (),
+    }
+    grpc.Channel.close(move channel)
+}
+
+priv fn verify_owner(stream_owner: u64, c: Client, label: str) fails { Error } {
+    if stream_owner != c.client_id {
+        fail .Grpc { code: .FailedPrecondition, message: "${label} does not belong to this Client" }
+    }
+}
+
+priv fn unary_call(
+    mut c: Client,
+    rpc_path: str,
+    payload: [u8],
+    move options: grpc.CallOptions,
+) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let reply: grpc.UnaryReply = grpc.Channel.unary(mut c.channel, rpc_path, payload, move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+    reply.payload
+}
+
+// ============================================================================
+// Unary RPCs (Authz, Pathz, Certz, Credentialz)
+// ============================================================================
+
+/// Invokes `/gnsi.authz.v1.Authz/Probe`.
+pub fn Client.authz_probe(
+    mut c: Client,
+    req: AuthzProbeRequest,
+    move options: grpc.CallOptions,
+) -> AuthzProbeResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_authz_probe_request(req)
+    let raw: Vec<u8> = unary_call(mut c, RPC_AUTHZ_PROBE, req_bytes.view_of(), move options)?
+    decode_authz_probe_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnsi.authz.v1.Authz/Get` for the default profile.
+pub fn Client.authz_get(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> AuthzGetResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_authz_get_request(AuthzGetRequest {})
+    let raw: Vec<u8> = unary_call(mut c, RPC_AUTHZ_GET, req_bytes.view_of(), move options)?
+    decode_authz_get_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnsi.pathz.v1.Pathz/Probe`.
+pub fn Client.pathz_probe(
+    mut c: Client,
+    req: PathzProbeRequest,
+    move options: grpc.CallOptions,
+) -> PathzProbeResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_pathz_probe_request(req)
+    let raw: Vec<u8> = unary_call(mut c, RPC_PATHZ_PROBE, req_bytes.view_of(), move options)?
+    decode_pathz_probe_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnsi.pathz.v1.Pathz/Get`.
+pub fn Client.pathz_get(
+    mut c: Client,
+    req: PathzGetRequest,
+    move options: grpc.CallOptions,
+) -> PathzGetResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_pathz_get_request(req)
+    let raw: Vec<u8> = unary_call(mut c, RPC_PATHZ_GET, req_bytes.view_of(), move options)?
+    decode_pathz_get_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnsi.certz.v1.Certz/AddProfile`.
+pub fn Client.certz_add_profile(
+    mut c: Client,
+    req: AddProfileRequest,
+    move options: grpc.CallOptions,
+) -> AddProfileResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_add_profile_request(req)
+    let raw: Vec<u8> = unary_call(mut c, RPC_CERTZ_ADD_PROFILE, req_bytes.view_of(), move options)?
+    decode_add_profile_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnsi.certz.v1.Certz/DeleteProfile`.
+pub fn Client.certz_delete_profile(
+    mut c: Client,
+    req: DeleteProfileRequest,
+    move options: grpc.CallOptions,
+) -> DeleteProfileResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_delete_profile_request(req)
+    let raw: Vec<u8> = unary_call(mut c, RPC_CERTZ_DELETE_PROFILE, req_bytes.view_of(), move options)?
+    decode_delete_profile_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnsi.certz.v1.Certz/CanGenerateCSR`.
+pub fn Client.certz_can_generate_csr(
+    mut c: Client,
+    req: CanGenerateCsrRequest,
+    move options: grpc.CallOptions,
+) -> CanGenerateCsrResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_can_generate_csr_request(req)
+    let raw: Vec<u8> = unary_call(mut c, RPC_CERTZ_CAN_GENERATE_CSR, req_bytes.view_of(), move options)?
+    decode_can_generate_csr_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnsi.credentialz.v1.Credentialz/CanGenerateKey`.
+pub fn Client.credentialz_can_generate_key(
+    mut c: Client,
+    req: CanGenerateKeyRequest,
+    move options: grpc.CallOptions,
+) -> CanGenerateKeyResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_can_generate_key_request(req)
+    let raw: Vec<u8> = unary_call(mut c, RPC_CREDENTIALZ_CAN_GENERATE_KEY, req_bytes.view_of(), move options)?
+    decode_can_generate_key_response_with(raw.view_of(), c.decode_options)?
+}
+
+// ============================================================================
+// Server-Streaming AcctzStream.RecordSubscribe & Legacy Bidi Acctz.RecordSubscribe
+// ============================================================================
+
+/// Must-consume handle for an active `/gnsi.acctz.v1.AcctzStream/RecordSubscribe` stream.
+pub linear struct RecordStream {
+    priv client_id: u64,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a unidirectional server-streaming `/gnsi.acctz.v1.AcctzStream/RecordSubscribe` subscription.
+pub fn Client.acctz_record_subscribe(
+    mut c: Client,
+    req: RecordRequest,
+    move options: grpc.CallOptions,
+) -> RecordStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let req_bytes: Vec<u8> = encode_record_request(req)
+    let rx: grpc.CallReceiver = grpc.Channel.server_stream(
+        mut c.channel,
+        RPC_ACCTZ_STREAM_RECORD_SUBSCRIBE,
+        req_bytes.view_of(),
+        move opts,
+    ) catch { st => fail map_grpc_err(st) }
+    RecordStream { client_id: c.client_id, rx }
+}
+
+/// Receives the next accounting `RecordResponse`, or `.None` on clean EOF.
+pub fn RecordStream.recv(
+    s: RecordStream,
+    mut c: Client,
+) -> Option<RecordResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_owner(s.client_id, c, "RecordStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch {
+        st => fail map_grpc_err(st)
+    }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_record_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Cancels the active accounting stream and releases its gRPC call slot.
+pub fn RecordStream.close(
+    move s: RecordStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let RecordStream { client_id, rx } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Subscribes to AcctzStream records and collects up to `max_records` responses until EOF.
+pub fn Client.acctz_record_subscribe_collect(
+    mut c: Client,
+    req: RecordRequest,
+    max_records: u64,
+    move options: grpc.CallOptions,
+) -> Vec<RecordResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let stream: RecordStream = c.acctz_record_subscribe(req, move options)?
+    let out: Vec<RecordResponse> = []
+    let res: Result<(), Error> = try {
+        while out.len() < max_records {
+            let next: Option<RecordResponse> = stream.recv(mut c)?
+            let .Some(rec) = next else { break }
+            out.push(move rec)
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    RecordStream.close(move stream, mut c)
+    match res {
+        .Ok(_) => out,
+        .Err(e) => fail e,
+    }
+}
+
+/// Must-consume handle for a deprecated bidirectional `/gnsi.acctz.v1.Acctz/RecordSubscribe` stream.
+pub linear struct AcctzBidiStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a deprecated bidirectional `/gnsi.acctz.v1.Acctz/RecordSubscribe` stream.
+pub fn Client.open_acctz_bidi_subscribe(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> AcctzBidiStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let (tx, rx): (grpc.CallSender, grpc.CallReceiver) = open_bidi_pair(
+        mut c,
+        RPC_ACCTZ_RECORD_SUBSCRIBE,
+        move options,
+    )?
+    AcctzBidiStream { client_id: c.client_id, tx, rx }
+}
+
+/// Sends one `RecordRequest` frame on an open legacy bidi Acctz stream.
+pub fn AcctzBidiStream.send(
+    s: AcctzBidiStream,
+    mut c: Client,
+    req: RecordRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "AcctzBidiStream")?
+    let bytes: Vec<u8> = encode_record_request(req)
+    grpc.Channel.send(mut c.channel, s.tx, bytes.view_of()) catch { st => fail map_grpc_err(st) }
+}
+
+/// Half-closes the client write side of an open legacy bidi Acctz stream.
+pub fn AcctzBidiStream.half_close(
+    s: AcctzBidiStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "AcctzBidiStream")?
+    grpc.Channel.half_close(mut c.channel, s.tx) catch { st => fail map_grpc_err(st) }
+}
+
+/// Receives the next `RecordResponse`, or `.None` on clean EOF.
+pub fn AcctzBidiStream.recv(
+    s: AcctzBidiStream,
+    mut c: Client,
+) -> Option<RecordResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_owner(s.client_id, c, "AcctzBidiStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch {
+        st => fail map_grpc_err(st)
+    }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_record_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Cancels and releases an active legacy bidi Acctz stream.
+pub fn AcctzBidiStream.close(
+    move s: AcctzBidiStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let AcctzBidiStream { client_id, tx: _, rx } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+// ============================================================================
+// Low-Level Bidi Rotation Stream Handles
+// ============================================================================
+
+priv fn open_bidi_pair(
+    mut c: Client,
+    rpc_path: str,
+    move options: grpc.CallOptions,
+) -> (grpc.CallSender, grpc.CallReceiver)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    grpc.Channel.bidi_stream(mut c.channel, rpc_path, move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+}
+
+priv fn drain_to_eof(
+    mut c: Client,
+    rx: grpc.CallReceiver,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let count: u64 = 0
+    while count < DEFAULT_MAX_REPEATED_ITEMS {
+        let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, rx) catch {
+            st => fail map_grpc_err(st)
+        }
+        if next is .None { return }
+        count += 1
+    }
+    fail .LimitExceeded { detail: "rotation stream exceeded maximum trailing messages before EOF" }
+}
+
+priv fn finalize_bidi_stream(
+    mut c: Client,
+    tx: grpc.CallSender,
+    rx: grpc.CallReceiver,
+    fin_bytes: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let res: Result<(), Error> = try {
+        grpc.Channel.send_last(mut c.channel, tx, fin_bytes) catch {
+            st => fail map_grpc_err(st)
+        }
+        drain_to_eof(mut c, rx)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => {
+            grpc.Channel.release(mut c.channel, rx)
+        },
+        .Err(e) => {
+            grpc.Channel.cancel(mut c.channel, rx)
+            grpc.Channel.release(mut c.channel, rx)
+            fail e
+        },
+    }
+}
+
+/// Must-consume handle for an active `/gnsi.authz.v1.Authz/Rotate` bidirectional stream.
+pub linear struct AuthzRotateStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a bidirectional `/gnsi.authz.v1.Authz/Rotate` stream for manual Upload -> Verify -> Finalize.
+pub fn Client.open_authz_rotate(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> AuthzRotateStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let (tx, rx): (grpc.CallSender, grpc.CallReceiver) = open_bidi_pair(mut c, RPC_AUTHZ_ROTATE, move options)?
+    AuthzRotateStream { client_id: c.client_id, tx, rx }
+}
+
+/// Sends one `AuthzRotateRequest` frame on an open Authz rotation stream.
+pub fn AuthzRotateStream.send(
+    s: AuthzRotateStream,
+    mut c: Client,
+    req: AuthzRotateRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "AuthzRotateStream")?
+    let bytes: Vec<u8> = encode_authz_rotate_request(req)
+    grpc.Channel.send(mut c.channel, s.tx, bytes.view_of()) catch { st => fail map_grpc_err(st) }
+}
+
+/// Half-closes the client write side without finalizing (triggers target rollback/abort).
+pub fn AuthzRotateStream.half_close(
+    s: AuthzRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "AuthzRotateStream")?
+    grpc.Channel.half_close(mut c.channel, s.tx) catch { st => fail map_grpc_err(st) }
+}
+
+/// Receives the next `AuthzRotateResponse`, or `.None` on clean EOF.
+pub fn AuthzRotateStream.recv(
+    s: AuthzRotateStream,
+    mut c: Client,
+) -> Option<AuthzRotateResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_owner(s.client_id, c, "AuthzRotateStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch {
+        st => fail map_grpc_err(st)
+    }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_authz_rotate_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Sends `finalize_rotation`, waits for clean OK completion, and consumes the stream.
+pub fn AuthzRotateStream.finalize(
+    move s: AuthzRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let AuthzRotateStream { client_id, tx, rx } = move s
+    if client_id != c.client_id {
+        fail .Grpc { code: .FailedPrecondition, message: "AuthzRotateStream does not belong to this Client" }
+    }
+    let fin_bytes: Vec<u8> = encode_authz_rotate_request(AuthzRotateRequest { request: .Finalize })
+    finalize_bidi_stream(mut c, tx, rx, fin_bytes.view_of())?
+}
+
+/// Aborts an uncommitted Authz rotation (canceling the stream so the target rolls back).
+pub fn AuthzRotateStream.abort(
+    move s: AuthzRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let AuthzRotateStream { client_id, tx: _, rx } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Must-consume handle for an active `/gnsi.pathz.v1.Pathz/Rotate` bidirectional stream.
+pub linear struct PathzRotateStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a bidirectional `/gnsi.pathz.v1.Pathz/Rotate` stream for manual Upload -> Probe(Sandbox) -> Finalize.
+pub fn Client.open_pathz_rotate(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> PathzRotateStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let (tx, rx): (grpc.CallSender, grpc.CallReceiver) = open_bidi_pair(mut c, RPC_PATHZ_ROTATE, move options)?
+    PathzRotateStream { client_id: c.client_id, tx, rx }
+}
+
+/// Sends one `PathzRotateRequest` frame on an open Pathz rotation stream.
+pub fn PathzRotateStream.send(
+    s: PathzRotateStream,
+    mut c: Client,
+    req: PathzRotateRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "PathzRotateStream")?
+    let bytes: Vec<u8> = encode_pathz_rotate_request(req)
+    grpc.Channel.send(mut c.channel, s.tx, bytes.view_of()) catch { st => fail map_grpc_err(st) }
+}
+
+/// Half-closes the client write side without finalizing (triggers target rollback/abort).
+pub fn PathzRotateStream.half_close(
+    s: PathzRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "PathzRotateStream")?
+    grpc.Channel.half_close(mut c.channel, s.tx) catch { st => fail map_grpc_err(st) }
+}
+
+/// Receives the next `PathzRotateResponse`, or `.None` on clean EOF.
+pub fn PathzRotateStream.recv(
+    s: PathzRotateStream,
+    mut c: Client,
+) -> Option<PathzRotateResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_owner(s.client_id, c, "PathzRotateStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch {
+        st => fail map_grpc_err(st)
+    }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_pathz_rotate_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Sends `finalize_rotation`, waits for clean OK completion, and consumes the stream.
+pub fn PathzRotateStream.finalize(
+    move s: PathzRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let PathzRotateStream { client_id, tx, rx } = move s
+    if client_id != c.client_id {
+        fail .Grpc { code: .FailedPrecondition, message: "PathzRotateStream does not belong to this Client" }
+    }
+    let fin_bytes: Vec<u8> = encode_pathz_rotate_request(PathzRotateRequest { request: .Finalize })
+    finalize_bidi_stream(mut c, tx, rx, fin_bytes.view_of())?
+}
+
+/// Aborts an uncommitted Pathz rotation (canceling the stream so the target rolls back).
+pub fn PathzRotateStream.abort(
+    move s: PathzRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let PathzRotateStream { client_id, tx: _, rx } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Must-consume handle for an active `/gnsi.certz.v1.Certz/Rotate` bidirectional stream.
+pub linear struct CertzRotateStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a bidirectional `/gnsi.certz.v1.Certz/Rotate` stream.
+pub fn Client.open_certz_rotate(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> CertzRotateStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let (tx, rx): (grpc.CallSender, grpc.CallReceiver) = open_bidi_pair(mut c, RPC_CERTZ_ROTATE, move options)?
+    CertzRotateStream { client_id: c.client_id, tx, rx }
+}
+
+/// Sends one `CertzRotateRequest` frame and immediately wipes the serialized key buffer.
+pub fn CertzRotateStream.send(
+    s: CertzRotateStream,
+    mut c: Client,
+    req: CertzRotateRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "CertzRotateStream")?
+    let bytes: Vec<u8> = encode_certz_rotate_request(req)
+    let send_res: Result<(), grpc.Status> = try grpc.Channel.send(mut c.channel, s.tx, bytes.view_of())
+    wipe_buf(mut bytes)
+    match send_res {
+        .Ok(_) => (),
+        .Err(st) => fail map_grpc_err(st),
+    }
+}
+
+/// Half-closes the client write side without finalizing (triggers target rollback/abort).
+pub fn CertzRotateStream.half_close(
+    s: CertzRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "CertzRotateStream")?
+    grpc.Channel.half_close(mut c.channel, s.tx) catch { st => fail map_grpc_err(st) }
+}
+
+/// Receives the next `CertzRotateResponse`, or `.None` on clean EOF.
+pub fn CertzRotateStream.recv(
+    s: CertzRotateStream,
+    mut c: Client,
+) -> Option<CertzRotateResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_owner(s.client_id, c, "CertzRotateStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch {
+        st => fail map_grpc_err(st)
+    }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_certz_rotate_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Sends `finalize_rotation` for `ssl_profile_id`, waits for clean OK completion, and consumes the stream.
+pub fn CertzRotateStream.finalize(
+    move s: CertzRotateStream,
+    mut c: Client,
+    ssl_profile_id: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let CertzRotateStream { client_id, tx, rx } = move s
+    if client_id != c.client_id {
+        fail .Grpc { code: .FailedPrecondition, message: "CertzRotateStream does not belong to this Client" }
+    }
+    let fin_bytes: Vec<u8> = encode_certz_rotate_request(CertzRotateRequest {
+        ssl_profile_id: ssl_profile_id.clone(),
+        request: .Finalize,
+    })
+    finalize_bidi_stream(mut c, tx, rx, fin_bytes.view_of())?
+}
+
+/// Aborts an uncommitted Certz rotation so the target rolls back staged certificates.
+pub fn CertzRotateStream.abort(
+    move s: CertzRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let CertzRotateStream { client_id, tx: _, rx } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Must-consume handle for an active `/gnsi.credentialz.v1.Credentialz/RotateAccountCredentials` stream.
+pub linear struct AccountRotateStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a bidirectional `/gnsi.credentialz.v1.Credentialz/RotateAccountCredentials` stream.
+pub fn Client.open_credentialz_rotate_account(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> AccountRotateStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let (tx, rx): (grpc.CallSender, grpc.CallReceiver) = open_bidi_pair(
+        mut c,
+        RPC_CREDENTIALZ_ROTATE_ACCOUNT,
+        move options,
+    )?
+    AccountRotateStream { client_id: c.client_id, tx, rx }
+}
+
+/// Sends one `RotateAccountCredentialsRequest` and immediately wipes the serialized credential buffer.
+pub fn AccountRotateStream.send(
+    s: AccountRotateStream,
+    mut c: Client,
+    req: RotateAccountCredentialsRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "AccountRotateStream")?
+    let bytes: Vec<u8> = encode_rotate_account_credentials_request(req)
+    let send_res: Result<(), grpc.Status> = try grpc.Channel.send(mut c.channel, s.tx, bytes.view_of())
+    wipe_buf(mut bytes)
+    match send_res {
+        .Ok(_) => (),
+        .Err(st) => fail map_grpc_err(st),
+    }
+}
+
+/// Half-closes the client write side without finalizing (triggers target rollback/abort).
+pub fn AccountRotateStream.half_close(
+    s: AccountRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "AccountRotateStream")?
+    grpc.Channel.half_close(mut c.channel, s.tx) catch { st => fail map_grpc_err(st) }
+}
+
+/// Receives the next `RotateAccountCredentialsResponse`, or `.None` on clean EOF.
+pub fn AccountRotateStream.recv(
+    s: AccountRotateStream,
+    mut c: Client,
+) -> Option<RotateAccountCredentialsResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_owner(s.client_id, c, "AccountRotateStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch {
+        st => fail map_grpc_err(st)
+    }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_rotate_account_credentials_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Sends `finalize`, waits for clean OK completion, and consumes the stream.
+pub fn AccountRotateStream.finalize(
+    move s: AccountRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let AccountRotateStream { client_id, tx, rx } = move s
+    if client_id != c.client_id {
+        fail .Grpc { code: .FailedPrecondition, message: "AccountRotateStream does not belong to this Client" }
+    }
+    let fin_bytes: Vec<u8> = encode_rotate_account_credentials_request(RotateAccountCredentialsRequest {
+        request: .Finalize,
+    })
+    finalize_bidi_stream(mut c, tx, rx, fin_bytes.view_of())?
+}
+
+/// Aborts an uncommitted account credentials rotation so the target rolls back.
+pub fn AccountRotateStream.abort(
+    move s: AccountRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let AccountRotateStream { client_id, tx: _, rx } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Must-consume handle for an active `/gnsi.credentialz.v1.Credentialz/RotateHostParameters` stream.
+pub linear struct HostRotateStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a bidirectional `/gnsi.credentialz.v1.Credentialz/RotateHostParameters` stream.
+pub fn Client.open_credentialz_rotate_host(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> HostRotateStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let (tx, rx): (grpc.CallSender, grpc.CallReceiver) = open_bidi_pair(
+        mut c,
+        RPC_CREDENTIALZ_ROTATE_HOST,
+        move options,
+    )?
+    HostRotateStream { client_id: c.client_id, tx, rx }
+}
+
+/// Sends one `RotateHostParametersRequest` and immediately wipes the serialized key buffer.
+pub fn HostRotateStream.send(
+    s: HostRotateStream,
+    mut c: Client,
+    req: RotateHostParametersRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "HostRotateStream")?
+    let bytes: Vec<u8> = encode_rotate_host_parameters_request(req)
+    let send_res: Result<(), grpc.Status> = try grpc.Channel.send(mut c.channel, s.tx, bytes.view_of())
+    wipe_buf(mut bytes)
+    match send_res {
+        .Ok(_) => (),
+        .Err(st) => fail map_grpc_err(st),
+    }
+}
+
+/// Half-closes the client write side without finalizing (triggers target rollback/abort).
+pub fn HostRotateStream.half_close(
+    s: HostRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_owner(s.client_id, c, "HostRotateStream")?
+    grpc.Channel.half_close(mut c.channel, s.tx) catch { st => fail map_grpc_err(st) }
+}
+
+/// Receives the next `RotateHostParametersResponse`, or `.None` on clean EOF.
+pub fn HostRotateStream.recv(
+    s: HostRotateStream,
+    mut c: Client,
+) -> Option<RotateHostParametersResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_owner(s.client_id, c, "HostRotateStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch {
+        st => fail map_grpc_err(st)
+    }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_rotate_host_parameters_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Sends `finalize`, waits for clean OK completion, and consumes the stream.
+pub fn HostRotateStream.finalize(
+    move s: HostRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let HostRotateStream { client_id, tx, rx } = move s
+    if client_id != c.client_id {
+        fail .Grpc { code: .FailedPrecondition, message: "HostRotateStream does not belong to this Client" }
+    }
+    let fin_bytes: Vec<u8> = encode_rotate_host_parameters_request(RotateHostParametersRequest {
+        request: .Finalize,
+    })
+    finalize_bidi_stream(mut c, tx, rx, fin_bytes.view_of())?
+}
+
+/// Aborts an uncommitted host parameters rotation so the target rolls back.
+pub fn HostRotateStream.abort(
+    move s: HostRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let HostRotateStream { client_id, tx: _, rx } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+// ============================================================================
+// High-Level Atomic Upload -> Verify -> Finalize Rotation Helpers
+// ============================================================================
+
+/// Atomically rotates an Authz policy: opens `/gnsi.authz.v1.Authz/Rotate`, sends
+/// `upload`, awaits the server's `UploadResponse`, runs `verify`, and sends `Finalize`
+/// only if `verify` returns `.Ok(())` (otherwise cancels the stream so the target rolls back).
+pub fn Client.authz_rotate(
+    mut c: Client,
+    upload: AuthzUploadRequest,
+    overwrite: OverwritePolicy,
+    move options: grpc.CallOptions,
+    verify: AuthzRotateResponse -> Result<(), Error> from { verify },
+) -> AuthzRotateResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let stream: AuthzRotateStream = c.open_authz_rotate(move options)?
+    let stage: Result<AuthzRotateResponse, Error> = try {
+        stream.send(mut c, AuthzRotateRequest {
+            request: .Upload(upload.clone()),
+            force_overwrite: overwrite.is_force(),
+        })?
+        let next: Option<AuthzRotateResponse> = stream.recv(mut c)?
+        let .Some(resp) = next else {
+            fail .Proto { detail: "Authz/Rotate closed before UploadResponse" }
+        }
+        .Ok(resp)
+    } catch { e => .Err(e) }
+    let resp: AuthzRotateResponse = match stage {
+        .Ok(r) => r,
+        .Err(e) => {
+            AuthzRotateStream.abort(move stream, mut c)
+            fail e
+        },
+    }
+    match verify(resp) {
+        .Ok(_) => {
+            AuthzRotateStream.finalize(move stream, mut c)?
+            resp
+        },
+        .Err(e) => {
+            AuthzRotateStream.abort(move stream, mut c)
+            fail e
+        },
+    }
+}
+
+/// Atomically rotates a Pathz policy: Upload -> Verify -> Finalize (aborts on verify failure).
+pub fn Client.pathz_rotate(
+    mut c: Client,
+    upload: PathzUploadRequest,
+    overwrite: OverwritePolicy,
+    move options: grpc.CallOptions,
+    verify: PathzRotateResponse -> Result<(), Error> from { verify },
+) -> PathzRotateResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let stream: PathzRotateStream = c.open_pathz_rotate(move options)?
+    let stage: Result<PathzRotateResponse, Error> = try {
+        stream.send(mut c, PathzRotateRequest {
+            request: .Upload(upload.clone()),
+            force_overwrite: overwrite.is_force(),
+        })?
+        let next: Option<PathzRotateResponse> = stream.recv(mut c)?
+        let .Some(resp) = next else {
+            fail .Proto { detail: "Pathz/Rotate closed before UploadResponse" }
+        }
+        .Ok(resp)
+    } catch { e => .Err(e) }
+    let resp: PathzRotateResponse = match stage {
+        .Ok(r) => r,
+        .Err(e) => {
+            PathzRotateStream.abort(move stream, mut c)
+            fail e
+        },
+    }
+    match verify(resp) {
+        .Ok(_) => {
+            PathzRotateStream.finalize(move stream, mut c)?
+            resp
+        },
+        .Err(e) => {
+            PathzRotateStream.abort(move stream, mut c)
+            fail e
+        },
+    }
+}
+
+/// Atomically rotates Certz entities on `ssl_profile_id`: Upload -> Verify -> Finalize
+/// (wipes cloned temporary requests and serialized private keys on all paths; aborts on verify failure).
+pub fn Client.certz_rotate(
+    mut c: Client,
+    ssl_profile_id: str,
+    upload: CertzUploadRequest,
+    overwrite: OverwritePolicy,
+    move options: grpc.CallOptions,
+    verify: CertzRotateResponse -> Result<(), Error> from { verify },
+) -> CertzRotateResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let stream: CertzRotateStream = c.open_certz_rotate(move options)?
+    let stage: Result<CertzRotateResponse, Error> = try {
+        let req: CertzRotateRequest = CertzRotateRequest {
+            force_overwrite: overwrite.is_force(),
+            ssl_profile_id: ssl_profile_id.clone(),
+            request: .Upload(upload.clone()),
+        }
+        let send_res: Result<(), Error> = try stream.send(mut c, req)
+        req.wipe()
+        let _ = send_res?
+        let next: Option<CertzRotateResponse> = stream.recv(mut c)?
+        let .Some(resp) = next else {
+            fail .Proto { detail: "Certz/Rotate closed before UploadResponse" }
+        }
+        .Ok(resp)
+    } catch { e => .Err(e) }
+    let resp: CertzRotateResponse = match stage {
+        .Ok(r) => r,
+        .Err(e) => {
+            CertzRotateStream.abort(move stream, mut c)
+            fail e
+        },
+    }
+    match verify(resp) {
+        .Ok(_) => {
+            CertzRotateStream.finalize(move stream, mut c, ssl_profile_id)?
+            resp
+        },
+        .Err(e) => {
+            CertzRotateStream.abort(move stream, mut c)
+            fail e
+        },
+    }
+}
+
+/// Atomically rotates one or more account credential batches (`Credential`, `User`, `Password`):
+/// Upload each (wiping temporary cloned secrets on every path) -> Verify -> Finalize (or abort).
+pub fn Client.credentialz_rotate_account(
+    mut c: Client,
+    uploads: [AccountCredentialsOp],
+    overwrite: OverwritePolicy,
+    move options: grpc.CallOptions,
+    verify: [RotateAccountCredentialsResponse] -> Result<(), Error> from { verify },
+) -> Vec<RotateAccountCredentialsResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    if uploads.is_empty() {
+        fail .InvalidConfig { detail: "credentialz_rotate_account requires at least one upload operation" }
+    }
+    for i in 0..uploads.len() {
+        if uploads[i] is .None | .Finalize {
+            fail .InvalidConfig { detail: "credentialz_rotate_account uploads must not contain None or Finalize" }
+        }
+    }
+    let stream: AccountRotateStream = c.open_credentialz_rotate_account(move options)?
+    let stage: Result<Vec<RotateAccountCredentialsResponse>, Error> = try {
+        let acks: Vec<RotateAccountCredentialsResponse> = []
+        for i in 0..uploads.len() {
+            let req: RotateAccountCredentialsRequest = RotateAccountCredentialsRequest {
+                request: uploads[i].clone(),
+                force_overwrite: overwrite.is_force(),
+            }
+            let send_res: Result<(), Error> = try stream.send(mut c, req)
+            req.wipe()
+            let _ = send_res?
+            let next: Option<RotateAccountCredentialsResponse> = stream.recv(mut c)?
+            let .Some(resp) = next else {
+                fail .Proto { detail: "Credentialz/RotateAccountCredentials closed before response" }
+            }
+            acks.push(resp)
+        }
+        .Ok(acks)
+    } catch { e => .Err(e) }
+    let acks: Vec<RotateAccountCredentialsResponse> = match stage {
+        .Ok(v) => v,
+        .Err(e) => {
+            AccountRotateStream.abort(move stream, mut c)
+            fail e
+        },
+    }
+    match verify(acks.view_of()) {
+        .Ok(_) => {
+            AccountRotateStream.finalize(move stream, mut c)?
+            acks
+        },
+        .Err(e) => {
+            AccountRotateStream.abort(move stream, mut c)
+            fail e
+        },
+    }
+}
+
+/// Atomically rotates one or more SSH host parameter batches (`SshCaPublicKey`, `ServerKeys`,
+/// `GenerateKeys`, `AuthenticationAllowed`, `AuthorizedPrincipalCheck`, `Glome`):
+/// Upload each (wiping temporary cloned secrets on every path) -> Verify -> Finalize (or abort).
+pub fn Client.credentialz_rotate_host(
+    mut c: Client,
+    uploads: [HostParametersOp],
+    move options: grpc.CallOptions,
+    verify: [RotateHostParametersResponse] -> Result<(), Error> from { verify },
+) -> Vec<RotateHostParametersResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    if uploads.is_empty() {
+        fail .InvalidConfig { detail: "credentialz_rotate_host requires at least one upload operation" }
+    }
+    for i in 0..uploads.len() {
+        if uploads[i] is .None | .Finalize {
+            fail .InvalidConfig { detail: "credentialz_rotate_host uploads must not contain None or Finalize" }
+        }
+    }
+    let stream: HostRotateStream = c.open_credentialz_rotate_host(move options)?
+    let stage: Result<Vec<RotateHostParametersResponse>, Error> = try {
+        let acks: Vec<RotateHostParametersResponse> = []
+        for i in 0..uploads.len() {
+            let req: RotateHostParametersRequest = RotateHostParametersRequest {
+                request: uploads[i].clone(),
+            }
+            let send_res: Result<(), Error> = try stream.send(mut c, req)
+            req.wipe()
+            let _ = send_res?
+            let next: Option<RotateHostParametersResponse> = stream.recv(mut c)?
+            let .Some(resp) = next else {
+                fail .Proto { detail: "Credentialz/RotateHostParameters closed before response" }
+            }
+            acks.push(resp)
+        }
+        .Ok(acks)
+    } catch { e => .Err(e) }
+    let acks: Vec<RotateHostParametersResponse> = match stage {
+        .Ok(v) => v,
+        .Err(e) => {
+            HostRotateStream.abort(move stream, mut c)
+            fail e
+        },
+    }
+    match verify(acks.view_of()) {
+        .Ok(_) => {
+            HostRotateStream.finalize(move stream, mut c)?
+            acks
+        },
+        .Err(e) => {
+            HostRotateStream.abort(move stream, mut c)
+            fail e
+        },
+    }
+}

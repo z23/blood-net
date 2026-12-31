@@ -1,0 +1,1098 @@
+/// OpenConfig gRIBI Mastership Election tracker and reference in-memory AFT store
+/// (`namespace net.gribi`).
+namespace net.gribi
+
+/// Error raised by [[ElectionTracker]] during session parameter negotiation or election updates.
+@derive(std.Eq, std.Show)
+pub enum ElectionFailure {
+    ModifyRpc { reason: ModifyRpcErrorReason, message: str },
+    InvalidElectionId { message: str },
+}
+
+/// Tracks negotiated [[SessionParameters]] and `SINGLE_PRIMARY` / `ALL_PRIMARY` mastership
+/// election state across gRIBI client sessions.
+pub struct ElectionTracker {
+    priv negotiated_params: Option<SessionParameters> = .None,
+    priv highest_election_id: Option<Uint128> = .None,
+    priv primary_session_id: Option<u64> = .None,
+    priv active_sessions: std.OrderedMap<u64, bool>,
+    priv session_elections: std.OrderedMap<u64, Uint128>,
+    priv session_params_locked: std.OrderedMap<u64, bool>,
+}
+
+/// Creates a fresh [[ElectionTracker]] with no active session parameters or primary.
+pub fn ElectionTracker.new() -> ElectionTracker {
+    ElectionTracker {
+        negotiated_params: .None,
+        highest_election_id: .None,
+        primary_session_id: .None,
+        active_sessions: std.OrderedMap.new(),
+        session_elections: std.OrderedMap.new(),
+        session_params_locked: std.OrderedMap.new(),
+    }
+}
+
+/// Creates an [[ElectionTracker]] pre-configured with server-wide [[SessionParameters]].
+pub fn ElectionTracker.with_params(params: SessionParameters) -> ElectionTracker {
+    ElectionTracker {
+        negotiated_params: .Some(params),
+        highest_election_id: .None,
+        primary_session_id: .None,
+        active_sessions: std.OrderedMap.new(),
+        session_elections: std.OrderedMap.new(),
+        session_params_locked: std.OrderedMap.new(),
+    }
+}
+
+/// Returns the active [[SessionParameters]] (defaulting to `ALL_PRIMARY / DELETE / RIB_ACK`).
+pub fn ElectionTracker.params(t: ElectionTracker) -> SessionParameters {
+    t.negotiated_params ?? SessionParameters {}
+}
+
+/// Returns whether server-wide [[SessionParameters]] are currently locked in.
+pub fn ElectionTracker.has_negotiated_params(t: ElectionTracker) -> bool {
+    t.negotiated_params is .Some(_)
+}
+
+/// Returns the number of currently active sessions tracked by `t`.
+pub fn ElectionTracker.active_session_count(t: ElectionTracker) -> u64 {
+    t.active_sessions.len()
+}
+
+/// Returns the highest `Uint128` election ID learned across all sessions, if any.
+pub fn ElectionTracker.highest_election_id(t: ElectionTracker) -> Option<Uint128> {
+    t.highest_election_id
+}
+
+/// Returns the currently elected primary session ID in `SINGLE_PRIMARY` mode, if any.
+pub fn ElectionTracker.primary_session_id(t: ElectionTracker) -> Option<u64> {
+    t.primary_session_id
+}
+
+/// Reports whether `session_id` is currently the active primary controller.
+pub fn ElectionTracker.is_primary(t: ElectionTracker, session_id: u64) -> bool {
+    t.primary_session_id == .Some(session_id)
+}
+
+/// Records that `session_id` has begun issuing operations (so later `params` are disallowed).
+pub fn ElectionTracker.lock_session_params(mut t: ElectionTracker, session_id: u64) {
+    t.active_sessions.insert(session_id, true)
+    t.session_params_locked.insert(session_id, true)
+    if t.negotiated_params is .None {
+        t.negotiated_params = .Some(SessionParameters {})
+    }
+}
+
+/// Negotiates [[SessionParameters]] for `session_id` per `gribi.proto` rules:
+/// - Must be sent at most once per session and before any `AFTOperation` or `election_id`.
+/// - All clients connected to the target must agree on identical parameters.
+/// - Unknown enum variants are rejected with `UnsupportedParams`.
+pub fn ElectionTracker.negotiate_params(
+    mut t: ElectionTracker,
+    session_id: u64,
+    params: SessionParameters,
+) -> SessionParamsResult fails { ElectionFailure } {
+    if t.session_params_locked.contains(session_id) {
+        fail .ModifyRpc {
+            reason: .ModifyNotAllowed,
+            message: "SessionParameters may only be sent once before any AFTOperation or election_id",
+        }
+    }
+    if params.redundancy is .Unknown(_) || params.persistence is .Unknown(_) || params.ack_type is .Unknown(_) {
+        fail .ModifyRpc {
+            reason: .UnsupportedParams,
+            message: "unsupported SessionParameters enum value",
+        }
+    }
+    if t.negotiated_params is .Some(existing) && existing != params {
+        fail .ModifyRpc {
+            reason: .ParamsDifferFromOtherClients,
+            message: "SessionParameters differ from existing client sessions",
+        }
+    }
+    t.negotiated_params = .Some(params)
+    t.active_sessions.insert(session_id, true)
+    t.session_params_locked.insert(session_id, true)
+    SessionParamsResult { status: .Ok }
+}
+
+/// Processes a `ModifyRequest.election_id` update from `session_id`, returning the server's
+/// current highest `Uint128` election ID.
+///
+/// Enforces:
+/// - Rejects election IDs in `ALL_PRIMARY` mode (`ElectionIdInAllPrimary`).
+/// - Rejects zero election ID (`InvalidElectionId`).
+/// - Rejects non-monotonic decreases within the same session (`InvalidElectionId`).
+/// - Locks `SessionParameters` for `session_id` so mid-session renegotiation is rejected.
+/// - Equal election ID transfers primaryship to the newer/reconnecting client per `gribi.proto`.
+pub fn ElectionTracker.update_election_id(
+    mut t: ElectionTracker,
+    session_id: u64,
+    id: Uint128,
+) -> Uint128 fails { ElectionFailure } {
+    let active: SessionParameters = t.params()
+    if active.redundancy == .AllPrimary {
+        fail .ModifyRpc {
+            reason: .ElectionIdInAllPrimary,
+            message: "election_id is not permitted in ALL_PRIMARY redundancy mode",
+        }
+    }
+    if id.is_zero() {
+        fail .InvalidElectionId { message: "election_id must be non-zero" }
+    }
+    if t.session_elections.get_cloned(session_id) is .Some(prev) {
+        if Uint128.cmp(id, prev) is .Less {
+            fail .InvalidElectionId { message: "election_id must not decrease within a session" }
+        }
+    }
+    t.active_sessions.insert(session_id, true)
+    t.session_params_locked.insert(session_id, true)
+    t.session_elections.insert(session_id, id)
+
+    let promote: bool = match t.highest_election_id {
+        .None => true,
+        .Some(highest) => match Uint128.cmp(id, highest) {
+            .Greater | .Equal => true,
+            .Less => false,
+        },
+    }
+    if promote {
+        t.highest_election_id = .Some(id)
+        t.primary_session_id = .Some(session_id)
+    }
+    t.highest_election_id ?? id
+}
+
+/// Validates whether an `AFTOperation` from `session_id` carrying `op_election_id` is authorized.
+///
+/// Fails `Error.Election` when stale, missing, mismatched, or issued by a non-primary session
+/// (callers report this in-band as `AftStatus.Failed` without closing the `Modify` stream).
+pub fn ElectionTracker.authorize_operation(
+    t: ElectionTracker,
+    session_id: u64,
+    op_election_id: Option<Uint128>,
+) fails { Error } {
+    let active: SessionParameters = t.params()
+    match active.redundancy {
+        .AllPrimary => {
+            if op_election_id is .Some(_) {
+                fail .Election { detail: "AFTOperation.election_id is not valid in ALL_PRIMARY mode" }
+            }
+        },
+        .SinglePrimary => {
+            let .Some(op_id) = op_election_id else {
+                fail .Election { detail: "AFTOperation requires election_id in SINGLE_PRIMARY mode" }
+            }
+            if op_id.is_zero() {
+                fail .Election { detail: "AFTOperation.election_id must be non-zero" }
+            }
+            if t.primary_session_id != .Some(session_id) {
+                fail .Election { detail: "client session is not the elected primary" }
+            }
+            if t.session_elections.get_cloned(session_id) != .Some(op_id) {
+                fail .Election { detail: "AFTOperation.election_id does not match session's advertised election_id" }
+            }
+            if t.highest_election_id != .Some(op_id) {
+                fail .Election { detail: "AFTOperation.election_id is stale (below server highest election_id)" }
+            }
+        },
+        .Unknown(_) => {
+            fail .Election { detail: "unsupported client redundancy mode" }
+        },
+    }
+}
+
+/// Validates a [[FlushRequest]]'s election clause against current redundancy and mastership state.
+pub fn ElectionTracker.validate_flush(
+    t: ElectionTracker,
+    election: FlushElection,
+) fails { FlushResponseError } {
+    let active: SessionParameters = t.params()
+    match active.redundancy {
+        .AllPrimary => match election {
+            .Id(_) => fail FlushResponseError { status: .ElectionIdInAllPrimary },
+            .Override | .Unspecified => (),
+        },
+        .SinglePrimary => match election {
+            .Unspecified => fail FlushResponseError { status: .UnspecifiedElectionBehavior },
+            .Override => (),
+            .Id(req_id) => {
+                if req_id.is_zero() {
+                    fail FlushResponseError { status: .InvalidElectionId }
+                }
+                if t.highest_election_id is .Some(highest) {
+                    if Uint128.cmp(req_id, highest) is .Less {
+                        fail FlushResponseError { status: .NotPrimary }
+                    }
+                }
+            },
+        },
+        .Unknown(_) => fail FlushResponseError { status: .Unspecified },
+    }
+}
+
+/// Removes per-session state when a `Modify` stream disconnects.
+///
+/// Per `gribi.proto`, `highest_election_id` is preserved across primary disconnects so stale
+/// backup controllers cannot hijack primaryship without winning an election. When `store_is_empty`
+/// is `true` and zero active sessions remain, `negotiated_params` resets to `.None` so a future
+/// client can negotiate fresh parameters on an idle empty target.
+pub fn ElectionTracker.remove_session(
+    mut t: ElectionTracker,
+    session_id: u64,
+    store_is_empty: bool = false,
+) {
+    let _ = t.active_sessions.remove(session_id)
+    let _ = t.session_elections.remove(session_id)
+    let _ = t.session_params_locked.remove(session_id)
+    if t.primary_session_id == .Some(session_id) {
+        t.primary_session_id = .None
+    }
+    if store_is_empty && t.active_sessions.is_empty() {
+        t.negotiated_params = .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reference In-Memory AFT Store with Referential Integrity
+// ---------------------------------------------------------------------------
+
+priv struct VrfAft {
+    next_hops: std.OrderedMap<u64, NextHop>,
+    next_hop_groups: std.OrderedMap<u64, NextHopGroup>,
+    ipv4: std.OrderedMap<str, Ipv4Entry>,
+    ipv6: std.OrderedMap<str, Ipv6Entry>,
+    mpls: std.OrderedMap<MplsLabel, MplsEntry>,
+    mac: std.OrderedMap<str, MacEntry>,
+    backup_activations: std.OrderedMap<u64, BackupActivation>,
+}
+
+priv fn VrfAft.new() -> VrfAft {
+    VrfAft {
+        next_hops: std.OrderedMap.new(),
+        next_hop_groups: std.OrderedMap.new(),
+        ipv4: std.OrderedMap.new(),
+        ipv6: std.OrderedMap.new(),
+        mpls: std.OrderedMap.new(),
+        mac: std.OrderedMap.new(),
+        backup_activations: std.OrderedMap.new(),
+    }
+}
+
+priv fn VrfAft.entry_count(v: VrfAft) -> u64 {
+    v.next_hops.len()
+        + v.next_hop_groups.len()
+        + v.ipv4.len()
+        + v.ipv6.len()
+        + v.mpls.len()
+        + v.mac.len()
+        + v.backup_activations.len()
+}
+
+/// In-memory reference Abstract Forwarding Table enforcing OpenConfig gRIBI referential
+/// integrity (`NextHop -> NextHopGroup -> IPv4 / IPv6 / MPLS / MAC / BackupActivation`),
+/// cross-VRF next-hop-group resolution, `Add`/`Replace`/`Delete`, `Get`, and `Flush`.
+pub struct AftStore {
+    priv vrfs: std.OrderedMap<str, VrfAft>,
+}
+
+/// Creates a new [[AftStore]] pre-populated with the `"DEFAULT"` network instance.
+pub fn AftStore.new() -> AftStore {
+    let vrfs: std.OrderedMap<str, VrfAft> = std.OrderedMap.new()
+    vrfs.insert("DEFAULT", VrfAft.new())
+    AftStore { vrfs }
+}
+
+/// Registers an empty network instance (VRF) if not already present.
+pub fn AftStore.add_network_instance(mut s: AftStore, name: str) fails { Error } {
+    if name.is_empty() {
+        fail .InvalidOperation { detail: "network_instance name must be non-empty" }
+    }
+    if !s.vrfs.contains(name) {
+        s.vrfs.insert(name.clone(), VrfAft.new())
+    }
+}
+
+/// Returns the total number of installed AFT entries across all network instances.
+pub fn AftStore.entry_count(s: AftStore) -> u64 {
+    let total: u64 = 0
+    let names: Vec<str> = s.vrfs.keys()
+    for i in 0..names.len() {
+        if s.vrfs.get_view(names[i]) is .Some(tbl) {
+            total += tbl.entry_count()
+        }
+    }
+    total
+}
+
+/// Removes all AFT entries across all network instances while retaining registered VRF names.
+pub fn AftStore.clear(mut s: AftStore) {
+    let names: Vec<str> = s.vrfs.keys()
+    for i in 0..names.len() {
+        s.vrfs.insert(names[i].clone(), VrfAft.new())
+    }
+}
+
+priv fn ensure_vrf(mut s: AftStore, name: str) {
+    if !s.vrfs.contains(name) {
+        s.vrfs.insert(name.clone(), VrfAft.new())
+    }
+}
+
+priv fn has_next_hop(s: AftStore, ni: str, index: u64) -> bool {
+    let .Some(tbl) = s.vrfs.get_view(ni) else { return false }
+    tbl.next_hops.contains(index)
+}
+
+priv fn has_next_hop_group(s: AftStore, ni: str, id: u64) -> bool {
+    let .Some(tbl) = s.vrfs.get_view(ni) else { return false }
+    tbl.next_hop_groups.contains(id)
+}
+
+priv fn nh_is_referenced(s: AftStore, ni: str, nh_index: u64) -> bool {
+    let .Some(tbl) = s.vrfs.get_view(ni) else { return false }
+    let groups: Vec<NextHopGroup> = tbl.next_hop_groups.values()
+    for i in 0..groups.len() {
+        for j in 0..groups[i].next_hops.len() {
+            if groups[i].next_hops[j].index == nh_index {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn nhg_is_referenced(s: AftStore, target_ni: str, nhg_id: u64) -> bool {
+    let names: Vec<str> = s.vrfs.keys()
+    for i in 0..names.len() {
+        let src_ni: str = names[i]
+        let .Some(tbl) = s.vrfs.get_view(src_ni) else { continue }
+
+        let v4s: Vec<Ipv4Entry> = tbl.ipv4.values()
+        for k in 0..v4s.len() {
+            if v4s[k].next_hop_group == .Some(nhg_id) {
+                let ref_ni: str = v4s[k].next_hop_group_network_instance ?? src_ni
+                if ref_ni == target_ni { return true }
+            }
+        }
+
+        let v6s: Vec<Ipv6Entry> = tbl.ipv6.values()
+        for k in 0..v6s.len() {
+            if v6s[k].next_hop_group == .Some(nhg_id) {
+                let ref_ni: str = v6s[k].next_hop_group_network_instance ?? src_ni
+                if ref_ni == target_ni { return true }
+            }
+        }
+
+        let mpls_list: Vec<MplsEntry> = tbl.mpls.values()
+        for k in 0..mpls_list.len() {
+            if mpls_list[k].next_hop_group == .Some(nhg_id) {
+                let ref_ni: str = mpls_list[k].next_hop_group_network_instance ?? src_ni
+                if ref_ni == target_ni { return true }
+            }
+        }
+
+        let macs: Vec<MacEntry> = tbl.mac.values()
+        for k in 0..macs.len() {
+            if macs[k].next_hop_group == .Some(nhg_id) {
+                let ref_ni: str = macs[k].next_hop_group_network_instance ?? src_ni
+                if ref_ni == target_ni { return true }
+            }
+        }
+
+        if src_ni == target_ni {
+            let groups: Vec<NextHopGroup> = tbl.next_hop_groups.values()
+            for k in 0..groups.len() {
+                if groups[k].backup_next_hop_group == .Some(nhg_id) {
+                    return true
+                }
+            }
+            if tbl.backup_activations.contains(nhg_id) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Reports whether the entry keyed by `(ni, payload)` currently exists in `s`.
+pub fn AftStore.contains_entry(s: AftStore, ni: str, payload: AftPayload) -> bool {
+    let .Some(tbl) = s.vrfs.get_view(ni) else { return false }
+    match payload {
+        .NextHop(nh) => tbl.next_hops.contains(nh.index),
+        .NextHopGroup(nhg) => tbl.next_hop_groups.contains(nhg.id),
+        .Ipv4(v4) => tbl.ipv4.contains(v4.prefix),
+        .Ipv6(v6) => tbl.ipv6.contains(v6.prefix),
+        .Mpls(m) => tbl.mpls.contains(m.label),
+        .Mac(mac) => tbl.mac.contains(mac.mac_address),
+        .BackupActivation(ba) => tbl.backup_activations.contains(ba.next_hop_group),
+    }
+}
+
+/// Deletes the entry keyed by `(ni, payload)` if it is not referenced by any other entry.
+///
+/// Returns `true` if the entry was deleted (or already absent), or `false` if retained because
+/// another entry still references it.
+pub fn AftStore.delete_entry_if_unreferenced(mut s: AftStore, ni: str, payload: AftPayload) -> bool {
+    match payload {
+        .NextHop(nh) => {
+            if nh_is_referenced(s, ni, nh.index) { return false }
+            if s.vrfs.remove(ni) is .Some(tbl) {
+                let _ = tbl.next_hops.remove(nh.index)
+                s.vrfs.insert(ni.clone(), move tbl)
+            }
+            true
+        },
+        .NextHopGroup(nhg) => {
+            if nhg_is_referenced(s, ni, nhg.id) { return false }
+            if s.vrfs.remove(ni) is .Some(tbl) {
+                let _ = tbl.next_hop_groups.remove(nhg.id)
+                s.vrfs.insert(ni.clone(), move tbl)
+            }
+            true
+        },
+        .Ipv4(v4) => {
+            if s.vrfs.remove(ni) is .Some(tbl) {
+                let _ = tbl.ipv4.remove(v4.prefix)
+                s.vrfs.insert(ni.clone(), move tbl)
+            }
+            true
+        },
+        .Ipv6(v6) => {
+            if s.vrfs.remove(ni) is .Some(tbl) {
+                let _ = tbl.ipv6.remove(v6.prefix)
+                s.vrfs.insert(ni.clone(), move tbl)
+            }
+            true
+        },
+        .Mpls(m) => {
+            if s.vrfs.remove(ni) is .Some(tbl) {
+                let _ = tbl.mpls.remove(m.label)
+                s.vrfs.insert(ni.clone(), move tbl)
+            }
+            true
+        },
+        .Mac(mac) => {
+            if s.vrfs.remove(ni) is .Some(tbl) {
+                let _ = tbl.mac.remove(mac.mac_address)
+                s.vrfs.insert(ni.clone(), move tbl)
+            }
+            true
+        },
+        .BackupActivation(ba) => {
+            if s.vrfs.remove(ni) is .Some(tbl) {
+                let _ = tbl.backup_activations.remove(ba.next_hop_group)
+                s.vrfs.insert(ni.clone(), move tbl)
+            }
+            true
+        },
+    }
+}
+
+priv fn validate_backup_nhg_acyclic(s: AftStore, ni: str, nhg_id: u64, backup_id: u64) fails { Error } {
+    if backup_id == nhg_id {
+        fail .InvalidOperation {
+            detail: msg_with_u64("NextHopGroup ", nhg_id, " cannot reference itself as backup_next_hop_group"),
+        }
+    }
+    let .Some(tbl) = s.vrfs.get_view(ni) else {
+        let msg: str = msg_with_u64("NextHopGroup ", nhg_id, " references missing backup NextHopGroup ")
+        msg.push(std.text.show(backup_id))
+        fail .InvalidOperation { detail: msg }
+    }
+    if !tbl.next_hop_groups.contains(backup_id) {
+        let msg: str = msg_with_u64("NextHopGroup ", nhg_id, " references missing backup NextHopGroup ")
+        msg.push(std.text.show(backup_id))
+        fail .InvalidOperation { detail: msg }
+    }
+    let visited: std.OrderedMap<u64, bool> = std.OrderedMap.new()
+    let max_hops: u64 = tbl.next_hop_groups.len() + 1u64
+    let cur: u64 = backup_id
+    let steps: u64 = 0u64
+    while steps < max_hops {
+        if cur == nhg_id {
+            fail .InvalidOperation {
+                detail: msg_with_u64("NextHopGroup ", nhg_id, " backup_next_hop_group chain creates a cycle"),
+            }
+        }
+        if visited.contains(cur) {
+            fail .InvalidOperation {
+                detail: msg_with_u64("NextHopGroup ", nhg_id, " backup_next_hop_group chain contains a cycle"),
+            }
+        }
+        visited.insert(cur, true)
+        let next_opt: Option<u64> = match tbl.next_hop_groups.get_view(cur) {
+            .Some(g) => g.backup_next_hop_group,
+            .None => .None,
+        }
+        let .Some(next_id) = next_opt else { break }
+        cur = next_id
+        steps += 1u64
+    }
+}
+
+priv fn resolve_nhg_target_ni(default_ni: str, override_ni: Option<str>) -> str fails { Error } {
+    match override_ni {
+        .None => default_ni.clone(),
+        .Some(ni) => {
+            if ni.is_empty() {
+                fail .InvalidOperation { detail: "next_hop_group_network_instance must be non-empty when present" }
+            }
+            ni.clone()
+        },
+    }
+}
+
+priv fn msg_with_u64(prefix: str, n: u64, suffix: str) -> str {
+    let out: str = prefix.clone()
+    out.push(std.text.show(n))
+    out.push(suffix)
+    out
+}
+
+priv fn msg_with_str(prefix: str, val: str, suffix: str) -> str {
+    let out: str = prefix.clone()
+    out.push(val)
+    out.push(suffix)
+    out
+}
+
+priv fn validate_nhg_ref(
+    s: AftStore,
+    default_ni: str,
+    nhg_id: Option<u64>,
+    nhg_ni: Option<str>,
+) fails { Error } {
+    let .Some(id) = nhg_id else { return }
+    let target_ni: str = resolve_nhg_target_ni(default_ni, nhg_ni)?
+    if !has_next_hop_group(s, target_ni, id) {
+        let msg: str = msg_with_u64("referenced NextHopGroup ", id, " does not exist in network_instance '")
+        msg.push(target_ni)
+        msg.push("'")
+        fail .InvalidOperation { detail: msg }
+    }
+}
+
+priv fn success_status(ack_type: AckType) -> AftStatus {
+    match ack_type {
+        .RibAndFibAck => .FibProgrammed,
+        .RibAck | .Unknown(_) => .RibProgrammed,
+    }
+}
+
+priv fn failed_result(id: u64, timestamp_ns: i64, msg: str) -> AftResult {
+    AftResult {
+        id,
+        status: .Failed,
+        timestamp_ns,
+        error_details: .Some(AftErrorDetails { error_message: msg.clone() }),
+    }
+}
+
+priv fn apply_operation_inner(mut s: AftStore, op: AftOperation) fails { Error } {
+    if op.network_instance.is_empty() {
+        fail .InvalidOperation { detail: "AFTOperation.network_instance must be non-empty" }
+    }
+    let .Some(payload) = op.entry else {
+        fail .InvalidOperation { detail: "AFTOperation.entry must be specified" }
+    }
+    if op.op is .Invalid | .Unknown(_) {
+        fail .InvalidOperation { detail: "AFTOperation.op must be ADD, REPLACE, or DELETE" }
+    }
+    let ni: str = op.network_instance
+
+    match payload {
+        .NextHop(nh) => match op.op {
+            .Add => {
+                ensure_vrf(mut s, ni)
+                let tbl: VrfAft = s.vrfs.remove(ni) ?? VrfAft.new()
+                tbl.next_hops.insert(nh.index, nh.clone())
+                s.vrfs.insert(ni.clone(), move tbl)
+            },
+            .Replace => {
+                if !has_next_hop(s, ni, nh.index) {
+                    fail .InvalidOperation {
+                        detail: msg_with_u64("cannot REPLACE non-existent NextHop ", nh.index, ""),
+                    }
+                }
+                let tbl: VrfAft = s.vrfs.remove(ni) ?? VrfAft.new()
+                tbl.next_hops.insert(nh.index, nh.clone())
+                s.vrfs.insert(ni.clone(), move tbl)
+            },
+            .Delete => {
+                if nh_is_referenced(s, ni, nh.index) {
+                    fail .InvalidOperation {
+                        detail: msg_with_u64("cannot DELETE NextHop ", nh.index, ": still referenced by a NextHopGroup"),
+                    }
+                }
+                if s.vrfs.remove(ni) is .Some(tbl) {
+                    let _ = tbl.next_hops.remove(nh.index)
+                    s.vrfs.insert(ni.clone(), move tbl)
+                }
+            },
+            _ => (),
+        },
+
+        .NextHopGroup(nhg) => match op.op {
+            .Add | .Replace => {
+                if op.op == .Replace && !has_next_hop_group(s, ni, nhg.id) {
+                    fail .InvalidOperation {
+                        detail: msg_with_u64("cannot REPLACE non-existent NextHopGroup ", nhg.id, ""),
+                    }
+                }
+                for i in 0..nhg.next_hops.len() {
+                    let nh_idx: u64 = nhg.next_hops[i].index
+                    if !has_next_hop(s, ni, nh_idx) {
+                        let msg: str = msg_with_u64("NextHopGroup ", nhg.id, " references missing NextHop ")
+                        msg.push(std.text.show(nh_idx))
+                        fail .InvalidOperation { detail: msg }
+                    }
+                }
+                if nhg.backup_next_hop_group is .Some(backup_id) {
+                    validate_backup_nhg_acyclic(s, ni, nhg.id, backup_id)?
+                }
+                ensure_vrf(mut s, ni)
+                let tbl: VrfAft = s.vrfs.remove(ni) ?? VrfAft.new()
+                tbl.next_hop_groups.insert(nhg.id, nhg.clone())
+                s.vrfs.insert(ni.clone(), move tbl)
+            },
+            .Delete => {
+                if nhg_is_referenced(s, ni, nhg.id) {
+                    fail .InvalidOperation {
+                        detail: msg_with_u64("cannot DELETE NextHopGroup ", nhg.id, ": still referenced"),
+                    }
+                }
+                if s.vrfs.remove(ni) is .Some(tbl) {
+                    let _ = tbl.next_hop_groups.remove(nhg.id)
+                    s.vrfs.insert(ni.clone(), move tbl)
+                }
+            },
+            _ => (),
+        },
+
+        .Ipv4(v4) => match op.op {
+            .Add | .Replace => {
+                if v4.prefix.is_empty() {
+                    fail .InvalidOperation { detail: "Ipv4Entry.prefix must be non-empty" }
+                }
+                validate_nhg_ref(s, ni, v4.next_hop_group, v4.next_hop_group_network_instance)?
+                if op.op == .Replace {
+                    let exists: bool = match s.vrfs.get_view(ni) {
+                        .Some(tbl) => tbl.ipv4.contains(v4.prefix),
+                        .None => false,
+                    }
+                    if !exists {
+                        fail .InvalidOperation {
+                            detail: msg_with_str("cannot REPLACE non-existent Ipv4Entry '", v4.prefix, "'"),
+                        }
+                    }
+                }
+                ensure_vrf(mut s, ni)
+                let tbl: VrfAft = s.vrfs.remove(ni) ?? VrfAft.new()
+                tbl.ipv4.insert(v4.prefix.clone(), v4.clone())
+                s.vrfs.insert(ni.clone(), move tbl)
+            },
+            .Delete => {
+                if v4.prefix.is_empty() {
+                    fail .InvalidOperation { detail: "Ipv4Entry.prefix must be non-empty" }
+                }
+                if s.vrfs.remove(ni) is .Some(tbl) {
+                    let _ = tbl.ipv4.remove(v4.prefix)
+                    s.vrfs.insert(ni.clone(), move tbl)
+                }
+            },
+            _ => (),
+        },
+
+        .Ipv6(v6) => match op.op {
+            .Add | .Replace => {
+                if v6.prefix.is_empty() {
+                    fail .InvalidOperation { detail: "Ipv6Entry.prefix must be non-empty" }
+                }
+                validate_nhg_ref(s, ni, v6.next_hop_group, v6.next_hop_group_network_instance)?
+                if op.op == .Replace {
+                    let exists: bool = match s.vrfs.get_view(ni) {
+                        .Some(tbl) => tbl.ipv6.contains(v6.prefix),
+                        .None => false,
+                    }
+                    if !exists {
+                        fail .InvalidOperation {
+                            detail: msg_with_str("cannot REPLACE non-existent Ipv6Entry '", v6.prefix, "'"),
+                        }
+                    }
+                }
+                ensure_vrf(mut s, ni)
+                let tbl: VrfAft = s.vrfs.remove(ni) ?? VrfAft.new()
+                tbl.ipv6.insert(v6.prefix.clone(), v6.clone())
+                s.vrfs.insert(ni.clone(), move tbl)
+            },
+            .Delete => {
+                if v6.prefix.is_empty() {
+                    fail .InvalidOperation { detail: "Ipv6Entry.prefix must be non-empty" }
+                }
+                if s.vrfs.remove(ni) is .Some(tbl) {
+                    let _ = tbl.ipv6.remove(v6.prefix)
+                    s.vrfs.insert(ni.clone(), move tbl)
+                }
+            },
+            _ => (),
+        },
+
+        .Mpls(m) => match op.op {
+            .Add | .Replace => {
+                validate_nhg_ref(s, ni, m.next_hop_group, m.next_hop_group_network_instance)?
+                if op.op == .Replace {
+                    let exists: bool = match s.vrfs.get_view(ni) {
+                        .Some(tbl) => tbl.mpls.contains(m.label),
+                        .None => false,
+                    }
+                    if !exists {
+                        fail .InvalidOperation { detail: "cannot REPLACE non-existent MplsEntry" }
+                    }
+                }
+                ensure_vrf(mut s, ni)
+                let tbl: VrfAft = s.vrfs.remove(ni) ?? VrfAft.new()
+                tbl.mpls.insert(m.label, m.clone())
+                s.vrfs.insert(ni.clone(), move tbl)
+            },
+            .Delete => {
+                if s.vrfs.remove(ni) is .Some(tbl) {
+                    let _ = tbl.mpls.remove(m.label)
+                    s.vrfs.insert(ni.clone(), move tbl)
+                }
+            },
+            _ => (),
+        },
+
+        .Mac(mac) => match op.op {
+            .Add | .Replace => {
+                if mac.mac_address.is_empty() {
+                    fail .InvalidOperation { detail: "MacEntry.mac_address must be non-empty" }
+                }
+                validate_nhg_ref(s, ni, mac.next_hop_group, mac.next_hop_group_network_instance)?
+                if op.op == .Replace {
+                    let exists: bool = match s.vrfs.get_view(ni) {
+                        .Some(tbl) => tbl.mac.contains(mac.mac_address),
+                        .None => false,
+                    }
+                    if !exists {
+                        fail .InvalidOperation {
+                            detail: msg_with_str("cannot REPLACE non-existent MacEntry '", mac.mac_address, "'"),
+                        }
+                    }
+                }
+                ensure_vrf(mut s, ni)
+                let tbl: VrfAft = s.vrfs.remove(ni) ?? VrfAft.new()
+                tbl.mac.insert(mac.mac_address.clone(), mac.clone())
+                s.vrfs.insert(ni.clone(), move tbl)
+            },
+            .Delete => {
+                if mac.mac_address.is_empty() {
+                    fail .InvalidOperation { detail: "MacEntry.mac_address must be non-empty" }
+                }
+                if s.vrfs.remove(ni) is .Some(tbl) {
+                    let _ = tbl.mac.remove(mac.mac_address)
+                    s.vrfs.insert(ni.clone(), move tbl)
+                }
+            },
+            _ => (),
+        },
+
+        .BackupActivation(ba) => match op.op {
+            .Add | .Replace => {
+                if !has_next_hop_group(s, ni, ba.next_hop_group) {
+                    fail .InvalidOperation {
+                        detail: msg_with_u64("BackupActivation references missing NextHopGroup ", ba.next_hop_group, ""),
+                    }
+                }
+                if op.op == .Replace {
+                    let exists: bool = match s.vrfs.get_view(ni) {
+                        .Some(tbl) => tbl.backup_activations.contains(ba.next_hop_group),
+                        .None => false,
+                    }
+                    if !exists {
+                        fail .InvalidOperation {
+                            detail: msg_with_u64("cannot REPLACE non-existent BackupActivation ", ba.next_hop_group, ""),
+                        }
+                    }
+                }
+                ensure_vrf(mut s, ni)
+                let tbl: VrfAft = s.vrfs.remove(ni) ?? VrfAft.new()
+                tbl.backup_activations.insert(ba.next_hop_group, ba)
+                s.vrfs.insert(ni.clone(), move tbl)
+            },
+            .Delete => {
+                if s.vrfs.remove(ni) is .Some(tbl) {
+                    let _ = tbl.backup_activations.remove(ba.next_hop_group)
+                    s.vrfs.insert(ni.clone(), move tbl)
+                }
+            },
+            _ => (),
+        },
+    }
+}
+
+/// Applies one [[AftOperation]] against `s` and returns its in-band [[AftResult]].
+pub fn AftStore.apply_operation(
+    mut s: AftStore,
+    op: AftOperation,
+    ack_type: AckType,
+    timestamp_ns: i64,
+) -> AftResult {
+    let op_id: u64 = op.id
+    let applied: Result<(), Error> = try {
+        apply_operation_inner(mut s, op)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match applied {
+        .Ok(_) => AftResult {
+            id: op_id,
+            status: success_status(ack_type),
+            timestamp_ns,
+            error_details: .None,
+        },
+        .Err(e) => {
+            let msg: str = match e {
+                .InvalidOperation { detail } => detail,
+                .Election { detail } => detail,
+                .Proto { detail } => detail,
+                .Grpc { message, .. } => message,
+            }
+            failed_result(op_id, timestamp_ns, msg)
+        },
+    }
+}
+
+priv fn collect_vrf_entries(
+    ni: str,
+    tbl: view VrfAft,
+    aft: AftType,
+    rib_status: EntryStatus,
+    fib_status: EntryStatus,
+    mut out: Vec<AftEntry>,
+) {
+    if aft == .All || aft == .NextHop {
+        let nhs: Vec<NextHop> = tbl.next_hops.values()
+        for i in 0..nhs.len() {
+            out.push(AftEntry {
+                network_instance: ni.clone(),
+                entry: .NextHop(nhs[i].clone()),
+                rib_status,
+                fib_status,
+            })
+        }
+    }
+    if aft == .All || aft == .NextHopGroup {
+        let nhgs: Vec<NextHopGroup> = tbl.next_hop_groups.values()
+        for i in 0..nhgs.len() {
+            out.push(AftEntry {
+                network_instance: ni.clone(),
+                entry: .NextHopGroup(nhgs[i].clone()),
+                rib_status,
+                fib_status,
+            })
+        }
+    }
+    if aft == .All || aft == .Ipv4 {
+        let v4s: Vec<Ipv4Entry> = tbl.ipv4.values()
+        for i in 0..v4s.len() {
+            out.push(AftEntry {
+                network_instance: ni.clone(),
+                entry: .Ipv4(v4s[i].clone()),
+                rib_status,
+                fib_status,
+            })
+        }
+    }
+    if aft == .All || aft == .Ipv6 {
+        let v6s: Vec<Ipv6Entry> = tbl.ipv6.values()
+        for i in 0..v6s.len() {
+            out.push(AftEntry {
+                network_instance: ni.clone(),
+                entry: .Ipv6(v6s[i].clone()),
+                rib_status,
+                fib_status,
+            })
+        }
+    }
+    if aft == .All || aft == .Mpls {
+        let mpls_list: Vec<MplsEntry> = tbl.mpls.values()
+        for i in 0..mpls_list.len() {
+            out.push(AftEntry {
+                network_instance: ni.clone(),
+                entry: .Mpls(mpls_list[i].clone()),
+                rib_status,
+                fib_status,
+            })
+        }
+    }
+    if aft == .All || aft == .Mac {
+        let macs: Vec<MacEntry> = tbl.mac.values()
+        for i in 0..macs.len() {
+            out.push(AftEntry {
+                network_instance: ni.clone(),
+                entry: .Mac(macs[i].clone()),
+                rib_status,
+                fib_status,
+            })
+        }
+    }
+    if aft == .All || aft == .BackupActivate {
+        let bas: Vec<BackupActivation> = tbl.backup_activations.values()
+        for i in 0..bas.len() {
+            out.push(AftEntry {
+                network_instance: ni.clone(),
+                entry: .BackupActivation(bas[i]),
+                rib_status,
+                fib_status,
+            })
+        }
+    }
+}
+
+/// Returns all installed [[AftEntry]] items matching `req`, ordered in dependency order
+/// (`NextHop` -> `NextHopGroup` -> `Ipv4` -> `Ipv6` -> `Mpls` -> `Mac` -> `BackupActivation`).
+pub fn AftStore.get(s: AftStore, req: GetRequest, ack_type: AckType) -> Vec<AftEntry> fails { Error } {
+    if req.aft == .PolicyForwarding {
+        fail .Grpc { code: .Unimplemented, message: "PolicyForwarding AFT is not implemented" }
+    }
+    if req.aft is .Invalid | .Unknown(_) {
+        fail .InvalidOperation { detail: "GetRequest.aft must be a valid AFTType" }
+    }
+    let rib_status: EntryStatus = .Programmed
+    let fib_status: EntryStatus = match ack_type {
+        .RibAndFibAck => .Programmed,
+        .RibAck | .Unknown(_) => .Unavailable,
+    }
+    let out: Vec<AftEntry> = []
+    match req.network_instance {
+        .Unspecified => fail .InvalidOperation { detail: "GetRequest.network_instance must be specified" },
+        .All => {
+            let names: Vec<str> = s.vrfs.keys()
+            for i in 0..names.len() {
+                if s.vrfs.get_view(names[i]) is .Some(tbl) {
+                    collect_vrf_entries(names[i], tbl, req.aft, rib_status, fib_status, mut out)
+                }
+            }
+        },
+        .Name(ni) => {
+            if ni.is_empty() {
+                fail .InvalidOperation { detail: "GetRequest.network_instance.name must be non-empty" }
+            }
+            if s.vrfs.get_view(ni) is .Some(tbl) {
+                collect_vrf_entries(ni, tbl, req.aft, rib_status, fib_status, mut out)
+            }
+        },
+    }
+    out
+}
+
+priv fn collect_external_nhg_refs(s: AftStore, target_ni: str) -> std.OrderedMap<u64, bool> {
+    let keep: std.OrderedMap<u64, bool> = std.OrderedMap.new()
+    let names: Vec<str> = s.vrfs.keys()
+    for i in 0..names.len() {
+        let src_ni: str = names[i]
+        if src_ni == target_ni { continue }
+        let .Some(tbl) = s.vrfs.get_view(src_ni) else { continue }
+
+        let v4s: Vec<Ipv4Entry> = tbl.ipv4.values()
+        for k in 0..v4s.len() {
+            if v4s[k].next_hop_group is .Some(id)
+                && v4s[k].next_hop_group_network_instance is .Some(ref_ni)
+                && ref_ni == target_ni {
+                keep.insert(id, true)
+            }
+        }
+        let v6s: Vec<Ipv6Entry> = tbl.ipv6.values()
+        for k in 0..v6s.len() {
+            if v6s[k].next_hop_group is .Some(id)
+                && v6s[k].next_hop_group_network_instance is .Some(ref_ni)
+                && ref_ni == target_ni {
+                keep.insert(id, true)
+            }
+        }
+        let mpls_list: Vec<MplsEntry> = tbl.mpls.values()
+        for k in 0..mpls_list.len() {
+            if mpls_list[k].next_hop_group is .Some(id)
+                && mpls_list[k].next_hop_group_network_instance is .Some(ref_ni)
+                && ref_ni == target_ni {
+                keep.insert(id, true)
+            }
+        }
+        let macs: Vec<MacEntry> = tbl.mac.values()
+        for k in 0..macs.len() {
+            if macs[k].next_hop_group is .Some(id)
+                && macs[k].next_hop_group_network_instance is .Some(ref_ni)
+                && ref_ni == target_ni {
+                keep.insert(id, true)
+            }
+        }
+    }
+    keep
+}
+
+/// Flushes entries matching `target`, preserving cross-VRF referenced `NextHopGroup` / `NextHop`
+/// entries and reporting `FlushResult.NonZeroReferenceRemain` when any remain.
+pub fn AftStore.flush(
+    mut s: AftStore,
+    target: NetworkInstanceFilter,
+    timestamp_ns: i64,
+) -> FlushResponse fails { FlushResponseError } {
+    match target {
+        .Unspecified => fail FlushResponseError { status: .UnspecifiedNetworkInstance },
+        .All => {
+            s.clear()
+            FlushResponse { timestamp_ns, result: .Ok }
+        },
+        .Name(ni) => {
+            if ni.is_empty() {
+                fail FlushResponseError { status: .InvalidNetworkInstance }
+            }
+            if !s.vrfs.contains(ni) {
+                fail FlushResponseError { status: .NoSuchNetworkInstance }
+            }
+            let keep_nhg: std.OrderedMap<u64, bool> = collect_external_nhg_refs(s, ni)
+            let .Some(old_tbl) = s.vrfs.remove(ni) else {
+                fail FlushResponseError { status: .NoSuchNetworkInstance }
+            }
+
+            // Transitive closure over backup_next_hop_group links inside `ni`.
+            let changed: bool = true
+            while changed {
+                changed = false
+                let ids: Vec<u64> = keep_nhg.keys()
+                for i in 0..ids.len() {
+                    if old_tbl.next_hop_groups.get_view(ids[i]) is .Some(g) {
+                        if g.backup_next_hop_group is .Some(bid) && !keep_nhg.contains(bid) {
+                            keep_nhg.insert(bid, true)
+                            changed = true
+                        }
+                    }
+                }
+            }
+
+            let new_tbl: VrfAft = VrfAft.new()
+            let kept_ids: Vec<u64> = keep_nhg.keys()
+            for i in 0..kept_ids.len() {
+                let gid: u64 = kept_ids[i]
+                if old_tbl.next_hop_groups.get_cloned(gid) is .Some(g) {
+                    for j in 0..g.next_hops.len() {
+                        let nh_idx: u64 = g.next_hops[j].index
+                        if old_tbl.next_hops.get_cloned(nh_idx) is .Some(nh) {
+                            new_tbl.next_hops.insert(nh_idx, move nh)
+                        }
+                    }
+                    new_tbl.next_hop_groups.insert(gid, move g)
+                }
+            }
+            let remaining: u64 = new_tbl.entry_count()
+            s.vrfs.insert(ni.clone(), move new_tbl)
+
+            if remaining > 0u64 {
+                FlushResponse { timestamp_ns, result: .NonZeroReferenceRemain }
+            } else {
+                FlushResponse { timestamp_ns, result: .Ok }
+            }
+        },
+    }
+}

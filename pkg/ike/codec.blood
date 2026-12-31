@@ -1,0 +1,846 @@
+/// IKEv2 wire encoder/decoder (RFC 7296 §3.1–§3.16), NAT-T UDP/4500 Non-ESP framing
+/// (RFC 7296 §2.23, RFC 3948), and NAT-D SHA-1 hash calculation (`namespace net.ike`).
+/// Zero FFI, zero `std.Unsafe`.
+namespace net.ike
+
+// --- Big-endian cursor readers ---
+
+priv fn read_u16_be(buf: [u8], off: u64) -> u16 fails { Error } {
+    if off + 2u64 > buf.len() { fail .Truncated }
+    (buf[off].to_u16() << 8u16) | buf[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(buf: [u8], off: u64) -> u32 fails { Error } {
+    if off + 4u64 > buf.len() { fail .Truncated }
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+priv fn read_spi8(buf: [u8], off: u64) -> [u8; 8] fails { Error } {
+    if off + 8u64 > buf.len() { fail .Truncated }
+    let out: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 {
+        out[i] = buf[off + i]
+    }
+    out
+}
+
+// --- Header encode/decode ---
+
+/// Appends the 28-byte IKEv2 [[Header]] into `out`.
+pub fn encode_header_into(h: Header, mut out: std.bytes.Bytes) {
+    out.push_bytes(h.initiator_spi)
+    out.push_bytes(h.responder_spi)
+    out.push_byte(h.next_payload)
+    out.push_byte(h.version)
+    out.push_byte(h.exchange_type.to_u8())
+    out.push_byte(h.flags.to_u8())
+    out.push_u32_be(h.message_id)
+    out.push_u32_be(h.length)
+}
+
+/// Decodes a 28-byte IKEv2 [[Header]] from the start of `raw` with strict version and length checks.
+pub fn decode_header(raw: [u8]) -> Header fails { Error } {
+    if raw.len() < HEADER_LEN { fail .Truncated }
+    let initiator_spi: [u8; 8] = read_spi8(raw, 0u64)?
+    let responder_spi: [u8; 8] = read_spi8(raw, 8u64)?
+    let next_payload: u8 = raw[16]
+    let version: u8 = raw[17]
+    let major: u8 = version >> 4u8
+    if major != 2u8 {
+        fail .InvalidMajorVersion { version }
+    }
+    let exchange_type: ExchangeType = ExchangeType.from_u8(raw[18])?
+    let flags: Flags = Flags.from_u8(raw[19])
+    let message_id: u32 = read_u32_be(raw, 20u64)?
+    let length: u32 = read_u32_be(raw, 24u64)?
+    let len_u64: u64 = length.to_u64()
+    if len_u64 < HEADER_LEN {
+        fail .Malformed { detail: "header length smaller than 28 bytes" }
+    }
+    if len_u64 > MAX_MESSAGE_BYTES {
+        fail .MessageTooLarge { len: len_u64 }
+    }
+    if len_u64 > raw.len() {
+        fail .Truncated
+    }
+    if len_u64 != raw.len() {
+        fail .Malformed { detail: "trailing bytes after IKE message length" }
+    }
+    Header {
+        initiator_spi,
+        responder_spi,
+        next_payload,
+        version,
+        exchange_type,
+        flags,
+        message_id,
+        length,
+    }
+}
+
+// --- Payload body encoders ---
+
+priv fn encode_sa_body(sa: SaPayload, mut out: std.bytes.Bytes) fails { Error } {
+    if sa.proposals.is_empty() {
+        fail .Malformed { detail: "SA payload must contain at least one proposal" }
+    }
+    if sa.proposals.len() > MAX_PROPOSALS {
+        fail .TooManyItems { detail: "too many SA proposals" }
+    }
+    for i in 0..sa.proposals.len() {
+        let p: Proposal = sa.proposals[i]
+        if p.spi.len() > 255u64 {
+            fail .Malformed { detail: "proposal SPI exceeds 255 bytes" }
+        }
+        if p.transforms.len() > MAX_TRANSFORMS || p.transforms.len() > 255u64 {
+            fail .TooManyItems { detail: "too many proposal transforms" }
+        }
+        let prop_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let last_prop: u8 = if i + 1u64 < sa.proposals.len() { 2u8 } else { 0u8 }
+        prop_buf.push_byte(last_prop)
+        prop_buf.push_byte(0u8)
+        prop_buf.push_u16_be(0u16)
+        prop_buf.push_byte(p.proposal_num)
+        prop_buf.push_byte(p.protocol_id.to_u8())
+        prop_buf.push_byte(p.spi.len().to_u8())
+        prop_buf.push_byte(p.transforms.len().to_u8())
+        prop_buf.push_bytes(p.spi.view_of())
+
+        for j in 0..p.transforms.len() {
+            let t: Transform = p.transforms[j]
+            if t.attributes.len() > MAX_ATTRIBUTES {
+                fail .TooManyItems { detail: "too many transform attributes" }
+            }
+            let t_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let last_t: u8 = if j + 1u64 < p.transforms.len() { 3u8 } else { 0u8 }
+            t_buf.push_byte(last_t)
+            t_buf.push_byte(0u8)
+            t_buf.push_u16_be(0u16)
+            t_buf.push_byte(t.transform_type.to_u8())
+            t_buf.push_byte(0u8)
+            t_buf.push_u16_be(t.transform_id)
+
+            for k in 0..t.attributes.len() {
+                let a: TransformAttribute = t.attributes[k]
+                if a.attr_type > 0x7FFFu16 {
+                    fail .Malformed { detail: "transform attribute type exceeds 15 bits" }
+                }
+                match a.format {
+                    .Tv => {
+                        if a.value.len() != 2u64 {
+                            fail .Malformed { detail: "TV transform attribute must be 2 bytes" }
+                        }
+                        t_buf.push_u16_be(0x8000u16 | a.attr_type)
+                        t_buf.push_bytes(a.value.view_of())
+                    },
+                    .Tlv => {
+                        if a.value.len() > 65_531u64 {
+                            fail .MessageTooLarge { len: a.value.len() }
+                        }
+                        t_buf.push_u16_be(a.attr_type)
+                        t_buf.push_u16_be(a.value.len().to_u16())
+                        t_buf.push_bytes(a.value.view_of())
+                    },
+                }
+            }
+            if t_buf.len() > 65_535u64 {
+                fail .MessageTooLarge { len: t_buf.len() }
+            }
+            let t_len: u16 = t_buf.len().to_u16()
+            let t_mut: [u8] = t_buf.slice_mut(2u64, 4u64)
+            t_mut[0] = (t_len >> 8u16).to_u8()
+            t_mut[1] = (t_len & 0xFFu16).to_u8()
+            prop_buf.push_bytes(t_buf.view_of())
+        }
+
+        if prop_buf.len() > 65_535u64 {
+            fail .MessageTooLarge { len: prop_buf.len() }
+        }
+        let p_len: u16 = prop_buf.len().to_u16()
+        let p_mut: [u8] = prop_buf.slice_mut(2u64, 4u64)
+        p_mut[0] = (p_len >> 8u16).to_u8()
+        p_mut[1] = (p_len & 0xFFu16).to_u8()
+        out.push_bytes(prop_buf.view_of())
+    }
+}
+
+priv fn encode_ts_body(ts: TsPayload, mut out: std.bytes.Bytes) fails { Error } {
+    if ts.selectors.is_empty() {
+        fail .InvalidTrafficSelector { detail: "TS payload must contain at least one selector" }
+    }
+    if ts.selectors.len() > MAX_TRAFFIC_SELECTORS || ts.selectors.len() > 255u64 {
+        fail .TooManyItems { detail: "too many traffic selectors" }
+    }
+    out.push_byte(ts.selectors.len().to_u8())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    for i in 0..ts.selectors.len() {
+        let s: TrafficSelector = ts.selectors[i]
+        s.validate()?
+        let sel_len: u16 = (8u64 + 2u64 * s.ts_type.addr_len()).to_u16()
+        out.push_byte(s.ts_type.to_u8())
+        out.push_byte(s.ip_protocol)
+        out.push_u16_be(sel_len)
+        out.push_u16_be(s.start_port)
+        out.push_u16_be(s.end_port)
+        out.push_bytes(s.start_addr.view_of())
+        out.push_bytes(s.end_addr.view_of())
+    }
+}
+
+priv fn encode_cp_body(cp: CpPayload, mut out: std.bytes.Bytes) fails { Error } {
+    if cp.attributes.len() > MAX_CONFIG_ATTRS {
+        fail .TooManyItems { detail: "too many configuration attributes" }
+    }
+    out.push_byte(cp.cfg_type.to_u8())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    for i in 0..cp.attributes.len() {
+        let a: CfgAttribute = cp.attributes[i]
+        if a.attr_type > 0x7FFFu16 {
+            fail .Malformed { detail: "CP attribute type exceeds 15 bits" }
+        }
+        if a.value.len() > 65_531u64 {
+            fail .MessageTooLarge { len: a.value.len() }
+        }
+        out.push_u16_be(a.attr_type)
+        out.push_u16_be(a.value.len().to_u16())
+        out.push_bytes(a.value.view_of())
+    }
+}
+
+priv fn encode_payload_body(payload: Payload, mut out: std.bytes.Bytes) fails { Error } {
+    match payload {
+        .Sa(sa) => encode_sa_body(sa, mut out)?,
+        .Ke(ke) => {
+            out.push_u16_be(ke.dh_group)
+            out.push_u16_be(0u16)
+            out.push_bytes(ke.key_exchange_data.view_of())
+        },
+        .Idi(id) | .Idr(id) => {
+            match id.id_type {
+                .Ipv4Addr => {
+                    if id.data.len() != 4u64 {
+                        fail .Malformed { detail: "ID_IPV4_ADDR must be 4 bytes" }
+                    }
+                },
+                .Ipv6Addr => {
+                    if id.data.len() != 16u64 {
+                        fail .Malformed { detail: "ID_IPV6_ADDR must be 16 bytes" }
+                    }
+                },
+                _ => (),
+            }
+            out.push_byte(id.id_type.to_u8())
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_bytes(id.data.view_of())
+        },
+        .Cert(c) => {
+            out.push_byte(c.encoding.to_u8())
+            out.push_bytes(c.data.view_of())
+        },
+        .CertReq(cr) => {
+            out.push_byte(cr.encoding.to_u8())
+            out.push_bytes(cr.authority_data.view_of())
+        },
+        .Auth(a) => {
+            out.push_byte(a.method.to_u8())
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_bytes(a.data.view_of())
+        },
+        .Nonce(n) => {
+            if n.len() < MIN_NONCE_LEN || n.len() > MAX_NONCE_LEN {
+                fail .InvalidNonceLength { len: n.len() }
+            }
+            out.push_bytes(n.view_of())
+        },
+        .Notify(n) => {
+            if n.spi.len() > 255u64 {
+                fail .Malformed { detail: "Notify SPI exceeds 255 bytes" }
+            }
+            out.push_byte(n.protocol_id)
+            out.push_byte(n.spi.len().to_u8())
+            out.push_u16_be(n.notify_type)
+            out.push_bytes(n.spi.view_of())
+            out.push_bytes(n.data.view_of())
+        },
+        .Delete(d) => {
+            match d.protocol_id {
+                .Ike => {
+                    if d.spi_size != 0u8 || !d.spis.is_empty() {
+                        fail .Malformed { detail: "IKE Delete must have spi_size=0 and 0 SPIs" }
+                    }
+                },
+                .Ah | .Esp => {
+                    if d.spi_size != 4u8 {
+                        fail .Malformed { detail: "AH/ESP Delete must have spi_size=4" }
+                    }
+                },
+            }
+            if d.spis.len() > MAX_DELETE_SPIS {
+                fail .TooManyItems { detail: "too many Delete SPIs" }
+            }
+            out.push_byte(d.protocol_id.to_u8())
+            out.push_byte(d.spi_size)
+            out.push_u16_be(d.spis.len().to_u16())
+            for i in 0..d.spis.len() {
+                if d.spis[i].len() != d.spi_size.to_u64() {
+                    fail .Malformed { detail: "Delete SPI length mismatch" }
+                }
+                out.push_bytes(d.spis[i].view_of())
+            }
+        },
+        .VendorId(v) => out.push_bytes(v.view_of()),
+        .Tsi(ts) | .Tsr(ts) => encode_ts_body(ts, mut out)?,
+        .Sk(sk) => {
+            out.push_bytes(sk.iv.view_of())
+            out.push_bytes(sk.ciphertext_and_icv.view_of())
+        },
+        .Cp(cp) => encode_cp_body(cp, mut out)?,
+        .Eap(raw) => out.push_bytes(raw.view_of()),
+        .Unknown { data, .. } => out.push_bytes(data.view_of()),
+    }
+}
+
+/// Controls whether an `SK` (Encrypted and Authenticated, type 46) payload is permitted in a
+/// payload chain. Inner decrypted `SK` chains MUST pass `.ForbidSk` (RFC 7296 §3.14).
+@derive(std.Eq, std.Show, Copy)
+pub enum SkNesting {
+    /// Outer IKEv2 message chain: a single trailing `SK` payload is permitted.
+    AllowSk,
+    /// Inner `SK` plaintext chain: nested `SK` payloads are strictly forbidden.
+    ForbidSk,
+}
+
+/// Encodes a chain of [[PayloadEnvelope]] items into `out` and returns the first payload type byte
+/// (`PAYLOAD_NONE` if empty). Enforces RFC 7296 §3.14 that `SK` MUST be the last payload and
+/// rejects nested `SK` when `nesting` is `.ForbidSk`.
+pub fn encode_payload_chain(
+    payloads: [PayloadEnvelope],
+    nesting: SkNesting,
+    mut out: std.bytes.Bytes,
+) -> u8 fails { Error } {
+    if payloads.len() > MAX_PAYLOADS {
+        fail .TooManyItems { detail: "too many payloads" }
+    }
+    if payloads.is_empty() {
+        return PAYLOAD_NONE
+    }
+    let first_type: u8 = payloads[0].payload.payload_type()
+    for i in 0..payloads.len() {
+        let env: PayloadEnvelope = payloads[i]
+        let is_sk: bool = env.payload is .Sk(_)
+        if is_sk {
+            if nesting is .ForbidSk {
+                fail .Malformed { detail: "nested SK payload is forbidden" }
+            }
+            if i + 1u64 < payloads.len() {
+                fail .Malformed { detail: "SK payload must be the last payload in a message" }
+            }
+        }
+        let next_pt: u8 = match env.payload {
+            .Sk(sk) => sk.next_payload,
+            _ => {
+                if i + 1u64 < payloads.len() {
+                    payloads[i + 1u64].payload.payload_type()
+                } else {
+                    PAYLOAD_NONE
+                }
+            },
+        }
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_payload_body(env.payload, mut body)?
+        let total_len: u64 = GENERIC_PAYLOAD_HEADER_LEN + body.len()
+        if total_len > 65_535u64 {
+            fail .MessageTooLarge { len: total_len }
+        }
+        let flags_byte: u8 = if env.critical { 0x80u8 } else { 0u8 }
+        out.push_byte(next_pt)
+        out.push_byte(flags_byte)
+        out.push_u16_be(total_len.to_u16())
+        out.push_bytes(body.view_of())
+    }
+    first_type
+}
+
+/// Encodes a complete IKEv2 [[Message]], automatically linking `next_payload` fields and stamping
+/// the 28-byte header `next_payload` and total `length`.
+pub fn encode_message(msg: Message) -> Vec<u8> fails { Error } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first_np: u8 = encode_payload_chain(msg.payloads.view_of(), .AllowSk, mut body)?
+    let total_len: u64 = HEADER_LEN + body.len()
+    if total_len > MAX_MESSAGE_BYTES {
+        fail .MessageTooLarge { len: total_len }
+    }
+    let hdr: Header = Header {
+        initiator_spi: msg.header.initiator_spi,
+        responder_spi: msg.header.responder_spi,
+        next_payload: first_np,
+        version: VERSION_2,
+        exchange_type: msg.header.exchange_type,
+        flags: msg.header.flags,
+        message_id: msg.header.message_id,
+        length: total_len.to_u32(),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    encode_header_into(hdr, mut out)
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Payload body decoders ---
+
+priv fn decode_sa_body(body: [u8]) -> SaPayload fails { Error } {
+    if body.is_empty() {
+        fail .Malformed { detail: "empty SA payload" }
+    }
+    let proposals: Vec<Proposal> = []
+    let pos: u64 = 0u64
+    let expect_more: bool = true
+    while expect_more {
+        if proposals.len() >= MAX_PROPOSALS {
+            fail .TooManyItems { detail: "too many SA proposals" }
+        }
+        if pos + 8u64 > body.len() { fail .Truncated }
+        let last_sub: u8 = body[pos]
+        if last_sub != 0u8 && last_sub != 2u8 {
+            fail .Malformed { detail: "invalid Proposal last_substruc byte" }
+        }
+        let prop_len: u64 = read_u16_be(body, pos + 2u64)?.to_u64()
+        if prop_len < 8u64 || pos + prop_len > body.len() {
+            fail .Truncated
+        }
+        let proposal_num: u8 = body[pos + 4u64]
+        let protocol_id: ProtocolId = ProtocolId.from_u8(body[pos + 5u64])?
+        let spi_size: u64 = body[pos + 6u64].to_u64()
+        let num_transforms: u64 = body[pos + 7u64].to_u64()
+        let prop_end: u64 = pos + prop_len
+        if pos + 8u64 + spi_size > prop_end { fail .Truncated }
+        let spi: Vec<u8> = body[pos + 8u64..pos + 8u64 + spi_size].to_vec()
+        let t_pos: u64 = pos + 8u64 + spi_size
+        let t_rem: u64 = prop_end - t_pos
+        if num_transforms > MAX_TRANSFORMS {
+            fail .TooManyItems { detail: "too many transforms in proposal" }
+        }
+        if num_transforms > t_rem / 8u64 {
+            fail .Truncated
+        }
+        let transforms: Vec<Transform> = Vec.with_capacity(num_transforms)
+        for ti in 0..num_transforms {
+            if t_pos + 8u64 > prop_end { fail .Truncated }
+            let t_last: u8 = body[t_pos]
+            if ti + 1u64 < num_transforms {
+                if t_last != 3u8 {
+                    fail .Malformed { detail: "non-final transform must have last_substruc=3" }
+                }
+            } else {
+                if t_last != 0u8 {
+                    fail .Malformed { detail: "final transform must have last_substruc=0" }
+                }
+            }
+            let t_len: u64 = read_u16_be(body, t_pos + 2u64)?.to_u64()
+            if t_len < 8u64 || t_pos + t_len > prop_end {
+                fail .Truncated
+            }
+            let transform_type: TransformType = TransformType.from_u8(body[t_pos + 4u64])?
+            let transform_id: u16 = read_u16_be(body, t_pos + 6u64)?
+            let t_end: u64 = t_pos + t_len
+            let a_pos: u64 = t_pos + 8u64
+            let attrs: Vec<TransformAttribute> = []
+            while a_pos < t_end {
+                if attrs.len() >= MAX_ATTRIBUTES {
+                    fail .TooManyItems { detail: "too many transform attributes" }
+                }
+                if a_pos + 4u64 > t_end { fail .Truncated }
+                let af_type: u16 = read_u16_be(body, a_pos)?
+                let is_tv: bool = (af_type & 0x8000u16) != 0u16
+                let attr_type: u16 = af_type & 0x7FFFu16
+                if is_tv {
+                    let val: Vec<u8> = [body[a_pos + 2u64], body[a_pos + 3u64]]
+                    attrs.push(TransformAttribute {
+                        attr_type,
+                        format: .Tv,
+                        value: val,
+                    })
+                    a_pos += 4u64
+                } else {
+                    let alen: u64 = read_u16_be(body, a_pos + 2u64)?.to_u64()
+                    if a_pos + 4u64 + alen > t_end { fail .Truncated }
+                    let val: Vec<u8> = body[a_pos + 4u64..a_pos + 4u64 + alen].to_vec()
+                    attrs.push(TransformAttribute {
+                        attr_type,
+                        format: .Tlv,
+                        value: val,
+                    })
+                    a_pos += 4u64 + alen
+                }
+            }
+            transforms.push(Transform {
+                transform_type,
+                transform_id,
+                attributes: attrs,
+            })
+            t_pos = t_end
+        }
+        if t_pos != prop_end {
+            fail .Malformed { detail: "trailing bytes in SA proposal" }
+        }
+        proposals.push(Proposal {
+            proposal_num,
+            protocol_id,
+            spi,
+            transforms,
+        })
+        pos = prop_end
+        expect_more = last_sub == 2u8
+    }
+    if pos != body.len() {
+        fail .Malformed { detail: "trailing bytes in SA payload" }
+    }
+    SaPayload { proposals }
+}
+
+priv fn decode_ke_body(body: [u8]) -> KePayload fails { Error } {
+    if body.len() < 4u64 { fail .Truncated }
+    let dh_group: u16 = read_u16_be(body, 0u64)?
+    KePayload {
+        dh_group,
+        key_exchange_data: body[4u64..body.len()].to_vec(),
+    }
+}
+
+priv fn decode_id_body(body: [u8]) -> IdPayload fails { Error } {
+    if body.len() < 4u64 { fail .Truncated }
+    let id_type: IdType = IdType.from_u8(body[0])?
+    let data: Vec<u8> = body[4u64..body.len()].to_vec()
+    match id_type {
+        .Ipv4Addr => {
+            if data.len() != 4u64 {
+                fail .Malformed { detail: "ID_IPV4_ADDR length must be 4" }
+            }
+        },
+        .Ipv6Addr => {
+            if data.len() != 16u64 {
+                fail .Malformed { detail: "ID_IPV6_ADDR length must be 16" }
+            }
+        },
+        _ => (),
+    }
+    IdPayload { id_type, data }
+}
+
+priv fn decode_cert_body(body: [u8]) -> CertPayload fails { Error } {
+    if body.is_empty() { fail .Truncated }
+    CertPayload {
+        encoding: CertEncoding.from_u8(body[0]),
+        data: body[1u64..body.len()].to_vec(),
+    }
+}
+
+priv fn decode_certreq_body(body: [u8]) -> CertReqPayload fails { Error } {
+    if body.is_empty() { fail .Truncated }
+    CertReqPayload {
+        encoding: CertEncoding.from_u8(body[0]),
+        authority_data: body[1u64..body.len()].to_vec(),
+    }
+}
+
+priv fn decode_auth_body(body: [u8]) -> AuthPayload fails { Error } {
+    if body.len() < 4u64 { fail .Truncated }
+    AuthPayload {
+        method: AuthMethod.from_u8(body[0]),
+        data: body[4u64..body.len()].to_vec(),
+    }
+}
+
+priv fn decode_nonce_body(body: [u8]) -> Vec<u8> fails { Error } {
+    if body.len() < MIN_NONCE_LEN || body.len() > MAX_NONCE_LEN {
+        fail .InvalidNonceLength { len: body.len() }
+    }
+    body.to_vec()
+}
+
+priv fn decode_notify_body(body: [u8]) -> NotifyPayload fails { Error } {
+    if body.len() < 4u64 { fail .Truncated }
+    let protocol_id: u8 = body[0]
+    let spi_size: u64 = body[1].to_u64()
+    let notify_type: u16 = read_u16_be(body, 2u64)?
+    if 4u64 + spi_size > body.len() { fail .Truncated }
+    NotifyPayload {
+        protocol_id,
+        notify_type,
+        spi: body[4u64..4u64 + spi_size].to_vec(),
+        data: body[4u64 + spi_size..body.len()].to_vec(),
+    }
+}
+
+priv fn decode_delete_body(body: [u8]) -> DeletePayload fails { Error } {
+    if body.len() < 4u64 { fail .Truncated }
+    let protocol_id: ProtocolId = ProtocolId.from_u8(body[0])?
+    let spi_size: u8 = body[1]
+    let num_spis: u64 = read_u16_be(body, 2u64)?.to_u64()
+    match protocol_id {
+        .Ike => {
+            if spi_size != 0u8 || num_spis != 0u64 {
+                fail .Malformed { detail: "IKE Delete must have spi_size=0 and num_spis=0" }
+            }
+        },
+        .Ah | .Esp => {
+            if spi_size != 4u8 {
+                fail .Malformed { detail: "AH/ESP Delete must have spi_size=4" }
+            }
+        },
+    }
+    if num_spis > MAX_DELETE_SPIS {
+        fail .TooManyItems { detail: "too many SPIs in Delete payload" }
+    }
+    let rem: u64 = body.len() - 4u64
+    let expected: u64 = spi_size.to_u64() * num_spis
+    if expected != rem {
+        fail .Malformed { detail: "Delete payload byte length does not match spi_size * num_spis" }
+    }
+    let spis: Vec<Vec<u8>> = Vec.with_capacity(num_spis)
+    let off: u64 = 4u64
+    let step: u64 = spi_size.to_u64()
+    for _ in 0..num_spis {
+        spis.push(body[off..off + step].to_vec())
+        off += step
+    }
+    DeletePayload { protocol_id, spi_size, spis }
+}
+
+priv fn decode_ts_body(body: [u8]) -> TsPayload fails { Error } {
+    if body.len() < 4u64 { fail .Truncated }
+    let num_ts: u64 = body[0].to_u64()
+    if num_ts == 0u64 {
+        fail .InvalidTrafficSelector { detail: "TS payload has zero selectors" }
+    }
+    if num_ts > MAX_TRAFFIC_SELECTORS {
+        fail .TooManyItems { detail: "too many traffic selectors" }
+    }
+    let rem: u64 = body.len() - 4u64
+    if num_ts > rem / 16u64 {
+        fail .Truncated
+    }
+    let selectors: Vec<TrafficSelector> = Vec.with_capacity(num_ts)
+    let off: u64 = 4u64
+    for _ in 0..num_ts {
+        if off + 8u64 > body.len() { fail .Truncated }
+        let ts_type: TsType = TsType.from_u8(body[off])?
+        let ip_protocol: u8 = body[off + 1u64]
+        let sel_len: u64 = read_u16_be(body, off + 2u64)?.to_u64()
+        let addr_len: u64 = ts_type.addr_len()
+        let want_len: u64 = 8u64 + 2u64 * addr_len
+        if sel_len != want_len {
+            fail .InvalidTrafficSelector { detail: "selector length mismatch for address family" }
+        }
+        if off + sel_len > body.len() { fail .Truncated }
+        let start_port: u16 = read_u16_be(body, off + 4u64)?
+        let end_port: u16 = read_u16_be(body, off + 6u64)?
+        let start_addr: Vec<u8> = body[off + 8u64..off + 8u64 + addr_len].to_vec()
+        let end_addr: Vec<u8> = body[off + 8u64 + addr_len..off + sel_len].to_vec()
+        let ts: TrafficSelector = TrafficSelector {
+            ts_type,
+            ip_protocol,
+            start_port,
+            end_port,
+            start_addr,
+            end_addr,
+        }
+        ts.validate()?
+        selectors.push(move ts)
+        off += sel_len
+    }
+    if off != body.len() {
+        fail .Malformed { detail: "trailing bytes in TS payload" }
+    }
+    TsPayload { selectors }
+}
+
+priv fn decode_cp_body(body: [u8]) -> CpPayload fails { Error } {
+    if body.len() < 4u64 { fail .Truncated }
+    let cfg_type: CfgType = CfgType.from_u8(body[0])?
+    let attrs: Vec<CfgAttribute> = []
+    let off: u64 = 4u64
+    while off < body.len() {
+        if attrs.len() >= MAX_CONFIG_ATTRS {
+            fail .TooManyItems { detail: "too many CP attributes" }
+        }
+        if off + 4u64 > body.len() { fail .Truncated }
+        let attr_type: u16 = read_u16_be(body, off)? & 0x7FFFu16
+        let alen: u64 = read_u16_be(body, off + 2u64)?.to_u64()
+        if off + 4u64 + alen > body.len() { fail .Truncated }
+        attrs.push(CfgAttribute {
+            attr_type,
+            value: body[off + 4u64..off + 4u64 + alen].to_vec(),
+        })
+        off += 4u64 + alen
+    }
+    CpPayload { cfg_type, attributes: attrs }
+}
+
+/// Decodes a chain of IKEv2 payloads from `buf` starting with `first_payload_type`.
+/// Rejects unknown payloads whose critical bit (`0x80`) is set with `.UnsupportedCriticalPayload`,
+/// rejects nested `SK` when `nesting` is `.ForbidSk`, and preserves non-critical unknown payloads
+/// as `Payload.Unknown`.
+pub fn decode_payload_chain(
+    first_payload_type: u8,
+    buf: [u8],
+    nesting: SkNesting,
+) -> Vec<PayloadEnvelope> fails { Error } {
+    let out: Vec<PayloadEnvelope> = []
+    let pos: u64 = 0u64
+    let cur_type: u8 = first_payload_type
+    while cur_type != PAYLOAD_NONE {
+        if out.len() >= MAX_PAYLOADS {
+            fail .TooManyItems { detail: "too many payloads in chain" }
+        }
+        if pos + GENERIC_PAYLOAD_HEADER_LEN > buf.len() {
+            fail .Truncated
+        }
+        let next_type: u8 = buf[pos]
+        let critical: bool = (buf[pos + 1u64] & 0x80u8) != 0u8
+        let plen: u64 = read_u16_be(buf, pos + 2u64)?.to_u64()
+        if plen < GENERIC_PAYLOAD_HEADER_LEN || pos + plen > buf.len() {
+            fail .Truncated
+        }
+        let body: [u8] = buf[pos + GENERIC_PAYLOAD_HEADER_LEN..pos + plen]
+        pos += plen
+
+        if cur_type == PAYLOAD_SK {
+            if nesting is .ForbidSk {
+                fail .Malformed { detail: "nested SK payload is forbidden" }
+            }
+            if pos != buf.len() {
+                fail .Malformed { detail: "SK payload must be the last payload" }
+            }
+            if body.len() < AEAD_IV_LEN + AEAD_ICV_LEN {
+                fail .Truncated
+            }
+            let sk: SkPayload = SkPayload {
+                next_payload: next_type,
+                iv: body[0u64..AEAD_IV_LEN].to_vec(),
+                ciphertext_and_icv: body[AEAD_IV_LEN..body.len()].to_vec(),
+            }
+            out.push(PayloadEnvelope { critical, payload: .Sk(sk) })
+            return out
+        }
+
+        let payload: Payload = match cur_type {
+            33u8 => .Sa(decode_sa_body(body)?),
+            34u8 => .Ke(decode_ke_body(body)?),
+            35u8 => .Idi(decode_id_body(body)?),
+            36u8 => .Idr(decode_id_body(body)?),
+            37u8 => .Cert(decode_cert_body(body)?),
+            38u8 => .CertReq(decode_certreq_body(body)?),
+            39u8 => .Auth(decode_auth_body(body)?),
+            40u8 => .Nonce(decode_nonce_body(body)?),
+            41u8 => .Notify(decode_notify_body(body)?),
+            42u8 => .Delete(decode_delete_body(body)?),
+            43u8 => .VendorId(body.to_vec()),
+            44u8 => .Tsi(decode_ts_body(body)?),
+            45u8 => .Tsr(decode_ts_body(body)?),
+            47u8 => .Cp(decode_cp_body(body)?),
+            48u8 => .Eap(body.to_vec()),
+            other => {
+                if critical {
+                    fail .UnsupportedCriticalPayload { payload_type: other }
+                }
+                .Unknown {
+                    payload_type: other,
+                    data: body.to_vec(),
+                }
+            },
+        }
+        out.push(PayloadEnvelope { critical, payload })
+        cur_type = next_type
+    }
+    if pos != buf.len() {
+        fail .Malformed { detail: "trailing bytes after final payload" }
+    }
+    out
+}
+
+/// Decodes a complete IKEv2 [[Message]] from raw wire bytes.
+pub fn decode_message(raw: [u8]) -> Message fails { Error } {
+    let header: Header = decode_header(raw)?
+    let payloads: Vec<PayloadEnvelope> = decode_payload_chain(
+        header.next_payload,
+        raw[HEADER_LEN..raw.len()],
+        .AllowSk,
+    )?
+    Message { header, payloads }
+}
+
+// --- NAT-T UDP/4500 Framing & NAT-D SHA-1 Hash (RFC 7296 §2.23, RFC 3948) ---
+
+/// Prepends the 4-byte Non-ESP marker (`0x00000000`) for sending an IKEv2 message over UDP/4500.
+pub fn wrap_natt_ike(ike_wire: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(NON_ESP_MARKER_LEN + ike_wire.len())
+    out.push_u32_be(0u32)
+    out.push_bytes(ike_wire)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Returns the 1-byte NAT-Keepalive datagram (`0xFF`, RFC 3948 §2.3).
+pub fn nat_keepalive_packet() -> [u8; 1] {
+    [NAT_KEEPALIVE_BYTE]
+}
+
+/// Classifies and unwraps a raw UDP/4500 datagram per RFC 7296 §2.23 and RFC 3948:
+/// - 1-byte `0xFF` -> `.NatKeepalive`
+/// - Leading `0x00000000` Non-ESP marker -> `.Ike` (stripped)
+/// - Leading non-zero 4-byte SPI -> `.Esp`
+pub fn decode_udp4500(datagram: [u8]) -> Udp4500Datagram fails { Error } {
+    if datagram.len() == 1u64 && datagram[0] == NAT_KEEPALIVE_BYTE {
+        return .NatKeepalive
+    }
+    if datagram.len() < NON_ESP_MARKER_LEN {
+        fail .Truncated
+    }
+    let first_word: u32 = read_u32_be(datagram, 0u64)?
+    if first_word == 0u32 {
+        let ike_len: u64 = datagram.len() - NON_ESP_MARKER_LEN
+        if ike_len < HEADER_LEN {
+            fail .Truncated
+        }
+        .Ike(datagram[NON_ESP_MARKER_LEN..datagram.len()].to_vec())
+    } else {
+        .Esp {
+            spi: first_word,
+            raw: datagram.to_vec(),
+        }
+    }
+}
+
+/// Computes the exact RFC 7296 §2.23 NAT-Detection hash:
+/// `SHA-1(SPIi(8) || SPIr(8) || IP(4 or 16) || be16(port))`.
+pub fn compute_nat_detection_hash(
+    initiator_spi: [u8; 8],
+    responder_spi: [u8; 8],
+    addr: std.sys.SocketAddr,
+) -> [u8; 20] {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(34u64)
+    b.push_bytes(initiator_spi)
+    b.push_bytes(responder_spi)
+    match addr {
+        .V4 { ip, port } => {
+            b.push_bytes(ip.octets())
+            b.push_u16_be(port)
+        },
+        .V6 { ip, port, .. } => {
+            b.push_bytes(ip.octets())
+            b.push_u16_be(port)
+        },
+    }
+    std.crypto.sha1(b.view_of())
+}

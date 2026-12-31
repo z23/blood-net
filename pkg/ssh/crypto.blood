@@ -1,0 +1,1287 @@
+/// SSH-2 cryptographic primitives: host/user key codecs, strict ECDSA DER <-> SSH `(mpint r, mpint s)`
+/// conversion, Ed25519/ECDSA-P256/RSA-SHA2 signature verification & signing, `known_hosts` parsing
+/// and fail-closed `HostKeyVerifier`, RFC 4253 §7.2 key derivation, RFC 8731 exchange hash,
+/// OpenSSH `chacha20-poly1305@openssh.com`, and RFC 5647 `aes256-gcm@openssh.com` AEAD packet ciphers.
+namespace net.ssh
+
+// ---------------------------------------------------------------------------
+// Public & Private Keys
+// ---------------------------------------------------------------------------
+
+/// SSH-2 public key (`ssh-ed25519`, `ecdsa-sha2-nistp256`, or RSA >= 2048 bits).
+@derive(std.Eq, std.Show)
+pub enum PublicKey {
+    Ed25519([u8; 32]),
+    /// Uncompressed SEC1 P-256 point (`0x04 || x(32) || y(32)`).
+    EcdsaP256([u8; 65]),
+    /// Minimal unsigned big-endian RSA exponent `e` and modulus `n` (`>= 2048` bits).
+    Rsa { e: Vec<u8>, n: Vec<u8> },
+}
+
+/// Computes the bit length of a minimal unsigned big-endian integer (no leading zero bytes).
+pub fn unsigned_bit_len(bytes: [u8]) -> u64 {
+    if bytes.is_empty() || bytes[0] == 0u8 { return 0u64 }
+    let lead: u8 = bytes[0]
+    let top_bits: u64 = 0u64
+    let v: u8 = lead
+    while v > 0u8 {
+        top_bits += 1u64
+        v = v >> 1u8
+    }
+    (bytes.len() - 1u64) * 8u64 + top_bits
+}
+
+/// Returns the wire key-type string used inside the public key blob (`ssh-ed25519`,
+/// `ecdsa-sha2-nistp256`, or `ssh-rsa`).
+pub fn PublicKey.key_type_name(k: PublicKey) -> str {
+    match k {
+        .Ed25519(_) => KEY_SSH_ED25519,
+        .EcdsaP256(_) => KEY_ECDSA_SHA2_NISTP256,
+        .Rsa { .. } => KEY_SSH_RSA_BLOB,
+    }
+}
+
+/// Returns whether this public key can verify signatures for the given [[HostKeyAlg]].
+pub fn PublicKey.supports_alg(k: PublicKey, alg: HostKeyAlg) -> bool {
+    match (k, alg) {
+        (.Ed25519(_), .SshEd25519) => true,
+        (.EcdsaP256(_), .EcdsaSha2Nistp256) => true,
+        (.Rsa { .. }, .RsaSha2_256) => true,
+        (.Rsa { .. }, .RsaSha2_512) => true,
+        _ => false,
+    }
+}
+
+/// Encodes `k` into its SSH wire public key blob (RFC 4253 / RFC 5656 / RFC 8709).
+pub fn PublicKey.encode_blob(k: PublicKey) -> Vec<u8> {
+    let w: WireWriter = WireWriter.with_capacity(128u64)
+    match k {
+        .Ed25519(pk) => {
+            w.write_string(KEY_SSH_ED25519)
+            w.write_bytes(pk)
+        },
+        .EcdsaP256(point) => {
+            w.write_string(KEY_ECDSA_SHA2_NISTP256)
+            w.write_string(CURVE_NISTP256)
+            w.write_bytes(point)
+        },
+        .Rsa { e, n } => {
+            w.write_string(KEY_SSH_RSA_BLOB)
+            w.write_mpint_unsigned(e.view_of())
+            w.write_mpint_unsigned(n.view_of())
+        },
+    }
+    w.into_vec()
+}
+
+/// Decodes and validates an SSH wire public key blob.
+/// Rejects malformed encodings, trailing bytes, non-uncompressed P-256 points, and weak RSA keys
+/// (`< 2048` bits or rejected by `tls.rsa_key_ok`).
+pub fn PublicKey.decode_blob(blob: [u8]) -> PublicKey fails { Error } {
+    let r: WireReader = WireReader.new()
+    let kind: str = r.read_string(blob, 64u64)?
+    let out: PublicKey = match kind {
+        "ssh-ed25519" => {
+            let pk_slice: [u8] = r.read_slice(blob, 64u64)?
+            if pk_slice.len() != 32u64 {
+                fail .InvalidKey { detail: "ssh-ed25519 public key must be 32 bytes" }
+            }
+            let pk: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 { pk[i] = pk_slice[i] }
+            .Ed25519(pk)
+        },
+        "ecdsa-sha2-nistp256" => {
+            let curve: str = r.read_string(blob, 32u64)?
+            if curve != CURVE_NISTP256 {
+                fail .InvalidKey { detail: "ecdsa-sha2-nistp256 curve mismatch" }
+            }
+            let pt_slice: [u8] = r.read_slice(blob, 128u64)?
+            if pt_slice.len() != 65u64 || pt_slice[0] != 0x04u8 {
+                fail .InvalidKey { detail: "nistp256 point must be 65-byte uncompressed SEC1" }
+            }
+            if !tls.ec_point_valid(tls.Curve.P256, pt_slice) {
+                fail .InvalidKey { detail: "nistp256 point is not a valid point on P-256" }
+            }
+            let pt: [u8; 65] = [0u8; 65]
+            for i in 0..65u64 { pt[i] = pt_slice[i] }
+            .EcdsaP256(pt)
+        },
+        "ssh-rsa" => {
+            let e: Vec<u8> = r.read_mpint_unsigned(blob, 16u64)?
+            let n: Vec<u8> = r.read_mpint_unsigned(blob, 2048u64)?
+            if unsigned_bit_len(n.view_of()) < 2048u64 {
+                fail .WeakKey { detail: "RSA host key modulus must be at least 2048 bits" }
+            }
+            if !tls.rsa_key_ok(n.view_of(), e.view_of()) {
+                fail .InvalidKey { detail: "RSA modulus or exponent failed validation" }
+            }
+            .Rsa { e: move e, n: move n }
+        },
+        _ => fail .InvalidKey { detail: "unsupported SSH public key type" },
+    }
+    r.expect_done(blob)?
+    out
+}
+
+/// Computes the raw SHA-256 digest of `k`'s SSH wire public key blob.
+pub fn PublicKey.fingerprint_sha256(k: PublicKey) -> [u8; 32] {
+    let blob: Vec<u8> = k.encode_blob()
+    std.crypto.sha256(blob.view_of())
+}
+
+/// Formats `k`'s OpenSSH SHA-256 fingerprint (`SHA256:<unpadded-base64>`).
+pub fn PublicKey.fingerprint_openssh(k: PublicKey) -> str {
+    let digest: [u8; 32] = k.fingerprint_sha256()
+    let b64: str = std.enc.base64_str(digest, .StandardNoPad)
+    let out: str = "SHA256:"
+    out.push(b64)
+    out
+}
+
+/// Key type for [[PrivateKey]].
+@derive(Copy, std.Eq, std.Show)
+pub enum PrivateKeyKind {
+    Ed25519,
+    EcdsaP256,
+}
+
+/// SSH-2 private key for signing host keys or `publickey` user authentication.
+/// Stores key bytes in an owned heap buffer (non-Copy) so [[PrivateKey.wipe]] overwrites
+/// storage in place via `std.mem.volatile_zero`. Uses redacted `std.Show`.
+pub struct PrivateKey {
+    priv kind: PrivateKeyKind,
+    priv secret: Vec<u8>,
+}
+
+pub impl std.Show for PrivateKey {
+    fn show(k: PrivateKey, mut out: str) {
+        match k.kind {
+            .Ed25519 => out.push("PrivateKey(Ed25519, <redacted>)"),
+            .EcdsaP256 => out.push("PrivateKey(EcdsaP256, <redacted>)"),
+        }
+    }
+}
+
+priv fn secret_to_arr32(secret: [u8]) -> [u8; 32] fails { Error } {
+    if secret.len() != 32u64 {
+        fail .InvalidKey { detail: "private key has been wiped or has invalid length" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = secret[i] }
+    out
+}
+
+/// Constructs an Ed25519 [[PrivateKey]] from a 32-byte seed.
+pub fn PrivateKey.ed25519_from_seed(seed: [u8; 32]) -> PrivateKey {
+    PrivateKey { kind: .Ed25519, secret: std.slice.to_vec(seed) }
+}
+
+/// Generates a fresh Ed25519 [[PrivateKey]] from `std.sys.Random`.
+pub fn PrivateKey.ed25519_generate() -> PrivateKey needs { std.sys.Random } fails { Error } {
+    let seed: [u8; 32] = std.crypto.ed25519_keygen() catch { e => fail .RandomFailed(e) }
+    let out: PrivateKey = PrivateKey { kind: .Ed25519, secret: std.slice.to_vec(seed) }
+    wipe_array_32(mut seed)
+    out
+}
+
+/// Constructs an ECDSA P-256 [[PrivateKey]] from a 32-byte private scalar, validating range `[1, n-1]`.
+pub fn PrivateKey.ecdsa_p256_from_scalar(scalar: [u8; 32]) -> PrivateKey fails { Error } {
+    if !tls.p256_scalar_valid(scalar) {
+        fail .InvalidKey { detail: "P-256 private scalar out of range" }
+    }
+    PrivateKey { kind: .EcdsaP256, secret: std.slice.to_vec(scalar) }
+}
+
+/// Generates a fresh ECDSA P-256 [[PrivateKey]] from `std.sys.Random`.
+pub fn PrivateKey.ecdsa_p256_generate() -> PrivateKey needs { std.sys.Random } fails { Error } {
+    for _ in 0..64u64 {
+        let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch { e => fail .RandomFailed(e) }
+        if raw.len() != 32u64 { fail .CryptoError { detail: "short CSPRNG read" } }
+        let scalar: [u8; 32] = [0u8; 32]
+        for i in 0..32u64 { scalar[i] = raw[i] }
+        let valid: bool = tls.p256_scalar_valid(scalar)
+        wipe_array_32(mut scalar)
+        if valid {
+            return PrivateKey { kind: .EcdsaP256, secret: move raw }
+        }
+        wipe_vec(mut raw)
+    }
+    fail .CryptoError { detail: "failed to generate valid P-256 scalar" }
+}
+
+/// Returns the [[HostKeyAlg]] signed by `k`.
+pub fn PrivateKey.algorithm(k: PrivateKey) -> HostKeyAlg {
+    match k.kind {
+        .Ed25519 => .SshEd25519,
+        .EcdsaP256 => .EcdsaSha2Nistp256,
+    }
+}
+
+/// Derives the corresponding [[PublicKey]] for `k`.
+pub fn PrivateKey.public_key(k: PrivateKey) -> PublicKey fails { Error } {
+    let arr: [u8; 32] = secret_to_arr32(k.secret.view_of())?
+    let out: PublicKey = match k.kind {
+        .Ed25519 => .Ed25519(std.crypto.ed25519_public(arr)),
+        .EcdsaP256 => {
+            let pt: [u8; 65] = [0u8; 65]
+            tls.p256_public_into(arr, mut pt)
+            .EcdsaP256(pt)
+        },
+    }
+    wipe_array_32(mut arr)
+    out
+}
+
+/// Signs `data` and returns the complete SSH wire signature blob (`string alg || string sig`).
+pub fn PrivateKey.sign(k: PrivateKey, data: [u8]) -> Vec<u8> fails { Error } {
+    let arr: [u8; 32] = secret_to_arr32(k.secret.view_of())?
+    let res: Result<Vec<u8>, Error> = try {
+        match k.kind {
+            .Ed25519 => {
+                let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(arr, data)
+                encode_signature(Signature {
+                    algorithm: KEY_SSH_ED25519,
+                    blob: std.slice.to_vec(sig),
+                })
+            },
+            .EcdsaP256 => {
+                let digest: [u8; 32] = std.crypto.sha256(data)
+                let der: Vec<u8> = tls.ecdsa_p256_sign(arr, digest)
+                let ssh_rs: Vec<u8> = ecdsa_der_to_ssh(der.view_of())?
+                encode_signature(Signature {
+                    algorithm: KEY_ECDSA_SHA2_NISTP256,
+                    blob: move ssh_rs,
+                })
+            },
+        }
+    }
+    wipe_array_32(mut arr)
+    res?
+}
+
+/// Zeroizes private key material in place using volatile stores.
+pub fn PrivateKey.wipe(mut k: PrivateKey) {
+    wipe_vec(mut k.secret)
+}
+
+// ---------------------------------------------------------------------------
+// Strict Bidirectional ECDSA P-256 DER <-> SSH `(mpint r, mpint s)` Converter
+// ---------------------------------------------------------------------------
+
+priv fn read_strict_der_p256_int(der: [u8], mut off: u64) -> Vec<u8> fails { Error } {
+    if off + 2u64 > der.len() { fail .InvalidSignature }
+    if der[off] != 0x02u8 { fail .InvalidSignature }
+    let len_byte: u8 = der[off + 1u64]
+    // P-256 integer is at most 33 bytes -> minimal DER length is always short-form (< 0x80).
+    if len_byte == 0u8 || len_byte >= 0x80u8 { fail .InvalidSignature }
+    let ilen: u64 = len_byte.to_u64()
+    off += 2u64
+    if off + ilen > der.len() { fail .InvalidSignature }
+    let raw: [u8] = der[off..off + ilen]
+    off += ilen
+    // Must be positive (MSB == 0) and minimal DER (no redundant leading 0x00).
+    if (raw[0] & 0x80u8) != 0u8 { fail .InvalidSignature }
+    if raw.len() > 1u64 && raw[0] == 0x00u8 && (raw[1] & 0x80u8) == 0u8 {
+        fail .InvalidSignature
+    }
+    let mag: [u8] = if raw[0] == 0x00u8 { raw[1..raw.len()] } else { raw }
+    // Reject zero or > 32 bytes (P-256 curve order is 256 bits).
+    if mag.is_empty() || mag.len() > 32u64 || (mag.len() == 1u64 && mag[0] == 0u8) {
+        fail .InvalidSignature
+    }
+    std.slice.to_vec(mag)
+}
+
+priv fn push_strict_der_int(mut out: std.bytes.Bytes, mag: [u8]) fails { Error } {
+    if mag.is_empty() || mag.len() > 32u64 || mag[0] == 0u8 {
+        fail .InvalidSignature
+    }
+    out.push_byte(0x02u8)
+    if (mag[0] & 0x80u8) != 0u8 {
+        out.push_byte((mag.len() + 1u64).to_u8())
+        out.push_byte(0x00u8)
+        out.push_bytes(mag)
+    } else {
+        out.push_byte(mag.len().to_u8())
+        out.push_bytes(mag)
+    }
+}
+
+/// Converts a strict ASN.1 DER `Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }`
+/// into RFC 5656 SSH `mpint r || mpint s`.
+pub fn ecdsa_der_to_ssh(der: [u8]) -> Vec<u8> fails { Error } {
+    if der.len() < 8u64 || der.len() > 72u64 { fail .InvalidSignature }
+    if der[0] != 0x30u8 { fail .InvalidSignature }
+    let seq_len_byte: u8 = der[1]
+    if seq_len_byte >= 0x80u8 { fail .InvalidSignature }
+    let seq_len: u64 = seq_len_byte.to_u64()
+    if 2u64 + seq_len != der.len() { fail .InvalidSignature }
+    let off: u64 = 2u64
+    let r_mag: Vec<u8> = read_strict_der_p256_int(der, mut off)?
+    let s_mag: Vec<u8> = read_strict_der_p256_int(der, mut off)?
+    if off != der.len() { fail .InvalidSignature }
+    let w: WireWriter = WireWriter.with_capacity(80u64)
+    w.write_mpint_unsigned(r_mag.view_of())
+    w.write_mpint_unsigned(s_mag.view_of())
+    w.into_vec()
+}
+
+/// Converts an RFC 5656 SSH ECDSA P-256 signature payload (`mpint r || mpint s`)
+/// into strict ASN.1 DER `SEQUENCE { r INTEGER, s INTEGER }`.
+pub fn ecdsa_ssh_to_der(ssh_rs: [u8]) -> Vec<u8> fails { Error } {
+    let reader: WireReader = WireReader.new()
+    let r_mag: Vec<u8> = reader.read_mpint_unsigned(ssh_rs, 33u64) catch { _ => fail .InvalidSignature }
+    let s_mag: Vec<u8> = reader.read_mpint_unsigned(ssh_rs, 33u64) catch { _ => fail .InvalidSignature }
+    if !reader.is_done(ssh_rs) { fail .InvalidSignature }
+    if r_mag.is_empty() || r_mag.len() > 32u64 || s_mag.is_empty() || s_mag.len() > 32u64 {
+        fail .InvalidSignature
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(72u64)
+    push_strict_der_int(mut body, r_mag.view_of())?
+    push_strict_der_int(mut body, s_mag.view_of())?
+    if body.len() >= 128u64 { fail .InvalidSignature }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 2u64)
+    out.push_byte(0x30u8)
+    out.push_byte(body.len().to_u8())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// SSH Signature Codec & Verification (Ed25519, ECDSA-P256, RSA-SHA2-256/512)
+// ---------------------------------------------------------------------------
+
+/// Decoded SSH wire signature (`string algorithm || string blob`).
+@derive(std.Eq, std.Show)
+pub struct Signature {
+    pub algorithm: str,
+    pub blob: Vec<u8>,
+}
+
+/// Encodes `sig` into its SSH wire representation.
+pub fn encode_signature(sig: Signature) -> Vec<u8> {
+    let w: WireWriter = WireWriter.with_capacity(sig.algorithm.len() + sig.blob.len() + 16u64)
+    w.write_string(sig.algorithm)
+    w.write_bytes(sig.blob.view_of())
+    w.into_vec()
+}
+
+/// Decodes an SSH wire signature blob, rejecting trailing bytes and oversized blobs.
+pub fn decode_signature(raw: [u8]) -> Signature fails { Error } {
+    let r: WireReader = WireReader.new()
+    let algorithm: str = r.read_string(raw, 64u64)?
+    let blob: Vec<u8> = r.read_bytes(raw, 2048u64)?
+    r.expect_done(raw)?
+    Signature { algorithm, blob: move blob }
+}
+
+/// Verifies an SSH wire `sig_raw` over `data` against `key` and expected `expected_alg`.
+///
+/// Explicitly rejects algorithm mismatches, legacy SHA-1 `"ssh-rsa"` signatures,
+/// `< 2048`-bit RSA keys, and non-canonical ECDSA encodings.
+pub fn verify_signature_for_alg(
+    key: PublicKey,
+    expected_alg: HostKeyAlg,
+    sig_raw: [u8],
+    data: [u8],
+) fails { Error } {
+    if !key.supports_alg(expected_alg) { fail .InvalidSignature }
+    let sig: Signature = decode_signature(sig_raw) catch { _ => fail .InvalidSignature }
+    if sig.algorithm != expected_alg.wire_name() { fail .InvalidSignature }
+    match (key, expected_alg) {
+        (.Ed25519(pk), .SshEd25519) => {
+            if sig.blob.len() != 64u64 { fail .InvalidSignature }
+            match std.crypto.ed25519_verify_bytes(pk, data, sig.blob.view_of()) {
+                .Valid => (),
+                .Invalid => fail .InvalidSignature,
+            }
+        },
+        (.EcdsaP256(point), .EcdsaSha2Nistp256) => {
+            let der: Vec<u8> = ecdsa_ssh_to_der(sig.blob.view_of())?
+            let digest: [u8; 32] = std.crypto.sha256(data)
+            tls.ecdsa_verify(tls.Curve.P256, point, digest, der.view_of()) catch {
+                _ => fail .InvalidSignature
+            }
+        },
+        (.Rsa { e, n }, .RsaSha2_256) => {
+            verify_rsa_sig(n.view_of(), e.view_of(), tls.HashAlg.Sha256, data, sig.blob.view_of())?
+        },
+        (.Rsa { e, n }, .RsaSha2_512) => {
+            verify_rsa_sig(n.view_of(), e.view_of(), tls.HashAlg.Sha512, data, sig.blob.view_of())?
+        },
+        _ => fail .InvalidSignature,
+    }
+}
+
+/// Verifies an SSH wire signature `sig_raw` over `data` against `key`, inferring the algorithm
+/// from the signature header (rejecting legacy SHA-1 `"ssh-rsa"`).
+pub fn verify_signature(key: PublicKey, sig_raw: [u8], data: [u8]) fails { Error } {
+    let sig: Signature = decode_signature(sig_raw) catch { _ => fail .InvalidSignature }
+    let .Some(alg) = HostKeyAlg.from_wire_name(sig.algorithm) else { fail .InvalidSignature }
+    verify_signature_for_alg(key, alg, sig_raw, data)?
+}
+
+priv fn verify_rsa_sig(
+    n: [u8],
+    e: [u8],
+    hash: tls.HashAlg,
+    data: [u8],
+    sig_blob: [u8],
+) fails { Error } {
+    if unsigned_bit_len(n) < 2048u64 {
+        fail .WeakKey { detail: "RSA modulus must be at least 2048 bits" }
+    }
+    if !tls.rsa_key_ok(n, e) { fail .InvalidKey { detail: "RSA key failed validation" } }
+    if sig_blob.is_empty() || sig_blob.len() > n.len() { fail .InvalidSignature }
+    // RFC 8332 §3: left-pad shorter signature blobs with zero octets to modulus length.
+    let padded: Vec<u8> = if sig_blob.len() == n.len() {
+        std.slice.to_vec(sig_blob)
+    } else {
+        let pad_len: u64 = n.len() - sig_blob.len()
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.len())
+        for _ in 0..pad_len { out.push_byte(0u8) }
+        out.push_bytes(sig_blob)
+        std.bytes.Bytes.into_vec(move out)
+    }
+    match hash {
+        .Sha256 => {
+            let digest: [u8; 32] = std.crypto.sha256(data)
+            tls.rsa_pkcs1_verify(n, e, tls.HashAlg.Sha256, digest, padded.view_of()) catch {
+                _ => fail .InvalidSignature
+            }
+        },
+        .Sha512 => {
+            let digest: [u8; 64] = std.crypto.sha512(data)
+            tls.rsa_pkcs1_verify(n, e, tls.HashAlg.Sha512, digest, padded.view_of()) catch {
+                _ => fail .InvalidSignature
+            }
+        },
+        _ => fail .InvalidSignature,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host Key Verification & OpenSSH `known_hosts` Parser
+// ---------------------------------------------------------------------------
+
+/// Parsed OpenSSH `known_hosts` entry.
+@derive(std.Eq, std.Show)
+pub struct KnownHostEntry {
+    pub patterns: Vec<str>,
+    pub public_key: PublicKey,
+    pub revoked: bool,
+}
+
+/// Fail-closed host-key verification policy for SSH clients.
+///
+/// The default policy is [[HostKeyVerifier.RejectAll]]; callers must explicitly configure a
+/// pinned key, SHA-256 fingerprint, `known_hosts` database, or [[HostKeyVerifier.AcceptAnyInsecure]].
+@derive(std.Eq, std.Show)
+pub enum HostKeyVerifier {
+    /// Rejects every server host key (fail-closed default).
+    RejectAll,
+    /// Accepts only an exact match against a pinned [[PublicKey]].
+    Pinned(PublicKey),
+    /// Accepts only a host key whose SHA-256 blob digest equals this 32-byte hash.
+    PinnedSha256([u8; 32]),
+    /// Verifies against parsed OpenSSH `known_hosts` entries for `(host, port)`.
+    KnownHosts { host: str, port: u16, entries: Vec<KnownHostEntry> },
+    /// Accepts any syntactically valid host key without identity verification (INSECURE; tests only).
+    AcceptAnyInsecure,
+}
+
+/// Matches a glob pattern (`*` matches 0+ bytes, `?` matches 1 byte) against `target`.
+priv fn glob_match_bytes(pat: [u8], target: [u8]) -> bool {
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0u64
+    while ti < target.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == target[ti]) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_pi = .Some(pi)
+            pi += 1u64
+            star_ti = ti
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64
+            star_ti += 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1u64
+    }
+    pi == pat.len()
+}
+
+priv fn ascii_lower_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        let b: u8 = src[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    out
+}
+
+priv fn format_bracketed_host_port(host_lower: [u8], port: u16) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(host_lower.len() + 10u64)
+    out.push_byte('[')
+    out.push_bytes(host_lower)
+    out.push_byte(']')
+    out.push_byte(':')
+    let port_str: str = ""
+    std.text.push_u64(mut port_str, port.to_u64())
+    out.push_str(port_str)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_hashed_host_pattern(pat: [u8]) -> (Vec<u8>, [u8; 20]) fails { Error } {
+    if pat.len() < 5u64 || pat[0] != '|' || pat[1] != '1' || pat[2] != '|' {
+        fail .Malformed { detail: "unsupported or malformed hashed known_hosts pattern" }
+    }
+    let rest: [u8] = pat[3..pat.len()]
+    let sep_opt: Option<u64> = .None
+    for i in 0..rest.len() {
+        if rest[i] == '|' {
+            if sep_opt.is_some() {
+                fail .Malformed { detail: "extra delimiter in hashed known_hosts pattern" }
+            }
+            sep_opt = .Some(i)
+        }
+    }
+    let .Some(sep) = sep_opt else {
+        fail .Malformed { detail: "missing hash delimiter in hashed known_hosts pattern" }
+    }
+    let salt_b64: [u8] = rest[0..sep]
+    let hash_b64: [u8] = rest[sep + 1u64..rest.len()]
+    if salt_b64.is_empty() || hash_b64.is_empty() {
+        fail .Malformed { detail: "empty salt or digest in hashed known_hosts pattern" }
+    }
+    let salt: Vec<u8> = std.enc.base64_decode_vec(salt_b64, .Standard) catch {
+        _ => fail .Malformed { detail: "invalid base64 salt in hashed known_hosts pattern" }
+    }
+    let hash_vec: Vec<u8> = std.enc.base64_decode_vec(hash_b64, .Standard) catch {
+        _ => fail .Malformed { detail: "invalid base64 digest in hashed known_hosts pattern" }
+    }
+    if salt.is_empty() || hash_vec.len() != 20u64 {
+        fail .Malformed { detail: "invalid salt or SHA-1 digest length in hashed known_hosts pattern" }
+    }
+    let digest: [u8; 20] = [0u8; 20]
+    for i in 0..20u64 { digest[i] = hash_vec[i] }
+    (move salt, digest)
+}
+
+/// Formats the canonical OpenSSH `known_hosts` target token (`host` on port 22, `[host]:port` otherwise).
+pub fn known_hosts_target(host: str, port: u16) -> str {
+    if port == 22u16 {
+        return host.clone()
+    }
+    let out: str = "["
+    out.push(host)
+    out.push("]:")
+    std.text.push_u64(mut out, port.to_u64())
+    out
+}
+
+priv fn entry_matches_host_checked(entry: KnownHostEntry, host: str, port: u16) -> bool fails { Error } {
+    let host_raw: [u8] = host
+    let host_lower: Vec<u8> = ascii_lower_bytes(host_raw)
+    let bracketed: Vec<u8> = format_bracketed_host_port(host_lower.view_of(), port)
+    let matched: bool = false
+    for i in 0..entry.patterns.len() {
+        let p_raw: [u8] = entry.patterns[i]
+        if p_raw.is_empty() { continue }
+        let negated: bool = p_raw[0] == '!'
+        let pat: [u8] = if negated { p_raw[1..p_raw.len()] } else { p_raw }
+        if pat.is_empty() { continue }
+        let hit: bool = if pat[0] == '|' {
+            let (salt, expected_hash): (Vec<u8>, [u8; 20]) = parse_hashed_host_pattern(pat)?
+            if port == 22u16 {
+                let mac1: [u8; 20] = std.crypto.hmac_sha1(salt.view_of(), host_lower.view_of())
+                let mac2: [u8; 20] = std.crypto.hmac_sha1(salt.view_of(), bracketed.view_of())
+                std.crypto.ct_eq(mac1, expected_hash) || std.crypto.ct_eq(mac2, expected_hash)
+            } else {
+                let mac: [u8; 20] = std.crypto.hmac_sha1(salt.view_of(), bracketed.view_of())
+                std.crypto.ct_eq(mac, expected_hash)
+            }
+        } else {
+            let pat_lower: Vec<u8> = ascii_lower_bytes(pat)
+            if port == 22u16 {
+                glob_match_bytes(pat_lower.view_of(), host_lower.view_of())
+                    || glob_match_bytes(pat_lower.view_of(), bracketed.view_of())
+            } else {
+                glob_match_bytes(pat_lower.view_of(), bracketed.view_of())
+            }
+        }
+        if hit {
+            if negated { return false }
+            matched = true
+        }
+    }
+    matched
+}
+
+/// Returns `true` if `entry.patterns` matches `(host, port)` under OpenSSH `known_hosts` semantics
+/// (case-insensitive ASCII hostnames, `[host]:22` matching on port 22, comma-separated patterns
+/// with `*`/`?` wildcards, `!pattern` negations, and OpenSSH `|1|salt|hmac-sha1` hashed hosts).
+pub fn KnownHostEntry.matches_host(entry: KnownHostEntry, host: str, port: u16) -> bool {
+    match try entry_matches_host_checked(entry, host, port) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+/// Parses an OpenSSH `known_hosts` file text into [[KnownHostEntry]] records.
+///
+/// Skips blank lines and `#` comments, recognizes `@revoked` markers (ignoring unsupported
+/// `@cert-authority` entries), and decodes `ssh-ed25519`, `ecdsa-sha2-nistp256`, and `ssh-rsa`
+/// base64 public key blobs.
+pub fn parse_known_hosts(text: str) -> Vec<KnownHostEntry> fails { Error } {
+    let raw: [u8] = text
+    let entries: Vec<KnownHostEntry> = []
+    let pos: u64 = 0u64
+
+    while pos < raw.len() {
+        let line_end: u64 = pos
+        while line_end < raw.len() && raw[line_end] != '\n' {
+            line_end += 1u64
+        }
+        let clean_end: u64 = if line_end > pos && raw[line_end - 1u64] == '\r' {
+            line_end - 1u64
+        } else {
+            line_end
+        }
+        let line: [u8] = raw[pos..clean_end]
+        pos = if line_end < raw.len() { line_end + 1u64 } else { raw.len() }
+
+        // Split whitespace-separated fields (at most 4 needed: optional marker, hosts, keytype, b64).
+        let fields: Vec<Vec<u8>> = []
+        let fi: u64 = 0u64
+        while fi < line.len() && fields.len() < 4u64 {
+            while fi < line.len() && (line[fi] == ' ' || line[fi] == '\t') { fi += 1u64 }
+            if fi >= line.len() { break }
+            if fields.is_empty() && line[fi] == '#' { break }
+            let fstart: u64 = fi
+            while fi < line.len() && line[fi] != ' ' && line[fi] != '\t' { fi += 1u64 }
+            fields.push(std.slice.to_vec(line[fstart..fi]))
+        }
+        if fields.is_empty() { continue }
+
+        let revoked: bool = false
+        let idx: u64 = 0u64
+        if !fields[0].is_empty() && fields[0][0] == '@' {
+            let marker: str = std.text.from_utf8_slice(fields[0].view_of()) catch {
+                _ => fail .InvalidUtf8
+            }
+            if marker == "@revoked" {
+                revoked = true
+                idx = 1u64
+            } else if marker == "@cert-authority" {
+                continue
+            } else {
+                fail .Malformed { detail: "unknown known_hosts marker" }
+            }
+        }
+        if fields.len() < idx + 3u64 {
+            fail .Malformed { detail: "truncated known_hosts line" }
+        }
+        let hosts_raw: [u8] = fields[idx].view_of()
+        let key_type_str: str = std.text.from_utf8_slice(fields[idx + 1u64].view_of()) catch {
+            _ => fail .InvalidUtf8
+        }
+        let b64_raw: [u8] = fields[idx + 2u64].view_of()
+        let blob: Vec<u8> = std.enc.base64_decode_vec(b64_raw, .Standard) catch {
+            _ => fail .Malformed { detail: "invalid base64 key in known_hosts" }
+        }
+        let pk: PublicKey = PublicKey.decode_blob(blob.view_of())?
+        if pk.key_type_name() != key_type_str {
+            fail .Malformed { detail: "known_hosts key type does not match decoded blob" }
+        }
+
+        // Split comma-separated host patterns (fail closed on malformed hashed `|1|...` patterns).
+        let patterns: Vec<str> = []
+        let pstart: u64 = 0u64
+        let pi: u64 = 0u64
+        while pi <= hosts_raw.len() {
+            if pi == hosts_raw.len() || hosts_raw[pi] == ',' {
+                if pi > pstart {
+                    let pat_bytes: [u8] = hosts_raw[pstart..pi]
+                    let check_bytes: [u8] = if pat_bytes[0] == '!' {
+                        pat_bytes[1..pat_bytes.len()]
+                    } else {
+                        pat_bytes
+                    }
+                    if !check_bytes.is_empty() && check_bytes[0] == '|' {
+                        let _ = parse_hashed_host_pattern(check_bytes)?
+                    }
+                    let pat: str = std.text.from_utf8_slice(pat_bytes) catch {
+                        _ => fail .InvalidUtf8
+                    }
+                    patterns.push(move pat)
+                }
+                pstart = pi + 1u64
+            }
+            pi += 1u64
+        }
+        if patterns.is_empty() {
+            fail .Malformed { detail: "empty host pattern in known_hosts" }
+        }
+        entries.push(KnownHostEntry {
+            patterns: move patterns,
+            public_key: move pk,
+            revoked,
+        })
+    }
+    entries
+}
+
+/// Verifies `host_key` against `verifier`. Fails closed unless explicitly trusted.
+pub fn HostKeyVerifier.verify(verifier: HostKeyVerifier, host_key: PublicKey) fails { Error } {
+    match verifier {
+        .RejectAll => fail .HostKeyRejected { detail: "host key verification policy is RejectAll" },
+        .AcceptAnyInsecure => (),
+        .Pinned(expected) => {
+            if host_key != expected {
+                fail .HostKeyRejected { detail: "server host key does not match pinned public key" }
+            }
+        },
+        .PinnedSha256(expected_hash) => {
+            let actual: [u8; 32] = host_key.fingerprint_sha256()
+            if !std.crypto.ct_eq(actual, expected_hash) {
+                fail .HostKeyRejected { detail: "server host key SHA-256 fingerprint mismatch" }
+            }
+        },
+        .KnownHosts { host, port, entries } => {
+            let saw_host: bool = false
+            let matched_key: bool = false
+            for i in 0..entries.len() {
+                let matched: bool = match try entry_matches_host_checked(entries[i], host, port) {
+                    .Ok(b) => b,
+                    .Err(e) => {
+                        if entries[i].revoked && entries[i].public_key == host_key {
+                            fail .HostKeyRevoked
+                        }
+                        fail e
+                    },
+                }
+                if matched {
+                    if entries[i].revoked && entries[i].public_key == host_key {
+                        fail .HostKeyRevoked
+                    }
+                    if !entries[i].revoked {
+                        saw_host = true
+                        if entries[i].public_key == host_key {
+                            matched_key = true
+                        }
+                    }
+                }
+            }
+            if matched_key { return }
+            if saw_host {
+                fail .HostKeyRejected { detail: "server host key differs from known_hosts entry" }
+            }
+            fail .HostKeyRejected { detail: "server host not found in known_hosts" }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8731 Exchange Hash & RFC 4253 §7.2 Key Derivation
+// ---------------------------------------------------------------------------
+
+/// Encodes a 32-byte X25519 shared secret as an RFC 4251 §5 unsigned `mpint` (RFC 8731 §3.1).
+pub fn encode_shared_secret_mpint(shared_secret: [u8; 32]) -> Vec<u8> {
+    let w: WireWriter = WireWriter.with_capacity(40u64)
+    w.write_mpint_unsigned(shared_secret)
+    w.into_vec()
+}
+
+/// Computes the RFC 8731 / RFC 5656 SHA-256 exchange hash `H`:
+/// `SHA-256(string V_C || string V_S || string I_C || string I_S || string K_S || string Q_C || string Q_S || mpint K)`.
+pub fn compute_exchange_hash_sha256(
+    v_c: [u8],
+    v_s: [u8],
+    i_c: [u8],
+    i_s: [u8],
+    k_s: [u8],
+    q_c: [u8],
+    q_s: [u8],
+    shared_secret: [u8; 32],
+) -> [u8; 32] {
+    let w: WireWriter = WireWriter.with_capacity(
+        v_c.len() + v_s.len() + i_c.len() + i_s.len() + k_s.len() + q_c.len() + q_s.len() + 96u64
+    )
+    w.write_bytes(v_c)
+    w.write_bytes(v_s)
+    w.write_bytes(i_c)
+    w.write_bytes(i_s)
+    w.write_bytes(k_s)
+    w.write_bytes(q_c)
+    w.write_bytes(q_s)
+    w.write_mpint_unsigned(shared_secret)
+    let digest: [u8; 32] = std.crypto.sha256(w.view_of())
+    w.wipe()
+    digest
+}
+
+/// Derives `needed_len` key bytes per RFC 4253 §7.2 using SHA-256 with chained expansion:
+/// - `K1 = SHA-256(mpint(K) || H || letter || session_id)`
+/// - `K2 = SHA-256(mpint(K) || H || K1)`
+/// - `K3 = SHA-256(mpint(K) || H || K1 || K2)`, etc.
+pub fn derive_key_sha256(
+    shared_secret_mpint: [u8],
+    exchange_hash: [u8; 32],
+    letter: u8,
+    session_id: [u8; 32],
+    needed_len: u64,
+) -> Vec<u8> {
+    if needed_len == 0u64 { return [] }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(needed_len + 32u64)
+    let h1: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h1.update(shared_secret_mpint)
+    h1.update(exchange_hash)
+    let letter_buf: [u8; 1] = [letter]
+    h1.update(letter_buf)
+    h1.update(session_id)
+    let k1: [u8; 32] = h1.finish()
+    out.push_bytes(k1)
+    wipe_array_32(mut k1)
+    h1.wipe()
+
+    while out.len() < needed_len {
+        let hn: std.crypto.Sha256 = std.crypto.Sha256.new()
+        hn.update(shared_secret_mpint)
+        hn.update(exchange_hash)
+        hn.update(out.view_of())
+        let kn: [u8; 32] = hn.finish()
+        out.push_bytes(kn)
+        wipe_array_32(mut kn)
+        hn.wipe()
+    }
+    out.truncate(needed_len)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Computes an X25519 shared secret and rejects any all-zero output (RFC 8731 §3).
+pub fn x25519_shared_checked(priv_key: [u8; 32], peer_pub: [u8; 32]) -> [u8; 32] fails { Error } {
+    let shared: [u8; 32] = std.crypto.x25519_shared(priv_key, peer_pub) catch {
+        _ => fail .CryptoError { detail: "X25519 shared secret rejected (low-order peer point)" }
+    }
+    let acc: u8 = 0u8
+    for i in 0..32u64 { acc = acc | shared[i] }
+    if acc == 0u8 {
+        fail .CryptoError { detail: "X25519 shared secret is all zeros" }
+    }
+    shared
+}
+
+// ---------------------------------------------------------------------------
+// AEAD Binary Packet Ciphers (`none`, `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`)
+// ---------------------------------------------------------------------------
+
+/// Active cipher mode in a [[CipherState]].
+@derive(Copy, std.Eq, std.Show)
+pub enum CipherKind {
+    None,
+    ChaCha20Poly1305,
+    Aes256Gcm,
+}
+
+/// Directional SSH binary packet cipher state.
+///
+/// Key material is stored in direct struct fields so [[CipherState.wipe]] overwrites all keys
+/// and schedules in place via volatile stores without copying key arrays.
+pub struct CipherState {
+    priv kind: CipherKind,
+    /// `K_2` (first 32 bytes) for `chacha20-poly1305@openssh.com` payload + Poly1305 OTK.
+    priv k_payload: [u8; 32],
+    /// `K_1` (second 32 bytes) for `chacha20-poly1305@openssh.com` 4-byte length encryption.
+    priv k_header: [u8; 32],
+    /// Expanded AES-256-GCM key schedule (length 1 when `kind == .Aes256Gcm`, else 0).
+    priv aes_keys: Vec<std.crypto.AesGcmKey>,
+    /// 4-byte fixed IV prefix for RFC 5647 `aes256-gcm@openssh.com`.
+    priv fixed_iv: [u8; 4],
+    /// 64-bit invocation counter for RFC 5647 `aes256-gcm@openssh.com`.
+    priv invocation_counter: u64,
+}
+
+/// Creates an unencrypted `.None` [[CipherState]] (strictly pre-`NEWKEYS` only).
+pub fn CipherState.none() -> CipherState {
+    CipherState {
+        kind: .None,
+        k_payload: [0u8; 32],
+        k_header: [0u8; 32],
+        aes_keys: [],
+        fixed_iv: [0u8; 4],
+        invocation_counter: 0u64,
+    }
+}
+
+/// Initializes a `chacha20-poly1305@openssh.com` [[CipherState]] from a 64-byte derived key
+/// (`K_2 = key[0..32]`, `K_1 = key[32..64]`).
+pub fn CipherState.chacha20_poly1305(key64: [u8]) -> CipherState fails { Error } {
+    if key64.len() != 64u64 {
+        fail .CryptoError { detail: "chacha20-poly1305@openssh.com requires a 64-byte key" }
+    }
+    let k_payload: [u8; 32] = [0u8; 32]
+    let k_header: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        k_payload[i] = key64[i]
+        k_header[i] = key64[32u64 + i]
+    }
+    CipherState {
+        kind: .ChaCha20Poly1305,
+        k_payload,
+        k_header,
+        aes_keys: [],
+        fixed_iv: [0u8; 4],
+        invocation_counter: 0u64,
+    }
+}
+
+/// Initializes an `aes256-gcm@openssh.com` [[CipherState]] from a 32-byte key and 12-byte IV.
+pub fn CipherState.aes256_gcm(key32: [u8], iv12: [u8]) -> CipherState fails { Error } {
+    if key32.len() != 32u64 || iv12.len() != 12u64 {
+        fail .CryptoError { detail: "aes256-gcm@openssh.com requires a 32-byte key and 12-byte IV" }
+    }
+    let key: std.crypto.AesGcmKey = std.crypto.AesGcmKey.new(key32) catch {
+        _ => fail .CryptoError { detail: "failed to expand AES-256-GCM key schedule" }
+    }
+    let fixed_iv: [u8; 4] = [iv12[0], iv12[1], iv12[2], iv12[3]]
+    let invocation_counter: u64 = std.bytes.load_u64_be(iv12, 4u64)
+    CipherState {
+        kind: .Aes256Gcm,
+        k_payload: [0u8; 32],
+        k_header: [0u8; 32],
+        aes_keys: [move key],
+        fixed_iv,
+        invocation_counter,
+    }
+}
+
+/// Returns the active [[CipherKind]].
+pub fn CipherState.kind(c: CipherState) -> CipherKind {
+    c.kind
+}
+
+/// Returns `true` if `c` is the unencrypted `.None` state.
+pub fn CipherState.is_none(c: CipherState) -> bool {
+    c.kind == .None
+}
+
+/// Returns the block alignment size (8 or 16 bytes) for packet padding.
+pub fn CipherState.block_size(c: CipherState) -> u64 {
+    match c.kind {
+        .None => 8u64,
+        .ChaCha20Poly1305 => 8u64,
+        .Aes256Gcm => 16u64,
+    }
+}
+
+/// Returns the authentication tag size in bytes (`0` for `None`, `16` for AEAD ciphers).
+pub fn CipherState.tag_len(c: CipherState) -> u64 {
+    match c.kind {
+        .None => 0u64,
+        .ChaCha20Poly1305 => 16u64,
+        .Aes256Gcm => 16u64,
+    }
+}
+
+/// Returns `true` when the 4-byte `packet_length` field is NOT included in cipher block alignment
+/// (true for AEAD ciphers `chacha20-poly1305@openssh.com` and `aes256-gcm@openssh.com`).
+pub fn CipherState.aligns_body_only(c: CipherState) -> bool {
+    match c.kind {
+        .None => false,
+        .ChaCha20Poly1305 => true,
+        .Aes256Gcm => true,
+    }
+}
+
+/// Zeroizes all key material held inside `c` in place and resets it to `.None`.
+pub fn CipherState.wipe(mut c: CipherState) {
+    wipe_array_32(mut c.k_payload)
+    wipe_array_32(mut c.k_header)
+    for i in 0..c.aes_keys.len() {
+        c.aes_keys[i].wipe()
+    }
+    c.aes_keys.clear()
+    wipe_array_4(mut c.fixed_iv)
+    c.invocation_counter = 0u64
+    c.kind = .None
+}
+
+/// Builds the 12-byte RFC 8439 ChaCha20 nonce equivalent to OpenSSH's 64-bit counter + 64-bit
+/// big-endian sequence-number nonce (`0x00000000 || be64(seqno)`).
+pub fn chacha_seq_nonce(seqno: u32) -> [u8; 12] {
+    [
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        ((seqno >> 24u32) & 0xffu32).to_u8(),
+        ((seqno >> 16u32) & 0xffu32).to_u8(),
+        ((seqno >> 8u32) & 0xffu32).to_u8(),
+        (seqno & 0xffu32).to_u8(),
+    ]
+}
+
+priv fn aes_gcm_nonce(fixed_iv: [u8; 4], counter: u64) -> [u8; 12] {
+    [
+        fixed_iv[0], fixed_iv[1], fixed_iv[2], fixed_iv[3],
+        ((counter >> 56u64) & 0xffu64).to_u8(),
+        ((counter >> 48u64) & 0xffu64).to_u8(),
+        ((counter >> 40u64) & 0xffu64).to_u8(),
+        ((counter >> 32u64) & 0xffu64).to_u8(),
+        ((counter >> 24u64) & 0xffu64).to_u8(),
+        ((counter >> 16u64) & 0xffu64).to_u8(),
+        ((counter >> 8u64) & 0xffu64).to_u8(),
+        (counter & 0xffu64).to_u8(),
+    ]
+}
+
+@overflow(wrap)
+priv fn inc_u64_wrap(x: u64) -> u64 {
+    x + 1u64
+}
+
+@overflow(wrap)
+pub fn inc_seq_u32(seq: u32) -> u32 {
+    seq + 1u32
+}
+
+priv fn encode_u32_be_arr(v: u32) -> [u8; 4] {
+    [
+        ((v >> 24u32) & 0xffu32).to_u8(),
+        ((v >> 16u32) & 0xffu32).to_u8(),
+        ((v >> 8u32) & 0xffu32).to_u8(),
+        (v & 0xffu32).to_u8(),
+    ]
+}
+
+/// Computes the required padding length (`>= 4`, `<= 255`) for `payload_len` under `c`.
+pub fn compute_padding_len(c: CipherState, payload_len: u64) -> u8 {
+    let block: u64 = c.block_size()
+    let base: u64 = if c.aligns_body_only() {
+        1u64 + payload_len
+    } else {
+        4u64 + 1u64 + payload_len
+    }
+    let rem: u64 = base % block
+    let pad: u64 = if rem == 0u64 { block } else { block - rem }
+    let final_pad: u64 = if pad < MIN_PADDING_LEN { pad + block } else { pad }
+    final_pad.to_u8()
+}
+
+/// Seals a plaintext SSH payload into wire bytes on `out`, encrypting and authenticating under `c`.
+/// `padding` must contain at least `compute_padding_len(c, payload.len())` bytes (random for
+/// encrypted transport, or zero/random pre-NEWKEYS).
+pub fn CipherState.seal_packet(
+    mut c: CipherState,
+    seqno: u32,
+    payload: [u8],
+    padding: [u8],
+    max_packet_len: u32,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let pad_len: u8 = compute_padding_len(c, payload.len())
+    let pad_u64: u64 = pad_len.to_u64()
+    if padding.len() < pad_u64 {
+        fail .CryptoError { detail: "insufficient padding bytes provided to seal_packet" }
+    }
+    let body_len_u64: u64 = 1u64 + payload.len() + pad_u64
+    if body_len_u64 > max_packet_len.to_u64() {
+        fail .PacketTooLarge { length: body_len_u64.to_u32(), max: max_packet_len }
+    }
+    let packet_len: u32 = body_len_u64.to_u32()
+    let plain_len_arr: [u8; 4] = encode_u32_be_arr(packet_len)
+
+    // Assemble plaintext body: padding_length(1) || payload || padding.
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len_u64)
+    body.push_byte(pad_len)
+    body.push_bytes(payload)
+    body.push_bytes(padding[0..pad_u64])
+
+    let seal_res: Result<(), Error> = try {
+        match c.kind {
+            .None => {
+                out.push_bytes(plain_len_arr)
+                out.push_bytes(body.view_of())
+            },
+            .ChaCha20Poly1305 => {
+                let nonce: [u8; 12] = chacha_seq_nonce(seqno)
+                let enc_len: [u8; 4] = [0u8; 4]
+                std.crypto.chacha20_xor_into(c.k_header, 0u32, nonce, plain_len_arr, mut enc_len) catch {
+                    _ => fail .CryptoError { detail: "ChaCha20 header encryption failed" }
+                }
+                let poly_block: [u8; 64] = [0u8; 64]
+                std.crypto.chacha20_block(c.k_payload, 0u32, nonce, mut poly_block)
+                let poly_key: [u8; 32] = [0u8; 32]
+                for i in 0..32u64 { poly_key[i] = poly_block[i] }
+                wipe_array_64(mut poly_block)
+
+                let mac_input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + body_len_u64)
+                mac_input.push_bytes(enc_len)
+                std.crypto.chacha20_xor(c.k_payload, 1u32, nonce, body.view_of(), mut mac_input) catch {
+                    _ => {
+                        wipe_array_32(mut poly_key)
+                        fail .CryptoError { detail: "ChaCha20 payload encryption failed" }
+                    }
+                }
+                let tag: [u8; 16] = [0u8; 16]
+                std.crypto.poly1305_mac(poly_key, mac_input.view_of(), mut tag)
+                wipe_array_32(mut poly_key)
+
+                out.push_bytes(mac_input.view_of())
+                out.push_bytes(tag)
+            },
+            .Aes256Gcm => {
+                if c.aes_keys.is_empty() || c.aes_keys[0].is_wiped() {
+                    fail .CryptoError { detail: "AES-256-GCM key has been wiped" }
+                }
+                let nonce: [u8; 12] = aes_gcm_nonce(c.fixed_iv, c.invocation_counter)
+                let start_len: u64 = out.len()
+                out.push_bytes(plain_len_arr)
+                let res = try c.aes_keys[0].seal(nonce, plain_len_arr, body.view_of(), mut out)
+                if res is .Err(_) {
+                    out.truncate(start_len)
+                    fail .CryptoError { detail: "AES-256-GCM seal failed" }
+                }
+                c.invocation_counter = inc_u64_wrap(c.invocation_counter)
+            },
+        }
+    }
+    wipe_bytes(mut body)
+    seal_res?
+}
+
+/// Peeks the 4-byte packet length header at the start of `frame` (decrypting it under `K_1` for
+/// `chacha20-poly1305@openssh.com` without mutating cipher state).
+pub fn CipherState.peek_packet_length(
+    c: CipherState,
+    seqno: u32,
+    header4: [u8],
+) -> u32 fails { Error } {
+    if header4.len() < 4u64 { fail .Truncated }
+    match c.kind {
+        .None => std.bytes.load_u32_be(header4, 0u64),
+        .Aes256Gcm => std.bytes.load_u32_be(header4, 0u64),
+        .ChaCha20Poly1305 => {
+            let nonce: [u8; 12] = chacha_seq_nonce(seqno)
+            let dec_len: [u8; 4] = [0u8; 4]
+            std.crypto.chacha20_xor_into(c.k_header, 0u32, nonce, header4[0..4], mut dec_len) catch {
+                _ => fail .CryptoError { detail: "ChaCha20 header decryption failed" }
+            }
+            std.bytes.load_u32_be(dec_len, 0u64)
+        },
+    }
+}
+
+/// Validates a decoded `packet_length` against bounds and cipher block alignment before reading
+/// or decrypting the packet body.
+pub fn CipherState.validate_packet_length(
+    c: CipherState,
+    packet_len: u32,
+    max_packet_len: u32,
+) fails { Error } {
+    let min_body: u32 = (1u64 + MIN_PADDING_LEN).to_u32()
+    if packet_len < min_body {
+        fail .Malformed { detail: "SSH packet_length below minimum size" }
+    }
+    if packet_len > max_packet_len {
+        fail .PacketTooLarge { length: packet_len, max: max_packet_len }
+    }
+    let block: u64 = c.block_size()
+    let aligned_len: u64 = if c.aligns_body_only() {
+        packet_len.to_u64()
+    } else {
+        4u64 + packet_len.to_u64()
+    }
+    if (aligned_len % block) != 0u64 {
+        fail .Malformed { detail: "SSH packet length is not aligned to cipher block size" }
+    }
+}
+
+/// Opens and authenticates one complete wire packet (`4 + packet_len + tag_len` bytes) under `c`,
+/// returning the unpadded SSH payload.
+pub fn CipherState.open_packet(
+    mut c: CipherState,
+    seqno: u32,
+    frame: [u8],
+    packet_len: u32,
+    max_packet_len: u32,
+) -> Vec<u8> fails { Error } {
+    c.validate_packet_length(packet_len, max_packet_len)?
+    let body_len: u64 = packet_len.to_u64()
+    let tag_len: u64 = c.tag_len()
+    let expected_total: u64 = 4u64 + body_len + tag_len
+    if frame.len() < expected_total { fail .Truncated }
+
+    let plain_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    let open_res: Result<(), Error> = try {
+        match c.kind {
+            .None => {
+                plain_body.push_bytes(frame[4..4u64 + body_len])
+            },
+            .ChaCha20Poly1305 => {
+                let nonce: [u8; 12] = chacha_seq_nonce(seqno)
+                let poly_block: [u8; 64] = [0u8; 64]
+                std.crypto.chacha20_block(c.k_payload, 0u32, nonce, mut poly_block)
+                let poly_key: [u8; 32] = [0u8; 32]
+                for i in 0..32u64 { poly_key[i] = poly_block[i] }
+                wipe_array_64(mut poly_block)
+
+                let mac_data: [u8] = frame[0..4u64 + body_len]
+                let recv_tag: [u8] = frame[4u64 + body_len..expected_total]
+                let expected_tag: [u8; 16] = [0u8; 16]
+                std.crypto.poly1305_mac(poly_key, mac_data, mut expected_tag)
+                wipe_array_32(mut poly_key)
+
+                if !std.crypto.ct_eq(expected_tag, recv_tag) {
+                    fail .AuthTagMismatch
+                }
+                std.crypto.chacha20_xor(
+                    c.k_payload,
+                    1u32,
+                    nonce,
+                    frame[4..4u64 + body_len],
+                    mut plain_body,
+                ) catch {
+                    _ => fail .CryptoError { detail: "ChaCha20 payload decryption failed" }
+                }
+            },
+            .Aes256Gcm => {
+                if c.aes_keys.is_empty() { fail .AuthTagMismatch }
+                let nonce: [u8; 12] = aes_gcm_nonce(c.fixed_iv, c.invocation_counter)
+                let aad: [u8] = frame[0..4]
+                let sealed: [u8] = frame[4..expected_total]
+                c.aes_keys[0].open(nonce, aad, sealed, mut plain_body) catch {
+                    _ => fail .AuthTagMismatch
+                }
+                c.invocation_counter = inc_u64_wrap(c.invocation_counter)
+            },
+        }
+    }
+    if open_res is .Err(e) {
+        wipe_bytes(mut plain_body)
+        fail e
+    }
+    if plain_body.len() != body_len {
+        wipe_bytes(mut plain_body)
+        fail .Malformed { detail: "decrypted SSH packet body length mismatch" }
+    }
+    let pad_len: u64 = plain_body.view_of()[0].to_u64()
+    if pad_len < MIN_PADDING_LEN || 1u64 + pad_len > body_len {
+        wipe_bytes(mut plain_body)
+        fail .InvalidPadding
+    }
+    let payload_len: u64 = body_len - 1u64 - pad_len
+    let payload: Vec<u8> = std.slice.to_vec(plain_body.view_of()[1..1u64 + payload_len])
+    wipe_bytes(mut plain_body)
+    payload
+}
