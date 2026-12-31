@@ -1,0 +1,519 @@
+/// Pure deterministic RFC 3768 §6.4 (VRRPv2) and RFC 9568 §6.4 (VRRPv3) finite state machine
+/// (`namespace net.vrrp`). Pure `needs {}`, zero FFI.
+namespace net.vrrp
+
+/// Computes RFC 3768 §6.1 VRRPv2 `Skew_Time` in milliseconds: `((256 - priority) * 1000) / 256`.
+pub fn skew_time_v2_ms(priority: u8) -> u64 {
+    ((256u64 - priority.to_u64()) * 1000u64) / 256u64
+}
+
+/// Computes RFC 3768 §6.1 VRRPv2 `Master_Down_Interval` in milliseconds:
+/// `3 * (adver_int_secs * 1000) + skew_time_v2_ms(priority)`.
+pub fn master_down_interval_v2_ms(adver_int_secs: u8, priority: u8) -> u64 {
+    3u64 * adver_int_secs.to_u64() * 1000u64 + skew_time_v2_ms(priority)
+}
+
+/// Computes RFC 9568 §6.1 VRRPv3 `Skew_Time` in milliseconds:
+/// `(((256 - priority) * master_adver_int_cs) * 10) / 256`.
+pub fn skew_time_v3_ms(master_adver_int_cs: u16, priority: u8) -> u64 {
+    ((256u64 - priority.to_u64()) * master_adver_int_cs.to_u64() * 10u64) / 256u64
+}
+
+/// Computes RFC 9568 §6.1 VRRPv3 `Master_Down_Interval` in milliseconds:
+/// `3 * (master_adver_int_cs * 10) + skew_time_v3_ms(master_adver_int_cs, priority)`.
+pub fn master_down_interval_v3_ms(master_adver_int_cs: u16, priority: u8) -> u64 {
+    3u64 * master_adver_int_cs.to_u64() * 10u64 + skew_time_v3_ms(master_adver_int_cs, priority)
+}
+
+/// Sans-I/O VRRPv2 / VRRPv3 virtual router finite state machine.
+@derive(std.Eq, std.Show)
+pub struct Router {
+    pub config: RouterConfig,
+    pub state: State,
+    pub priority: u8,
+    pub master_adver_interval_cs: u16,
+    pub stats: Stats,
+}
+
+/// Validates `config` and creates a new VRRP [[Router]] starting in `State.Initialize`.
+pub fn Router.new(move config: RouterConfig) -> Router fails { Error } {
+    if config.version == .V2 && config.family == .Ipv6 {
+        fail .AddressFamilyMismatch
+    }
+    if config.vrid == 0u8 {
+        fail .InvalidVrid
+    }
+    if config.priority == 0u8 {
+        fail .InvalidPriority { got: 0u8 }
+    }
+    match config.version {
+        .V2 => {
+            if config.adver_int_cs < 100u16
+                || config.adver_int_cs > 25500u16
+                || (config.adver_int_cs % 100u16) != 0u16
+            {
+                fail .InvalidAdverInt { got: config.adver_int_cs }
+            }
+        },
+        .V3 => {
+            if config.adver_int_cs == 0u16 || config.adver_int_cs > V3_MAX_ADVER_INT_CS {
+                fail .InvalidAdverInt { got: config.adver_int_cs }
+            }
+        },
+    }
+    if config.primary_ip.family() != config.family {
+        fail .AddressFamilyMismatch
+    }
+    if config.virtual_ips.is_empty() {
+        fail .EmptyIpList
+    }
+    if config.virtual_ips.len() > 255u64 {
+        fail .TooManyIpAddrs { count: config.virtual_ips.len() }
+    }
+    for ip in config.virtual_ips {
+        if ip.family() != config.family {
+            fail .AddressFamilyMismatch
+        }
+    }
+
+    let priority: u8 = config.priority
+    let master_adver_interval_cs: u16 = config.adver_int_cs
+    Router {
+        config,
+        state: .Initialize,
+        priority,
+        master_adver_interval_cs,
+        stats: Stats {},
+    }
+}
+
+/// Returns `true` when `r` currently has owner priority (`255`).
+pub fn Router.is_owner(r: Router) -> bool {
+    r.priority == PRIORITY_OWNER
+}
+
+/// Returns `true` when `r` should accept packets addressed to its virtual IP addresses
+/// (Master state and either IP address owner or `AcceptMode.Accept`).
+pub fn Router.accepts_virtual_ip_packets(r: Router) -> bool {
+    r.state == .Master && (r.priority == PRIORITY_OWNER || r.config.accept_mode == .Accept)
+}
+
+/// Returns the virtual Ethernet MAC address for `r`.
+pub fn Router.virtual_mac(r: Router) -> [u8; 6] {
+    virtual_mac(r.config.family, r.config.vrid)
+}
+
+/// Returns the IPv4 or IPv6 [[PseudoHeader]] used when transmitting advertisements from `r`.
+pub fn Router.pseudo_header(r: Router) -> PseudoHeader {
+    match r.config.primary_ip {
+        .V4(src) => .V4 { src, dst: MULTICAST_V4 },
+        .V6(src) => .V6 { src, dst: MULTICAST_V6 },
+    }
+}
+
+/// Returns the configured local advertisement interval in milliseconds.
+pub fn Router.adver_interval_ms(r: Router) -> u64 {
+    r.config.adver_int_cs.to_u64() * 10u64
+}
+
+/// Returns the active `Master_Adver_Interval` in centiseconds (in VRRPv3, dynamically adopted from
+/// the current Master while in `Backup`; always equals `config.adver_int_cs` in VRRPv2).
+pub fn Router.master_adver_interval_cs(r: Router) -> u16 {
+    r.master_adver_interval_cs
+}
+
+/// Computes the current `Skew_Time` in milliseconds using the version-specific RFC formula.
+pub fn Router.skew_time_ms(r: Router) -> u64 {
+    match r.config.version {
+        .V2 => skew_time_v2_ms(r.priority),
+        .V3 => skew_time_v3_ms(r.master_adver_interval_cs, r.priority),
+    }
+}
+
+/// Computes the current `Master_Down_Interval` in milliseconds using the version-specific RFC formula.
+pub fn Router.master_down_interval_ms(r: Router) -> u64 {
+    match r.config.version {
+        .V2 => master_down_interval_v2_ms((r.config.adver_int_cs / 100u16).to_u8(), r.priority),
+        .V3 => master_down_interval_v3_ms(r.master_adver_interval_cs, r.priority),
+    }
+}
+
+priv fn collect_v4_addrs(ips: Vec<IpAddr>) -> Vec<[u8; 4]> {
+    let out: Vec<[u8; 4]> = Vec.with_capacity(ips.len())
+    for ip in ips {
+        if ip is .V4(octets) {
+            out.push(octets)
+        }
+    }
+    out
+}
+
+priv fn collect_v6_addrs(ips: Vec<IpAddr>) -> Vec<[u8; 16]> {
+    let out: Vec<[u8; 16]> = Vec.with_capacity(ips.len())
+    for ip in ips {
+        if ip is .V6(octets) {
+            out.push(octets)
+        }
+    }
+    out
+}
+
+/// Constructs an outbound VRRP ADVERTISEMENT [[Packet]] for `r` carrying `priority`.
+pub fn Router.build_advertisement(r: Router, priority: u8) -> Packet {
+    match r.config.version {
+        .V2 => .V2(AdvertisementV2 {
+            vrid: r.config.vrid,
+            priority,
+            adver_int_secs: (r.config.adver_int_cs / 100u16).to_u8(),
+            auth_type: 0u8,
+            ip_addrs: collect_v4_addrs(r.config.virtual_ips),
+            auth_data: [0u8; 8],
+            checksum: 0u16,
+        }),
+        .V3 => .V3(AdvertisementV3 {
+            vrid: r.config.vrid,
+            priority,
+            max_adver_int_cs: r.config.adver_int_cs,
+            ip_addrs: r.config.virtual_ips.clone(),
+            checksum: 0u16,
+        }),
+    }
+}
+
+/// Builds and encodes an outbound wire VRRP ADVERTISEMENT for `r` carrying `priority`.
+pub fn Router.encode_advertisement(r: Router, priority: u8) -> Vec<u8> fails { Error } {
+    let pkt: Packet = r.build_advertisement(priority)
+    encode_packet(pkt, .Some(r.pseudo_header()))?
+}
+
+priv fn ip_sets_equal(a: Vec<IpAddr>, b: Vec<IpAddr>) -> bool {
+    if a.len() != b.len() { return false }
+    let sa: Vec<IpAddr> = a.clone()
+    let sb: Vec<IpAddr> = b.clone()
+    sa.sort()
+    sb.sort()
+    sa == sb
+}
+
+priv fn v4_matches_config(pkt_v4: Vec<[u8; 4]>, cfg_ips: Vec<IpAddr>) -> bool {
+    if pkt_v4.len() != cfg_ips.len() { return false }
+    let wrapped: Vec<IpAddr> = Vec.with_capacity(pkt_v4.len())
+    for octets in pkt_v4 {
+        wrapped.push(.V4(octets))
+    }
+    ip_sets_equal(wrapped, cfg_ips)
+}
+
+priv fn enter_master(mut r: Router, from: State, mut actions: Vec<Action>) {
+    r.master_adver_interval_cs = r.config.adver_int_cs
+    r.state = .Master
+    r.stats.became_master += 1u64
+    r.stats.adv_sent += 1u64
+    actions.push(.SendAdvertisement(r.build_advertisement(r.priority)))
+    match r.config.family {
+        .Ipv4 => actions.push(.SendGratuitousArp {
+            virtual_mac: virtual_mac_v4(r.config.vrid),
+            ip_addrs: collect_v4_addrs(r.config.virtual_ips),
+        }),
+        .Ipv6 => actions.push(.SendUnsolicitedNa {
+            virtual_mac: virtual_mac_v6(r.config.vrid),
+            ip_addrs: collect_v6_addrs(r.config.virtual_ips),
+        }),
+    }
+    actions.push(.SetTimer {
+        kind: .Adver,
+        duration_ms: r.adver_interval_ms(),
+    })
+    actions.push(.StateChanged { from, to: .Master })
+}
+
+@derive(Copy)
+priv struct ValidatedRx {
+    priority: u8,
+    adver_int_cs: u16,
+}
+
+priv fn validate_rx_packet(
+    mut r: Router,
+    src_ip: IpAddr,
+    ttl: u8,
+    packet: Packet,
+) -> Option<ValidatedRx> {
+    if src_ip == r.config.primary_ip {
+        r.stats.adv_dropped_self += 1u64
+        return .None
+    }
+    if r.priority == PRIORITY_OWNER {
+        r.stats.adv_dropped_owner += 1u64
+        return .None
+    }
+    if ttl != REQUIRED_TTL {
+        r.stats.adv_dropped_ttl += 1u64
+        return .None
+    }
+    if src_ip.family() != r.config.family {
+        r.stats.adv_dropped_family += 1u64
+        return .None
+    }
+    match r.config.version {
+        .V2 => {
+            let .V2(adv) = packet else {
+                r.stats.adv_dropped_version += 1u64
+                return .None
+            }
+            if adv.vrid != r.config.vrid {
+                r.stats.adv_dropped_vrid += 1u64
+                return .None
+            }
+            if adv.auth_type != 0u8 {
+                r.stats.adv_dropped_auth += 1u64
+                return .None
+            }
+            let pkt_int_cs: u16 = adv.adver_int_secs.to_u16() * 100u16
+            if adv.adver_int_secs == 0u8 || pkt_int_cs != r.config.adver_int_cs {
+                r.stats.adv_dropped_interval += 1u64
+                return .None
+            }
+            if adv.ip_addrs.is_empty() {
+                r.stats.adv_dropped_ip_list += 1u64
+                return .None
+            }
+            if r.config.ip_addr_check == .ExactSet
+                && !v4_matches_config(adv.ip_addrs, r.config.virtual_ips)
+            {
+                r.stats.adv_dropped_ip_list += 1u64
+                return .None
+            }
+            .Some(ValidatedRx { priority: adv.priority, adver_int_cs: pkt_int_cs })
+        },
+        .V3 => {
+            let .V3(adv) = packet else {
+                r.stats.adv_dropped_version += 1u64
+                return .None
+            }
+            if adv.vrid != r.config.vrid {
+                r.stats.adv_dropped_vrid += 1u64
+                return .None
+            }
+            if adv.max_adver_int_cs == 0u16 || adv.max_adver_int_cs > V3_MAX_ADVER_INT_CS {
+                r.stats.adv_dropped_interval += 1u64
+                return .None
+            }
+            if adv.ip_addrs.is_empty() {
+                r.stats.adv_dropped_ip_list += 1u64
+                return .None
+            }
+            for ip in adv.ip_addrs {
+                if ip.family() != r.config.family {
+                    r.stats.adv_dropped_family += 1u64
+                    return .None
+                }
+            }
+            if r.config.ip_addr_check == .ExactSet
+                && !ip_sets_equal(adv.ip_addrs, r.config.virtual_ips)
+            {
+                r.stats.adv_dropped_ip_list += 1u64
+                return .None
+            }
+            .Some(ValidatedRx { priority: adv.priority, adver_int_cs: adv.max_adver_int_cs })
+        },
+    }
+}
+
+priv fn handle_rx_backup(
+    mut r: Router,
+    rx: ValidatedRx,
+    mut actions: Vec<Action>,
+) {
+    if rx.priority == PRIORITY_RELEASE {
+        r.stats.priority_zero_received += 1u64
+        actions.push(.SetTimer {
+            kind: .MasterDown,
+            duration_ms: r.skew_time_ms(),
+        })
+        return
+    }
+    let effective_preempt: bool = r.config.preempt_mode == .Preempt || r.priority == PRIORITY_OWNER
+    if !effective_preempt || rx.priority >= r.priority {
+        if r.config.version == .V3 {
+            r.master_adver_interval_cs = rx.adver_int_cs
+        }
+        actions.push(.SetTimer {
+            kind: .MasterDown,
+            duration_ms: r.master_down_interval_ms(),
+        })
+    } else {
+        r.stats.adv_dropped_priority += 1u64
+    }
+}
+
+priv fn handle_rx_master(
+    mut r: Router,
+    src_ip: IpAddr,
+    rx: ValidatedRx,
+    mut actions: Vec<Action>,
+) {
+    if rx.priority == PRIORITY_RELEASE {
+        r.stats.priority_zero_received += 1u64
+        r.stats.adv_sent += 1u64
+        actions.push(.SendAdvertisement(r.build_advertisement(r.priority)))
+        actions.push(.SetTimer {
+            kind: .Adver,
+            duration_ms: r.adver_interval_ms(),
+        })
+        return
+    }
+    if rx.priority > r.priority || (rx.priority == r.priority && src_ip > r.config.primary_ip) {
+        if r.config.version == .V3 {
+            r.master_adver_interval_cs = rx.adver_int_cs
+        }
+        r.state = .Backup
+        actions.push(.CancelTimer(.Adver))
+        actions.push(.SetTimer {
+            kind: .MasterDown,
+            duration_ms: r.master_down_interval_ms(),
+        })
+        actions.push(.StateChanged { from: .Master, to: .Backup })
+    } else {
+        r.stats.adv_dropped_priority += 1u64
+    }
+}
+
+/// Processes a single VRRP [[Event]] according to RFC 3768 §6.4 / RFC 9568 §6.4 and returns
+/// the ordered list of [[Action]]s to perform.
+pub fn Router.handle(mut r: Router, event: Event) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    match r.state {
+        .Initialize => {
+            if event is .Startup {
+                if r.priority == 0u8 { return actions }
+                r.master_adver_interval_cs = r.config.adver_int_cs
+                if r.priority == PRIORITY_OWNER {
+                    enter_master(mut r, .Initialize, mut actions)
+                } else {
+                    r.state = .Backup
+                    actions.push(.SetTimer {
+                        kind: .MasterDown,
+                        duration_ms: r.master_down_interval_ms(),
+                    })
+                    actions.push(.StateChanged { from: .Initialize, to: .Backup })
+                }
+            }
+        },
+        .Backup => {
+            match event {
+                .Shutdown => {
+                    r.state = .Initialize
+                    actions.push(.CancelTimer(.MasterDown))
+                    actions.push(.StateChanged { from: .Backup, to: .Initialize })
+                },
+                .MasterDownTimerExpired => {
+                    enter_master(mut r, .Backup, mut actions)
+                },
+                .PacketReceived { src_ip, ttl, packet } => {
+                    if validate_rx_packet(mut r, src_ip, ttl, packet) is .Some(rx) {
+                        r.stats.adv_received += 1u64
+                        handle_rx_backup(mut r, rx, mut actions)
+                    }
+                },
+                .Startup | .AdverTimerExpired => {},
+            }
+        },
+        .Master => {
+            match event {
+                .Shutdown => {
+                    r.state = .Initialize
+                    r.stats.adv_sent += 1u64
+                    r.stats.priority_zero_sent += 1u64
+                    actions.push(.CancelTimer(.Adver))
+                    actions.push(.SendAdvertisement(r.build_advertisement(PRIORITY_RELEASE)))
+                    actions.push(.StateChanged { from: .Master, to: .Initialize })
+                },
+                .AdverTimerExpired => {
+                    r.stats.adv_sent += 1u64
+                    actions.push(.SendAdvertisement(r.build_advertisement(r.priority)))
+                    actions.push(.SetTimer {
+                        kind: .Adver,
+                        duration_ms: r.adver_interval_ms(),
+                    })
+                },
+                .PacketReceived { src_ip, ttl, packet } => {
+                    if validate_rx_packet(mut r, src_ip, ttl, packet) is .Some(rx) {
+                        r.stats.adv_received += 1u64
+                        handle_rx_master(mut r, src_ip, rx, mut actions)
+                    }
+                },
+                .Startup | .MasterDownTimerExpired => {},
+            }
+        },
+    }
+    actions
+}
+
+/// Updates `r`'s effective priority (for interface/object tracking), emitting any immediate
+/// failover, preemption, advertisement, or timer updates required by the priority change.
+///
+/// Setting `new_priority == 0` releases Master responsibility (sending a priority-0 advertisement)
+/// and transitions an active router back to `State.Initialize`.
+pub fn Router.set_priority(mut r: Router, new_priority: u8) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    if new_priority == r.priority { return actions }
+    r.priority = new_priority
+
+    if new_priority == PRIORITY_RELEASE {
+        match r.state {
+            .Master => {
+                r.state = .Initialize
+                r.stats.adv_sent += 1u64
+                r.stats.priority_zero_sent += 1u64
+                actions.push(.CancelTimer(.Adver))
+                actions.push(.SendAdvertisement(r.build_advertisement(PRIORITY_RELEASE)))
+                actions.push(.StateChanged { from: .Master, to: .Initialize })
+            },
+            .Backup => {
+                r.state = .Initialize
+                actions.push(.CancelTimer(.MasterDown))
+                actions.push(.StateChanged { from: .Backup, to: .Initialize })
+            },
+            .Initialize => {},
+        }
+        return actions
+    }
+
+    match r.state {
+        .Initialize => {},
+        .Backup => {
+            if new_priority == PRIORITY_OWNER {
+                actions.push(.CancelTimer(.MasterDown))
+                enter_master(mut r, .Backup, mut actions)
+            }
+        },
+        .Master => {
+            r.stats.adv_sent += 1u64
+            actions.push(.SendAdvertisement(r.build_advertisement(r.priority)))
+            actions.push(.SetTimer {
+                kind: .Adver,
+                duration_ms: r.adver_interval_ms(),
+            })
+        },
+    }
+    actions
+}
+
+/// Applies a signed interface-tracking weight `delta` to `r`'s current priority, clamping the
+/// result to `1..=254` (so tracking adjustments never release with `0` or claim owner `255`
+/// unless already `255` with `delta >= 0`), and delegates to [[Router.set_priority]].
+pub fn Router.adjust_priority(mut r: Router, delta: i16) -> Vec<Action> {
+    if r.priority == PRIORITY_OWNER && delta >= 0i16 {
+        return []
+    }
+    let raw: i32 = r.priority.to_i32() + delta.to_i32()
+    let clamped: u8 = if raw < 1i32 {
+        1u8
+    } else if raw > 254i32 {
+        254u8
+    } else {
+        raw.to_u8()
+    }
+    r.set_priority(clamped)
+}

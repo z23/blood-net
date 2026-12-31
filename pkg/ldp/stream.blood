@@ -1,0 +1,128 @@
+/// Incremental TCP stream framer for LDP PDUs (`namespace net.ldp`).
+///
+/// Backed by `std.bytes.Bytes.consume` for O(1) full-buffer drops and native tail shifts.
+/// Enforces `max_pdu_length` early (as soon as the 4-byte `version + pdu_length` prefix
+/// arrives) and consumes complete framed bad-body PDUs before decoding so callers can
+/// recover cleanly without spinning infinitely on corrupt bodies.
+namespace net.ldp
+
+/// Incremental sans-I/O LDP-over-TCP PDU framer.
+pub struct Framer {
+    priv buf: std.bytes.Bytes,
+    priv max_pdu_length: u64,
+    priv max_buf: u64,
+}
+
+/// Creates a [[Framer]] with the RFC 5036 default `max_pdu_length` (`4096` octets)
+/// and default internal buffer cap (`128 KiB`).
+pub fn Framer.new() -> Framer {
+    Framer {
+        buf: std.bytes.Bytes.new(),
+        max_pdu_length: DEFAULT_MAX_PDU_LENGTH,
+        max_buf: DEFAULT_STREAM_MAX_BUF,
+    }
+}
+
+/// Creates a [[Framer]] with a custom `max_pdu_length` (`PDU_HEADER_LEN..=ABS_MAX_PDU_LENGTH`,
+/// i.e. `10..=65539` octets).
+pub fn Framer.with_max_pdu_length(max_pdu_length: u64) -> Framer fails { Error } {
+    if max_pdu_length < PDU_HEADER_LEN || max_pdu_length > ABS_MAX_PDU_LENGTH {
+        fail .BadMaxPduLength { got: max_pdu_length }
+    }
+    let max_buf: u64 = if DEFAULT_STREAM_MAX_BUF >= max_pdu_length {
+        DEFAULT_STREAM_MAX_BUF
+    } else {
+        max_pdu_length
+    }
+    Framer { buf: std.bytes.Bytes.new(), max_pdu_length, max_buf }
+}
+
+/// Creates a [[Framer]] with explicit `max_pdu_length` and `max_buf` limits (`max_buf >= max_pdu_length`).
+pub fn Framer.with_limits(max_pdu_length: u64, max_buf: u64) -> Framer fails { Error } {
+    if max_pdu_length < PDU_HEADER_LEN || max_pdu_length > ABS_MAX_PDU_LENGTH {
+        fail .BadMaxPduLength { got: max_pdu_length }
+    }
+    if max_buf < max_pdu_length {
+        fail .InvalidConfig
+    }
+    Framer { buf: std.bytes.Bytes.new(), max_pdu_length, max_buf }
+}
+
+/// Updates the maximum allowable total wire PDU length (e.g. after Initialization negotiation).
+pub fn Framer.set_max_pdu_length(mut f: Framer, max_pdu_length: u64) fails { Error } {
+    if max_pdu_length < PDU_HEADER_LEN || max_pdu_length > ABS_MAX_PDU_LENGTH {
+        fail .BadMaxPduLength { got: max_pdu_length }
+    }
+    f.max_pdu_length = max_pdu_length
+    if f.max_buf < max_pdu_length {
+        f.max_buf = max_pdu_length
+    }
+}
+
+/// Returns the configured maximum total wire PDU length in octets.
+pub fn Framer.max_pdu_length(f: Framer) -> u64 {
+    f.max_pdu_length
+}
+
+/// Returns the number of unread octets currently buffered in `f`.
+pub fn Framer.buffered_len(f: Framer) -> u64 {
+    f.buf.len()
+}
+
+/// Returns the remaining free buffer capacity before [[Framer.push_checked]] fails `.BufferOverflow`.
+pub fn Framer.remaining_capacity(f: Framer) -> u64 {
+    if f.buf.len() >= f.max_buf { 0u64 } else { f.max_buf - f.buf.len() }
+}
+
+/// Discards all buffered bytes in `f`.
+pub fn Framer.clear(mut f: Framer) {
+    let n: u64 = f.buf.len()
+    if n > 0u64 {
+        f.buf.consume(n)
+    }
+}
+
+/// Appends incoming TCP stream bytes to `f` without enforcing `max_buf`.
+pub fn Framer.push(mut f: Framer, chunk: [u8]) {
+    f.buf.push_bytes(chunk)
+}
+
+/// Appends incoming TCP stream bytes to `f`, failing `.BufferOverflow` if `max_buf` would be exceeded.
+pub fn Framer.push_checked(mut f: Framer, chunk: [u8]) fails { Error } {
+    if chunk.len() > f.max_buf || f.buf.len() > f.max_buf - chunk.len() {
+        fail .BufferOverflow
+    }
+    f.buf.push_bytes(chunk)
+}
+
+/// Extracts the next complete framed raw LDP PDU without decoding its message body.
+///
+/// Validates `version == 1`, `pdu_length >= 6`, and `4 + pdu_length <= max_pdu_length`
+/// immediately upon receiving the first 4 bytes (before waiting for the full PDU body).
+pub fn Framer.next_raw_pdu(mut f: Framer) -> Option<Vec<u8>> fails { Error } {
+    let data: [u8] = f.buf.view_of()
+    if data.len() < PDU_LENGTH_PREFIX_LEN { return .None }
+    let version: u16 = std.bytes.load_u16_be(data, 0u64)
+    if version != VERSION_1 { fail .BadVersion { got: version } }
+    let pdu_len: u16 = std.bytes.load_u16_be(data, 2u64)
+    if pdu_len < MIN_PDU_LENGTH_FIELD { fail .BadPduLength { got: pdu_len } }
+    let total_wire: u64 = PDU_LENGTH_PREFIX_LEN + pdu_len.to_u64()
+    if total_wire > f.max_pdu_length {
+        fail .PduTooLarge { got: total_wire, max: f.max_pdu_length }
+    }
+    if data.len() < total_wire { return .None }
+    let raw: Vec<u8> = copy_slice(data[0..total_wire])
+    f.buf.consume(total_wire)
+    .Some(move raw)
+}
+
+/// Extracts and decodes the next complete LDP [[Pdu]] from `f`, or returns `.None` if more
+/// bytes are needed.
+///
+/// Because framing consumes the complete wire PDU before body decoding, a malformed message
+/// or TLV inside a validly framed PDU fails once and does not stall subsequent `next_pdu` calls.
+pub fn Framer.next_pdu(mut f: Framer) -> Option<Pdu> fails { Error } {
+    let .Some(raw) = f.next_raw_pdu()? else { return .None }
+    let pdu: Pdu = decode_pdu_with_max_len(raw.view_of(), f.max_pdu_length)?
+    .Some(move pdu)
+}

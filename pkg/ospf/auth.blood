@@ -1,0 +1,450 @@
+/// OSPFv2 (RFC 2328 §D.4.3 MD5, RFC 5709 HMAC-SHA-256) and OSPFv3 (RFC 7166 / RFC 7474
+/// Authentication Trailer HMAC-SHA-256) cryptographic authentication (`namespace net.ospf`).
+///
+/// Uses `std.crypto.ct_eq` for constant-time digest/password comparison and `std.crypto.Wipe`
+/// to zeroize keys and temporary cryptographic buffers in place.
+namespace net.ospf
+
+/// Cryptographic or password authentication algorithm selector.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum AuthAlgorithm {
+    /// OSPFv2 `AuType = 1` simple clear-text password (up to 8 octets, RFC 2328 §D.4.1).
+    SimplePassword,
+    /// OSPFv2 `AuType = 2` keyed MD5 (16-byte digest, RFC 2328 §D.4.3).
+    Md5,
+    /// OSPFv2 `AuType = 2` HMAC-SHA-256 with `Apad` (32-byte digest, RFC 5709 §3.3).
+    HmacSha256,
+    /// OSPFv3 Authentication Trailer HMAC-SHA-256 with `Ks = K || 0x0001` and IPv6 source-bound
+    /// `Apad` (16-byte header + 32-byte digest, RFC 7166 §4.5).
+    HmacSha256V3,
+}
+
+/// Authentication key material for OSPFv2 and OSPFv3 signing/verification.
+///
+/// Implements redacted [[std.Show]] (never reveals secret bytes) and [[std.crypto.Wipe]].
+@derive(std.Eq)
+pub struct AuthKey {
+    pub algorithm: AuthAlgorithm,
+    /// 8-bit Key ID (`0..=255`) for OSPFv2, or 16-bit Security Association ID (`SA ID`) for OSPFv3.
+    pub key_id: u16,
+    pub secret: Vec<u8>,
+}
+
+pub impl std.Show for AuthKey {
+    fn show(k: AuthKey, mut out: str) {
+        out.push("AuthKey { algorithm: ")
+        std.Show.show(k.algorithm, mut out)
+        out.push(", key_id: ")
+        std.text.push_u64(mut out, k.key_id.to_u64())
+        out.push(", secret: <redacted> }")
+    }
+}
+
+pub impl std.crypto.Wipe for AuthKey {
+    fn wipe_in_place(mut x: AuthKey) {
+        std.crypto.Wipe.wipe_in_place(mut x.secret)
+        x.key_id = 0u16
+    }
+
+    fn wipe_blank() -> AuthKey {
+        AuthKey { algorithm: .SimplePassword, key_id: 0u16, secret: [] }
+    }
+
+    fn wipe_transfer(mut src: AuthKey, mut dst: AuthKey) {
+        dst.algorithm = src.algorithm
+        dst.key_id = src.key_id
+        src.key_id = 0u16
+        std.crypto.Wipe.wipe_transfer(mut src.secret, mut dst.secret)
+    }
+}
+
+/// Securely zeroizes the secret bytes stored in `key`.
+pub fn AuthKey.wipe(mut key: AuthKey) {
+    std.crypto.Wipe.wipe_in_place(mut key)
+}
+
+/// RFC 7166 §4.1 OSPFv3 Authentication Trailer (16-byte fixed header + variable digest).
+@derive(std.Eq, std.Show)
+pub struct AuthTrailerV3 {
+    pub auth_type: u16 = AT_V3_TYPE_HMAC,
+    pub auth_data_len: u16 = 48,
+    pub reserved: u16 = 0,
+    pub sa_id: u16,
+    pub crypto_seq_hi: u32,
+    pub crypto_seq_lo: u32,
+    pub auth_data: Vec<u8>,
+}
+
+/// Encodes an RFC 7166 OSPFv3 Authentication Trailer to wire bytes.
+pub fn encode_v3_auth_trailer(at: AuthTrailerV3) -> Vec<u8> fails { Error } {
+    let total: u64 = AT_V3_HEADER_LEN + at.auth_data.len()
+    if total > 65535u64 { fail .PacketTooLarge }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u16_be(at.auth_type)
+    out.push_u16_be(total.to_u16())
+    out.push_u16_be(at.reserved)
+    out.push_u16_be(at.sa_id)
+    out.push_u32_be(at.crypto_seq_hi)
+    out.push_u32_be(at.crypto_seq_lo)
+    out.push_bytes(at.auth_data.view_of())
+    out.into_vec()
+}
+
+/// Decodes an RFC 7166 OSPFv3 Authentication Trailer from `wire`.
+pub fn decode_v3_auth_trailer(wire: [u8]) -> AuthTrailerV3 fails { Error } {
+    if wire.len() < AT_V3_HEADER_LEN { fail .Truncated }
+    let auth_type: u16 = std.bytes.load_u16_be(wire, 0)
+    let auth_data_len: u16 = std.bytes.load_u16_be(wire, 2)
+    let total: u64 = auth_data_len.to_u64()
+    if total < AT_V3_HEADER_LEN || total != wire.len() { fail .BadLength }
+    AuthTrailerV3 {
+        auth_type,
+        auth_data_len,
+        reserved: std.bytes.load_u16_be(wire, 4),
+        sa_id: std.bytes.load_u16_be(wire, 6),
+        crypto_seq_hi: std.bytes.load_u32_be(wire, 8),
+        crypto_seq_lo: std.bytes.load_u32_be(wire, 12),
+        auth_data: copy_slice(wire, AT_V3_HEADER_LEN, total),
+    }
+}
+
+priv fn prepare_ko_sha256(key_bytes: [u8]) -> [u8; 32] {
+    // RFC 5709 §3.3 / RFC 7166 §4.5: Ko is always L = 32 octets.
+    // If len(K) > L, Ko = SHA-256(K); otherwise pad with trailing zeros to L octets.
+    if key_bytes.len() > 32u64 {
+        std.crypto.sha256(key_bytes)
+    } else {
+        let ko: [u8; 32] = [0u8; 32]
+        for i in 0..key_bytes.len() { ko[i] = key_bytes[i] }
+        ko
+    }
+}
+
+priv fn push_apad_words(count: u64, mut out: std.bytes.Bytes) {
+    for _ in 0..count {
+        out.push_u32_be(APAD_WORD)
+    }
+}
+
+/// Extracts the 32-bit cryptographic sequence number from a signed OSPFv2 packet header.
+pub fn extract_v2_crypto_seq(wire: [u8]) -> u32 fails { Error } {
+    if wire.len() < HEADER_V2_LEN { fail .Truncated }
+    let au_type: AuthType = AuthType.from_u16(std.bytes.load_u16_be(wire, 14))?
+    if !(au_type is .Cryptographic) { fail .BadAuth }
+    std.bytes.load_u32_be(wire, 20)
+}
+
+/// Signs and encodes an OSPFv2 packet using `key` and `crypto_seq_num` per RFC 2328 §D.4.1/§D.4.3
+/// or RFC 5709 §3.3 (HMAC-SHA-256 with 32-byte `Apad`), wiping all temporary key buffers.
+pub fn sign_v2_packet(pkt: PacketV2, key: AuthKey, crypto_seq_num: u32) -> Vec<u8> fails { Error } {
+    match key.algorithm {
+        .SimplePassword => {
+            if key.secret.len() > 8u64 { fail .BadAuth }
+            let pw: [u8; 8] = [0u8; 8]
+            for i in 0..key.secret.len() { pw[i] = key.secret[i] }
+            let signed_hdr: HeaderV2 = HeaderV2 {
+                version: VERSION_2,
+                packet_type: pkt.body.packet_type(),
+                packet_length: 0u16,
+                router_id: pkt.header.router_id,
+                area_id: pkt.header.area_id,
+                checksum: 0u16,
+                au_type: .SimplePassword,
+                authentication: pw,
+            }
+            let signed_pkt: PacketV2 = PacketV2 { header: signed_hdr, body: pkt.body.clone() }
+            let res: Result<Vec<u8>, Error> = try encode_v2_packet(signed_pkt)
+            std.mem.volatile_zero(mut pw)
+            std.mem.volatile_zero(mut signed_hdr.authentication)
+            std.mem.volatile_zero(mut signed_pkt.header.authentication)
+            match res {
+                .Ok(wire) => wire,
+                .Err(e) => fail e,
+            }
+        },
+        .Md5 => {
+            if key.key_id > 255u16 || key.secret.is_empty() || key.secret.len() > 16u64 {
+                fail .BadAuth
+            }
+            let crypto_hdr: CryptoAuthHeader = CryptoAuthHeader {
+                key_id: key.key_id.to_u8(),
+                auth_data_len: 16u8,
+                crypto_seq_num,
+            }
+            let signed_hdr: HeaderV2 = HeaderV2 {
+                version: VERSION_2,
+                packet_type: pkt.body.packet_type(),
+                packet_length: 0u16,
+                router_id: pkt.header.router_id,
+                area_id: pkt.header.area_id,
+                checksum: 0u16,
+                au_type: .Cryptographic,
+                authentication: crypto_hdr.to_bytes(),
+            }
+            let signed_pkt: PacketV2 = PacketV2 { header: signed_hdr, body: pkt.body.clone() }
+            let base: Vec<u8> = encode_v2_packet(signed_pkt)?
+
+            // RFC 2328 §D.4.3: MD5(packet[0..packet_length] || key_padded_to_16)
+            let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 16u64)
+            scratch.push_bytes(base.view_of())
+            for i in 0..16u64 {
+                let kb: u8 = if i < key.secret.len() { key.secret[i] } else { 0u8 }
+                scratch.push_byte(kb)
+            }
+            let digest: [u8; 16] = std.crypto.md5(scratch.view_of())
+            std.crypto.Wipe.wipe_in_place(mut scratch)
+
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 16u64)
+            out.push_bytes(base.view_of())
+            out.push_bytes(digest)
+            std.mem.volatile_zero(mut digest)
+            out.into_vec()
+        },
+        .HmacSha256 => {
+            if key.key_id > 255u16 || key.secret.is_empty() { fail .BadAuth }
+            let crypto_hdr: CryptoAuthHeader = CryptoAuthHeader {
+                key_id: key.key_id.to_u8(),
+                auth_data_len: 32u8,
+                crypto_seq_num,
+            }
+            let signed_hdr: HeaderV2 = HeaderV2 {
+                version: VERSION_2,
+                packet_type: pkt.body.packet_type(),
+                packet_length: 0u16,
+                router_id: pkt.header.router_id,
+                area_id: pkt.header.area_id,
+                checksum: 0u16,
+                au_type: .Cryptographic,
+                authentication: crypto_hdr.to_bytes(),
+            }
+            let signed_pkt: PacketV2 = PacketV2 { header: signed_hdr, body: pkt.body.clone() }
+            let base: Vec<u8> = encode_v2_packet(signed_pkt)?
+
+            // RFC 5709 §3.3: HMAC-SHA-256(Ko, packet || Apad_32)
+            let ko: [u8; 32] = prepare_ko_sha256(key.secret.view_of())
+            let hmac_in: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 32u64)
+            hmac_in.push_bytes(base.view_of())
+            push_apad_words(8u64, mut hmac_in)
+            let digest: [u8; 32] = std.crypto.hmac_sha256(ko, hmac_in.view_of())
+            std.crypto.Wipe.wipe_in_place(mut ko)
+            std.crypto.Wipe.wipe_in_place(mut hmac_in)
+
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 32u64)
+            out.push_bytes(base.view_of())
+            out.push_bytes(digest)
+            std.mem.volatile_zero(mut digest)
+            out.into_vec()
+        },
+        .HmacSha256V3 => fail .BadAuth,
+    }
+}
+
+/// Verifies an incoming authenticated OSPFv2 packet in constant time (`std.crypto.ct_eq`) and
+/// returns the decoded [[PacketV2]], wiping all temporary cryptographic buffers.
+pub fn verify_v2_packet(wire: [u8], key: AuthKey) -> PacketV2 fails { Error } {
+    if wire.len() < HEADER_V2_LEN { fail .Truncated }
+    let ver: u8 = wire[0]
+    if ver != VERSION_2 { fail .BadVersion { got: ver } }
+    let pkt_len: u64 = std.bytes.load_u16_be(wire, 2).to_u64()
+    if pkt_len < HEADER_V2_LEN || pkt_len > wire.len() { fail .BadLength }
+    let au_type: AuthType = AuthType.from_u16(std.bytes.load_u16_be(wire, 14))?
+
+    match key.algorithm {
+        .SimplePassword => {
+            if !(au_type is .SimplePassword) || wire.len() != pkt_len || key.secret.len() > 8u64 {
+                fail .BadAuth
+            }
+            let expected: [u8; 8] = [0u8; 8]
+            for i in 0..key.secret.len() { expected[i] = key.secret[i] }
+            let ok: bool = std.crypto.ct_eq(wire[16..24], expected)
+            std.mem.volatile_zero(mut expected)
+            if !ok { fail .BadAuth }
+            decode_v2_packet(wire)?
+        },
+        .Md5 => {
+            if !(au_type is .Cryptographic) || key.key_id > 255u16
+                || key.secret.is_empty() || key.secret.len() > 16u64
+            {
+                fail .BadAuth
+            }
+            let wire_key_id: u8 = wire[18]
+            let auth_len: u8 = wire[19]
+            if wire_key_id != key.key_id.to_u8() || auth_len != 16u8 { fail .BadAuth }
+            if wire.len() != pkt_len + 16u64 { fail .BadAuth }
+
+            let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pkt_len + 16u64)
+            scratch.push_bytes(wire[0..pkt_len])
+            for i in 0..16u64 {
+                let kb: u8 = if i < key.secret.len() { key.secret[i] } else { 0u8 }
+                scratch.push_byte(kb)
+            }
+            let expected: [u8; 16] = std.crypto.md5(scratch.view_of())
+            std.crypto.Wipe.wipe_in_place(mut scratch)
+            let ok: bool = std.crypto.ct_eq(wire[pkt_len..pkt_len + 16u64], expected)
+            std.mem.volatile_zero(mut expected)
+            if !ok { fail .BadAuth }
+            decode_v2_packet_unchecked(wire[0..pkt_len])?
+        },
+        .HmacSha256 => {
+            if !(au_type is .Cryptographic) || key.key_id > 255u16 || key.secret.is_empty() {
+                fail .BadAuth
+            }
+            let wire_key_id: u8 = wire[18]
+            let auth_len: u8 = wire[19]
+            if wire_key_id != key.key_id.to_u8() || auth_len != 32u8 { fail .BadAuth }
+            if wire.len() != pkt_len + 32u64 { fail .BadAuth }
+
+            let ko: [u8; 32] = prepare_ko_sha256(key.secret.view_of())
+            let hmac_in: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pkt_len + 32u64)
+            hmac_in.push_bytes(wire[0..pkt_len])
+            push_apad_words(8u64, mut hmac_in)
+            let expected: [u8; 32] = std.crypto.hmac_sha256(ko, hmac_in.view_of())
+            std.crypto.Wipe.wipe_in_place(mut ko)
+            std.crypto.Wipe.wipe_in_place(mut hmac_in)
+            let ok: bool = std.crypto.ct_eq(wire[pkt_len..pkt_len + 32u64], expected)
+            std.mem.volatile_zero(mut expected)
+            if !ok { fail .BadAuth }
+            decode_v2_packet_unchecked(wire[0..pkt_len])?
+        },
+        .HmacSha256V3 => fail .BadAuth,
+    }
+}
+
+priv fn compute_at_v3_digest(
+    pkt_bytes: [u8],
+    at_header: [u8],
+    src_v6: [u8; 16],
+    secret: [u8],
+) -> [u8; 32] {
+    // RFC 7166 §4.4–§4.5: Ks = K || OSPFv3 Cryptographic Protocol ID (0x0001).
+    let ks: std.bytes.Bytes = std.bytes.Bytes.with_capacity(secret.len() + 2u64)
+    ks.push_bytes(secret)
+    ks.push_u16_be(CRYPTO_PROTO_ID_V3)
+    let ko: [u8; 32] = prepare_ko_sha256(ks.view_of())
+    std.crypto.Wipe.wipe_in_place(mut ks)
+
+    // RFC 7166 §4.5: Apad (L = 32 bytes) = src_v6 (16B) || 0x878FE1F3 * 4 (16B).
+    let hmac_in: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pkt_bytes.len() + AT_V3_HEADER_LEN + 32u64)
+    hmac_in.push_bytes(pkt_bytes)
+    hmac_in.push_bytes(at_header)
+    hmac_in.push_bytes(src_v6)
+    push_apad_words(4u64, mut hmac_in)
+
+    let digest: [u8; 32] = std.crypto.hmac_sha256(ko, hmac_in.view_of())
+    std.crypto.Wipe.wipe_in_place(mut ko)
+    std.crypto.Wipe.wipe_in_place(mut hmac_in)
+    digest
+}
+
+priv fn with_v3_at_option(pkt: PacketV3) -> PacketV3 {
+    let body: BodyV3 = match pkt.body {
+        .Hello(h) => .Hello(HelloV3 {
+            interface_id: h.interface_id,
+            rtr_priority: h.rtr_priority,
+            options: h.options | OPT_V3_AT,
+            hello_interval: h.hello_interval,
+            router_dead_interval: h.router_dead_interval,
+            designated_router: h.designated_router,
+            backup_designated_router: h.backup_designated_router,
+            neighbors: h.neighbors.clone(),
+        }),
+        .DatabaseDescription(dd) => .DatabaseDescription(DbDescV3 {
+            options: dd.options | OPT_V3_AT,
+            interface_mtu: dd.interface_mtu,
+            flags: dd.flags,
+            dd_sequence_number: dd.dd_sequence_number,
+            lsa_headers: dd.lsa_headers.clone(),
+        }),
+        other => other.clone(),
+    }
+    PacketV3 { header: pkt.header, body }
+}
+
+/// Encodes and signs an OSPFv3 packet with an RFC 7166 HMAC-SHA-256 Authentication Trailer.
+///
+/// Per RFC 7166 §3 & §4.2, ensures the `AT` option bit (`OPT_V3_AT`) is set on Hello and
+/// Database Description packets, sets the OSPFv3 header checksum to `0` prior to computing the
+/// MAC, derives `Ks = key.secret || 0x0001`, binds `src_v6` into the first 16 bytes of `Apad`,
+/// and wipes all intermediate secret buffers before returning `packet || trailer`.
+pub fn sign_v3_packet(
+    pkt: PacketV3,
+    src_v6: [u8; 16],
+    key: AuthKey,
+    crypto_seq_hi: u32,
+    crypto_seq_lo: u32,
+) -> Vec<u8> fails { Error } {
+    if !(key.algorithm is .HmacSha256V3) || key.secret.is_empty() { fail .BadAuth }
+    let signed_pkt: PacketV3 = with_v3_at_option(pkt)
+    let base: Vec<u8> = encode_v3_packet_zero_checksum(signed_pkt)?
+
+    let at_hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(AT_V3_HEADER_LEN)
+    at_hdr.push_u16_be(AT_V3_TYPE_HMAC)
+    at_hdr.push_u16_be(48u16)
+    at_hdr.push_u16_be(0u16)
+    at_hdr.push_u16_be(key.key_id)
+    at_hdr.push_u32_be(crypto_seq_hi)
+    at_hdr.push_u32_be(crypto_seq_lo)
+
+    let digest: [u8; 32] = compute_at_v3_digest(
+        base.view_of(),
+        at_hdr.view_of(),
+        src_v6,
+        key.secret.view_of(),
+    )
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 48u64)
+    out.push_bytes(base.view_of())
+    out.push_bytes(at_hdr.view_of())
+    out.push_bytes(digest)
+    std.mem.volatile_zero(mut digest)
+    out.into_vec()
+}
+
+/// Verifies an incoming RFC 7166 authenticated OSPFv3 packet (with trailing Authentication Trailer)
+/// in constant time (`std.crypto.ct_eq`) against `src_v6` and `key`.
+///
+/// Per RFC 7166 §4.2, skips the OSPFv3 IPv6 pseudo-header checksum check and leaves the received
+/// checksum bytes unmodified during MAC computation.
+pub fn verify_v3_packet(
+    wire: [u8],
+    src_v6: [u8; 16],
+    key: AuthKey,
+) -> (PacketV3, AuthTrailerV3) fails { Error } {
+    if !(key.algorithm is .HmacSha256V3) || key.secret.is_empty() { fail .BadAuth }
+    if wire.len() < HEADER_V3_LEN + AT_V3_HEADER_LEN + 32u64 { fail .Truncated }
+    let ver: u8 = wire[0]
+    if ver != VERSION_3 { fail .BadVersion { got: ver } }
+    let pkt_len: u64 = std.bytes.load_u16_be(wire, 2).to_u64()
+    if pkt_len < HEADER_V3_LEN || pkt_len > wire.len() { fail .BadLength }
+    if wire.len() != pkt_len + 48u64 { fail .BadAuth }
+
+    let at: AuthTrailerV3 = decode_v3_auth_trailer(wire[pkt_len..wire.len()])?
+    if at.auth_type != AT_V3_TYPE_HMAC || at.auth_data_len != 48u16
+        || at.sa_id != key.key_id || at.auth_data.len() != 32u64
+    {
+        fail .BadAuth
+    }
+
+    let expected: [u8; 32] = compute_at_v3_digest(
+        wire[0..pkt_len],
+        wire[pkt_len..pkt_len + AT_V3_HEADER_LEN],
+        src_v6,
+        key.secret.view_of(),
+    )
+    let ok: bool = std.crypto.ct_eq(at.auth_data.view_of(), expected)
+    std.mem.volatile_zero(mut expected)
+    if !ok { fail .BadAuth }
+
+    let pkt: PacketV3 = decode_v3_packet_unchecked(wire[0..pkt_len])?
+    // RFC 7166 §3 / §4.2: AT option bit MUST be set on authenticated Hello and DD packets.
+    match pkt.body {
+        .Hello(h) => {
+            if (h.options & OPT_V3_AT) == 0u32 { fail .BadAuth }
+        },
+        .DatabaseDescription(dd) => {
+            if (dd.options & OPT_V3_AT) == 0u32 { fail .BadAuth }
+        },
+        _ => {},
+    }
+    (pkt, at)
+}

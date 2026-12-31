@@ -1,0 +1,1775 @@
+/// Comprehensive unit, RFC KAT, FSM, SPF, adversarial OOM/truncation, and property tests for
+/// `net.ospf` (OSPFv2 RFC 2328/3630/5250/5709 and OSPFv3 RFC 5340/7166/7474).
+namespace net.ospf
+
+priv fn make_v2_hdr(ls_type: u8, lsid: [u8; 4], adv: [u8; 4], seq: i32) -> LsaHeaderV2 {
+    LsaHeaderV2 {
+        ls_age: 10u16,
+        options: OPT_V2_E,
+        ls_type,
+        link_state_id: lsid,
+        advertising_router: adv,
+        ls_sequence_number: seq,
+        ls_checksum: 0u16,
+        length: 0u16,
+    }
+}
+
+priv fn make_v3_hdr(ls_type: u16, lsid: [u8; 4], adv: [u8; 4], seq: i32) -> LsaHeaderV3 {
+    LsaHeaderV3 {
+        ls_age: 5u16,
+        ls_type,
+        link_state_id: lsid,
+        advertising_router: adv,
+        ls_sequence_number: seq,
+        ls_checksum: 0u16,
+        length: 0u16,
+    }
+}
+
+priv fn sample_v6_src() -> [u8; 16] {
+    [0xfeu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+}
+
+// ============================================================================
+// 1. Fletcher-16 LSA Checksum & OSPFv2 / OSPFv3 Packet Checksum KATs
+// ============================================================================
+
+test "fletcher-16 LSA checksum matches independent RFC 905/2328 KAT vectors" {
+    // KAT 1: 36-byte OSPFv2 Router-LSA (1.1.1.1, seq 0x80000001, stub 10.0.1.0/24 metric 10)
+    let r_lsa: LsaV2 = LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, [1u8, 1u8, 1u8, 1u8], [1u8, 1u8, 1u8, 1u8], INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [RouterLinkV2 {
+                link_id: [10u8, 0u8, 1u8, 0u8],
+                link_data: [255u8, 255u8, 255u8, 0u8],
+                link_type: LINK_TYPE_STUB,
+                metric: 10u16,
+                tos_metrics: [],
+            }],
+        }),
+    }
+    let wire1: Vec<u8> = encode_v2_lsa(r_lsa)?
+    assert wire1.len() == 36u64
+    let csum1: u16 = std.bytes.load_u16_be(wire1.view_of(), 16)
+    assert csum1 == 0x82b3u16
+    assert check_fletcher16_lsa(wire1.view_of())
+
+    // LS age (bytes 0..2) is excluded from Fletcher-16: mutating age preserves valid checksum.
+    let aged: Vec<u8> = wire1.clone()
+    aged[0] = 0x0eu8
+    aged[1] = 0x10u8
+    assert fletcher16_lsa(aged.view_of())? == 0x82b3u16
+    assert check_fletcher16_lsa(aged.view_of())
+
+    // Flipping any covered byte invalidates Fletcher-16.
+    let bad: Vec<u8> = wire1.clone()
+    bad[35] = bad[35] ^ 0x01u8
+    assert !check_fletcher16_lsa(bad.view_of())
+    assert (try decode_v2_lsa(bad.view_of())) is .Err(.BadChecksum)
+
+    // Zeroed checksum bytes must be rejected by check_fletcher16_lsa.
+    let zeroed: Vec<u8> = wire1.clone()
+    zeroed[16] = 0u8
+    zeroed[17] = 0u8
+    assert !check_fletcher16_lsa(zeroed.view_of())
+
+    // KAT 2: 20-byte minimal LSA header (192.168.1.1, seq 0x80000001)
+    let hdr2: LsaHeaderV2 = LsaHeaderV2 {
+        ls_age: 0u16,
+        options: 0x02u8,
+        ls_type: 1u8,
+        link_state_id: [192u8, 168u8, 1u8, 1u8],
+        advertising_router: [192u8, 168u8, 1u8, 1u8],
+        ls_sequence_number: INITIAL_SEQUENCE_NUMBER,
+        ls_checksum: 0u16,
+        length: 20u16,
+    }
+    let buf2: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_v2_lsa_header_into(hdr2, mut buf2)
+    let v2: Vec<u8> = buf2.into_vec()
+    let cs2: u16 = stamp_fletcher16_lsa(mut v2.items.slice_mut(0, v2.len()))?
+    assert cs2 == 0x97f8u16
+    assert check_fletcher16_lsa(v2.view_of())
+
+    // KAT 3: All-zero 20-byte LSA except length=20
+    let v3: Vec<u8> = Vec.filled(20u64, 0u8)
+    v3[19] = 20u8
+    let cs3: u16 = stamp_fletcher16_lsa(mut v3.items.slice_mut(0, v3.len()))?
+    assert cs3 == 0x28c3u16
+    assert check_fletcher16_lsa(v3.view_of())
+}
+
+test "ospfv2 internet checksum and ospfv3 ipv6 pseudo-header checksum KATs" {
+    // OSPFv2 Hello KAT: 44 bytes, checksum == 0xf09b
+    let hello_v2: PacketV2 = PacketV2 {
+        header: HeaderV2 {
+            router_id: [1u8, 1u8, 1u8, 1u8],
+            area_id: [0u8, 0u8, 0u8, 0u8],
+            au_type: .Null,
+            authentication: [0u8; 8],
+        },
+        body: .Hello(HelloV2 {
+            network_mask: [255u8, 255u8, 255u8, 0u8],
+            hello_interval: 10u16,
+            options: OPT_V2_E,
+            router_priority: 1u8,
+            router_dead_interval: 40u32,
+            designated_router: [10u8, 0u8, 0u8, 1u8],
+            backup_designated_router: [0u8; 4],
+            neighbors: [],
+        }),
+    }
+    let w2: Vec<u8> = encode_v2_packet(hello_v2)?
+    assert w2.len() == 44u64
+    assert std.bytes.load_u16_be(w2.view_of(), 12) == 0xf09bu16
+    assert verify_v2_checksum(w2.view_of())
+
+    // Mutating the 8-byte authentication field (bytes 16..24) must NOT change RFC 2328 checksum!
+    let w2_auth_mut: Vec<u8> = w2.clone()
+    w2_auth_mut[16] = 0x41u8
+    w2_auth_mut[23] = 0x5au8
+    assert v2_checksum(w2_auth_mut.view_of())? == 0xf09bu16
+    assert verify_v2_checksum(w2_auth_mut.view_of())
+
+    // Mutating body byte invalidates checksum.
+    let w2_bad: Vec<u8> = w2.clone()
+    w2_bad[30] = w2_bad[30] ^ 0x80u8
+    assert !verify_v2_checksum(w2_bad.view_of())
+    assert (try decode_v2_packet(w2_bad.view_of())) is .Err(.BadChecksum)
+
+    // OSPFv3 Hello KAT: 36 bytes with fe80::1 -> ff02::5, checksum == 0xf989
+    let src_v6: [u8; 16] = sample_v6_src()
+    let dst_v6: [u8; 16] = ALL_SPF_ROUTERS_V6
+    let hello_v3: PacketV3 = PacketV3 {
+        header: HeaderV3 {
+            router_id: [1u8, 1u8, 1u8, 1u8],
+            area_id: [0u8, 0u8, 0u8, 0u8],
+            instance_id: 0u8,
+            reserved: 0u8,
+        },
+        body: .Hello(HelloV3 {
+            interface_id: 1u32,
+            rtr_priority: 1u8,
+            options: OPT_V3_V6 | OPT_V3_E | OPT_V3_R,
+            hello_interval: 10u16,
+            router_dead_interval: 40u16,
+            designated_router: [1u8, 1u8, 1u8, 1u8],
+            backup_designated_router: [0u8; 4],
+            neighbors: [],
+        }),
+    }
+    let w3: Vec<u8> = encode_v3_packet(hello_v3, src_v6, dst_v6)?
+    assert w3.len() == 36u64
+    assert std.bytes.load_u16_be(w3.view_of(), 12) == 0xf989u16
+    assert verify_v3_checksum(src_v6, dst_v6, w3.view_of())
+
+    // Changing destination IPv6 address must invalidate OSPFv3 pseudo-header checksum.
+    assert !verify_v3_checksum(src_v6, ALL_D_ROUTERS_V6, w3.view_of())
+    assert (try decode_v3_packet(w3.view_of(), src_v6, ALL_D_ROUTERS_V6)) is .Err(.BadChecksum)
+}
+
+// ============================================================================
+// 2. OSPFv2 Packets, All LSA Types, and RFC 3630 TE Opaque TLVs
+// ============================================================================
+
+test "ospfv2 all 5 packet types and all LSA types round-trip cleanly" {
+    let r1: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    let r2: [u8; 4] = [2u8, 2u8, 2u8, 2u8]
+    assert std.text.show(RouterId.from_bytes(r1)) == "1.1.1.1"
+    assert std.text.show(AREA_BACKBONE) == "0.0.0.0" && AREA_BACKBONE.is_backbone()
+
+    // Type 1 Router-LSA (with P2P + TOS metric, Transit, Stub, Virtual)
+    let lsa_r: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r1, r1, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: ROUTER_FLAG_B | ROUTER_FLAG_E,
+            links: [
+                RouterLinkV2 {
+                    link_id: r2,
+                    link_data: [10u8, 0u8, 12u8, 1u8],
+                    link_type: LINK_TYPE_P2P,
+                    metric: 10u16,
+                    tos_metrics: [TosMetricV2 { tos: 2u8, metric: 5u16 }],
+                },
+                RouterLinkV2 {
+                    link_id: [10u8, 0u8, 100u8, 2u8],
+                    link_data: [10u8, 0u8, 100u8, 1u8],
+                    link_type: LINK_TYPE_TRANSIT,
+                    metric: 1u16,
+                    tos_metrics: [],
+                },
+                RouterLinkV2 {
+                    link_id: [192u8, 168u8, 1u8, 0u8],
+                    link_data: [255u8, 255u8, 255u8, 0u8],
+                    link_type: LINK_TYPE_STUB,
+                    metric: 20u16,
+                    tos_metrics: [],
+                },
+                RouterLinkV2 {
+                    link_id: [3u8, 3u8, 3u8, 3u8],
+                    link_data: [10u8, 0u8, 12u8, 1u8],
+                    link_type: LINK_TYPE_VIRTUAL,
+                    metric: 50u16,
+                    tos_metrics: [],
+                },
+            ],
+        }),
+    })?
+
+    // Type 2 Network-LSA
+    let lsa_n: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_NETWORK, [10u8, 0u8, 100u8, 2u8], r2, INITIAL_SEQUENCE_NUMBER + 1),
+        body: .Network(NetworkLsaV2 {
+            network_mask: [255u8, 255u8, 255u8, 0u8],
+            attached_routers: [r1, r2],
+        }),
+    })?
+
+    // Type 3 Summary Network & Type 4 Summary ASBR
+    let lsa_s3: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_SUMMARY_NETWORK, [172u8, 16u8, 0u8, 0u8], r2, INITIAL_SEQUENCE_NUMBER + 2),
+        body: .SummaryNetwork(SummaryLsaV2 {
+            network_mask: [255u8, 255u8, 0u8, 0u8],
+            metric: 42u32,
+            tos_metrics: [SummaryTosMetricV2 { tos: 4u8, metric: 99u32 }],
+        }),
+    })?
+    let lsa_s4: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_SUMMARY_ASBR, [9u8, 9u8, 9u8, 9u8], r2, INITIAL_SEQUENCE_NUMBER + 3),
+        body: .SummaryAsbr(SummaryLsaV2 {
+            network_mask: [0u8; 4],
+            metric: 15u32,
+            tos_metrics: [],
+        }),
+    })?
+
+    // Type 5 AS-External & Type 7 NSSA
+    let lsa_e5: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_AS_EXTERNAL, [203u8, 0u8, 113u8, 0u8], r2, INITIAL_SEQUENCE_NUMBER + 4),
+        body: .AsExternal(ExternalLsaV2 {
+            network_mask: [255u8, 255u8, 255u8, 0u8],
+            e_bit: true,
+            metric: 100u32,
+            forwarding_address: [10u8, 0u8, 100u8, 9u8],
+            external_route_tag: 65001u32,
+            tos_entries: [ExternalTosEntryV2 {
+                e_bit: false,
+                tos: 1u8,
+                metric: 25u32,
+                forwarding_address: [0u8; 4],
+                external_route_tag: 777u32,
+            }],
+        }),
+    })?
+    let lsa_e7: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_NSSA_EXTERNAL, [198u8, 51u8, 100u8, 0u8], r2, INITIAL_SEQUENCE_NUMBER + 5),
+        body: .NssaExternal(ExternalLsaV2 {
+            network_mask: [255u8, 255u8, 255u8, 0u8],
+            e_bit: false,
+            metric: 33u32,
+            forwarding_address: [10u8, 0u8, 12u8, 2u8],
+            external_route_tag: 4242u32,
+            tos_entries: [],
+        }),
+    })?
+
+    // Type 10 Area-Scope Opaque LSA carrying RFC 3630 TE TLVs
+    let te_tlvs: Vec<TeTlv> = [
+        .RouterAddress([1u8, 1u8, 1u8, 1u8]),
+        .Link([
+            .LinkType(1u8),
+            .LinkId(r2),
+            .LocalInterfaceIp([[10u8, 0u8, 12u8, 1u8]]),
+            .RemoteInterfaceIp([[10u8, 0u8, 12u8, 2u8]]),
+            .TeMetric(100u32),
+            .MaxBandwidth(0x4d95_02f9u32),
+            .MaxReservableBandwidth(0x4d95_02f9u32),
+            .UnreservedBandwidth([0x4d95_02f9u32; 8]),
+            .AdminGroup(0x0000_00ffu32),
+            .Unknown { sub_type: 99u16, value: [0xdeu8, 0xadu8, 0xbeu8] },
+        ]),
+        .Unknown { tlv_type: 500u16, value: [0x01u8, 0x02u8] },
+    ]
+    let te_bytes: Vec<u8> = encode_te_tlvs(te_tlvs.clone())?
+    let decoded_te: Vec<TeTlv> = decode_te_tlvs(te_bytes.view_of())?
+    assert decoded_te == te_tlvs
+
+    let lsa_op: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_OPAQUE_AREA, [1u8, 0u8, 0u8, 7u8], r1, INITIAL_SEQUENCE_NUMBER + 6),
+        body: .Opaque(OpaqueLsaV2 {
+            opaque_type: 1u8,
+            opaque_id: 7u32,
+            opaque_data: te_bytes,
+        }),
+    })?
+
+    // Unknown LSA fallback (e.g. type 42)
+    let lsa_unk: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(42u8, [0u8, 0u8, 0u8, 1u8], r1, INITIAL_SEQUENCE_NUMBER + 7),
+        body: .Unknown([0xcau8, 0xfeu8, 0xbau8, 0xbeu8]),
+    })?
+
+    // Verify packet types 1..5 round-trip
+    let p_hello: PacketV2 = PacketV2 {
+        header: HeaderV2 { router_id: r1, area_id: [0u8; 4] },
+        body: .Hello(HelloV2 {
+            network_mask: [255u8, 255u8, 255u8, 0u8],
+            hello_interval: 10u16,
+            options: OPT_V2_E | OPT_V2_O,
+            router_priority: 100u8,
+            router_dead_interval: 40u32,
+            designated_router: [10u8, 0u8, 100u8, 2u8],
+            backup_designated_router: [10u8, 0u8, 100u8, 1u8],
+            neighbors: [r2, [3u8, 3u8, 3u8, 3u8]],
+        }),
+    }
+    let dec_h: PacketV2 = decode_v2_packet(encode_v2_packet(p_hello)?.view_of())?
+    assert dec_h.body == p_hello.body
+
+    let p_dd: PacketV2 = PacketV2 {
+        header: HeaderV2 { router_id: r1, area_id: [0u8; 4] },
+        body: .DatabaseDescription(DbDescV2 {
+            interface_mtu: 1500u16,
+            options: OPT_V2_E,
+            flags: DD_FLAG_I | DD_FLAG_M | DD_FLAG_MS,
+            dd_sequence_number: 12345u32,
+            lsa_headers: [lsa_r.header, lsa_n.header],
+        }),
+    }
+    let dec_dd: PacketV2 = decode_v2_packet(encode_v2_packet(p_dd)?.view_of())?
+    assert dec_dd.body == p_dd.body
+
+    let p_lsr: PacketV2 = PacketV2 {
+        header: HeaderV2 { router_id: r1, area_id: [0u8; 4] },
+        body: .LinkStateRequest(LsRequestV2 {
+            entries: [
+                LsRequestEntryV2 { ls_type: 1u32, link_state_id: r2, advertising_router: r2 },
+                LsRequestEntryV2 { ls_type: 5u32, link_state_id: [203u8, 0u8, 113u8, 0u8], advertising_router: r2 },
+            ],
+        }),
+    }
+    let dec_lsr: PacketV2 = decode_v2_packet(encode_v2_packet(p_lsr)?.view_of())?
+    assert dec_lsr.body == p_lsr.body
+
+    let p_lsu: PacketV2 = PacketV2 {
+        header: HeaderV2 { router_id: r1, area_id: [0u8; 4] },
+        body: .LinkStateUpdate(LsUpdateV2 {
+            lsas: [lsa_r.clone(), lsa_n.clone(), lsa_s3, lsa_s4, lsa_e5, lsa_e7, lsa_op, lsa_unk],
+        }),
+    }
+    let dec_lsu: PacketV2 = decode_v2_packet(encode_v2_packet(p_lsu)?.view_of())?
+    assert dec_lsu.body == p_lsu.body
+
+    let p_ack: PacketV2 = PacketV2 {
+        header: HeaderV2 { router_id: r1, area_id: [0u8; 4] },
+        body: .LinkStateAck(LsAckV2 { lsa_headers: [lsa_r.header, lsa_n.header] }),
+    }
+    let dec_ack: PacketV2 = decode_v2_packet(encode_v2_packet(p_ack)?.view_of())?
+    assert dec_ack.body == p_ack.body
+
+    // Common LsaHeader wrapper
+    let common_h: LsaHeader = .V2(lsa_r.header)
+    assert common_h.ls_age() == 10u16 && common_h.link_state_id() == r1
+}
+
+// ============================================================================
+// 3. OSPFv2 (RFC 2328 MD5, RFC 5709 HMAC-SHA-256) & OSPFv3 (RFC 7166 AT) Auth
+// ============================================================================
+
+test "ospfv2 simple password, md5, and rfc 5709 hmac-sha-256 KATs, tamper, redaction, and wipe" {
+    let base_hello: PacketV2 = PacketV2 {
+        header: HeaderV2 { router_id: [1u8, 1u8, 1u8, 1u8], area_id: [0u8; 4] },
+        body: .Hello(HelloV2 {
+            network_mask: [255u8, 255u8, 255u8, 0u8],
+            hello_interval: 10u16,
+            options: OPT_V2_E,
+            router_priority: 1u8,
+            router_dead_interval: 40u32,
+            designated_router: [10u8, 0u8, 0u8, 1u8],
+            backup_designated_router: [0u8; 4],
+            neighbors: [],
+        }),
+    }
+
+    // 1. SimplePassword
+    let pw_key: AuthKey = AuthKey {
+        algorithm: .SimplePassword,
+        key_id: 0u16,
+        secret: std.bytes.of_str("p4ssw0rd"),
+    }
+    let shown_pw: str = std.text.show(pw_key)
+    assert !shown_pw.contains("p4ssw0rd") && shown_pw.contains("<redacted>")
+
+    let w_pw: Vec<u8> = sign_v2_packet(base_hello, pw_key, 0u32)?
+    let v_pw: PacketV2 = verify_v2_packet(w_pw.view_of(), pw_key)?
+    assert v_pw.header.au_type is .SimplePassword && v_pw.body == base_hello.body
+    let wrong_pw: AuthKey = AuthKey { algorithm: .SimplePassword, key_id: 0u16, secret: std.bytes.of_str("wrongpw") }
+    assert (try verify_v2_packet(w_pw.view_of(), wrong_pw)) is .Err(.BadAuth)
+
+    // 2. RFC 2328 §D.4.3 MD5 KAT: a4ae037f1b335370f1fc657d85dbf050
+    let md5_key: AuthKey = AuthKey {
+        algorithm: .Md5,
+        key_id: 7u16,
+        secret: std.bytes.of_str("ospf-secret-md5"),
+    }
+    let w_md5: Vec<u8> = sign_v2_packet(base_hello, md5_key, 42u32)?
+    assert w_md5.len() == 60u64
+    assert std.bytes.load_u16_be(w_md5.view_of(), 12) == 0u16
+    assert extract_v2_crypto_seq(w_md5.view_of())? == 42u32
+    assert std.enc.hex_str(w_md5.view_of()[44..60]) == "a4ae037f1b335370f1fc657d85dbf050"
+    let v_md5: PacketV2 = verify_v2_packet(w_md5.view_of(), md5_key)?
+    assert v_md5.body == base_hello.body
+
+    // Tampering body or digest fails BadAuth.
+    let bad_md5: Vec<u8> = w_md5.clone()
+    bad_md5[44] = bad_md5[44] ^ 0x01u8
+    assert (try verify_v2_packet(bad_md5.view_of(), md5_key)) is .Err(.BadAuth)
+
+    // 3. RFC 5709 §3.3 HMAC-SHA-256 short-key KAT (<=32B)
+    let sha_key: AuthKey = AuthKey {
+        algorithm: .HmacSha256,
+        key_id: 3u16,
+        secret: std.bytes.of_str("rfc5709-ospf-key"),
+    }
+    let w_sha: Vec<u8> = sign_v2_packet(base_hello, sha_key, 100u32)?
+    assert w_sha.len() == 76u64
+    assert std.enc.hex_str(w_sha.view_of()[44..76])
+        == "8812cf832a3f109aa94482f3e6dd46bbf69a3ba85341103cde59bfbb515102bd"
+    let v_sha: PacketV2 = verify_v2_packet(w_sha.view_of(), sha_key)?
+    assert v_sha.body == base_hello.body
+
+    // Tampering packet body fails BadAuth.
+    let bad_sha: Vec<u8> = w_sha.clone()
+    bad_sha[32] = bad_sha[32] ^ 0x10u8
+    assert (try verify_v2_packet(bad_sha.view_of(), sha_key)) is .Err(.BadAuth)
+
+    // 4. RFC 5709 §3.3 HMAC-SHA-256 long-key KAT (>32B, Ko = SHA-256(K))
+    let long_key: AuthKey = AuthKey {
+        algorithm: .HmacSha256,
+        key_id: 3u16,
+        secret: std.bytes.of_str("this-key-is-definitely-longer-than-thirty-two-bytes-for-rfc5709!"),
+    }
+    let w_long: Vec<u8> = sign_v2_packet(base_hello, long_key, 100u32)?
+    assert std.enc.hex_str(w_long.view_of()[44..76])
+        == "1fdc990f602f3e712d800177b3e6fa18f28de54932fc3cd54d91fbd84dbfb802"
+    let v_long: PacketV2 = verify_v2_packet(w_long.view_of(), long_key)?
+    assert v_long.body == base_hello.body
+
+    // Wipe zeroes key material and key_id.
+    long_key.wipe()
+    assert long_key.key_id == 0u16 && long_key.secret.is_empty()
+}
+
+test "ospfv3 rfc 7166 authentication trailer KAT, source IPv6 binding, and tamper rejection" {
+    let src_v6: [u8; 16] = sample_v6_src()
+    let pkt: PacketV3 = PacketV3 {
+        header: HeaderV3 {
+            router_id: [1u8, 1u8, 1u8, 1u8],
+            area_id: [0u8; 4],
+            instance_id: 0u8,
+            reserved: 0u8,
+        },
+        body: .Hello(HelloV3 {
+            interface_id: 1u32,
+            rtr_priority: 1u8,
+            options: OPT_V3_V6 | OPT_V3_E | OPT_V3_R | OPT_V3_AT,
+            hello_interval: 10u16,
+            router_dead_interval: 40u16,
+            designated_router: [1u8, 1u8, 1u8, 1u8],
+            backup_designated_router: [0u8; 4],
+            neighbors: [],
+        }),
+    }
+    let key: AuthKey = AuthKey {
+        algorithm: .HmacSha256V3,
+        key_id: 512u16,
+        secret: std.bytes.of_str("rfc7166-ospfv3-at-key"),
+    }
+    let wire: Vec<u8> = sign_v3_packet(pkt, src_v6, key, 0u32, 99u32)?
+    assert wire.len() == 36u64 + 48u64
+    // Checksum field in OSPFv3 header is zeroed per RFC 7166 §4.2.
+    assert std.bytes.load_u16_be(wire.view_of(), 12) == 0u16
+    assert std.enc.hex_str(wire.view_of()[52..84])
+        == "96af5714717e53e20ca34596d600ef1a06a0a33af1bb3d9373e5689d2fb6d0e3"
+
+    let (dec_pkt, at): (PacketV3, AuthTrailerV3) = verify_v3_packet(wire.view_of(), src_v6, key)?
+    assert dec_pkt.body == pkt.body
+    assert at.auth_type == AT_V3_TYPE_HMAC && at.sa_id == 512u16 && at.crypto_seq_hi == 0u32 && at.crypto_seq_lo == 99u32
+
+    // Different IPv6 source address MUST fail verification (RFC 7166 §4.5 Apad binding).
+    let spoofed_src: [u8; 16] = [0xfeu8, 0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8]
+    assert (try verify_v3_packet(wire.view_of(), spoofed_src, key)) is .Err(.BadAuth)
+
+    // Wrong SA ID fails verification.
+    let wrong_sa: AuthKey = AuthKey { algorithm: .HmacSha256V3, key_id: 513u16, secret: key.secret.clone() }
+    assert (try verify_v3_packet(wire.view_of(), src_v6, wrong_sa)) is .Err(.BadAuth)
+
+    // Tampered sequence number fails verification.
+    let tampered: Vec<u8> = wire.clone()
+    tampered[51] = 100u8
+    assert (try verify_v3_packet(tampered.view_of(), src_v6, key)) is .Err(.BadAuth)
+}
+
+// ============================================================================
+// 4. OSPFv3 All 5 Packets, Core LSAs, Compact Prefixes, and LS Type Bitfields
+// ============================================================================
+
+test "ospfv3 all 5 packet types, all core LSAs, and compact prefix encoding round-trip" {
+    let r1: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    let r2: [u8; 4] = [2u8, 2u8, 2u8, 2u8]
+    let src_v6: [u8; 16] = sample_v6_src()
+    let dst_v6: [u8; 16] = ALL_SPF_ROUTERS_V6
+
+    // Verify OSPFv3 16-bit ls_type U/S2/S1/FunctionCode bitfields.
+    assert encode_v3_ls_type(.TreatAsLinkLocal, .Area, 1u16) == LSA_V3_ROUTER
+    assert encode_v3_ls_type(.TreatAsLinkLocal, .As, 5u16) == LSA_V3_AS_EXTERNAL
+    assert encode_v3_ls_type(.TreatAsLinkLocal, .LinkLocal, 8u16) == LSA_V3_LINK
+    let custom_t: u16 = encode_v3_ls_type(.StoreAndFlood, .Area, 0x0123u16)
+    let custom_h: LsaHeaderV3 = make_v3_hdr(custom_t, [0u8; 4], r1, INITIAL_SEQUENCE_NUMBER)
+    assert custom_h.u_bit() && (custom_h.scope() is .Area) && custom_h.function_code() == 0x0123u16
+
+    // Verify RFC 5340 compact prefix byte widths: /0 -> 0B, /24 -> 4B, /48 -> 8B, /64 -> 8B, /96 -> 12B, /128 -> 16B
+    assert prefix_v3_addr_bytes(0u8)? == 0u64
+    assert prefix_v3_addr_bytes(24u8)? == 4u64
+    assert prefix_v3_addr_bytes(32u8)? == 4u64
+    assert prefix_v3_addr_bytes(48u8)? == 8u64
+    assert prefix_v3_addr_bytes(64u8)? == 8u64
+    assert prefix_v3_addr_bytes(96u8)? == 12u64
+    assert prefix_v3_addr_bytes(128u8)? == 16u64
+
+    let pfx_default: PrefixV3 = PrefixV3 { prefix_len: 0u8, prefix_options: 0u8, metric: 5u16, address: [0u8; 16] }
+    let pfx_48: PrefixV3 = PrefixV3 {
+        prefix_len: 48u8,
+        prefix_options: 0x02u8,
+        metric: 10u16,
+        address: [0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0xabu8, 0xcdu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    }
+    let pfx_128: PrefixV3 = PrefixV3 {
+        prefix_len: 128u8,
+        prefix_options: 0x02u8,
+        metric: 0u16,
+        address: [0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+    }
+
+    // 0x2001 Router-LSA
+    let lsa_r: LsaV3 = finalize_v3_lsa(LsaV3 {
+        header: make_v3_hdr(LSA_V3_ROUTER, [0u8; 4], r1, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV3 {
+            flags: ROUTER_FLAG_B | ROUTER_FLAG_E,
+            options: OPT_V3_V6 | OPT_V3_E | OPT_V3_R,
+            interfaces: [
+                RouterInterfaceV3 {
+                    interface_type: LINK_TYPE_P2P,
+                    metric: 10u16,
+                    interface_id: 4u32,
+                    neighbor_interface_id: 7u32,
+                    neighbor_router_id: r2,
+                },
+                RouterInterfaceV3 {
+                    interface_type: LINK_TYPE_TRANSIT,
+                    metric: 1u16,
+                    interface_id: 5u32,
+                    neighbor_interface_id: 2u32,
+                    neighbor_router_id: r2,
+                },
+            ],
+        }),
+    })?
+
+    // 0x2002 Network-LSA
+    let lsa_n: LsaV3 = finalize_v3_lsa(LsaV3 {
+        header: make_v3_hdr(LSA_V3_NETWORK, [0u8, 0u8, 0u8, 2u8], r2, INITIAL_SEQUENCE_NUMBER + 1),
+        body: .Network(NetworkLsaV3 {
+            options: OPT_V3_V6 | OPT_V3_R,
+            attached_routers: [r1, r2],
+        }),
+    })?
+
+    // 0x2003 Inter-Area-Prefix-LSA
+    let lsa_iap: LsaV3 = finalize_v3_lsa(LsaV3 {
+        header: make_v3_hdr(LSA_V3_INTER_AREA_PREFIX, [0u8, 0u8, 0u8, 1u8], r2, INITIAL_SEQUENCE_NUMBER + 2),
+        body: .InterAreaPrefix(InterAreaPrefixLsaV3 {
+            metric: 25u32,
+            prefix: PrefixV3 { prefix_len: 48u8, prefix_options: 0u8, metric: 0u16, address: pfx_48.address },
+        }),
+    })?
+
+    // 0x2004 Inter-Area-Router-LSA
+    let lsa_iar: LsaV3 = finalize_v3_lsa(LsaV3 {
+        header: make_v3_hdr(LSA_V3_INTER_AREA_ROUTER, [0u8, 0u8, 0u8, 2u8], r2, INITIAL_SEQUENCE_NUMBER + 3),
+        body: .InterAreaRouter(InterAreaRouterLsaV3 {
+            options: OPT_V3_V6 | OPT_V3_E | OPT_V3_R,
+            metric: 30u32,
+            destination_router_id: [9u8, 9u8, 9u8, 9u8],
+        }),
+    })?
+
+    // 0x4005 AS-External-LSA with F-bit, T-bit, and Referenced LS Type
+    let lsa_ext: LsaV3 = finalize_v3_lsa(LsaV3 {
+        header: make_v3_hdr(LSA_V3_AS_EXTERNAL, [0u8, 0u8, 0u8, 3u8], r2, INITIAL_SEQUENCE_NUMBER + 4),
+        body: .AsExternal(AsExternalLsaV3 {
+            e_bit: true,
+            metric: 100u32,
+            prefix_len: 48u8,
+            prefix_options: 0u8,
+            referenced_ls_type: 0x2009u16,
+            address_prefix: pfx_48.address,
+            forwarding_address: .Some(pfx_128.address),
+            external_route_tag: .Some(65500u32),
+            referenced_link_state_id: .Some([0u8, 0u8, 0u8, 9u8]),
+        }),
+    })?
+
+    // 0x0008 Link-LSA
+    let lsa_lnk: LsaV3 = finalize_v3_lsa(LsaV3 {
+        header: make_v3_hdr(LSA_V3_LINK, [0u8, 0u8, 0u8, 4u8], r1, INITIAL_SEQUENCE_NUMBER + 5),
+        body: .Link(LinkLsaV3 {
+            rtr_priority: 10u8,
+            options: OPT_V3_V6 | OPT_V3_R,
+            link_local_address: src_v6,
+            prefixes: [
+                PrefixV3 { prefix_len: 64u8, prefix_options: 0u8, metric: 0u16, address: pfx_48.address },
+            ],
+        }),
+    })?
+
+    // 0x2009 Intra-Area-Prefix-LSA
+    let lsa_intra: LsaV3 = finalize_v3_lsa(LsaV3 {
+        header: make_v3_hdr(LSA_V3_INTRA_AREA_PREFIX, [0u8, 0u8, 0u8, 5u8], r1, INITIAL_SEQUENCE_NUMBER + 6),
+        body: .IntraAreaPrefix(IntraAreaPrefixLsaV3 {
+            referenced_ls_type: LSA_V3_ROUTER,
+            referenced_link_state_id: [0u8; 4],
+            referenced_advertising_router: r1,
+            prefixes: [pfx_default, pfx_48, pfx_128],
+        }),
+    })?
+
+    // Unknown OSPFv3 LSA fallback
+    let lsa_unk: LsaV3 = finalize_v3_lsa(LsaV3 {
+        header: custom_h,
+        body: .Unknown([1u8, 2u8, 3u8, 4u8]),
+    })?
+
+    // All 5 OSPFv3 packet types
+    let p_h: PacketV3 = PacketV3 {
+        header: HeaderV3 { router_id: r1, area_id: [0u8; 4], instance_id: 0u8 },
+        body: .Hello(HelloV3 {
+            interface_id: 4u32,
+            rtr_priority: 1u8,
+            options: OPT_V3_V6 | OPT_V3_E | OPT_V3_R,
+            hello_interval: 10u16,
+            router_dead_interval: 40u16,
+            designated_router: r2,
+            backup_designated_router: r1,
+            neighbors: [r2],
+        }),
+    }
+    assert decode_v3_packet(encode_v3_packet(p_h, src_v6, dst_v6)?.view_of(), src_v6, dst_v6)?.body == p_h.body
+
+    let p_dd: PacketV3 = PacketV3 {
+        header: HeaderV3 { router_id: r1, area_id: [0u8; 4], instance_id: 0u8 },
+        body: .DatabaseDescription(DbDescV3 {
+            options: OPT_V3_V6 | OPT_V3_R,
+            interface_mtu: 1500u16,
+            flags: DD_FLAG_M | DD_FLAG_MS,
+            dd_sequence_number: 55u32,
+            lsa_headers: [lsa_r.header, lsa_n.header],
+        }),
+    }
+    assert decode_v3_packet(encode_v3_packet(p_dd, src_v6, dst_v6)?.view_of(), src_v6, dst_v6)?.body == p_dd.body
+
+    let p_lsr: PacketV3 = PacketV3 {
+        header: HeaderV3 { router_id: r1, area_id: [0u8; 4], instance_id: 0u8 },
+        body: .LinkStateRequest(LsRequestV3 {
+            entries: [LsRequestEntryV3 { ls_type: LSA_V3_ROUTER, link_state_id: [0u8; 4], advertising_router: r2 }],
+        }),
+    }
+    assert decode_v3_packet(encode_v3_packet(p_lsr, src_v6, dst_v6)?.view_of(), src_v6, dst_v6)?.body == p_lsr.body
+
+    let p_lsu: PacketV3 = PacketV3 {
+        header: HeaderV3 { router_id: r1, area_id: [0u8; 4], instance_id: 0u8 },
+        body: .LinkStateUpdate(LsUpdateV3 {
+            lsas: [lsa_r.clone(), lsa_n.clone(), lsa_iap, lsa_iar, lsa_ext, lsa_lnk, lsa_intra, lsa_unk],
+        }),
+    }
+    assert decode_v3_packet(encode_v3_packet(p_lsu, src_v6, dst_v6)?.view_of(), src_v6, dst_v6)?.body == p_lsu.body
+
+    let p_ack: PacketV3 = PacketV3 {
+        header: HeaderV3 { router_id: r1, area_id: [0u8; 4], instance_id: 0u8 },
+        body: .LinkStateAck(LsAckV3 { lsa_headers: [lsa_r.header] }),
+    }
+    assert decode_v3_packet(encode_v3_packet(p_ack, src_v6, dst_v6)?.view_of(), src_v6, dst_v6)?.body == p_ack.body
+}
+
+// ============================================================================
+// 5. Neighbor FSM (RFC 2328 §10.1–§10.3) & DR/BDR Election (RFC 2328 §9.4)
+// ============================================================================
+
+test "neighbor fsm covers full adjacency lifecycle, error recovery, and NBMA Attempt state" {
+    let nbr: Neighbor = Neighbor.new([2u8, 2u8, 2u8, 2u8], [10u8, 0u8, 12u8, 2u8], 1u8)
+    assert nbr.state is .Down
+
+    // NBMA Start: Down -> Attempt
+    let a0: Vec<NeighborAction> = nbr.handle_event(.Start)
+    assert nbr.state is .Attempt
+    assert a0.contains(.SendHello) && a0.contains(.StartInactivityTimer)
+
+    // HelloReceived: Attempt -> Init
+    let a1: Vec<NeighborAction> = nbr.handle_event(.HelloReceived)
+    assert nbr.state is .Init && a1.contains(.RestartInactivityTimer)
+
+    // Non-adjacent Broadcast DROther: Init -> TwoWay -> AdjOk promotes to ExStart
+    nbr.should_form_adjacency = false
+    let a2: Vec<NeighborAction> = nbr.handle_event(.TwoWayReceived)
+    assert nbr.state is .TwoWay && a2.contains(.UpdateDrBdr)
+
+    nbr.should_form_adjacency = true
+    let a3: Vec<NeighborAction> = nbr.handle_event(.AdjOk)
+    assert nbr.state is .ExStart && nbr.dd_sequence_number == 1u32
+    assert a3.contains(.SendDbDesc { dd_sequence_number: 1u32, flags: DD_FLAG_I | DD_FLAG_M | DD_FLAG_MS })
+
+    // Master/Slave negotiation: local 1.1.1.1 < peer 2.2.2.2 => Slave adopting peer DD seq 777
+    let role: DbExchangeRole = nbr.negotiate_role([1u8, 1u8, 1u8, 1u8], 777u32)
+    assert role is .Slave && nbr.dd_sequence_number == 777u32
+
+    // ExStart -> Exchange -> Loading -> Full
+    let a4: Vec<NeighborAction> = nbr.handle_event(.NegotiationDone)
+    assert nbr.state is .Exchange
+    assert a4.contains(.SendDbDesc { dd_sequence_number: 777u32, flags: DD_FLAG_M })
+
+    nbr.ls_request_list_empty = false
+    let a5: Vec<NeighborAction> = nbr.handle_event(.ExchangeDone)
+    assert nbr.state is .Loading && a5.contains(.SendLsRequest)
+
+    let a6: Vec<NeighborAction> = nbr.handle_event(.LoadingDone)
+    assert nbr.state is .Full && a6.contains(.StateChanged { from: .Loading, to: .Full })
+
+    // SeqNumberMismatch resets Full -> ExStart and clears lists
+    let a7: Vec<NeighborAction> = nbr.handle_event(.SeqNumberMismatch)
+    assert nbr.state is .ExStart && a7.contains(.ClearLists) && nbr.dd_sequence_number == 778u32
+
+    // Direct Exchange -> Full when LSR list is empty
+    nbr.ls_request_list_empty = true
+    let _ = nbr.handle_event(.NegotiationDone)
+    let _ = nbr.handle_event(.ExchangeDone)
+    assert nbr.state is .Full
+
+    // OneWay drops Full -> Init; InactivityTimer drops Init -> Down
+    let a8: Vec<NeighborAction> = nbr.handle_event(.OneWay)
+    assert nbr.state is .Init && a8.contains(.ClearLists) && a8.contains(.UpdateDrBdr)
+    let a9: Vec<NeighborAction> = nbr.handle_event(.InactivityTimer)
+    assert nbr.state is .Down && a9.contains(.ClearInactivityTimer)
+}
+
+test "rfc 2328 §9.4 DR/BDR election handles two-pass solo boot, priority, tie-break, and non-preemption" {
+    let ip1: [u8; 4] = [10u8, 0u8, 0u8, 1u8]
+    let ip2: [u8; 4] = [10u8, 0u8, 0u8, 2u8]
+    let ip3: [u8; 4] = [10u8, 0u8, 0u8, 3u8]
+    let zero: [u8; 4] = [0u8; 4]
+
+    // 1. Solo router boot (two-pass test!): must elect self DR and BDR = 0.0.0.0 (not self!)
+    let solo: DrElection = elect_dr_bdr(
+        [DrCandidate { router_id: [1u8, 1u8, 1u8, 1u8], ip_addr: ip1, priority: 1u8, declared_dr: zero, declared_bdr: zero }],
+        ip1,
+        zero,
+        zero,
+    )
+    assert solo.dr == ip1 && solo.bdr == zero
+
+    // 2. Three routers with none declaring yet: R3 (priority 0, ineligible), R2 (prio 10, rid 2.2.2.2),
+    //    R1 (prio 10, rid 1.1.1.1) -> R2 beats R1 by Router ID on equal priority!
+    let e2: DrElection = elect_dr_bdr(
+        [
+            DrCandidate { router_id: [1u8, 1u8, 1u8, 1u8], ip_addr: ip1, priority: 10u8, declared_dr: zero, declared_bdr: zero },
+            DrCandidate { router_id: [2u8, 2u8, 2u8, 2u8], ip_addr: ip2, priority: 10u8, declared_dr: zero, declared_bdr: zero },
+            DrCandidate { router_id: [9u8, 9u8, 9u8, 9u8], ip_addr: ip3, priority: 0u8, declared_dr: zero, declared_bdr: zero },
+        ],
+        ip2,
+        zero,
+        zero,
+    )
+    assert e2.dr == ip2 && e2.bdr == ip1
+
+    // 3. Non-preemption: R3 joins with priority 200 when R1 is already declared DR and R2 is BDR
+    //    -> R1 MUST remain DR and R2 MUST remain BDR!
+    let e3: DrElection = elect_dr_bdr(
+        [
+            DrCandidate { router_id: [1u8, 1u8, 1u8, 1u8], ip_addr: ip1, priority: 1u8, declared_dr: ip1, declared_bdr: ip2 },
+            DrCandidate { router_id: [2u8, 2u8, 2u8, 2u8], ip_addr: ip2, priority: 1u8, declared_dr: ip1, declared_bdr: ip2 },
+            DrCandidate { router_id: [3u8, 3u8, 3u8, 3u8], ip_addr: ip3, priority: 200u8, declared_dr: ip1, declared_bdr: ip2 },
+        ],
+        ip3,
+        ip1,
+        ip2,
+    )
+    assert e3.dr == ip1 && e3.bdr == ip2
+}
+
+// ============================================================================
+// 6. LSDB Freshness (RFC 2328 §13.1) & Dijkstra SPF Solver (RFC 2328 §16.1–16.4)
+// ============================================================================
+
+test "lsdb freshness comparison follows rfc 2328 §13.1 signed seq, checksum, max_age, and max_age_diff" {
+    let base: LsaHeaderV2 = LsaHeaderV2 {
+        ls_age: 100u16,
+        options: OPT_V2_E,
+        ls_type: LSA_V2_ROUTER,
+        link_state_id: [1u8, 1u8, 1u8, 1u8],
+        advertising_router: [1u8, 1u8, 1u8, 1u8],
+        ls_sequence_number: INITIAL_SEQUENCE_NUMBER,
+        ls_checksum: 0x1234u16,
+        length: 24u16,
+    }
+    // Signed sequence comparison: -2147483647 (0x80000001) < 0 < 2147483647 (0x7FFFFFFF)
+    let newer_seq: LsaHeaderV2 = LsaHeaderV2 {
+        ls_age: base.ls_age,
+        options: base.options,
+        ls_type: base.ls_type,
+        link_state_id: base.link_state_id,
+        advertising_router: base.advertising_router,
+        ls_sequence_number: 0i32,
+        ls_checksum: 0x0001u16,
+        length: base.length,
+    }
+    assert compare_lsa_freshness(newer_seq, base) is .Greater
+    assert compare_lsa_freshness(base, newer_seq) is .Less
+
+    // Same seq -> larger checksum wins
+    let higher_csum: LsaHeaderV2 = LsaHeaderV2 {
+        ls_age: base.ls_age,
+        options: base.options,
+        ls_type: base.ls_type,
+        link_state_id: base.link_state_id,
+        advertising_router: base.advertising_router,
+        ls_sequence_number: base.ls_sequence_number,
+        ls_checksum: 0x2000u16,
+        length: base.length,
+    }
+    assert compare_lsa_freshness(higher_csum, base) is .Greater
+
+    // Same seq & checksum -> MaxAge (3600) beats non-MaxAge
+    let max_aged: LsaHeaderV2 = LsaHeaderV2 {
+        ls_age: MAX_AGE,
+        options: base.options,
+        ls_type: base.ls_type,
+        link_state_id: base.link_state_id,
+        advertising_router: base.advertising_router,
+        ls_sequence_number: base.ls_sequence_number,
+        ls_checksum: base.ls_checksum,
+        length: base.length,
+    }
+    assert compare_lsa_freshness(max_aged, base) is .Greater
+
+    // Same seq & checksum -> |age_a - age_b| <= 900 is Equal, > 900 smaller age wins
+    let diff_900: LsaHeaderV2 = LsaHeaderV2 {
+        ls_age: 1000u16,
+        options: base.options,
+        ls_type: base.ls_type,
+        link_state_id: base.link_state_id,
+        advertising_router: base.advertising_router,
+        ls_sequence_number: base.ls_sequence_number,
+        ls_checksum: base.ls_checksum,
+        length: base.length,
+    }
+    assert compare_lsa_freshness(base, diff_900) is .Equal
+
+    let diff_901: LsaHeaderV2 = LsaHeaderV2 {
+        ls_age: 1001u16,
+        options: base.options,
+        ls_type: base.ls_type,
+        link_state_id: base.link_state_id,
+        advertising_router: base.advertising_router,
+        ls_sequence_number: base.ls_sequence_number,
+        ls_checksum: base.ls_checksum,
+        length: base.length,
+    }
+    assert compare_lsa_freshness(base, diff_901) is .Greater
+    assert compare_lsa_freshness(diff_901, base) is .Less
+
+    // LsdbV2.install transitions
+    let db: LsdbV2 = LsdbV2.new()
+    let lsa1: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, [1u8, 1u8, 1u8, 1u8], [1u8, 1u8, 1u8, 1u8], INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 { flags: 0u8, links: [] }),
+    })?
+    let lsa2: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, [1u8, 1u8, 1u8, 1u8], [1u8, 1u8, 1u8, 1u8], INITIAL_SEQUENCE_NUMBER + 1),
+        body: .Router(RouterLsaV2 { flags: ROUTER_FLAG_B, links: [] }),
+    })?
+    assert db.install(lsa1) is .Inserted
+    assert db.install(lsa1) is .IgnoredSame
+    assert db.install(lsa2) is .Updated
+    assert db.install(lsa1) is .IgnoredOlder
+    assert db.len() == 1u64
+
+    // OSPFv3 freshness comparison follows identical RFC 2328 §13.1 rules.
+    let v3_a: LsaHeaderV3 = make_v3_hdr(LSA_V3_ROUTER, [0u8; 4], [1u8, 1u8, 1u8, 1u8], INITIAL_SEQUENCE_NUMBER)
+    let v3_b: LsaHeaderV3 = make_v3_hdr(LSA_V3_ROUTER, [0u8; 4], [1u8, 1u8, 1u8, 1u8], INITIAL_SEQUENCE_NUMBER + 1)
+    assert compare_lsa_freshness_v3(v3_b, v3_a) is .Greater
+    assert compare_lsa_freshness_v3(v3_a, v3_b) is .Less
+}
+
+test "dijkstra spf computes transit, stub, ECMP, unidirectional rejection, summary, and E1/E2 external routes" {
+    // Topology:
+    //   R1 (1.1.1.1) --[transit 10.0.123.0/24 DR=10.0.123.2, cost 10]--> R2 (2.2.2.2) & R3 (3.3.3.3)
+    //   R2 --[P2P cost 20]--> R4 (4.4.4.4, ABR+ASBR)
+    //   R3 --[P2P cost 20]--> R4 (4.4.4.4, ABR+ASBR)   ==> ECMP from R1 to R4 at cost 30 via {10.0.123.2, 10.0.123.3}!
+    //   R4 has stub 192.168.4.0/24 (cost 5) -> total Intra-Area cost 35 with 2 ECMP next-hops!
+    //   R4 has UNIDIRECTIONAL P2P link to R5 (5.5.5.5) (R5 does NOT link back to R4) -> R5 must be UNREACHABLE!
+    //   R4 (ABR) advertises Type 3 Summary 172.16.10.0/24 metric 15 -> Inter-Area cost 45!
+    //   R4 (ASBR) advertises Type 5 E1 203.0.113.0/24 metric 50 -> cost 30 + 50 = 80!
+    //   R4 (ASBR) advertises Type 5 E2 198.51.100.0/24 metric 20 -> type2_cost = 20, internal cost = 30!
+    //   R4 also advertises Type 5 E2 for 203.0.113.0/24 with lower metric 1 -> E1 MUST still beat E2!
+    let r1: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    let r2: [u8; 4] = [2u8, 2u8, 2u8, 2u8]
+    let r3: [u8; 4] = [3u8, 3u8, 3u8, 3u8]
+    let r4: [u8; 4] = [4u8, 4u8, 4u8, 4u8]
+    let r5: [u8; 4] = [5u8, 5u8, 5u8, 5u8]
+    let dr_ip: [u8; 4] = [10u8, 0u8, 123u8, 2u8]
+    let mask24: [u8; 4] = [255u8, 255u8, 255u8, 0u8]
+
+    let db: LsdbV2 = LsdbV2.new()
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r1, r1, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: dr_ip, link_data: [10u8, 0u8, 123u8, 1u8], link_type: LINK_TYPE_TRANSIT, metric: 10u16 },
+                RouterLinkV2 { link_id: [192u8, 168u8, 1u8, 0u8], link_data: mask24, link_type: LINK_TYPE_STUB, metric: 1u16 },
+            ],
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r2, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: dr_ip, link_data: [10u8, 0u8, 123u8, 2u8], link_type: LINK_TYPE_TRANSIT, metric: 10u16 },
+                RouterLinkV2 { link_id: r4, link_data: [10u8, 0u8, 24u8, 2u8], link_type: LINK_TYPE_P2P, metric: 20u16 },
+            ],
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r3, r3, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: dr_ip, link_data: [10u8, 0u8, 123u8, 3u8], link_type: LINK_TYPE_TRANSIT, metric: 10u16 },
+                RouterLinkV2 { link_id: r4, link_data: [10u8, 0u8, 34u8, 3u8], link_type: LINK_TYPE_P2P, metric: 20u16 },
+            ],
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r4, r4, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: ROUTER_FLAG_B | ROUTER_FLAG_E,
+            links: [
+                RouterLinkV2 { link_id: r2, link_data: [10u8, 0u8, 24u8, 4u8], link_type: LINK_TYPE_P2P, metric: 20u16 },
+                RouterLinkV2 { link_id: r3, link_data: [10u8, 0u8, 34u8, 4u8], link_type: LINK_TYPE_P2P, metric: 20u16 },
+                RouterLinkV2 { link_id: r5, link_data: [10u8, 0u8, 45u8, 4u8], link_type: LINK_TYPE_P2P, metric: 5u16 },
+                RouterLinkV2 { link_id: [192u8, 168u8, 4u8, 0u8], link_data: mask24, link_type: LINK_TYPE_STUB, metric: 5u16 },
+            ],
+        }),
+    })?)
+    // R5 has NO back-link to R4 (unidirectional link must be rejected per RFC 2328 §16.1!).
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r5, r5, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: [192u8, 168u8, 5u8, 0u8], link_data: mask24, link_type: LINK_TYPE_STUB, metric: 1u16 },
+            ],
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_NETWORK, dr_ip, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .Network(NetworkLsaV2 {
+            network_mask: mask24,
+            attached_routers: [r1, r2, r3],
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_SUMMARY_NETWORK, [172u8, 16u8, 10u8, 0u8], r4, INITIAL_SEQUENCE_NUMBER),
+        body: .SummaryNetwork(SummaryLsaV2 { network_mask: mask24, metric: 15u32 }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_AS_EXTERNAL, [203u8, 0u8, 113u8, 0u8], r4, INITIAL_SEQUENCE_NUMBER),
+        body: .AsExternal(ExternalLsaV2 {
+            network_mask: mask24,
+            e_bit: false,
+            metric: 50u32,
+            forwarding_address: [0u8; 4],
+            external_route_tag: 100u32,
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_AS_EXTERNAL, [198u8, 51u8, 100u8, 0u8], r4, INITIAL_SEQUENCE_NUMBER),
+        body: .AsExternal(ExternalLsaV2 {
+            network_mask: mask24,
+            e_bit: true,
+            metric: 20u32,
+            forwarding_address: [0u8; 4],
+            external_route_tag: 200u32,
+        }),
+    })?)
+
+    let spf: SpfResult = db.compute_spf(r1)
+    assert spf.routers.len() == 4u64
+    assert spf.find_router(r5).is_none()
+
+    let .Some(e_r4) = spf.find_router(r4) else { assert false; return }
+    assert e_r4.cost == 30u32 && e_r4.is_abr && e_r4.is_asbr
+    assert e_r4.next_hops.len() == 2u64
+    assert e_r4.next_hops.contains(NextHop { interface_ip: [10u8, 0u8, 123u8, 1u8], next_hop_ip: [10u8, 0u8, 123u8, 2u8] })
+    assert e_r4.next_hops.contains(NextHop { interface_ip: [10u8, 0u8, 123u8, 1u8], next_hop_ip: [10u8, 0u8, 123u8, 3u8] })
+
+    // Transit network 10.0.123.0/24 directly connected at cost 10
+    let .Some(rt_transit) = spf.find_route([10u8, 0u8, 123u8, 0u8], mask24) else { assert false; return }
+    assert rt_transit.cost == 10u32 && (rt_transit.route_type is .IntraArea)
+
+    // Remote stub 192.168.4.0/24 at cost 35 with 2 ECMP next-hops
+    let .Some(rt_stub4) = spf.find_route([192u8, 168u8, 4u8, 0u8], mask24) else { assert false; return }
+    assert rt_stub4.cost == 35u32 && (rt_stub4.route_type is .IntraArea) && rt_stub4.next_hops.len() == 2u64
+
+    // Unreachable R5 stub must NOT appear
+    assert spf.find_route([192u8, 168u8, 5u8, 0u8], mask24).is_none()
+
+    // Inter-Area Type 3 Summary 172.16.10.0/24 at cost 30 + 15 = 45
+    let .Some(rt_sum) = spf.find_route([172u8, 16u8, 10u8, 0u8], mask24) else { assert false; return }
+    assert rt_sum.cost == 45u32 && (rt_sum.route_type is .InterArea) && rt_sum.next_hops.len() == 2u64
+
+    // External E1 203.0.113.0/24 at cost 30 + 50 = 80
+    let .Some(rt_e1) = spf.find_route([203u8, 0u8, 113u8, 0u8], mask24) else { assert false; return }
+    assert rt_e1.cost == 80u32 && rt_e1.type2_cost == 0u32 && (rt_e1.route_type is .ExternalType1)
+
+    // External E2 198.51.100.0/24 with type2_cost = 20, internal cost = 30
+    let .Some(rt_e2) = spf.find_route([198u8, 51u8, 100u8, 0u8], mask24) else { assert false; return }
+    assert rt_e2.cost == 30u32 && rt_e2.type2_cost == 20u32 && (rt_e2.route_type is .ExternalType2)
+}
+
+test "dijkstra spf enforces route hierarchy, type 4 ASBR summary, forwarding address, and MaxAge exclusion" {
+    let r1: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    let r2: [u8; 4] = [2u8, 2u8, 2u8, 2u8]
+    let r3: [u8; 4] = [3u8, 3u8, 3u8, 3u8]
+    let asbr_far: [u8; 4] = [9u8, 9u8, 9u8, 9u8]
+    let mask24: [u8; 4] = [255u8, 255u8, 255u8, 0u8]
+
+    let db: LsdbV2 = LsdbV2.new()
+    // R1 <-> R2 (P2P cost 10, R2 is ABR), R1 <-> R3 (P2P cost 40, R3 is ABR)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r1, r1, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: r2, link_data: [10u8, 0u8, 12u8, 1u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+                RouterLinkV2 { link_id: r3, link_data: [10u8, 0u8, 13u8, 1u8], link_type: LINK_TYPE_P2P, metric: 40u16 },
+                RouterLinkV2 { link_id: [10u8, 1u8, 0u8, 0u8], link_data: mask24, link_type: LINK_TYPE_STUB, metric: 100u16 },
+            ],
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r2, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: ROUTER_FLAG_B,
+            links: [
+                RouterLinkV2 { link_id: r1, link_data: [10u8, 0u8, 12u8, 2u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+                RouterLinkV2 { link_id: [10u8, 20u8, 0u8, 0u8], link_data: mask24, link_type: LINK_TYPE_STUB, metric: 5u16 },
+            ],
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r3, r3, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: ROUTER_FLAG_B | ROUTER_FLAG_E,
+            links: [
+                RouterLinkV2 { link_id: r1, link_data: [10u8, 0u8, 13u8, 3u8], link_type: LINK_TYPE_P2P, metric: 40u16 },
+            ],
+        }),
+    })?)
+    // Type 3 Summary advertising 10.1.0.0/24 with cost 1 -> Intra-Area cost 100 MUST still win!
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_SUMMARY_NETWORK, [10u8, 1u8, 0u8, 0u8], r2, INITIAL_SEQUENCE_NUMBER),
+        body: .SummaryNetwork(SummaryLsaV2 { network_mask: mask24, metric: 1u32 }),
+    })?)
+    // Type 4 ASBR Summary via R2 to remote ASBR 9.9.9.9 (metric 5 -> total cost 15)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_SUMMARY_ASBR, asbr_far, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .SummaryAsbr(SummaryLsaV2 { network_mask: [0u8; 4], metric: 5u32 }),
+    })?)
+    // Type 5 E1 (cost 15 + 90 = 105) vs Type 5 E2 (metric 1) for 198.18.0.0/24 -> E1 MUST win!
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_AS_EXTERNAL, [198u8, 18u8, 0u8, 0u8], asbr_far, INITIAL_SEQUENCE_NUMBER),
+        body: .AsExternal(ExternalLsaV2 {
+            network_mask: mask24,
+            e_bit: false,
+            metric: 90u32,
+            forwarding_address: [0u8; 4],
+            external_route_tag: 0u32,
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_AS_EXTERNAL, [198u8, 18u8, 0u8, 0u8], r3, INITIAL_SEQUENCE_NUMBER),
+        body: .AsExternal(ExternalLsaV2 {
+            network_mask: mask24,
+            e_bit: true,
+            metric: 1u32,
+            forwarding_address: [0u8; 4],
+            external_route_tag: 0u32,
+        }),
+    })?)
+    // Type 5 E2 with non-zero forwarding address 10.20.0.99 (covered by R2's stub 10.20.0.0/24 at cost 15)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_AS_EXTERNAL, [198u8, 19u8, 0u8, 0u8], r3, INITIAL_SEQUENCE_NUMBER),
+        body: .AsExternal(ExternalLsaV2 {
+            network_mask: mask24,
+            e_bit: true,
+            metric: 50u32,
+            forwarding_address: [10u8, 20u8, 0u8, 99u8],
+            external_route_tag: 0u32,
+        }),
+    })?)
+    // MaxAge Type 3 Summary must be completely ignored!
+    let max_hdr: LsaHeaderV2 = LsaHeaderV2 {
+        ls_age: MAX_AGE,
+        options: OPT_V2_E,
+        ls_type: LSA_V2_SUMMARY_NETWORK,
+        link_state_id: [172u8, 31u8, 0u8, 0u8],
+        advertising_router: r2,
+        ls_sequence_number: INITIAL_SEQUENCE_NUMBER,
+        ls_checksum: 0u16,
+        length: 0u16,
+    }
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: max_hdr,
+        body: .SummaryNetwork(SummaryLsaV2 { network_mask: mask24, metric: 1u32 }),
+    })?)
+
+    let spf: SpfResult = compute_v2_spf(db, r1)
+    let .Some(rt_intra) = spf.find_route([10u8, 1u8, 0u8, 0u8], mask24) else { assert false; return }
+    assert (rt_intra.route_type is .IntraArea) && rt_intra.cost == 100u32
+
+    let .Some(rt_e1) = spf.find_route([198u8, 18u8, 0u8, 0u8], mask24) else { assert false; return }
+    assert (rt_e1.route_type is .ExternalType1) && rt_e1.cost == 105u32
+
+    // Forwarding address 10.20.0.99 resolves via R2 (internal cost 15, next_hop 10.0.12.2) instead of R3 (cost 40)!
+    let .Some(rt_fa) = spf.find_route([198u8, 19u8, 0u8, 0u8], mask24) else { assert false; return }
+    assert (rt_fa.route_type is .ExternalType2) && rt_fa.type2_cost == 50u32 && rt_fa.cost == 15u32
+    assert rt_fa.next_hops == [NextHop { interface_ip: [10u8, 0u8, 12u8, 1u8], next_hop_ip: [10u8, 0u8, 12u8, 2u8] }]
+
+    // MaxAge Summary 172.31.0.0/24 must not be installed.
+    assert spf.find_route([172u8, 31u8, 0u8, 0u8], mask24).is_none()
+}
+
+test "odd-length ospfv2 packet internet checksum and AuthKey wipe_transfer work cleanly" {
+    // 24B header + 4B num_lsas + 23B unknown LSA = 51 bytes (odd length!)
+    let odd_lsa: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(55u8, [0u8, 0u8, 0u8, 1u8], [1u8, 1u8, 1u8, 1u8], INITIAL_SEQUENCE_NUMBER),
+        body: .Unknown([0xaau8, 0xbbu8, 0xccu8]),
+    })?
+    let pkt: PacketV2 = PacketV2 {
+        header: HeaderV2 { router_id: [1u8, 1u8, 1u8, 1u8], area_id: [0u8; 4] },
+        body: .LinkStateUpdate(LsUpdateV2 { lsas: [odd_lsa] }),
+    }
+    let wire: Vec<u8> = encode_v2_packet(pkt)?
+    assert wire.len() == 51u64
+    assert verify_v2_checksum(wire.view_of())
+    let dec: PacketV2 = decode_v2_packet(wire.view_of())?
+    assert dec.body == pkt.body
+
+    // Verify Wipe.wipe_transfer moves secret and clears source.
+    let src_k: AuthKey = AuthKey {
+        algorithm: .HmacSha256,
+        key_id: 9u16,
+        secret: std.bytes.of_str("secret-transfer-key"),
+    }
+    let dst_k: AuthKey = std.crypto.Wipe.wipe_blank()
+    std.crypto.Wipe.wipe_transfer(mut src_k, mut dst_k)
+    assert src_k.key_id == 0u16 && src_k.secret.is_empty()
+    assert dst_k.key_id == 9u16 && dst_k.secret == std.bytes.of_str("secret-transfer-key")
+    dst_k.wipe()
+    assert dst_k.secret.is_empty()
+}
+
+// ============================================================================
+// 7. Adversarial OOM Amplification & Truncation Tests
+// ============================================================================
+
+test "decoders reject malicious wire counts and truncated frames without OOM" {
+    // 1. OSPFv2 LS Update claiming num_lsas = 0xFFFFFFFF in a 28-byte packet
+    let mal_lsu_v2: Vec<u8> = [
+        2u8, 4u8, 0u8, 28u8,
+        1u8, 1u8, 1u8, 1u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8,
+    ]
+    assert (try decode_v2_packet_unchecked(mal_lsu_v2.view_of())) is .Err(.Truncated)
+
+    // 2. OSPFv2 Router-LSA claiming num_links = 0xFFFF in a 24-byte LSA (with valid Fletcher-16!)
+    let mal_rlsa: Vec<u8> = [
+        0u8, 1u8, 0x02u8, 1u8,
+        1u8, 1u8, 1u8, 1u8,
+        1u8, 1u8, 1u8, 1u8,
+        0x80u8, 0u8, 0u8, 1u8,
+        0u8, 0u8, 0u8, 24u8,
+        0u8, 0u8, 0xffu8, 0xffu8,
+    ]
+    let _ = stamp_fletcher16_lsa(mut mal_rlsa.items.slice_mut(0, mal_rlsa.len()))?
+    assert (try decode_v2_lsa(mal_rlsa.view_of())) is .Err(.Truncated)
+
+    // 3. OSPFv3 LS Update claiming num_lsas = 0xFFFFFFFF in a 20-byte packet
+    let mal_lsu_v3: Vec<u8> = [
+        3u8, 4u8, 0u8, 20u8,
+        1u8, 1u8, 1u8, 1u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8,
+    ]
+    assert (try decode_v3_packet_unchecked(mal_lsu_v3.view_of())) is .Err(.Truncated)
+
+    // 4. OSPFv3 Link-LSA claiming num_prefixes = 0xFFFFFFFF in a 44-byte LSA
+    let mal_link_v3: Vec<u8> = Vec.filled(44u64, 0u8)
+    mal_link_v3[2] = 0x00u8
+    mal_link_v3[3] = 0x08u8
+    mal_link_v3[12] = 0x80u8
+    mal_link_v3[15] = 0x01u8
+    mal_link_v3[19] = 44u8
+    mal_link_v3[40] = 0xffu8
+    mal_link_v3[41] = 0xffu8
+    mal_link_v3[42] = 0xffu8
+    mal_link_v3[43] = 0xffu8
+    let _ = stamp_fletcher16_lsa(mut mal_link_v3.items.slice_mut(0, mal_link_v3.len()))?
+    assert (try decode_v3_lsa(mal_link_v3.view_of())) is .Err(.Truncated)
+
+    // 5. Reserved sequence number 0x80000000, bad version, bad prefix_len, truncated headers
+    let bad_seq: Vec<u8> = Vec.filled(20u64, 0u8)
+    bad_seq[12] = 0x80u8
+    bad_seq[19] = 20u8
+    assert (try decode_v2_lsa_header(bad_seq.view_of(), 0u64)) is .Err(.BadSequenceNumber)
+    assert (try decode_v2_packet([2u8, 1u8, 0u8])) is .Err(.Truncated)
+    assert (try decode_v2_packet(Vec.filled(24u64, 0u8).view_of())) is .Err(.BadVersion { got: 0u8 })
+    assert (try prefix_v3_addr_bytes(129u8)) is .Err(.BadPrefixLength { got: 129u8 })
+    assert (try decode_te_tlvs([0u8, 1u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8])) is .Err(.BadTlvLength)
+}
+
+// ============================================================================
+// 8. Property Round-Trip Tests
+// ============================================================================
+
+test "property: random ospfv2 ls_update packets round-trip with valid checksums" (seed: u64, mut random: std.Tape) {
+    let rid: [u8; 4] = [
+        (random.pick(223) + 1).to_u8(),
+        random.pick(256).to_u8(),
+        random.pick(256).to_u8(),
+        (random.pick(254) + 1).to_u8(),
+    ]
+    let seq_off: i32 = random.pick(10_000).to_i32()
+    let metric1: u16 = (random.pick(65535) + 1).to_u16()
+    let ext_metric: u32 = random.pick(16_777_215).to_u32()
+    let e_bit: bool = random.pick(2) == 1u64
+
+    let r_lsa: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, rid, rid, INITIAL_SEQUENCE_NUMBER + seq_off),
+        body: .Router(RouterLsaV2 {
+            flags: random.pick(8).to_u8(),
+            links: [RouterLinkV2 {
+                link_id: [10u8, random.pick(256).to_u8(), random.pick(256).to_u8(), 0u8],
+                link_data: [255u8, 255u8, 255u8, 0u8],
+                link_type: LINK_TYPE_STUB,
+                metric: metric1,
+            }],
+        }),
+    })?
+    let ext_lsa: LsaV2 = finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_AS_EXTERNAL, [198u8, 51u8, random.pick(256).to_u8(), 0u8], rid, INITIAL_SEQUENCE_NUMBER + seq_off + 1),
+        body: .AsExternal(ExternalLsaV2 {
+            network_mask: [255u8, 255u8, 255u8, 0u8],
+            e_bit,
+            metric: ext_metric,
+            forwarding_address: [0u8; 4],
+            external_route_tag: random.pick(1_000_000).to_u32(),
+        }),
+    })?
+
+    let pkt: PacketV2 = PacketV2 {
+        header: HeaderV2 { router_id: rid, area_id: [0u8; 4] },
+        body: .LinkStateUpdate(LsUpdateV2 { lsas: [r_lsa, ext_lsa] }),
+    }
+    let wire: Vec<u8> = encode_v2_packet(pkt)?
+    assert verify_v2_checksum(wire.view_of())
+    let dec: PacketV2 = decode_v2_packet(wire.view_of())?
+    assert dec.body == pkt.body
+}
+
+test "property: random ospfv3 intra-area-prefix packets and rfc 7166 AT round-trip" (seed: u64, mut random: std.Tape) {
+    let rid: [u8; 4] = [
+        (random.pick(223) + 1).to_u8(),
+        random.pick(256).to_u8(),
+        random.pick(256).to_u8(),
+        (random.pick(254) + 1).to_u8(),
+    ]
+    let plen: u8 = random.pick(129).to_u8()
+    let raw_addr: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { raw_addr[i] = random.pick(256).to_u8() }
+    let lsa: LsaV3 = finalize_v3_lsa(LsaV3 {
+        header: make_v3_hdr(LSA_V3_INTRA_AREA_PREFIX, [0u8, 0u8, 0u8, 1u8], rid, INITIAL_SEQUENCE_NUMBER + random.pick(5000).to_i32()),
+        body: .IntraAreaPrefix(IntraAreaPrefixLsaV3 {
+            referenced_ls_type: LSA_V3_ROUTER,
+            referenced_link_state_id: [0u8; 4],
+            referenced_advertising_router: rid,
+            prefixes: [PrefixV3 {
+                prefix_len: plen,
+                prefix_options: random.pick(16).to_u8(),
+                metric: random.pick(65536).to_u16(),
+                address: raw_addr,
+            }],
+        }),
+    })?
+
+    let pkt: PacketV3 = PacketV3 {
+        header: HeaderV3 { router_id: rid, area_id: [0u8; 4], instance_id: random.pick(32).to_u8() },
+        body: .LinkStateUpdate(LsUpdateV3 { lsas: [lsa] }),
+    }
+    let src_v6: [u8; 16] = sample_v6_src()
+    let wire: Vec<u8> = encode_v3_packet(pkt, src_v6, ALL_SPF_ROUTERS_V6)?
+    assert verify_v3_checksum(src_v6, ALL_SPF_ROUTERS_V6, wire.view_of())
+    let dec: PacketV3 = decode_v3_packet(wire.view_of(), src_v6, ALL_SPF_ROUTERS_V6)?
+    assert dec.body == pkt.body
+
+    // Also verify RFC 7166 AT sign + verify round-trip on the randomized OSPFv3 packet.
+    let key: AuthKey = AuthKey {
+        algorithm: .HmacSha256V3,
+        key_id: (random.pick(65535) + 1).to_u16(),
+        secret: std.bytes.of_str("prop-test-ospfv3-at-secret"),
+    }
+    let seq_lo: u32 = random.pick(1_000_000).to_u32()
+    let signed: Vec<u8> = sign_v3_packet(pkt, src_v6, key, 0u32, seq_lo)?
+    let (v_pkt, at): (PacketV3, AuthTrailerV3) = verify_v3_packet(signed.view_of(), src_v6, key)?
+    assert v_pkt.body == pkt.body && at.crypto_seq_lo == seq_lo
+}
+
+// ============================================================================
+// 9. Adversarial Review Regression Tests (Findings 6-11, 17-18)
+// ============================================================================
+
+test "spf stage 3 ignores Type 3 and Type 4 summary LSAs from non-ABR routers" {
+    let r1: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    let r2: [u8; 4] = [2u8, 2u8, 2u8, 2u8]
+    let asbr_far: [u8; 4] = [9u8, 9u8, 9u8, 9u8]
+    let mask24: [u8; 4] = [255u8, 255u8, 255u8, 0u8]
+
+    let db: LsdbV2 = LsdbV2.new()
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r1, r1, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: r2, link_data: [10u8, 0u8, 12u8, 1u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+            ],
+        }),
+    })?)
+    // R2 is NOT an ABR (ROUTER_FLAG_B is clear!).
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r2, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: r1, link_data: [10u8, 0u8, 12u8, 2u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+            ],
+        }),
+    })?)
+    // Non-ABR R2 advertises Type 3 Summary and Type 4 ASBR Summary -> BOTH must be ignored!
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_SUMMARY_NETWORK, [172u8, 20u8, 0u8, 0u8], r2, INITIAL_SEQUENCE_NUMBER),
+        body: .SummaryNetwork(SummaryLsaV2 { network_mask: mask24, metric: 5u32 }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_SUMMARY_ASBR, asbr_far, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .SummaryAsbr(SummaryLsaV2 { network_mask: [0u8; 4], metric: 5u32 }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_AS_EXTERNAL, [203u8, 0u8, 113u8, 0u8], asbr_far, INITIAL_SEQUENCE_NUMBER),
+        body: .AsExternal(ExternalLsaV2 {
+            network_mask: mask24,
+            e_bit: false,
+            metric: 10u32,
+            forwarding_address: [0u8; 4],
+            external_route_tag: 0u32,
+        }),
+    })?)
+
+    let spf: SpfResult = db.compute_spf(r1)
+    assert spf.find_router(r2).is_some()
+    assert spf.find_route([172u8, 20u8, 0u8, 0u8], mask24).is_none()
+    assert spf.find_route([203u8, 0u8, 113u8, 0u8], mask24).is_none()
+}
+
+test "spf stage 4 requires reachable ASBR even with forwarding address and resolves directly attached FA" {
+    let r1: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    let r2: [u8; 4] = [2u8, 2u8, 2u8, 2u8]
+    let unreachable_asbr: [u8; 4] = [9u8, 9u8, 9u8, 9u8]
+    let dr_ip: [u8; 4] = [10u8, 0u8, 123u8, 2u8]
+    let mask24: [u8; 4] = [255u8, 255u8, 255u8, 0u8]
+
+    let db: LsdbV2 = LsdbV2.new()
+    // R1 and R2 share directly connected transit segment 10.0.123.0/24; R2 is an ASBR.
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r1, r1, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: dr_ip, link_data: [10u8, 0u8, 123u8, 1u8], link_type: LINK_TYPE_TRANSIT, metric: 10u16 },
+            ],
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r2, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: ROUTER_FLAG_E,
+            links: [
+                RouterLinkV2 { link_id: dr_ip, link_data: [10u8, 0u8, 123u8, 2u8], link_type: LINK_TYPE_TRANSIT, metric: 10u16 },
+            ],
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_NETWORK, dr_ip, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .Network(NetworkLsaV2 {
+            network_mask: mask24,
+            attached_routers: [r1, r2],
+        }),
+    })?)
+
+    // 1. Unreachable ASBR 9.9.9.9 advertises 198.51.100.0/24 with reachable FA 10.0.123.99 -> MUST BE IGNORED!
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_AS_EXTERNAL, [198u8, 51u8, 100u8, 0u8], unreachable_asbr, INITIAL_SEQUENCE_NUMBER),
+        body: .AsExternal(ExternalLsaV2 {
+            network_mask: mask24,
+            e_bit: true,
+            metric: 20u32,
+            forwarding_address: [10u8, 0u8, 123u8, 99u8],
+            external_route_tag: 0u32,
+        }),
+    })?)
+
+    // 2. Reachable ASBR R2 advertises 203.0.113.0/24 with directly attached FA 10.0.123.99 ->
+    //    next_hop_ip MUST be 10.0.123.99 (NOT 0.0.0.0)!
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_AS_EXTERNAL, [203u8, 0u8, 113u8, 0u8], r2, INITIAL_SEQUENCE_NUMBER),
+        body: .AsExternal(ExternalLsaV2 {
+            network_mask: mask24,
+            e_bit: false,
+            metric: 25u32,
+            forwarding_address: [10u8, 0u8, 123u8, 99u8],
+            external_route_tag: 0u32,
+        }),
+    })?)
+
+    let spf: SpfResult = db.compute_spf(r1)
+    assert spf.find_route([198u8, 51u8, 100u8, 0u8], mask24).is_none()
+
+    let .Some(rt_direct_fa) = spf.find_route([203u8, 0u8, 113u8, 0u8], mask24) else { assert false; return }
+    assert (rt_direct_fa.route_type is .ExternalType1) && rt_direct_fa.cost == 35u32
+    assert rt_direct_fa.next_hops == [
+        NextHop { interface_ip: [10u8, 0u8, 123u8, 1u8], next_hop_ip: [10u8, 0u8, 123u8, 99u8] },
+    ]
+}
+
+test "spf prefers intra-area ASBR path over lower-cost Type 4 inter-area ASBR summary" {
+    let r1: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    let r2: [u8; 4] = [2u8, 2u8, 2u8, 2u8]
+    let r3: [u8; 4] = [3u8, 3u8, 3u8, 3u8]
+    let mask24: [u8; 4] = [255u8, 255u8, 255u8, 0u8]
+
+    let db: LsdbV2 = LsdbV2.new()
+    // R1 <-> R2 (ABR, cost 10), R1 <-> R3 (ASBR, cost 40)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r1, r1, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: r2, link_data: [10u8, 0u8, 12u8, 1u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+                RouterLinkV2 { link_id: r3, link_data: [10u8, 0u8, 13u8, 1u8], link_type: LINK_TYPE_P2P, metric: 40u16 },
+            ],
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r2, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: ROUTER_FLAG_B,
+            links: [
+                RouterLinkV2 { link_id: r1, link_data: [10u8, 0u8, 12u8, 2u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+            ],
+        }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r3, r3, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: ROUTER_FLAG_E,
+            links: [
+                RouterLinkV2 { link_id: r1, link_data: [10u8, 0u8, 13u8, 3u8], link_type: LINK_TYPE_P2P, metric: 40u16 },
+            ],
+        }),
+    })?)
+    // ABR R2 advertises Type 4 SummaryAsbr for R3 with metric 5 (total Inter-Area cost 15 < Intra-Area 40!).
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_SUMMARY_ASBR, r3, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .SummaryAsbr(SummaryLsaV2 { network_mask: [0u8; 4], metric: 5u32 }),
+    })?)
+    let _ = db.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_AS_EXTERNAL, [198u8, 18u8, 99u8, 0u8], r3, INITIAL_SEQUENCE_NUMBER),
+        body: .AsExternal(ExternalLsaV2 {
+            network_mask: mask24,
+            e_bit: false,
+            metric: 10u32,
+            forwarding_address: [0u8; 4],
+            external_route_tag: 0u32,
+        }),
+    })?)
+
+    let spf: SpfResult = db.compute_spf(r1)
+    let .Some(rt) = spf.find_route([198u8, 18u8, 99u8, 0u8], mask24) else { assert false; return }
+    // Intra-Area path to R3 (cost 40 + 10 = 50 via 10.0.13.3) MUST beat Inter-Area Type 4 (cost 15 + 10 = 25)!
+    assert rt.cost == 50u32
+    assert rt.next_hops == [NextHop { interface_ip: [10u8, 0u8, 13u8, 1u8], next_hop_ip: [10u8, 0u8, 13u8, 3u8] }]
+}
+
+test "rfc 7166 sign_v3_packet sets OPT_V3_AT on Hello and DD and verify_v3_packet rejects AT=0" {
+    let src_v6: [u8; 16] = sample_v6_src()
+    let key: AuthKey = AuthKey {
+        algorithm: .HmacSha256V3,
+        key_id: 42u16,
+        secret: std.bytes.of_str("rfc7166-at-bit-test-key"),
+    }
+
+    // 1. Hello WITHOUT OPT_V3_AT set -> sign_v3_packet sets OPT_V3_AT automatically!
+    let hello_no_at: PacketV3 = PacketV3 {
+        header: HeaderV3 { router_id: [1u8, 1u8, 1u8, 1u8], area_id: [0u8; 4] },
+        body: .Hello(HelloV3 {
+            interface_id: 1u32,
+            rtr_priority: 1u8,
+            options: OPT_V3_V6 | OPT_V3_E | OPT_V3_R,
+            hello_interval: 10u16,
+            router_dead_interval: 40u16,
+            designated_router: [0u8; 4],
+            backup_designated_router: [0u8; 4],
+            neighbors: [],
+        }),
+    }
+    let w_hello: Vec<u8> = sign_v3_packet(hello_no_at, src_v6, key, 0u32, 1u32)?
+    let (v_hello, _): (PacketV3, AuthTrailerV3) = verify_v3_packet(w_hello.view_of(), src_v6, key)?
+    assert v_hello.body is .Hello(vh) && (vh.options & OPT_V3_AT) != 0u32
+
+    // 2. DatabaseDescription WITHOUT OPT_V3_AT set -> sign_v3_packet sets OPT_V3_AT automatically!
+    let dd_no_at: PacketV3 = PacketV3 {
+        header: HeaderV3 { router_id: [1u8, 1u8, 1u8, 1u8], area_id: [0u8; 4] },
+        body: .DatabaseDescription(DbDescV3 {
+            options: OPT_V3_V6 | OPT_V3_R,
+            interface_mtu: 1500u16,
+            flags: DD_FLAG_I | DD_FLAG_M | DD_FLAG_MS,
+            dd_sequence_number: 7u32,
+            lsa_headers: [],
+        }),
+    }
+    let w_dd: Vec<u8> = sign_v3_packet(dd_no_at, src_v6, key, 0u32, 2u32)?
+    let (v_dd, _): (PacketV3, AuthTrailerV3) = verify_v3_packet(w_dd.view_of(), src_v6, key)?
+    assert v_dd.body is .DatabaseDescription(vdd) && (vdd.options & OPT_V3_AT) != 0u32
+
+    // 3. Manually signed Hello & DD with AT=0 MUST be rejected by verify_v3_packet with BadAuth!
+    let base_h_no_at: Vec<u8> = encode_v3_packet_zero_checksum(hello_no_at)?
+    let at_hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(AT_V3_HEADER_LEN)
+    at_hdr.push_u16_be(AT_V3_TYPE_HMAC)
+    at_hdr.push_u16_be(48u16)
+    at_hdr.push_u16_be(0u16)
+    at_hdr.push_u16_be(key.key_id)
+    at_hdr.push_u32_be(0u32)
+    at_hdr.push_u32_be(3u32)
+    let mac_h: [u8; 32] = compute_at_v3_digest(base_h_no_at.view_of(), at_hdr.view_of(), src_v6, key.secret.view_of())
+    let crafted_h: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_h_no_at.len() + 48u64)
+    crafted_h.push_bytes(base_h_no_at.view_of())
+    crafted_h.push_bytes(at_hdr.view_of())
+    crafted_h.push_bytes(mac_h)
+    assert (try verify_v3_packet(crafted_h.view_of(), src_v6, key)) is .Err(.BadAuth)
+
+    let base_dd_no_at: Vec<u8> = encode_v3_packet_zero_checksum(dd_no_at)?
+    let mac_dd: [u8; 32] = compute_at_v3_digest(base_dd_no_at.view_of(), at_hdr.view_of(), src_v6, key.secret.view_of())
+    let crafted_dd: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_dd_no_at.len() + 48u64)
+    crafted_dd.push_bytes(base_dd_no_at.view_of())
+    crafted_dd.push_bytes(at_hdr.view_of())
+    crafted_dd.push_bytes(mac_dd)
+    assert (try verify_v3_packet(crafted_dd.view_of(), src_v6, key)) is .Err(.BadAuth)
+}
+
+test "neighbor fsm emits UpdateDrBdr on Init -> ExStart and SimplePassword error path returns cleanly" {
+    // 1. Neighbor with should_form_adjacency = true transitioning Init -> ExStart MUST emit UpdateDrBdr!
+    let nbr: Neighbor = Neighbor.new([2u8, 2u8, 2u8, 2u8], [10u8, 0u8, 12u8, 2u8], 1u8)
+    nbr.should_form_adjacency = true
+    let _ = nbr.handle_event(.HelloReceived)
+    assert nbr.state is .Init
+    let actions: Vec<NeighborAction> = nbr.handle_event(.TwoWayReceived)
+    assert nbr.state is .ExStart
+    assert actions.contains(.StateChanged { from: .Init, to: .ExStart })
+    assert actions.contains(.SendDbDesc { dd_sequence_number: 1u32, flags: DD_FLAG_I | DD_FLAG_M | DD_FLAG_MS })
+    assert actions.contains(.UpdateDrBdr)
+
+    // 2. SimplePassword sign_v2_packet error path (e.g. reserved LSA seq in DD) fails cleanly after wiping.
+    let bad_dd_pkt: PacketV2 = PacketV2 {
+        header: HeaderV2 { router_id: [1u8, 1u8, 1u8, 1u8], area_id: [0u8; 4] },
+        body: .DatabaseDescription(DbDescV2 {
+            interface_mtu: 1500u16,
+            options: OPT_V2_E,
+            flags: DD_FLAG_I,
+            dd_sequence_number: 1u32,
+            lsa_headers: [make_v2_hdr(LSA_V2_ROUTER, [1u8, 1u8, 1u8, 1u8], [1u8, 1u8, 1u8, 1u8], RESERVED_SEQUENCE_NUMBER)],
+        }),
+    }
+    let pw_key: AuthKey = AuthKey { algorithm: .SimplePassword, key_id: 0u16, secret: std.bytes.of_str("topsecrt") }
+    assert (try sign_v2_packet(bad_dd_pkt, pw_key, 0u32)) is .Err(.BadSequenceNumber)
+}
+
+test "spf parallel P2P back-link next-hop matching uses stub subnet or 0.0.0.0 without mis-pairing" {
+    let r1: [u8; 4] = [1u8, 1u8, 1u8, 1u8]
+    let r2: [u8; 4] = [2u8, 2u8, 2u8, 2u8]
+    let mask30: [u8; 4] = [255u8, 255u8, 255u8, 252u8]
+
+    // Case A: Parallel P2P links WITH matching /30 stub networks on root -> exact peer IP pairing!
+    let db_stubs: LsdbV2 = LsdbV2.new()
+    let _ = db_stubs.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r1, r1, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: r2, link_data: [10u8, 0u8, 1u8, 1u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+                RouterLinkV2 { link_id: r2, link_data: [10u8, 0u8, 2u8, 1u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+                RouterLinkV2 { link_id: [10u8, 0u8, 1u8, 0u8], link_data: mask30, link_type: LINK_TYPE_STUB, metric: 10u16 },
+                RouterLinkV2 { link_id: [10u8, 0u8, 2u8, 0u8], link_data: mask30, link_type: LINK_TYPE_STUB, metric: 10u16 },
+            ],
+        }),
+    })?)
+    let _ = db_stubs.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r2, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: r1, link_data: [10u8, 0u8, 1u8, 2u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+                RouterLinkV2 { link_id: r1, link_data: [10u8, 0u8, 2u8, 2u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+            ],
+        }),
+    })?)
+    let spf_a: SpfResult = db_stubs.compute_spf(r1)
+    let .Some(r2_a) = spf_a.find_router(r2) else { assert false; return }
+    assert r2_a.next_hops.len() == 2u64
+    assert r2_a.next_hops.contains(NextHop { interface_ip: [10u8, 0u8, 1u8, 1u8], next_hop_ip: [10u8, 0u8, 1u8, 2u8] })
+    assert r2_a.next_hops.contains(NextHop { interface_ip: [10u8, 0u8, 2u8, 1u8], next_hop_ip: [10u8, 0u8, 2u8, 2u8] })
+
+    // Case B: Parallel P2P links WITHOUT stub subnets -> next_hop_ip left as 0.0.0.0 (never mis-paired!).
+    let db_no_stubs: LsdbV2 = LsdbV2.new()
+    let _ = db_no_stubs.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r1, r1, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: r2, link_data: [10u8, 0u8, 1u8, 1u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+                RouterLinkV2 { link_id: r2, link_data: [10u8, 0u8, 2u8, 1u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+            ],
+        }),
+    })?)
+    let _ = db_no_stubs.install(finalize_v2_lsa(LsaV2 {
+        header: make_v2_hdr(LSA_V2_ROUTER, r2, r2, INITIAL_SEQUENCE_NUMBER),
+        body: .Router(RouterLsaV2 {
+            flags: 0u8,
+            links: [
+                RouterLinkV2 { link_id: r1, link_data: [10u8, 0u8, 1u8, 2u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+                RouterLinkV2 { link_id: r1, link_data: [10u8, 0u8, 2u8, 2u8], link_type: LINK_TYPE_P2P, metric: 10u16 },
+            ],
+        }),
+    })?)
+    let spf_b: SpfResult = db_no_stubs.compute_spf(r1)
+    let .Some(r2_b) = spf_b.find_router(r2) else { assert false; return }
+    assert r2_b.next_hops.len() == 2u64
+    assert r2_b.next_hops.contains(NextHop { interface_ip: [10u8, 0u8, 1u8, 1u8], next_hop_ip: [0u8; 4] })
+    assert r2_b.next_hops.contains(NextHop { interface_ip: [10u8, 0u8, 2u8, 1u8], next_hop_ip: [0u8; 4] })
+}
+
+test "decode_v2/v3_lsa_header rejects length < 20 and compare_freshness treats both MaxAge as Equal" {
+    // 1. decode_v2_lsa_header & decode_v3_lsa_header reject length == 0 and length == 19.
+    let short_hdr: Vec<u8> = Vec.filled(20u64, 0u8)
+    short_hdr[12] = 0x80u8
+    short_hdr[15] = 0x01u8 // INITIAL_SEQUENCE_NUMBER
+    short_hdr[19] = 0u8
+    assert (try decode_v2_lsa_header(short_hdr.view_of(), 0u64)) is .Err(.BadLsaLength)
+    assert (try decode_v3_lsa_header(short_hdr.view_of(), 0u64)) is .Err(.BadLsaLength)
+    short_hdr[19] = 19u8
+    assert (try decode_v2_lsa_header(short_hdr.view_of(), 0u64)) is .Err(.BadLsaLength)
+    assert (try decode_v3_lsa_header(short_hdr.view_of(), 0u64)) is .Err(.BadLsaLength)
+
+    // DD packet containing an LSA header with length = 19 is rejected with BadLsaLength.
+    let bad_dd: PacketV2 = PacketV2 {
+        header: HeaderV2 { router_id: [1u8, 1u8, 1u8, 1u8], area_id: [0u8; 4] },
+        body: .DatabaseDescription(DbDescV2 {
+            interface_mtu: 1500u16,
+            options: OPT_V2_E,
+            flags: 0u8,
+            dd_sequence_number: 1u32,
+            lsa_headers: [LsaHeaderV2 {
+                ls_age: 10u16,
+                options: OPT_V2_E,
+                ls_type: LSA_V2_ROUTER,
+                link_state_id: [1u8, 1u8, 1u8, 1u8],
+                advertising_router: [1u8, 1u8, 1u8, 1u8],
+                ls_sequence_number: INITIAL_SEQUENCE_NUMBER,
+                ls_checksum: 0x1234u16,
+                length: 19u16,
+            }],
+        }),
+    }
+    let bad_dd_wire: Vec<u8> = encode_v2_packet(bad_dd)?
+    assert (try decode_v2_packet(bad_dd_wire.view_of())) is .Err(.BadLsaLength)
+
+    // 2. Both LSAs at >= MAX_AGE (even differing by > MAX_AGE_DIFF) compare .Equal!
+    let max_a: LsaHeaderV2 = LsaHeaderV2 {
+        ls_age: MAX_AGE,
+        options: OPT_V2_E,
+        ls_type: LSA_V2_ROUTER,
+        link_state_id: [1u8, 1u8, 1u8, 1u8],
+        advertising_router: [1u8, 1u8, 1u8, 1u8],
+        ls_sequence_number: INITIAL_SEQUENCE_NUMBER,
+        ls_checksum: 0x1234u16,
+        length: 20u16,
+    }
+    let max_b: LsaHeaderV2 = LsaHeaderV2 {
+        ls_age: 5000u16,
+        options: OPT_V2_E,
+        ls_type: LSA_V2_ROUTER,
+        link_state_id: [1u8, 1u8, 1u8, 1u8],
+        advertising_router: [1u8, 1u8, 1u8, 1u8],
+        ls_sequence_number: INITIAL_SEQUENCE_NUMBER,
+        ls_checksum: 0x1234u16,
+        length: 20u16,
+    }
+    assert compare_lsa_freshness(max_a, max_b) is .Equal
+    assert compare_lsa_freshness(max_b, max_a) is .Equal
+
+    let v3_max_a: LsaHeaderV3 = LsaHeaderV3 {
+        ls_age: MAX_AGE,
+        ls_type: LSA_V3_ROUTER,
+        link_state_id: [0u8; 4],
+        advertising_router: [1u8, 1u8, 1u8, 1u8],
+        ls_sequence_number: INITIAL_SEQUENCE_NUMBER,
+        ls_checksum: 0x1234u16,
+        length: 20u16,
+    }
+    let v3_max_b: LsaHeaderV3 = LsaHeaderV3 {
+        ls_age: 5000u16,
+        ls_type: LSA_V3_ROUTER,
+        link_state_id: [0u8; 4],
+        advertising_router: [1u8, 1u8, 1u8, 1u8],
+        ls_sequence_number: INITIAL_SEQUENCE_NUMBER,
+        ls_checksum: 0x1234u16,
+        length: 20u16,
+    }
+    assert compare_lsa_freshness_v3(v3_max_a, v3_max_b) is .Equal
+    assert compare_lsa_freshness_v3(v3_max_b, v3_max_a) is .Equal
+}

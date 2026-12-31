@@ -1,0 +1,807 @@
+/// Sans-I/O RFC 5036 §2.5.4 LDP Session Finite State Machine, RFC 5036 §2.5.2 Active/Passive
+/// role determination, and Label Information Base (`Lib`) (`namespace net.ldp`).
+namespace net.ldp
+
+// ---------------------------------------------------------------------------
+// RFC 5036 §2.5.2 Active / Passive Transport Connection Role
+// ---------------------------------------------------------------------------
+
+/// LDP TCP transport connection establishment role (RFC 5036 §2.5.2).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SessionRole {
+    /// Higher transport IP address: initiates TCP connection and sends `Initialization` first.
+    Active,
+    /// Lower transport IP address: accepts TCP connection and waits for peer's `Initialization`.
+    Passive,
+}
+
+/// Determines the RFC 5036 §2.5.2 / RFC 7552 §6.1 transport role from local and peer transport
+/// IP addresses (higher unsigned network-order IP address is [[SessionRole.Active]]).
+pub fn determine_role(
+    local_addr: std.sys.IpAddr,
+    peer_addr: std.sys.IpAddr,
+) -> SessionRole fails { Error } {
+    match (local_addr, peer_addr) {
+        (.V4(a), .V4(b)) => {
+            match cmp_bytes_lex(a.octets(), b.octets()) {
+                .Greater => .Active,
+                .Less => .Passive,
+                .Equal => fail .IdenticalTransportAddress,
+            }
+        },
+        (.V6(a), .V6(b)) => {
+            match cmp_bytes_lex(a.octets(), b.octets()) {
+                .Greater => .Active,
+                .Less => .Passive,
+                .Equal => fail .IdenticalTransportAddress,
+            }
+        },
+        _ => fail .AddressFamilyMismatch,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5036 §2.5.4 LDP Session State Machine Types
+// ---------------------------------------------------------------------------
+
+/// RFC 5036 §2.5.4 LDP Session FSM states.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SessionState {
+    NonExistent,
+    Initialized,
+    OpenRec,
+    OpenSent,
+    Operational,
+}
+
+/// Negotiated RFC 5561 / RFC 5918 / RFC 5919 / RFC 7473 capability flags.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct NegotiatedCapabilities {
+    pub dynamic_capability: bool = false,
+    pub typed_wildcard_fec: bool = false,
+    pub unrecognized_notification: bool = false,
+    pub state_advertisement_control: bool = false,
+}
+
+/// Local LDP session configuration.
+@derive(std.Eq, std.Show)
+pub struct SessionConfig {
+    pub local_id: SpeakerId,
+    pub peer_id: SpeakerId,
+    pub role: SessionRole,
+    /// Proposed KeepAlive hold time in seconds (must be `>= 1`).
+    pub keepalive_time: u16 = DEFAULT_KEEPALIVE_TIME,
+    /// Proposed Maximum PDU Length in octets (RFC 5036 §3.5.3: values `<= 255` default to `4096`).
+    pub max_pdu_length: u16 = 4096u16,
+    /// Minimum acceptable effective peer Maximum PDU Length in octets (default `256`).
+    pub min_acceptable_pdu_length: u16 = MIN_SESSION_MAX_PDU_LENGTH,
+    /// Label advertisement discipline (default Downstream Unsolicited).
+    pub advertisement_mode: AdvertisementMode = .DownstreamUnsolicited,
+    /// Enable loop detection (D-bit in Common Session Parameters).
+    pub loop_detection: bool = false,
+    /// Path Vector Limit (`0` when loop detection is disabled).
+    pub pv_lim: u8 = 0u8,
+    /// Optional RFC 5561 capability TLVs to advertise in `Initialization`.
+    pub capabilities: Vec<Capability> = [],
+}
+
+/// Normalizes an RFC 5036 §3.5.3 Max PDU Length value: `<= 255` specifies the default `4096` octets.
+pub fn effective_max_pdu_len(v: u16) -> u16 {
+    if v <= 255u16 { 4096u16 } else { v }
+}
+
+/// Parameters negotiated with the peer upon validating `Initialization`.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct NegotiatedParams {
+    pub peer_id: SpeakerId,
+    pub keepalive_time: u16,
+    /// Recommended periodic KeepAlive transmit interval (`max(1, keepalive_time / 3)`).
+    pub keepalive_send_interval: u16,
+    pub max_pdu_length: u16,
+    pub advertisement_mode: AdvertisementMode,
+    pub loop_detection: bool,
+    pub pv_lim: u8,
+    pub capabilities: NegotiatedCapabilities,
+}
+
+/// Deterministic side-effect action emitted by [[Session]] transitions.
+@derive(std.Eq, std.Show)
+pub enum SessionAction {
+    /// Transmit an LDP [[Message]] (caller may wrap via [[Session.wrap_pdu]] and encode).
+    SendMessage(Message),
+    /// Session FSM transitioned from `from` to `to`.
+    StateChanged { from: SessionState, to: SessionState },
+    /// Session reached `Operational` with negotiated parameters.
+    SessionUp(NegotiatedParams),
+    /// Close the underlying TCP transport connection.
+    CloseTransport { reason: StatusCode },
+    /// Non-session-control LDP message received while `Operational`.
+    ReceivedMessage(Message),
+    /// Notification status received from peer.
+    PeerNotification(Status),
+}
+
+// ---------------------------------------------------------------------------
+// Sans-I/O LDP Session FSM (RFC 5036 §2.5.4)
+// ---------------------------------------------------------------------------
+
+/// Sans-I/O RFC 5036 §2.5.4 LDP Session state machine.
+@derive(std.Eq, std.Show)
+pub struct Session {
+    pub config: SessionConfig,
+    pub state: SessionState,
+    pub negotiated: Option<NegotiatedParams>,
+    pub rx_elapsed_secs: u16,
+    pub tx_elapsed_secs: u16,
+    pub next_msg_id: u32,
+}
+
+/// Validates `config` and initializes a new [[Session]] in `SessionState.NonExistent`.
+pub fn Session.new(config: SessionConfig) -> Session fails { Error } {
+    let local_eff: u16 = effective_max_pdu_len(config.max_pdu_length)
+    if config.keepalive_time == 0u16
+        || config.min_acceptable_pdu_length < MIN_SESSION_MAX_PDU_LENGTH
+        || config.min_acceptable_pdu_length > local_eff
+    {
+        fail .InvalidConfig
+    }
+    let cfg: SessionConfig = config.clone()
+    cfg.max_pdu_length = local_eff
+    Session {
+        config: cfg,
+        state: .NonExistent,
+        negotiated: .None,
+        rx_elapsed_secs: 0u16,
+        tx_elapsed_secs: 0u16,
+        next_msg_id: 1u32,
+    }
+}
+
+priv fn alloc_msg_id(mut s: Session) -> u32 {
+    let id: u32 = s.next_msg_id
+    s.next_msg_id = if id == 0xffff_ffffu32 { 1u32 } else { id + 1u32 }
+    id
+}
+
+/// Wraps a single [[Message]] in a v1 [[Pdu]] stamped with `s.config.local_id`.
+pub fn Session.wrap_pdu(s: Session, msg: Message) -> Pdu {
+    Pdu.single(s.config.local_id, msg)
+}
+
+priv fn build_local_init(mut s: Session) -> Message {
+    let id: u32 = alloc_msg_id(mut s)
+    Message.new(
+        id,
+        .Initialization(InitializationMessage {
+            params: CommonSessionParams {
+                protocol_version: VERSION_1,
+                keepalive_time: s.config.keepalive_time,
+                advertisement_mode: s.config.advertisement_mode,
+                loop_detection: s.config.loop_detection,
+                reserved: 0u8,
+                pv_lim: s.config.pv_lim,
+                max_pdu_length: s.config.max_pdu_length,
+                receiver_id: s.config.peer_id,
+            },
+            capabilities: s.config.capabilities.clone(),
+        }),
+    )
+}
+
+priv fn build_keepalive(mut s: Session) -> Message {
+    let id: u32 = alloc_msg_id(mut s)
+    Message.new(id, .KeepAlive(KeepAliveMessage {}))
+}
+
+priv fn build_fatal_notification(
+    mut s: Session,
+    code: StatusCode,
+    ref_msg_id: u32,
+    ref_msg_type: u16,
+) -> Message {
+    let id: u32 = alloc_msg_id(mut s)
+    Message.new(
+        id,
+        .Notification(NotificationMessage {
+            status: Status.fatal_error(code, ref_msg_id, ref_msg_type),
+        }),
+    )
+}
+
+priv fn build_advisory_notification(
+    mut s: Session,
+    code: StatusCode,
+    ref_msg_id: u32,
+    ref_msg_type: u16,
+) -> Message {
+    let id: u32 = alloc_msg_id(mut s)
+    Message.new(
+        id,
+        .Notification(NotificationMessage {
+            status: Status.advisory(code, ref_msg_id, ref_msg_type),
+        }),
+    )
+}
+
+priv fn has_enabled_cap(caps: Vec<Capability>, tlv_type: u16) -> bool {
+    for i in 0..caps.len() {
+        if caps[i].tlv_type() == tlv_type && caps[i].is_enabled() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn intersect_caps(local: Vec<Capability>, peer: Vec<Capability>) -> NegotiatedCapabilities {
+    NegotiatedCapabilities {
+        dynamic_capability: has_enabled_cap(local, TLV_CAP_DYNAMIC)
+            && has_enabled_cap(peer, TLV_CAP_DYNAMIC),
+        typed_wildcard_fec: has_enabled_cap(local, TLV_CAP_TYPED_WILDCARD_FEC)
+            && has_enabled_cap(peer, TLV_CAP_TYPED_WILDCARD_FEC),
+        unrecognized_notification: has_enabled_cap(local, TLV_CAP_UNRECOGNIZED_NOTIFICATION)
+            && has_enabled_cap(peer, TLV_CAP_UNRECOGNIZED_NOTIFICATION),
+        state_advertisement_control: has_enabled_cap(local, TLV_CAP_STATE_ADV_CONTROL)
+            && has_enabled_cap(peer, TLV_CAP_STATE_ADV_CONTROL),
+    }
+}
+
+priv fn transition(mut s: Session, next: SessionState, mut actions: Vec<SessionAction>) {
+    let prev: SessionState = s.state
+    if prev != next {
+        s.state = next
+        actions.push(.StateChanged { from: prev, to: next })
+    }
+}
+
+priv fn reset_to_non_existent(mut s: Session, mut actions: Vec<SessionAction>) {
+    s.negotiated = .None
+    s.rx_elapsed_secs = 0u16
+    s.tx_elapsed_secs = 0u16
+    transition(mut s, .NonExistent, mut actions)
+}
+
+priv fn validate_peer_init(
+    s: Session,
+    peer_pdu_id: Option<SpeakerId>,
+    init: InitializationMessage,
+) -> Result<NegotiatedParams, StatusCode> {
+    let p: CommonSessionParams = init.params
+    if p.protocol_version != VERSION_1 {
+        return .Err(.BadProtocolVersion)
+    }
+    if p.receiver_id != s.config.local_id {
+        return .Err(.BadLdpId)
+    }
+    if peer_pdu_id is .Some(pid) {
+        if pid != s.config.peer_id {
+            return .Err(.BadLdpId)
+        }
+    }
+    if p.keepalive_time == 0u16 {
+        return .Err(.SessionRejectedBadKeepAliveTime)
+    }
+    if has_unknown_mandatory(init.optional_tlvs) {
+        return .Err(.UnknownTlv)
+    }
+    let local_eff: u16 = effective_max_pdu_len(s.config.max_pdu_length)
+    let peer_eff: u16 = effective_max_pdu_len(p.max_pdu_length)
+    if peer_eff < s.config.min_acceptable_pdu_length {
+        return .Err(.SessionRejectedParametersMaxPduLength)
+    }
+    if p.advertisement_mode != s.config.advertisement_mode {
+        return .Err(.SessionRejectedParametersAdvertisementMode)
+    }
+    let ka: u16 = if s.config.keepalive_time < p.keepalive_time {
+        s.config.keepalive_time
+    } else {
+        p.keepalive_time
+    }
+    let send_int: u16 = if ka / 3u16 == 0u16 { 1u16 } else { ka / 3u16 }
+    let max_pdu: u16 = if local_eff < peer_eff {
+        local_eff
+    } else {
+        peer_eff
+    }
+    let loop_det: bool = s.config.loop_detection && p.loop_detection
+    let pv_lim: u8 = if !loop_det {
+        0u8
+    } else if s.config.pv_lim == 0u8 {
+        p.pv_lim
+    } else if p.pv_lim == 0u8 {
+        s.config.pv_lim
+    } else if s.config.pv_lim < p.pv_lim {
+        s.config.pv_lim
+    } else {
+        p.pv_lim
+    }
+    let caps: NegotiatedCapabilities = intersect_caps(
+        s.config.capabilities,
+        init.capabilities,
+    )
+    .Ok(NegotiatedParams {
+        peer_id: s.config.peer_id,
+        keepalive_time: ka,
+        keepalive_send_interval: send_int,
+        max_pdu_length: max_pdu,
+        advertisement_mode: p.advertisement_mode,
+        loop_detection: loop_det,
+        pv_lim,
+        capabilities: caps,
+    })
+}
+
+/// Handles TCP transport connection establishment (`NonExistent -> Initialized`, and for
+/// `SessionRole.Active`, immediately sends `Initialization` and moves to `OpenSent`).
+pub fn Session.on_transport_connected(mut s: Session) -> Vec<SessionAction> {
+    let actions: Vec<SessionAction> = []
+    if s.state != .NonExistent { return actions }
+    s.rx_elapsed_secs = 0u16
+    s.tx_elapsed_secs = 0u16
+    s.negotiated = .None
+    transition(mut s, .Initialized, mut actions)
+    if s.config.role == .Active {
+        let init_msg: Message = build_local_init(mut s)
+        actions.push(.SendMessage(move init_msg))
+        transition(mut s, .OpenSent, mut actions)
+    }
+    actions
+}
+
+/// Handles an unexpected or remote TCP transport disconnect, resetting to `NonExistent`.
+pub fn Session.on_transport_closed(mut s: Session) -> Vec<SessionAction> {
+    let actions: Vec<SessionAction> = []
+    if s.state != .NonExistent {
+        reset_to_non_existent(mut s, mut actions)
+    }
+    actions
+}
+
+/// Initiates an administrative local shutdown, sending a fatal `Notification(Shutdown)`
+/// and closing the transport when a session is active.
+pub fn Session.shutdown(mut s: Session) -> Vec<SessionAction> {
+    let actions: Vec<SessionAction> = []
+    if s.state == .NonExistent { return actions }
+    let notif: Message = build_fatal_notification(mut s, .Shutdown, 0u32, 0u16)
+    actions.push(.SendMessage(move notif))
+    actions.push(.CloseTransport { reason: .Shutdown })
+    reset_to_non_existent(mut s, mut actions)
+    actions
+}
+
+priv fn handle_message_inner(
+    mut s: Session,
+    peer_pdu_id: Option<SpeakerId>,
+    msg: Message,
+    mut actions: Vec<SessionAction>,
+) {
+    match s.state {
+        .NonExistent => (),
+        .Initialized => {
+            // Passive LSR waits for peer's Initialization message (RFC 5036 §2.5.4).
+            match msg.body {
+                .Initialization(init) => {
+                    match validate_peer_init(s, peer_pdu_id, init) {
+                        .Ok(neg) => {
+                            s.negotiated = .Some(neg)
+                            s.rx_elapsed_secs = 0u16
+                            s.tx_elapsed_secs = 0u16
+                            let local_init: Message = build_local_init(mut s)
+                            let ka: Message = build_keepalive(mut s)
+                            actions.push(.SendMessage(move local_init))
+                            actions.push(.SendMessage(move ka))
+                            transition(mut s, .OpenRec, mut actions)
+                        },
+                        .Err(code) => {
+                            let notif: Message = build_fatal_notification(
+                                mut s, code, msg.message_id, MSG_INITIALIZATION,
+                            )
+                            actions.push(.SendMessage(move notif))
+                            actions.push(.CloseTransport { reason: code })
+                            reset_to_non_existent(mut s, mut actions)
+                        },
+                    }
+                },
+                .Notification(n) => {
+                    actions.push(.PeerNotification(n.status))
+                    actions.push(.CloseTransport { reason: n.status.code() })
+                    reset_to_non_existent(mut s, mut actions)
+                },
+                _ => {
+                    let notif: Message = build_fatal_notification(
+                        mut s, .Shutdown, msg.message_id, msg.msg_type(),
+                    )
+                    actions.push(.SendMessage(move notif))
+                    actions.push(.CloseTransport { reason: .Shutdown })
+                    reset_to_non_existent(mut s, mut actions)
+                },
+            }
+        },
+        .OpenSent => {
+            // Active LSR sent Initialization and waits for peer's Initialization.
+            match msg.body {
+                .Initialization(init) => {
+                    match validate_peer_init(s, peer_pdu_id, init) {
+                        .Ok(neg) => {
+                            s.negotiated = .Some(neg)
+                            s.rx_elapsed_secs = 0u16
+                            s.tx_elapsed_secs = 0u16
+                            let ka: Message = build_keepalive(mut s)
+                            actions.push(.SendMessage(move ka))
+                            transition(mut s, .OpenRec, mut actions)
+                        },
+                        .Err(code) => {
+                            let notif: Message = build_fatal_notification(
+                                mut s, code, msg.message_id, MSG_INITIALIZATION,
+                            )
+                            actions.push(.SendMessage(move notif))
+                            actions.push(.CloseTransport { reason: code })
+                            reset_to_non_existent(mut s, mut actions)
+                        },
+                    }
+                },
+                .Notification(n) => {
+                    actions.push(.PeerNotification(n.status))
+                    actions.push(.CloseTransport { reason: n.status.code() })
+                    reset_to_non_existent(mut s, mut actions)
+                },
+                _ => {
+                    let notif: Message = build_fatal_notification(
+                        mut s, .Shutdown, msg.message_id, msg.msg_type(),
+                    )
+                    actions.push(.SendMessage(move notif))
+                    actions.push(.CloseTransport { reason: .Shutdown })
+                    reset_to_non_existent(mut s, mut actions)
+                },
+            }
+        },
+        .OpenRec => {
+            // Waiting for peer's KeepAlive to enter Operational (RFC 5036 §2.5.4).
+            match msg.body {
+                .KeepAlive(_) => {
+                    if msg.has_unknown_mandatory_tlv() {
+                        let notif: Message = build_advisory_notification(
+                            mut s, .UnknownTlv, msg.message_id, MSG_KEEPALIVE,
+                        )
+                        actions.push(.SendMessage(move notif))
+                    } else {
+                        s.rx_elapsed_secs = 0u16
+                        s.tx_elapsed_secs = 0u16
+                        transition(mut s, .Operational, mut actions)
+                        if s.negotiated is .Some(neg) {
+                            actions.push(.SessionUp(neg))
+                        }
+                    }
+                },
+                .Notification(n) => {
+                    actions.push(.PeerNotification(n.status))
+                    actions.push(.CloseTransport { reason: n.status.code() })
+                    reset_to_non_existent(mut s, mut actions)
+                },
+                _ => {
+                    let notif: Message = build_fatal_notification(
+                        mut s, .Shutdown, msg.message_id, msg.msg_type(),
+                    )
+                    actions.push(.SendMessage(move notif))
+                    actions.push(.CloseTransport { reason: .Shutdown })
+                    reset_to_non_existent(mut s, mut actions)
+                },
+            }
+        },
+        .Operational => {
+            // RFC 5036 §3.5.4: Any LDP PDU/message received from peer resets KeepAlive hold timer.
+            s.rx_elapsed_secs = 0u16
+            match msg.body {
+                .KeepAlive(_) => {
+                    if msg.has_unknown_mandatory_tlv() {
+                        let notif: Message = build_advisory_notification(
+                            mut s, .UnknownTlv, msg.message_id, MSG_KEEPALIVE,
+                        )
+                        actions.push(.SendMessage(move notif))
+                    }
+                },
+                .Notification(n) => {
+                    actions.push(.PeerNotification(n.status))
+                    if n.status.fatal || n.status.status_code == STATUS_SHUTDOWN {
+                        actions.push(.CloseTransport { reason: n.status.code() })
+                        reset_to_non_existent(mut s, mut actions)
+                    }
+                },
+                .Initialization(_) => {
+                    let notif: Message = build_fatal_notification(
+                        mut s, .Shutdown, msg.message_id, MSG_INITIALIZATION,
+                    )
+                    actions.push(.SendMessage(move notif))
+                    actions.push(.CloseTransport { reason: .Shutdown })
+                    reset_to_non_existent(mut s, mut actions)
+                },
+                .Unknown { msg_type, .. } => {
+                    if !msg.u_bit {
+                        let notif: Message = build_advisory_notification(
+                            mut s, .UnknownMessageType, msg.message_id, msg_type,
+                        )
+                        actions.push(.SendMessage(move notif))
+                    }
+                },
+                _ => {
+                    if msg.has_unknown_mandatory_tlv() {
+                        let notif: Message = build_advisory_notification(
+                            mut s, .UnknownTlv, msg.message_id, msg.msg_type(),
+                        )
+                        actions.push(.SendMessage(move notif))
+                    } else {
+                        actions.push(.ReceivedMessage(msg.clone()))
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Processes a single inbound LDP [[Message]] on `s`.
+pub fn Session.on_message(mut s: Session, msg: Message) -> Vec<SessionAction> {
+    let actions: Vec<SessionAction> = []
+    handle_message_inner(mut s, .None, msg, mut actions)
+    actions
+}
+
+/// Processes all messages inside an inbound LDP [[Pdu]], verifying `pdu.speaker_id == config.peer_id`.
+pub fn Session.on_pdu(mut s: Session, pdu: Pdu) -> Vec<SessionAction> {
+    let actions: Vec<SessionAction> = []
+    if s.state == .NonExistent { return actions }
+    if pdu.speaker_id != s.config.peer_id {
+        let notif: Message = build_fatal_notification(mut s, .BadLdpId, 0u32, 0u16)
+        actions.push(.SendMessage(move notif))
+        actions.push(.CloseTransport { reason: .BadLdpId })
+        reset_to_non_existent(mut s, mut actions)
+        return actions
+    }
+    for i in 0..pdu.messages.len() {
+        if s.state == .NonExistent { break }
+        handle_message_inner(mut s, .Some(pdu.speaker_id), pdu.messages[i].clone(), mut actions)
+    }
+    actions
+}
+
+priv fn saturating_add_u16(a: u16, b: u16) -> u16 {
+    let sum: u32 = a.to_u32() + b.to_u32()
+    if sum > 65535u32 { 65535u16 } else { sum.to_u16() }
+}
+
+/// Advances session KeepAlive hold and transmit timers by `elapsed_secs`.
+///
+/// - In `Initialized`, `OpenSent`, or `OpenRec`: if `rx_elapsed_secs >= hold_limit`
+///   (negotiated `keepalive_time` if available, else local `config.keepalive_time`), sends a
+///   fatal `Notification(KeepAliveTimerExpired)` and tears down to `NonExistent`.
+/// - In `Operational`: tears down on `rx_elapsed_secs >= negotiated.keepalive_time`; otherwise
+///   emits a periodic `KeepAlive` whenever `tx_elapsed_secs >= negotiated.keepalive_send_interval`.
+pub fn Session.tick(mut s: Session, elapsed_secs: u16) -> Vec<SessionAction> {
+    let actions: Vec<SessionAction> = []
+    if s.state == .NonExistent || elapsed_secs == 0u16 { return actions }
+    s.rx_elapsed_secs = saturating_add_u16(s.rx_elapsed_secs, elapsed_secs)
+    let hold_limit: u16 = match s.negotiated {
+        .Some(neg) => neg.keepalive_time,
+        .None => s.config.keepalive_time,
+    }
+    if s.rx_elapsed_secs >= hold_limit {
+        let notif: Message = build_fatal_notification(mut s, .KeepAliveTimerExpired, 0u32, 0u16)
+        actions.push(.SendMessage(move notif))
+        actions.push(.CloseTransport { reason: .KeepAliveTimerExpired })
+        reset_to_non_existent(mut s, mut actions)
+        return actions
+    }
+    if s.state == .Operational {
+        if s.negotiated is .Some(neg) {
+            s.tx_elapsed_secs = saturating_add_u16(s.tx_elapsed_secs, elapsed_secs)
+            if s.tx_elapsed_secs >= neg.keepalive_send_interval {
+                s.tx_elapsed_secs = 0u16
+                let ka: Message = build_keepalive(mut s)
+                actions.push(.SendMessage(move ka))
+            }
+        }
+    }
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Label Information Base (LIB)
+// ---------------------------------------------------------------------------
+
+/// Composite lookup key `(prefix, peer)` inside a [[Lib]].
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct BindingKey {
+    pub prefix: PrefixFec,
+    pub peer: SpeakerId,
+}
+
+/// Remote peer label binding stored in a [[Lib]].
+@derive(std.Eq, std.Show, Copy)
+pub struct LabelBinding {
+    pub prefix: PrefixFec,
+    pub peer: SpeakerId,
+    pub label: u32,
+    pub hop_count: Option<u8> = .None,
+}
+
+/// Label Information Base tracking remote peer label bindings per `(PrefixFec, SpeakerId)`.
+pub struct Lib {
+    priv entries: std.OrderedMap<BindingKey, LabelBinding>,
+}
+
+/// Creates an empty [[Lib]].
+pub fn Lib.new() -> Lib {
+    Lib { entries: std.OrderedMap.new() }
+}
+
+/// Returns the total number of remote label bindings in `lib`.
+pub fn Lib.len(lib: Lib) -> u64 {
+    lib.entries.len()
+}
+
+/// Returns `true` if `lib` contains no bindings.
+pub fn Lib.is_empty(lib: Lib) -> bool {
+    lib.entries.is_empty()
+}
+
+/// Inserts or replaces a [[LabelBinding]], returning the previous binding for `(prefix, peer)` if any.
+pub fn Lib.insert(mut lib: Lib, binding: LabelBinding) -> Option<LabelBinding> {
+    let key: BindingKey = BindingKey { prefix: binding.prefix, peer: binding.peer }
+    let prev: Option<LabelBinding> = lib.entries.get_cloned(key)
+    lib.entries.insert(key, binding)
+    prev
+}
+
+/// Looks up the label binding for `(prefix, peer)`.
+pub fn Lib.lookup(lib: Lib, prefix: PrefixFec, peer: SpeakerId) -> Option<LabelBinding> {
+    lib.entries.get_cloned(BindingKey { prefix, peer })
+}
+
+/// Returns all remote peer label bindings advertised for `prefix`.
+pub fn Lib.lookup_prefix(lib: Lib, prefix: PrefixFec) -> Vec<LabelBinding> {
+    let out: Vec<LabelBinding> = []
+    let vals: Vec<LabelBinding> = lib.entries.values()
+    for i in 0..vals.len() {
+        if vals[i].prefix == prefix {
+            out.push(vals[i])
+        }
+    }
+    out
+}
+
+/// Returns all bindings currently stored from `peer`.
+pub fn Lib.bindings_for_peer(lib: Lib, peer: SpeakerId) -> Vec<LabelBinding> {
+    let out: Vec<LabelBinding> = []
+    let vals: Vec<LabelBinding> = lib.entries.values()
+    for i in 0..vals.len() {
+        if vals[i].peer == peer {
+            out.push(vals[i])
+        }
+    }
+    out
+}
+
+/// Returns all bindings currently stored in `lib`.
+pub fn Lib.all_bindings(lib: Lib) -> Vec<LabelBinding> {
+    lib.entries.values()
+}
+
+/// Removes the label binding for `(prefix, peer)`, returning it if present.
+pub fn Lib.remove(mut lib: Lib, prefix: PrefixFec, peer: SpeakerId) -> Option<LabelBinding> {
+    lib.entries.remove(BindingKey { prefix, peer })
+}
+
+/// Removes every label binding learned from `peer` (e.g. Wildcard withdraw or session teardown),
+/// returning the number of bindings removed.
+pub fn Lib.withdraw_peer(mut lib: Lib, peer: SpeakerId) -> u64 {
+    let keys: Vec<BindingKey> = lib.entries.keys()
+    let removed: u64 = 0u64
+    for i in 0..keys.len() {
+        if keys[i].peer == peer {
+            if lib.entries.remove(keys[i]) is .Some(_) {
+                removed += 1u64
+            }
+        }
+    }
+    removed
+}
+
+/// Removes every label binding learned from `peer` matching `family` (`IPv4` or `IPv6`),
+/// returning the number of bindings removed.
+pub fn Lib.withdraw_peer_family(mut lib: Lib, peer: SpeakerId, family: AddressFamily) -> u64 {
+    let keys: Vec<BindingKey> = lib.entries.keys()
+    let removed: u64 = 0u64
+    for i in 0..keys.len() {
+        if keys[i].peer == peer && keys[i].prefix.family == family {
+            if lib.entries.remove(keys[i]) is .Some(_) {
+                removed += 1u64
+            }
+        }
+    }
+    removed
+}
+
+/// Applies an inbound RFC 5036 §3.5.7 [[LabelMappingMessage]] from `peer`, inserting or updating
+/// a [[LabelBinding]] for every `Prefix` FEC element in `msg.fec` when `msg.label` is a Generic
+/// MPLS label. Returns count applied.
+pub fn Lib.apply_label_mapping(mut lib: Lib, peer: SpeakerId, msg: LabelMappingMessage) -> u64 {
+    let .Some(generic_lbl) = msg.label.generic_label() else { return 0u64 }
+    let count: u64 = 0u64
+    for i in 0..msg.fec.len() {
+        if msg.fec[i] is .Prefix(pfx) {
+            let _: Option<LabelBinding> = lib.insert(LabelBinding {
+                prefix: pfx,
+                peer,
+                label: generic_lbl,
+                hop_count: msg.hop_count,
+            })
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn withdraw_matching(
+    mut lib: Lib,
+    peer: SpeakerId,
+    family_filter: Option<AddressFamily>,
+    label_filter: Option<u32>,
+) -> u64 {
+    let vals: Vec<LabelBinding> = lib.entries.values()
+    let removed: u64 = 0u64
+    for i in 0..vals.len() {
+        let b: LabelBinding = vals[i]
+        if b.peer != peer { continue }
+        if family_filter is .Some(fam) {
+            if b.prefix.family != fam { continue }
+        }
+        if label_filter is .Some(lbl) {
+            if b.label != lbl { continue }
+        }
+        let key: BindingKey = BindingKey { prefix: b.prefix, peer: b.peer }
+        if lib.entries.remove(key) is .Some(_) {
+            removed += 1u64
+        }
+    }
+    removed
+}
+
+/// Applies an inbound RFC 5036 §3.5.10 / RFC 5918 [[LabelWithdrawMessage]] from `peer`:
+/// - `Wildcard`: removes all bindings from `peer` (filtered by `msg.label` when present).
+/// - `Prefix(pfx)`: removes `(pfx, peer)` (filtered by `msg.label` when present).
+/// - `TypedWildcard` for Prefix FEC: removes all bindings from `peer` in that address family
+///   (filtered by `msg.label` when present).
+/// Returns total number of bindings removed.
+pub fn Lib.apply_label_withdraw(mut lib: Lib, peer: SpeakerId, msg: LabelWithdrawMessage) -> u64 {
+    let label_filter: Option<u32> = match msg.label {
+        .None => .None,
+        .Some(.Generic(lbl)) => .Some(lbl),
+        .Some(_) => return 0u64,
+    }
+    let removed: u64 = 0u64
+    for i in 0..msg.fec.len() {
+        match msg.fec[i].clone() {
+            .Wildcard => {
+                removed += withdraw_matching(mut lib, peer, .None, label_filter)
+            },
+            .Prefix(pfx) => {
+                if lib.lookup(pfx, peer) is .Some(existing) {
+                    let matches_label: bool = match label_filter {
+                        .None => true,
+                        .Some(lbl) => existing.label == lbl,
+                    }
+                    if matches_label {
+                        if lib.remove(pfx, peer) is .Some(_) {
+                            removed += 1u64
+                        }
+                    }
+                }
+            },
+            .TypedWildcard(tw) => {
+                if tw.prefix_family() is .Some(fam) {
+                    removed += withdraw_matching(mut lib, peer, .Some(fam), label_filter)
+                }
+            },
+            .Pwid(_) => (),
+        }
+    }
+    removed
+}

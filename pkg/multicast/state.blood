@@ -1,0 +1,534 @@
+/// Sans-I/O IGMPv2/v3 & MLDv1/v2 Router Querier election, RFC 3376 §6.2 / RFC 3810 §7.2 group
+/// filter membership state machine, and PIM-SM RFC 7761 §4.3.2 DR Election & §4.6.3 Assert
+/// winner comparison (`namespace net.multicast`).
+namespace net.multicast
+
+// ---------------------------------------------------------------------------
+// IGMP / MLD Router Querier Election (RFC 2236 §3, RFC 3376 §6.6.2, RFC 3810 §7.6.2)
+// ---------------------------------------------------------------------------
+
+/// Role of a multicast router interface in IGMP/MLD Querier election.
+@derive(std.Eq, std.Show, Copy)
+pub enum QuerierRole {
+    Querier,
+    NonQuerier,
+}
+
+/// Event emitted by [[QuerierState]] when its role changes or a General Query is due.
+@derive(std.Eq, std.Show, Copy)
+pub enum QuerierEvent {
+    SendGeneralQuery,
+    BecameQuerier,
+    BecameNonQuerier { querier_ip: IpAddr },
+}
+
+/// Configuration parameters for [[QuerierState]] (RFC 3376 §8 / RFC 3810 §9 defaults).
+@derive(std.Eq, std.Show, Copy)
+pub struct QuerierConfig {
+    pub local_ip: IpAddr,
+    /// Robustness Variable (default `2`, minimum `1`).
+    pub robustness: u32 = 2u32,
+    /// Query Interval in milliseconds (default `125_000` ms = 125 s).
+    pub query_interval_ms: u64 = 125_000u64,
+    /// Query Response Interval in milliseconds (default `10_000` ms = 10 s).
+    pub query_response_interval_ms: u64 = 10_000u64,
+}
+
+/// Computes the RFC 3376 §8.5 / RFC 3810 §9.5 Other Querier Present Interval:
+/// `(Robustness * Query_Interval) + (0.5 * Query_Response_Interval)`.
+pub fn other_querier_present_ms(config: QuerierConfig) -> u64 {
+    let rob: u64 = if config.robustness == 0u32 { 1u64 } else { config.robustness.to_u64() }
+    std.u64.saturating_add(
+        std.u64.saturating_mul(rob, config.query_interval_ms),
+        config.query_response_interval_ms / 2u64,
+    )
+}
+
+/// Computes the RFC 3376 §8.4 / RFC 3810 §9.4 Group/Multicast Address Listening Interval (GMI/MALI):
+/// `(Robustness * Query_Interval) + Query_Response_Interval`.
+pub fn group_membership_interval_ms(config: QuerierConfig) -> u64 {
+    let rob: u64 = if config.robustness == 0u32 { 1u64 } else { config.robustness.to_u64() }
+    std.u64.saturating_add(
+        std.u64.saturating_mul(rob, config.query_interval_ms),
+        config.query_response_interval_ms,
+    )
+}
+
+/// Sans-I/O IGMP/MLD Querier election tracker.
+///
+/// Starts in `.Querier` per RFC 3376 §6.6.2 / RFC 3810 §7.6.2. When a Query arrives from a
+/// strictly lower source IP address of the same address family, transitions to `.NonQuerier` and
+/// sets the Other Querier Present Timer; if that timer expires without another lower-IP Query,
+/// reverts to `.Querier`.
+@derive(std.Eq, std.Show)
+pub struct QuerierState {
+    pub config: QuerierConfig,
+    pub role: QuerierRole,
+    pub active_querier: IpAddr,
+    pub other_querier_remaining_ms: u64,
+    pub query_timer_remaining_ms: u64,
+}
+
+/// Creates a new [[QuerierState]] initialized as the active Querier.
+pub fn QuerierState.new(config: QuerierConfig) -> QuerierState {
+    QuerierState {
+        config,
+        role: .Querier,
+        active_querier: config.local_ip,
+        other_querier_remaining_ms: 0u64,
+        query_timer_remaining_ms: config.query_interval_ms,
+    }
+}
+
+/// Processes a received General/Group Query from `src_ip` per RFC 3376 §6.6.2 / RFC 3810 §7.6.2.
+pub fn QuerierState.on_query_received(
+    mut q: QuerierState,
+    src_ip: IpAddr,
+) -> Option<QuerierEvent> fails { Error } {
+    if q.config.local_ip.is_v4() != src_ip.is_v4() {
+        fail .FamilyMismatch
+    }
+    if src_ip.is_unspecified() {
+        return .None
+    }
+    if src_ip < q.config.local_ip {
+        let was_querier: bool = q.role == .Querier
+        q.role = .NonQuerier
+        q.other_querier_remaining_ms = other_querier_present_ms(q.config)
+        q.active_querier = src_ip
+        if was_querier {
+            return .Some(.BecameNonQuerier { querier_ip: q.active_querier })
+        }
+    }
+    .None
+}
+
+/// Advances timers by `elapsed_ms` milliseconds.
+pub fn QuerierState.tick(mut q: QuerierState, elapsed_ms: u64) -> Vec<QuerierEvent> {
+    let events: Vec<QuerierEvent> = []
+    if elapsed_ms == 0u64 {
+        return events
+    }
+    match q.role {
+        .NonQuerier => {
+            if elapsed_ms >= q.other_querier_remaining_ms {
+                q.role = .Querier
+                q.active_querier = q.config.local_ip
+                q.other_querier_remaining_ms = 0u64
+                q.query_timer_remaining_ms = q.config.query_interval_ms
+                events.push(.BecameQuerier)
+                events.push(.SendGeneralQuery)
+            } else {
+                q.other_querier_remaining_ms -= elapsed_ms
+            }
+        },
+        .Querier => {
+            if elapsed_ms >= q.query_timer_remaining_ms {
+                let qi: u64 = if q.config.query_interval_ms == 0u64 { 1u64 } else { q.config.query_interval_ms }
+                let overshoot: u64 = elapsed_ms - q.query_timer_remaining_ms
+                q.query_timer_remaining_ms = qi - (overshoot % qi)
+                events.push(.SendGeneralQuery)
+            } else {
+                q.query_timer_remaining_ms -= elapsed_ms
+            }
+        },
+    }
+    events
+}
+
+// ---------------------------------------------------------------------------
+// RFC 3376 §6.2 / RFC 3810 §7.2 Router Group Membership Filter State
+// ---------------------------------------------------------------------------
+
+/// Router filter mode for a multicast group.
+@derive(std.Eq, std.Show, Copy)
+pub enum FilterMode {
+    Include,
+    Exclude,
+}
+
+/// A tracked source address with its Source Timer (`0` in Exclude mode denotes an excluded source).
+@derive(std.Eq, std.Show, Copy)
+pub struct SourceTimer {
+    pub source: IpAddr,
+    pub remaining_ms: u64,
+}
+
+/// Per-group IGMPv3 / MLDv2 router membership state (RFC 3376 §6.2 / RFC 3810 §7.2).
+///
+/// - In `.Include` mode, `sources` holds all active `(S, G)` timers (`remaining_ms > 0`).
+/// - In `.Exclude` mode, `group_timer_ms > 0` keeps the group in Exclude mode; entries in
+///   `sources` with `remaining_ms > 0` form the Requested list `X`, and entries with
+///   `remaining_ms == 0` form the Exclude list `Y`.
+@derive(std.Eq, std.Show)
+pub struct GroupFilterState {
+    pub group: IpAddr,
+    pub mode: FilterMode,
+    pub group_timer_ms: u64,
+    pub sources: Vec<SourceTimer>,
+}
+
+/// Creates an empty `.Include` state for `group`.
+pub fn GroupFilterState.new(group: IpAddr) -> GroupFilterState {
+    GroupFilterState {
+        group,
+        mode: .Include,
+        group_timer_ms: 0u64,
+        sources: [],
+    }
+}
+
+/// Returns `true` when the group has no listeners (Include mode with empty source list).
+pub fn GroupFilterState.is_empty(s: GroupFilterState) -> bool {
+    s.mode == .Include && s.sources.is_empty()
+}
+
+/// Returns `true` when traffic from `source` to `s.group` should be forwarded according to the
+/// current filter state (RFC 3376 §6.3).
+pub fn GroupFilterState.forwards_source(s: GroupFilterState, source: IpAddr) -> bool {
+    match s.mode {
+        .Include => {
+            for i in 0u64..s.sources.len() {
+                if s.sources[i].source == source && s.sources[i].remaining_ms > 0u64 {
+                    return true
+                }
+            }
+            false
+        },
+        .Exclude => {
+            for i in 0u64..s.sources.len() {
+                if s.sources[i].source == source && s.sources[i].remaining_ms == 0u64 {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+priv fn find_source_idx(sources: [SourceTimer], src: IpAddr) -> Option<u64> {
+    for i in 0u64..sources.len() {
+        if sources[i].source == src {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn list_contains_ip(list: [IpAddr], ip: IpAddr) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == ip { return true }
+    }
+    false
+}
+
+priv fn set_source_timer(mut sources: Vec<SourceTimer>, src: IpAddr, ms: u64) {
+    if find_source_idx(sources.view_of(), src) is .Some(idx) {
+        sources[idx].remaining_ms = ms
+    } else {
+        sources.push(SourceTimer { source: src, remaining_ms: ms })
+    }
+}
+
+/// Applies an IGMPv3 / MLDv2 group record transition per RFC 3376 §6.4.1–§6.4.2 / RFC 3810
+/// §7.4.1–§7.4.2 using `gmi_ms` (Group Membership Interval) and `lmqt_ms` (Last Member Query Time).
+pub fn GroupFilterState.apply_record(
+    mut s: GroupFilterState,
+    record_type: GroupRecordType,
+    report_sources: [IpAddr],
+    gmi_ms: u64,
+    lmqt_ms: u64,
+) fails { Error } {
+    for i in 0u64..report_sources.len() {
+        if report_sources[i].is_v4() != s.group.is_v4() {
+            fail .FamilyMismatch
+        }
+    }
+    match (s.mode, record_type) {
+        (.Include, .ModeIsInclude) | (.Include, .AllowNewSources) => {
+            // INCLUDE(A) + IS_IN(B) / ALLOW(B) -> INCLUDE(A + B); (B) = GMI.
+            for i in 0u64..report_sources.len() {
+                set_source_timer(mut s.sources, report_sources[i], gmi_ms)
+            }
+        },
+        (.Include, .ChangeToInclude) => {
+            // INCLUDE(A) + TO_IN(B) -> INCLUDE(A + B); (B) = GMI; lower (A - B) to LMQT.
+            for i in 0u64..s.sources.len() {
+                if !list_contains_ip(report_sources, s.sources[i].source) {
+                    if s.sources[i].remaining_ms > lmqt_ms {
+                        s.sources[i].remaining_ms = lmqt_ms
+                    }
+                }
+            }
+            for i in 0u64..report_sources.len() {
+                set_source_timer(mut s.sources, report_sources[i], gmi_ms)
+            }
+        },
+        (.Include, .BlockOldSources) => {
+            // INCLUDE(A) + BLOCK(B) -> lower timers for (A * B) to LMQT.
+            for i in 0u64..s.sources.len() {
+                if list_contains_ip(report_sources, s.sources[i].source) {
+                    if s.sources[i].remaining_ms > lmqt_ms {
+                        s.sources[i].remaining_ms = lmqt_ms
+                    }
+                }
+            }
+        },
+        (.Include, .ModeIsExclude) => {
+            // INCLUDE(A) + IS_EX(B) -> EXCLUDE(X = A * B, Y = B - A); Group Timer = GMI; (Y) = 0.
+            let next: Vec<SourceTimer> = []
+            for i in 0u64..report_sources.len() {
+                let src: IpAddr = report_sources[i]
+                if find_source_idx(next.view_of(), src) is .Some(_) {
+                    continue
+                }
+                if find_source_idx(s.sources.view_of(), src) is .Some(old_idx) {
+                    next.push(SourceTimer { source: src, remaining_ms: s.sources[old_idx].remaining_ms })
+                } else {
+                    next.push(SourceTimer { source: src, remaining_ms: 0u64 })
+                }
+            }
+            s.mode = .Exclude
+            s.group_timer_ms = gmi_ms
+            s.sources = next
+        },
+        (.Include, .ChangeToExclude) => {
+            // INCLUDE(A) + TO_EX(B) -> EXCLUDE(X = A * B, Y = B - A); Group Timer = GMI; (X) = LMQT, (Y) = 0.
+            let next: Vec<SourceTimer> = []
+            for i in 0u64..report_sources.len() {
+                let src: IpAddr = report_sources[i]
+                if find_source_idx(next.view_of(), src) is .Some(_) {
+                    continue
+                }
+                if find_source_idx(s.sources.view_of(), src) is .Some(old_idx) {
+                    let t: u64 = if s.sources[old_idx].remaining_ms > lmqt_ms {
+                        lmqt_ms
+                    } else {
+                        s.sources[old_idx].remaining_ms
+                    }
+                    next.push(SourceTimer { source: src, remaining_ms: t })
+                } else {
+                    next.push(SourceTimer { source: src, remaining_ms: 0u64 })
+                }
+            }
+            s.mode = .Exclude
+            s.group_timer_ms = gmi_ms
+            s.sources = next
+        },
+        (.Exclude, .ModeIsInclude) | (.Exclude, .AllowNewSources) => {
+            // EXCLUDE(X, Y) + IS_IN(A) / ALLOW(A) -> EXCLUDE(X + A, Y - A); (A) = GMI.
+            for i in 0u64..report_sources.len() {
+                set_source_timer(mut s.sources, report_sources[i], gmi_ms)
+            }
+        },
+        (.Exclude, .ChangeToInclude) => {
+            // EXCLUDE(X, Y) + TO_IN(A) -> EXCLUDE(X + A, Y - A); (A) = GMI; lower Group Timer & (X - A) to LMQT.
+            if s.group_timer_ms > lmqt_ms {
+                s.group_timer_ms = lmqt_ms
+            }
+            for i in 0u64..s.sources.len() {
+                if s.sources[i].remaining_ms > lmqt_ms && !list_contains_ip(report_sources, s.sources[i].source) {
+                    s.sources[i].remaining_ms = lmqt_ms
+                }
+            }
+            for i in 0u64..report_sources.len() {
+                set_source_timer(mut s.sources, report_sources[i], gmi_ms)
+            }
+        },
+        (.Exclude, .BlockOldSources) => {
+            // EXCLUDE(X, Y) + BLOCK(A) -> EXCLUDE(X + (A - Y), Y);
+            // (A - X - Y) = min(Group Timer, LMQT), existing X * A lowered to LMQT (RFC 3376 §6.4.2).
+            let init_ms: u64 = if s.group_timer_ms < lmqt_ms { s.group_timer_ms } else { lmqt_ms }
+            for i in 0u64..report_sources.len() {
+                let src: IpAddr = report_sources[i]
+                if find_source_idx(s.sources.view_of(), src) is .Some(idx) {
+                    if s.sources[idx].remaining_ms > lmqt_ms {
+                        s.sources[idx].remaining_ms = lmqt_ms
+                    }
+                } else {
+                    s.sources.push(SourceTimer { source: src, remaining_ms: init_ms })
+                }
+            }
+        },
+        (.Exclude, .ModeIsExclude) => {
+            // EXCLUDE(X, Y) + IS_EX(A) -> EXCLUDE(A - Y, Y * A); Group Timer = GMI; (A - X - Y) = GMI.
+            let next: Vec<SourceTimer> = []
+            for i in 0u64..report_sources.len() {
+                let src: IpAddr = report_sources[i]
+                if find_source_idx(next.view_of(), src) is .Some(_) {
+                    continue
+                }
+                if find_source_idx(s.sources.view_of(), src) is .Some(old_idx) {
+                    next.push(s.sources[old_idx])
+                } else {
+                    next.push(SourceTimer { source: src, remaining_ms: gmi_ms })
+                }
+            }
+            s.group_timer_ms = gmi_ms
+            s.sources = next
+        },
+        (.Exclude, .ChangeToExclude) => {
+            // EXCLUDE(X, Y) + TO_EX(A) -> EXCLUDE(A - Y, Y * A);
+            // (A - X - Y) = min(old Group Timer, LMQT), Group Timer = GMI (RFC 3376 §6.4.2).
+            let init_ms: u64 = if s.group_timer_ms < lmqt_ms { s.group_timer_ms } else { lmqt_ms }
+            let next: Vec<SourceTimer> = []
+            for i in 0u64..report_sources.len() {
+                let src: IpAddr = report_sources[i]
+                if find_source_idx(next.view_of(), src) is .Some(_) {
+                    continue
+                }
+                if find_source_idx(s.sources.view_of(), src) is .Some(old_idx) {
+                    let old_ms: u64 = s.sources[old_idx].remaining_ms
+                    let t: u64 = if old_ms == 0u64 {
+                        0u64
+                    } else if old_ms > lmqt_ms {
+                        lmqt_ms
+                    } else {
+                        old_ms
+                    }
+                    next.push(SourceTimer { source: src, remaining_ms: t })
+                } else {
+                    next.push(SourceTimer { source: src, remaining_ms: init_ms })
+                }
+            }
+            s.group_timer_ms = gmi_ms
+            s.sources = next
+        },
+    }
+}
+
+/// Advances all source and group timers by `elapsed_ms` milliseconds per RFC 3376 §6.2.2–§6.2.3.
+///
+/// - In `.Include` mode, sources whose timers reach `0` are deleted.
+/// - In `.Exclude` mode, sources whose timers reach `0` move to the Exclude list (`remaining_ms = 0`);
+///   when `group_timer_ms` reaches `0`, the group switches back to `.Include` mode containing only
+///   sources with `remaining_ms > 0` (becoming empty if none remain).
+pub fn GroupFilterState.tick(mut s: GroupFilterState, elapsed_ms: u64) {
+    if elapsed_ms == 0u64 {
+        return
+    }
+    match s.mode {
+        .Include => {
+            let kept: Vec<SourceTimer> = []
+            for i in 0u64..s.sources.len() {
+                if s.sources[i].remaining_ms > elapsed_ms {
+                    kept.push(SourceTimer {
+                        source: s.sources[i].source,
+                        remaining_ms: s.sources[i].remaining_ms - elapsed_ms,
+                    })
+                }
+            }
+            s.sources = kept
+        },
+        .Exclude => {
+            for i in 0u64..s.sources.len() {
+                if s.sources[i].remaining_ms > elapsed_ms {
+                    s.sources[i].remaining_ms -= elapsed_ms
+                } else {
+                    s.sources[i].remaining_ms = 0u64
+                }
+            }
+            if elapsed_ms >= s.group_timer_ms {
+                s.group_timer_ms = 0u64
+                s.mode = .Include
+                let kept: Vec<SourceTimer> = []
+                for i in 0u64..s.sources.len() {
+                    if s.sources[i].remaining_ms > 0u64 {
+                        kept.push(s.sources[i])
+                    }
+                }
+                s.sources = kept
+            } else {
+                s.group_timer_ms -= elapsed_ms
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PIM-SM DR Election (RFC 7761 §4.3.2) & Assert Winner (RFC 7761 §4.6.3)
+// ---------------------------------------------------------------------------
+
+/// A PIM router participating in Designated Router (DR) election on a shared LAN.
+@derive(std.Eq, std.Show, Copy)
+pub struct PimDrCandidate {
+    pub ip_addr: IpAddr,
+    /// `Some(priority)` when the router advertises the Hello DR Priority option (`19`); `None`
+    /// when omitted.
+    pub dr_priority: Option<u32>,
+}
+
+/// Elects the PIM-SM Designated Router per RFC 7761 §4.3.2.
+///
+/// - If ALL candidates advertise `dr_priority`, the candidate with the highest `dr_priority` wins
+///   (tie-breaking by highest `ip_addr`).
+/// - If ANY candidate omits `dr_priority`, priorities are ignored across the LAN and the
+///   candidate with the highest `ip_addr` wins.
+pub fn elect_pim_dr(candidates: [PimDrCandidate]) -> Option<IpAddr> fails { Error } {
+    if candidates.is_empty() {
+        return .None
+    }
+    let is_v4: bool = candidates[0].ip_addr.is_v4()
+    let all_have_prio: bool = true
+    for i in 0u64..candidates.len() {
+        if candidates[i].ip_addr.is_v4() != is_v4 {
+            fail .FamilyMismatch
+        }
+        if candidates[i].dr_priority is .None {
+            all_have_prio = false
+        }
+    }
+
+    let best: PimDrCandidate = candidates[0]
+    for i in 1u64..candidates.len() {
+        let cur: PimDrCandidate = candidates[i]
+        let cur_better: bool = if all_have_prio {
+            let cur_p: u32 = cur.dr_priority ?? 0u32
+            let best_p: u32 = best.dr_priority ?? 0u32
+            if cur_p != best_p {
+                cur_p > best_p
+            } else {
+                cur.ip_addr > best.ip_addr
+            }
+        } else {
+            cur.ip_addr > best.ip_addr
+        }
+        if cur_better {
+            best = cur
+        }
+    }
+    .Some(best.ip_addr)
+}
+
+/// Metric tuple used in PIM-SM Assert winner comparison (RFC 7761 §4.6.3).
+@derive(std.Eq, std.Show, Copy)
+pub struct AssertMetric {
+    pub rpt_bit: bool,
+    pub metric_preference: u32,
+    pub metric: u32,
+    pub ip_addr: IpAddr,
+}
+
+/// Compares two PIM-SM Assert metrics per RFC 7761 §4.6.3 (`assert_metric_better`).
+///
+/// Returns `.Greater` when `a` beats `b`, `.Less` when `b` beats `a`, and `.Equal` when identical.
+/// Precedence:
+/// 1. `rpt_bit == false` (SPT) beats `rpt_bit == true` (RPT)
+/// 2. Lower `metric_preference` wins
+/// 3. Lower `metric` wins
+/// 4. Higher `ip_addr` wins
+pub fn compare_pim_assert(a: AssertMetric, b: AssertMetric) -> Ordering fails { Error } {
+    if a.ip_addr.is_v4() != b.ip_addr.is_v4() {
+        fail .FamilyMismatch
+    }
+    if a.rpt_bit != b.rpt_bit {
+        return if !a.rpt_bit { .Greater } else { .Less }
+    }
+    if a.metric_preference != b.metric_preference {
+        return if a.metric_preference < b.metric_preference { .Greater } else { .Less }
+    }
+    if a.metric != b.metric {
+        return if a.metric < b.metric { .Greater } else { .Less }
+    }
+    a.ip_addr.cmp(b.ip_addr)
+}

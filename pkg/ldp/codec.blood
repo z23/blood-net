@@ -1,0 +1,631 @@
+/// Wire encoders and decoders for LDP PDUs and Messages (`namespace net.ldp`).
+///
+/// Enforces RFC 5036 §3.5.1 PDU length semantics (`pdu_length` excludes the 4-octet
+/// `version + pdu_length` prefix, so `pdu_length >= 6` and total wire length is `4 + pdu_length`)
+/// and RFC 5036 §3.5.2 Message length semantics (`msg_length` excludes the 4-octet
+/// `U + msg_type + msg_length` header and includes the 4-octet `message_id`, so `msg_length >= 4`
+/// and total wire length is `4 + msg_length`).
+namespace net.ldp
+
+// ---------------------------------------------------------------------------
+// PDU & Message Header Codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes a 10-octet LDP PDU header into `out`.
+pub fn encode_pdu_header(hdr: PduHeader, mut out: std.bytes.Bytes) fails { Error } {
+    if hdr.version != VERSION_1 { fail .BadVersion { got: hdr.version } }
+    if hdr.pdu_length < MIN_PDU_LENGTH_FIELD { fail .BadPduLength { got: hdr.pdu_length } }
+    out.push_u16_be(hdr.version)
+    out.push_u16_be(hdr.pdu_length)
+    out.push_bytes(hdr.speaker_id.to_bytes())
+}
+
+/// Decodes a 10-octet LDP PDU header from `data`.
+pub fn decode_pdu_header(data: [u8]) -> PduHeader fails { Error } {
+    if data.len() < PDU_HEADER_LEN { fail .Truncated }
+    let version: u16 = std.bytes.load_u16_be(data, 0u64)
+    if version != VERSION_1 { fail .BadVersion { got: version } }
+    let pdu_length: u16 = std.bytes.load_u16_be(data, 2u64)
+    if pdu_length < MIN_PDU_LENGTH_FIELD { fail .BadPduLength { got: pdu_length } }
+    let speaker_id: SpeakerId = SpeakerId.from_bytes([
+        data[4], data[5], data[6], data[7], data[8], data[9],
+    ])
+    PduHeader { version, pdu_length, speaker_id }
+}
+
+/// Decodes an 8-octet LDP Message header from `data` starting at byte offset `at`.
+pub fn decode_message_header(data: [u8], at: u64) -> MessageHeader fails { Error } {
+    if at > data.len() || data.len() - at < MESSAGE_HEADER_LEN { fail .Truncated }
+    let word: u16 = std.bytes.load_u16_be(data, at)
+    let msg_length: u16 = std.bytes.load_u16_be(data, at + 2u64)
+    if msg_length < MIN_MESSAGE_LENGTH_FIELD { fail .BadMessageLength { got: msg_length } }
+    let message_id: u32 = std.bytes.load_u32_be(data, at + 4u64)
+    MessageHeader {
+        u_bit: (word & 0x8000u16) != 0u16,
+        msg_type: word & MAX_MESSAGE_TYPE,
+        msg_length,
+        message_id,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Message Encoding (RFC 5036 §3.5, RFC 5561 §3)
+// ---------------------------------------------------------------------------
+
+priv fn encode_optional_tlvs(tlvs: Vec<Tlv>, mut out: std.bytes.Bytes) fails { Error } {
+    for i in 0..tlvs.len() {
+        encode_tlv(tlvs[i].clone(), mut out)?
+    }
+}
+
+priv fn encode_label_tlv(lbl: LabelTlv, mut out: std.bytes.Bytes) fails { Error } {
+    match lbl {
+        .Generic(v) => encode_tlv(.GenericLabel(v), mut out)?,
+        .Atm(al) => encode_tlv(.AtmLabel(al), mut out)?,
+        .FrameRelay(fl) => encode_tlv(.FrameRelayLabel(fl), mut out)?,
+    }
+}
+
+priv fn encode_message_params(body: MessageBody, mut out: std.bytes.Bytes) fails { Error } {
+    match body {
+        .Notification(n) => {
+            encode_tlv(.Status(n.status), mut out)?
+            if n.extended_status is .Some(es) {
+                encode_tlv(.ExtendedStatus(es), mut out)?
+            }
+            if n.returned_pdu is .Some(rp) {
+                push_tlv_checked(false, false, TLV_RETURNED_PDU, rp.view_of(), mut out)?
+            }
+            if n.returned_message is .Some(rm) {
+                push_tlv_checked(false, false, TLV_RETURNED_MESSAGE, rm.view_of(), mut out)?
+            }
+            encode_optional_tlvs(n.optional_tlvs, mut out)?
+        },
+        .Hello(h) => {
+            encode_tlv(.CommonHelloParams(h.params), mut out)?
+            if h.ipv4_transport_addr is .Some(ip4) {
+                encode_tlv(.Ipv4TransportAddress(ip4), mut out)?
+            }
+            if h.config_seq_num is .Some(seq) {
+                encode_tlv(.ConfigSeqNum(seq), mut out)?
+            }
+            if h.ipv6_transport_addr is .Some(ip6) {
+                encode_tlv(.Ipv6TransportAddress(ip6), mut out)?
+            }
+            if h.dual_stack_capability is .Some(pref) {
+                encode_tlv(.DualStackCapability(pref), mut out)?
+            }
+            encode_optional_tlvs(h.optional_tlvs, mut out)?
+        },
+        .Initialization(init) => {
+            encode_tlv(.CommonSessionParams(init.params), mut out)?
+            if init.atm_params is .Some(ap) {
+                let val: Vec<u8> = encode_atm_session_val(ap)?
+                push_tlv_checked(false, false, TLV_ATM_SESSION_PARAMS, val.view_of(), mut out)?
+            }
+            if init.frame_relay_params is .Some(fp) {
+                let val: Vec<u8> = encode_fr_session_val(fp)?
+                push_tlv_checked(false, false, TLV_FRAME_RELAY_SESSION_PARAMS, val.view_of(), mut out)?
+            }
+            for i in 0..init.capabilities.len() {
+                encode_capability_tlv(init.capabilities[i].clone(), mut out)?
+            }
+            encode_optional_tlvs(init.optional_tlvs, mut out)?
+        },
+        .KeepAlive(ka) => {
+            encode_optional_tlvs(ka.optional_tlvs, mut out)?
+        },
+        .Capability(cm) => {
+            if cm.capabilities.is_empty() && cm.optional_tlvs.is_empty() {
+                fail .MissingMandatoryTlv { msg_type: MSG_CAPABILITY, tlv_type: TLV_CAP_DYNAMIC }
+            }
+            for i in 0..cm.capabilities.len() {
+                encode_capability_tlv(cm.capabilities[i].clone(), mut out)?
+            }
+            encode_optional_tlvs(cm.optional_tlvs, mut out)?
+        },
+        .Address(am) | .AddressWithdraw(am) => {
+            let val: Vec<u8> = encode_address_list_val(am.addresses)
+            push_tlv_checked(false, false, TLV_ADDRESS_LIST, val.view_of(), mut out)?
+            encode_optional_tlvs(am.optional_tlvs, mut out)?
+        },
+        .LabelMapping(lm) => {
+            let fval: Vec<u8> = encode_fec_tlv_val(lm.fec)?
+            push_tlv_checked(false, false, TLV_FEC, fval.view_of(), mut out)?
+            encode_label_tlv(lm.label, mut out)?
+            if lm.label_request_msg_id is .Some(rid) {
+                encode_tlv(.LabelRequestMessageId(rid), mut out)?
+            }
+            if lm.hop_count is .Some(hc) {
+                encode_tlv(.HopCount(hc), mut out)?
+            }
+            if lm.path_vector is .Some(pv) {
+                encode_tlv(.PathVector(pv.clone()), mut out)?
+            }
+            encode_optional_tlvs(lm.optional_tlvs, mut out)?
+        },
+        .LabelRequest(lr) => {
+            let fval: Vec<u8> = encode_fec_tlv_val(lr.fec)?
+            push_tlv_checked(false, false, TLV_FEC, fval.view_of(), mut out)?
+            if lr.hop_count is .Some(hc) {
+                encode_tlv(.HopCount(hc), mut out)?
+            }
+            if lr.path_vector is .Some(pv) {
+                encode_tlv(.PathVector(pv.clone()), mut out)?
+            }
+            encode_optional_tlvs(lr.optional_tlvs, mut out)?
+        },
+        .LabelWithdraw(lw) => {
+            let fval: Vec<u8> = encode_fec_tlv_val(lw.fec)?
+            push_tlv_checked(false, false, TLV_FEC, fval.view_of(), mut out)?
+            if lw.label is .Some(lbl) {
+                encode_label_tlv(lbl, mut out)?
+            }
+            encode_optional_tlvs(lw.optional_tlvs, mut out)?
+        },
+        .LabelRelease(lrel) => {
+            let fval: Vec<u8> = encode_fec_tlv_val(lrel.fec)?
+            push_tlv_checked(false, false, TLV_FEC, fval.view_of(), mut out)?
+            if lrel.label is .Some(lbl) {
+                encode_label_tlv(lbl, mut out)?
+            }
+            encode_optional_tlvs(lrel.optional_tlvs, mut out)?
+        },
+        .LabelAbortRequest(la) => {
+            let fval: Vec<u8> = encode_fec_tlv_val(la.fec)?
+            push_tlv_checked(false, false, TLV_FEC, fval.view_of(), mut out)?
+            encode_tlv(.LabelRequestMessageId(la.label_request_msg_id), mut out)?
+            encode_optional_tlvs(la.optional_tlvs, mut out)?
+        },
+        .Unknown { raw_body, .. } => {
+            out.push_bytes(raw_body.view_of())
+        },
+    }
+}
+
+/// Encodes a single LDP [[Message]] into `out` (8-octet message header + parameter TLVs).
+pub fn encode_message_into(msg: Message, mut out: std.bytes.Bytes) fails { Error } {
+    let mtype: u16 = msg.body.msg_type()
+    if mtype > MAX_MESSAGE_TYPE { fail .BadMessageType { got: mtype } }
+    let params: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message_params(msg.body, mut params)?
+    // RFC 5036 §3.5.2: Message Length = 4 (Message ID) + parameter TLV octets.
+    let msg_len: u64 = 4u64 + params.len()
+    if msg_len > 65535u64 { fail .MessageTooLarge { got: msg_len } }
+    let type_word: u16 = mtype | (if msg.u_bit { 0x8000u16 } else { 0u16 })
+    out.push_u16_be(type_word)
+    out.push_u16_be(msg_len.to_u16())
+    out.push_u32_be(msg.message_id)
+    out.push_bytes(params.view_of())
+}
+
+/// Encodes a single LDP [[Message]] into a freshly allocated byte vector.
+pub fn encode_message(msg: Message) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_message_into(msg, mut out)?
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Message Decoding (RFC 5036 §3.5, RFC 5561 §3)
+// ---------------------------------------------------------------------------
+
+priv fn decode_notification_body(params: [u8]) -> NotificationMessage fails { Error } {
+    let tlvs: Vec<Tlv> = decode_tlvs(params)?
+    let status: Option<Status> = .None
+    let extended_status: Option<u32> = .None
+    let returned_pdu: Option<Vec<u8>> = .None
+    let returned_message: Option<Vec<u8>> = .None
+    let optional_tlvs: Vec<Tlv> = []
+    for i in 0..tlvs.len() {
+        match tlvs[i].clone() {
+            .Status(st) => {
+                if status is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_STATUS } }
+                status = .Some(st)
+            },
+            .ExtendedStatus(es) => {
+                if extended_status is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_EXTENDED_STATUS } }
+                extended_status = .Some(es)
+            },
+            .ReturnedPdu(rp) => {
+                if returned_pdu is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_RETURNED_PDU } }
+                returned_pdu = .Some(move rp)
+            },
+            .ReturnedMessage(rm) => {
+                if returned_message is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_RETURNED_MESSAGE } }
+                returned_message = .Some(move rm)
+            },
+            other => optional_tlvs.push(move other),
+        }
+    }
+    let .Some(st) = status else {
+        fail .MissingMandatoryTlv { msg_type: MSG_NOTIFICATION, tlv_type: TLV_STATUS }
+    }
+    NotificationMessage { status: st, extended_status, returned_pdu, returned_message, optional_tlvs }
+}
+
+priv fn decode_hello_body(params: [u8]) -> HelloMessage fails { Error } {
+    let tlvs: Vec<Tlv> = decode_tlvs(params)?
+    let common: Option<CommonHelloParams> = .None
+    let ipv4_transport_addr: Option<std.sys.Ipv4Addr> = .None
+    let ipv6_transport_addr: Option<std.sys.Ipv6Addr> = .None
+    let config_seq_num: Option<u32> = .None
+    let dual_stack_capability: Option<TransportPreference> = .None
+    let optional_tlvs: Vec<Tlv> = []
+    for i in 0..tlvs.len() {
+        match tlvs[i].clone() {
+            .CommonHelloParams(p) => {
+                if common is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_COMMON_HELLO_PARAMS } }
+                common = .Some(p)
+            },
+            .Ipv4TransportAddress(ip4) => {
+                if ipv4_transport_addr is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_IPV4_TRANSPORT_ADDR } }
+                ipv4_transport_addr = .Some(ip4)
+            },
+            .Ipv6TransportAddress(ip6) => {
+                if ipv6_transport_addr is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_IPV6_TRANSPORT_ADDR } }
+                ipv6_transport_addr = .Some(ip6)
+            },
+            .ConfigSeqNum(seq) => {
+                if config_seq_num is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_CONFIG_SEQ_NUM } }
+                config_seq_num = .Some(seq)
+            },
+            .DualStackCapability(pref) => {
+                if dual_stack_capability is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_DUAL_STACK_CAPABILITY } }
+                dual_stack_capability = .Some(pref)
+            },
+            other => optional_tlvs.push(move other),
+        }
+    }
+    let .Some(hp) = common else {
+        fail .MissingMandatoryTlv { msg_type: MSG_HELLO, tlv_type: TLV_COMMON_HELLO_PARAMS }
+    }
+    HelloMessage {
+        params: hp,
+        ipv4_transport_addr,
+        ipv6_transport_addr,
+        config_seq_num,
+        dual_stack_capability,
+        optional_tlvs,
+    }
+}
+
+priv fn decode_initialization_body(params: [u8]) -> InitializationMessage fails { Error } {
+    let tlvs: Vec<Tlv> = decode_tlvs(params)?
+    let common: Option<CommonSessionParams> = .None
+    let atm_params: Option<AtmSessionParams> = .None
+    let frame_relay_params: Option<FrameRelaySessionParams> = .None
+    let capabilities: Vec<Capability> = []
+    let optional_tlvs: Vec<Tlv> = []
+    for i in 0..tlvs.len() {
+        match tlvs[i].clone() {
+            .CommonSessionParams(p) => {
+                if common is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_COMMON_SESSION_PARAMS } }
+                common = .Some(p)
+            },
+            .AtmSessionParams(ap) => {
+                if atm_params is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_ATM_SESSION_PARAMS } }
+                atm_params = .Some(move ap)
+            },
+            .FrameRelaySessionParams(fp) => {
+                if frame_relay_params is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_FRAME_RELAY_SESSION_PARAMS } }
+                frame_relay_params = .Some(move fp)
+            },
+            .Capability(cap) => capabilities.push(move cap),
+            other => optional_tlvs.push(move other),
+        }
+    }
+    let .Some(sp) = common else {
+        fail .MissingMandatoryTlv { msg_type: MSG_INITIALIZATION, tlv_type: TLV_COMMON_SESSION_PARAMS }
+    }
+    InitializationMessage { params: sp, atm_params, frame_relay_params, capabilities, optional_tlvs }
+}
+
+priv fn decode_capability_body(params: [u8]) -> CapabilityMessage fails { Error } {
+    let tlvs: Vec<Tlv> = decode_tlvs(params)?
+    let capabilities: Vec<Capability> = []
+    let optional_tlvs: Vec<Tlv> = []
+    for i in 0..tlvs.len() {
+        match tlvs[i].clone() {
+            .Capability(cap) => capabilities.push(move cap),
+            other => optional_tlvs.push(move other),
+        }
+    }
+    if capabilities.is_empty() && optional_tlvs.is_empty() {
+        fail .MissingMandatoryTlv { msg_type: MSG_CAPABILITY, tlv_type: TLV_CAP_DYNAMIC }
+    }
+    CapabilityMessage { capabilities, optional_tlvs }
+}
+
+priv fn decode_address_body(msg_type: u16, params: [u8]) -> AddressMessage fails { Error } {
+    let tlvs: Vec<Tlv> = decode_tlvs(params)?
+    let addresses: Option<AddressList> = .None
+    let optional_tlvs: Vec<Tlv> = []
+    for i in 0..tlvs.len() {
+        match tlvs[i].clone() {
+            .AddressList(al) => {
+                if addresses is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_ADDRESS_LIST } }
+                addresses = .Some(move al)
+            },
+            other => optional_tlvs.push(move other),
+        }
+    }
+    let .Some(al) = addresses else {
+        fail .MissingMandatoryTlv { msg_type, tlv_type: TLV_ADDRESS_LIST }
+    }
+    AddressMessage { addresses: al, optional_tlvs }
+}
+
+priv fn decode_label_mapping_body(params: [u8]) -> LabelMappingMessage fails { Error } {
+    let tlvs: Vec<Tlv> = decode_tlvs(params)?
+    let fec: Option<Vec<FecElement>> = .None
+    let label: Option<LabelTlv> = .None
+    let label_request_msg_id: Option<u32> = .None
+    let hop_count: Option<u8> = .None
+    let path_vector: Option<Vec<std.sys.Ipv4Addr>> = .None
+    let optional_tlvs: Vec<Tlv> = []
+    for i in 0..tlvs.len() {
+        match tlvs[i].clone() {
+            .Fec(f) => {
+                if fec is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_FEC } }
+                fec = .Some(move f)
+            },
+            .GenericLabel(lbl) => {
+                if label is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_GENERIC_LABEL } }
+                label = .Some(.Generic(lbl))
+            },
+            .AtmLabel(al) => {
+                if label is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_ATM_LABEL } }
+                label = .Some(.Atm(al))
+            },
+            .FrameRelayLabel(fl) => {
+                if label is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_FRAME_RELAY_LABEL } }
+                label = .Some(.FrameRelay(fl))
+            },
+            .LabelRequestMessageId(rid) => {
+                if label_request_msg_id is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_LABEL_REQUEST_MSG_ID } }
+                label_request_msg_id = .Some(rid)
+            },
+            .HopCount(hc) => {
+                if hop_count is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_HOP_COUNT } }
+                hop_count = .Some(hc)
+            },
+            .PathVector(pv) => {
+                if path_vector is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_PATH_VECTOR } }
+                path_vector = .Some(move pv)
+            },
+            other => optional_tlvs.push(move other),
+        }
+    }
+    let .Some(f) = fec else {
+        fail .MissingMandatoryTlv { msg_type: MSG_LABEL_MAPPING, tlv_type: TLV_FEC }
+    }
+    let .Some(lbl) = label else {
+        fail .MissingMandatoryTlv { msg_type: MSG_LABEL_MAPPING, tlv_type: TLV_GENERIC_LABEL }
+    }
+    LabelMappingMessage { fec: f, label: lbl, label_request_msg_id, hop_count, path_vector, optional_tlvs }
+}
+
+priv fn decode_label_request_body(params: [u8]) -> LabelRequestMessage fails { Error } {
+    let tlvs: Vec<Tlv> = decode_tlvs(params)?
+    let fec: Option<Vec<FecElement>> = .None
+    let hop_count: Option<u8> = .None
+    let path_vector: Option<Vec<std.sys.Ipv4Addr>> = .None
+    let optional_tlvs: Vec<Tlv> = []
+    for i in 0..tlvs.len() {
+        match tlvs[i].clone() {
+            .Fec(f) => {
+                if fec is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_FEC } }
+                fec = .Some(move f)
+            },
+            .HopCount(hc) => {
+                if hop_count is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_HOP_COUNT } }
+                hop_count = .Some(hc)
+            },
+            .PathVector(pv) => {
+                if path_vector is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_PATH_VECTOR } }
+                path_vector = .Some(move pv)
+            },
+            other => optional_tlvs.push(move other),
+        }
+    }
+    let .Some(f) = fec else {
+        fail .MissingMandatoryTlv { msg_type: MSG_LABEL_REQUEST, tlv_type: TLV_FEC }
+    }
+    LabelRequestMessage { fec: f, hop_count, path_vector, optional_tlvs }
+}
+
+priv fn decode_label_withdraw_body(params: [u8]) -> LabelWithdrawMessage fails { Error } {
+    let tlvs: Vec<Tlv> = decode_tlvs(params)?
+    let fec: Option<Vec<FecElement>> = .None
+    let label: Option<LabelTlv> = .None
+    let optional_tlvs: Vec<Tlv> = []
+    for i in 0..tlvs.len() {
+        match tlvs[i].clone() {
+            .Fec(f) => {
+                if fec is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_FEC } }
+                fec = .Some(move f)
+            },
+            .GenericLabel(lbl) => {
+                if label is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_GENERIC_LABEL } }
+                label = .Some(.Generic(lbl))
+            },
+            .AtmLabel(al) => {
+                if label is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_ATM_LABEL } }
+                label = .Some(.Atm(al))
+            },
+            .FrameRelayLabel(fl) => {
+                if label is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_FRAME_RELAY_LABEL } }
+                label = .Some(.FrameRelay(fl))
+            },
+            other => optional_tlvs.push(move other),
+        }
+    }
+    let .Some(f) = fec else {
+        fail .MissingMandatoryTlv { msg_type: MSG_LABEL_WITHDRAW, tlv_type: TLV_FEC }
+    }
+    LabelWithdrawMessage { fec: f, label, optional_tlvs }
+}
+
+priv fn decode_label_release_body(params: [u8]) -> LabelReleaseMessage fails { Error } {
+    let tlvs: Vec<Tlv> = decode_tlvs(params)?
+    let fec: Option<Vec<FecElement>> = .None
+    let label: Option<LabelTlv> = .None
+    let optional_tlvs: Vec<Tlv> = []
+    for i in 0..tlvs.len() {
+        match tlvs[i].clone() {
+            .Fec(f) => {
+                if fec is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_FEC } }
+                fec = .Some(move f)
+            },
+            .GenericLabel(lbl) => {
+                if label is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_GENERIC_LABEL } }
+                label = .Some(.Generic(lbl))
+            },
+            .AtmLabel(al) => {
+                if label is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_ATM_LABEL } }
+                label = .Some(.Atm(al))
+            },
+            .FrameRelayLabel(fl) => {
+                if label is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_FRAME_RELAY_LABEL } }
+                label = .Some(.FrameRelay(fl))
+            },
+            other => optional_tlvs.push(move other),
+        }
+    }
+    let .Some(f) = fec else {
+        fail .MissingMandatoryTlv { msg_type: MSG_LABEL_RELEASE, tlv_type: TLV_FEC }
+    }
+    LabelReleaseMessage { fec: f, label, optional_tlvs }
+}
+
+priv fn decode_label_abort_body(params: [u8]) -> LabelAbortRequestMessage fails { Error } {
+    let tlvs: Vec<Tlv> = decode_tlvs(params)?
+    let fec: Option<Vec<FecElement>> = .None
+    let req_id: Option<u32> = .None
+    let optional_tlvs: Vec<Tlv> = []
+    for i in 0..tlvs.len() {
+        match tlvs[i].clone() {
+            .Fec(f) => {
+                if fec is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_FEC } }
+                fec = .Some(move f)
+            },
+            .LabelRequestMessageId(rid) => {
+                if req_id is .Some(_) { fail .DuplicateTlv { tlv_type: TLV_LABEL_REQUEST_MSG_ID } }
+                req_id = .Some(rid)
+            },
+            other => optional_tlvs.push(move other),
+        }
+    }
+    let .Some(f) = fec else {
+        fail .MissingMandatoryTlv { msg_type: MSG_LABEL_ABORT_REQUEST, tlv_type: TLV_FEC }
+    }
+    let .Some(rid) = req_id else {
+        fail .MissingMandatoryTlv { msg_type: MSG_LABEL_ABORT_REQUEST, tlv_type: TLV_LABEL_REQUEST_MSG_ID }
+    }
+    LabelAbortRequestMessage { fec: f, label_request_msg_id: rid, optional_tlvs }
+}
+
+/// Decodes a single LDP [[Message]] from `data` starting at byte offset `at`,
+/// returning `(message, total_wire_bytes_consumed)`.
+pub fn decode_message_at(data: [u8], at: u64) -> (Message, u64) fails { Error } {
+    let hdr: MessageHeader = decode_message_header(data, at)?
+    let total: u64 = hdr.total_wire_len()
+    if data.len() - at < total { fail .Truncated }
+    let params: [u8] = data[at + MESSAGE_HEADER_LEN..at + total]
+    let body: MessageBody = match hdr.msg_type {
+        MSG_NOTIFICATION => .Notification(decode_notification_body(params)?),
+        MSG_HELLO => .Hello(decode_hello_body(params)?),
+        MSG_INITIALIZATION => .Initialization(decode_initialization_body(params)?),
+        MSG_KEEPALIVE => .KeepAlive(KeepAliveMessage { optional_tlvs: decode_tlvs(params)? }),
+        MSG_CAPABILITY => .Capability(decode_capability_body(params)?),
+        MSG_ADDRESS => .Address(decode_address_body(MSG_ADDRESS, params)?),
+        MSG_ADDRESS_WITHDRAW => .AddressWithdraw(decode_address_body(MSG_ADDRESS_WITHDRAW, params)?),
+        MSG_LABEL_MAPPING => .LabelMapping(decode_label_mapping_body(params)?),
+        MSG_LABEL_REQUEST => .LabelRequest(decode_label_request_body(params)?),
+        MSG_LABEL_WITHDRAW => .LabelWithdraw(decode_label_withdraw_body(params)?),
+        MSG_LABEL_RELEASE => .LabelRelease(decode_label_release_body(params)?),
+        MSG_LABEL_ABORT_REQUEST => .LabelAbortRequest(decode_label_abort_body(params)?),
+        other => .Unknown { msg_type: other, raw_body: copy_slice(params) },
+    }
+    (Message { u_bit: hdr.u_bit, message_id: hdr.message_id, body }, total)
+}
+
+/// Decodes a single standalone LDP [[Message]] spanning the entire slice `data`.
+pub fn decode_message(data: [u8]) -> Message fails { Error } {
+    let (msg, used): (Message, u64) = decode_message_at(data, 0u64)?
+    if used != data.len() { fail .BadMessageLength { got: (used - MESSAGE_LENGTH_PREFIX_LEN).to_u16() } }
+    msg
+}
+
+// ---------------------------------------------------------------------------
+// PDU Encoding & Decoding (RFC 5036 §3.5.1)
+// ---------------------------------------------------------------------------
+
+/// Encodes a complete LDP [[Pdu]] enforcing a maximum total wire PDU length of `max_pdu_len`.
+pub fn encode_pdu_with_max_len(pdu: Pdu, max_pdu_len: u64) -> Vec<u8> fails { Error } {
+    if pdu.version != VERSION_1 { fail .BadVersion { got: pdu.version } }
+    if pdu.messages.is_empty() { fail .EmptyPdu }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..pdu.messages.len() {
+        encode_message_into(pdu.messages[i].clone(), mut body)?
+    }
+    // RFC 5036 §3.5.1: PDU Length = 6 (LDP Identifier) + messages length (excludes 4-byte Ver+Len).
+    let pdu_len_u64: u64 = 6u64 + body.len()
+    let total_wire: u64 = PDU_LENGTH_PREFIX_LEN + pdu_len_u64
+    let eff_max: u64 = if max_pdu_len > ABS_MAX_PDU_LENGTH { ABS_MAX_PDU_LENGTH } else { max_pdu_len }
+    if pdu_len_u64 > 65535u64 || total_wire > eff_max {
+        fail .PduTooLarge { got: total_wire, max: eff_max }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_wire)
+    encode_pdu_header(
+        PduHeader {
+            version: pdu.version,
+            pdu_length: pdu_len_u64.to_u16(),
+            speaker_id: pdu.speaker_id,
+        },
+        mut out,
+    )?
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// Encodes a complete LDP [[Pdu]] (up to [[ABS_MAX_PDU_LENGTH]] = 65539 octets).
+pub fn encode_pdu(pdu: Pdu) -> Vec<u8> fails { Error } {
+    encode_pdu_with_max_len(pdu, ABS_MAX_PDU_LENGTH)?
+}
+
+/// Decodes one LDP [[Pdu]] from the start of `data`, enforcing `total_wire_len <= max_pdu_len`,
+/// and returns `(pdu, total_wire_bytes_consumed)`.
+pub fn decode_pdu_prefix(data: [u8], max_pdu_len: u64) -> (Pdu, u64) fails { Error } {
+    let hdr: PduHeader = decode_pdu_header(data)?
+    let total_wire: u64 = hdr.total_wire_len()
+    if total_wire > max_pdu_len {
+        fail .PduTooLarge { got: total_wire, max: max_pdu_len }
+    }
+    if data.len() < total_wire { fail .Truncated }
+    let payload: [u8] = data[PDU_HEADER_LEN..total_wire]
+    if payload.is_empty() { fail .EmptyPdu }
+    let messages: Vec<Message> = []
+    let pos: u64 = 0u64
+    while pos < payload.len() {
+        let (msg, used): (Message, u64) = decode_message_at(payload, pos)?
+        messages.push(move msg)
+        pos += used
+    }
+    (Pdu { version: hdr.version, speaker_id: hdr.speaker_id, messages }, total_wire)
+}
+
+/// Decodes a complete LDP [[Pdu]] from `data`, enforcing `total_wire_len <= max_pdu_len`.
+///
+/// Per RFC 5036 §3.5.1, `pdu_length` excludes the 4-byte `version + pdu_length` prefix,
+/// so `pdu_length >= 6` and the PDU occupies `4 + pdu_length` octets.
+pub fn decode_pdu_with_max_len(data: [u8], max_pdu_len: u64) -> Pdu fails { Error } {
+    let (pdu, _): (Pdu, u64) = decode_pdu_prefix(data, max_pdu_len)?
+    pdu
+}
+
+/// Decodes a complete LDP [[Pdu]] from `data` with the maximum representable wire cap (`65539` octets).
+pub fn decode_pdu(data: [u8]) -> Pdu fails { Error } {
+    decode_pdu_with_max_len(data, ABS_MAX_PDU_LENGTH)?
+}

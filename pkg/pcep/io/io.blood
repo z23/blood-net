@@ -1,0 +1,1287 @@
+/// Live TCP and RFC 8253 PCEP-over-TLS 1.3 (StartTLS) transport layer for `net.pcep`
+/// (`namespace net.pcep.io`).
+///
+/// Zero FFI, zero `std.Unsafe`, explicit `tls.Tls` capability on TLS paths (consumers wire
+/// `tls.awslc.Live`, `tls.Unaudited`, or `tls.Disabled`). Uses persistent `std.sys.Poller` with
+/// write-only `Interest.of(.Writable)` on write waits, `.Readable` restoration on reads,
+/// `poller.was_interrupted()` + `std.os.EINTR` retries against cumulative monotonic deadlines,
+/// leftover decrypted TLS plaintext buffering (`pending_plain`), stream poisoning (`broken`),
+/// and `borrow_fd()` hooks for optional `net.sockopt` (TCP-MD5 / GTSM / VRF).
+namespace net.pcep.io
+
+/// Error raised by `net.pcep.io` TCP and RFC 8253 StartTLS/TLS 1.3 transports.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Protocol(net.pcep.Error),
+    Timeout,
+    ConnectionClosed,
+    NotSessionUp,
+    PeerError(Vec<net.pcep.ErrorObject>),
+    PeerClosed(net.pcep.CloseReason),
+    TlsError { detail: str },
+    RandomFailed(std.os.Errno),
+    Io(std.sys.IoError),
+}
+
+/// Certificate trust anchor selection for RFC 8253 PCEP-over-TLS 1.3.
+@derive(std.Eq, std.Show)
+pub enum TlsTrust {
+    /// Uses the host OS certificate trust store via `std.sys.TlsRoots`.
+    System,
+    /// Uses an explicit PEM certificate bundle as the trust anchor store.
+    CaPem { pem: str },
+}
+
+/// Connection options for RFC 8253 PCEP-over-TLS 1.3 (`Peer.connect_starttls`).
+@derive(std.Eq, std.Show)
+pub struct StartTlsOptions {
+    pub addr: std.sys.SocketAddr,
+    /// Hostname (SNI + SAN verification) or IP literal; if empty, derived from `addr`.
+    pub server_name: str = "",
+    pub trust: TlsTrust = .System,
+    pub timeout_ms: u32 = 10_000u32,
+    pub max_buffer: u64 = net.pcep.DEFAULT_MAX_BUFFER,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: deadlines, EINTR-safe persistent poller, TLS handshake/I/O
+// ---------------------------------------------------------------------------
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
+    std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+}
+
+priv fn is_eintr(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn random_tls_seed() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32u64) catch { e => fail .RandomFailed(e) }
+    if raw.len() != 32u64 { fail .TlsError { detail: "short CSPRNG read" } }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = raw[i] }
+    seed
+}
+
+priv fn open_fd_poller(fd: std.os.BorrowedFd) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg is .Err(e) {
+        close_poller_quiet(mut poller)
+        fail .Io(e)
+    }
+    poller
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn set_poller_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+) needs { std.sys.Poll } fails { Error } {
+    std.sys.Poll.modify_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest) catch {
+        e => fail .Io(e)
+    }
+}
+
+priv fn restore_readable_quiet(mut poller: std.sys.Poller, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    match try std.sys.Poll.modify_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    ) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Waits on `poller` until cumulative monotonic `deadline_ns`, retrying both
+/// `poller.was_interrupted()` and syscall `EINTR` (`IoKind.Other { code: std.os.EINTR }`).
+priv fn wait_poller_deadline(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))
+        match wait_res {
+            .Ok(ready) => {
+                if ready > 0u64 { return true }
+                if !poller.was_interrupted() { return false }
+            },
+            .Err(e) => {
+                if is_eintr(e) { continue }
+                fail .Io(e)
+            },
+        }
+    }
+}
+
+priv fn connect_tcp_nonblocking(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    let secs: i64 = timeout_ms.to_i64() / 1000i64
+    let nsec: i64 = (timeout_ms.to_i64() % 1000i64) * 1_000_000i64
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        e => fail .Io(e)
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    fd
+}
+
+/// Sends all `bytes` on non-blocking TCP `fd` before `deadline_ns` using write-only
+/// `Interest.of(.Writable)` on backpressure and restoring `.Readable` on exit.
+/// Poisons `broken = true` on partial-write timeout or any I/O / EOF failure.
+priv fn send_all_fd_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    bytes: [u8],
+    deadline_ns: u64,
+    mut broken: bool,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let off: u64 = 0u64
+    let need_restore: bool = false
+    let res: Result<(), Error> = try {
+        while off < bytes.len() {
+            if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+            let send_res = try std.sys.Net.send_vectored2(fd, bytes[off..bytes.len()], b"")
+            match send_res {
+                .Ok(0u64) => fail .ConnectionClosed,
+                .Ok(n) => { off += n },
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    if !need_restore {
+                        set_poller_interest(mut poller, fd.borrow(), std.sys.Interest.of(.Writable))?
+                        need_restore = true
+                    }
+                    if !wait_poller_deadline(mut poller, deadline_ns)? { fail .Timeout }
+                },
+                .Err(e) => {
+                    if is_eintr(e) { continue }
+                    fail .Io(e)
+                },
+            }
+        }
+    }
+    if need_restore {
+        restore_readable_quiet(mut poller, fd.borrow())
+    }
+    match res {
+        .Ok(()) => (),
+        .Err(.Timeout) => {
+            if off > 0u64 { broken = true }
+            fail .Timeout
+        },
+        .Err(e) => {
+            broken = true
+            fail e
+        },
+    }
+}
+
+priv fn tls_server_name(server_name: str, addr: std.sys.SocketAddr) -> tls.ServerName fails { Error } {
+    let trimmed: view str = server_name.trim()
+    if !trimmed.is_empty() {
+        let owned: str = trimmed.to_owned()
+        return tls.ServerName.parse(owned) catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        }
+    }
+    match addr {
+        .V4 { ip, .. } => {
+            let o: [u8; 4] = ip.octets()
+            tls.ServerName.Ip4 { addr: std.bytes.load_u32_be(o, 0u64) }
+        },
+        .V6 { ip, .. } => {
+            let o: [u8; 16] = ip.octets()
+            tls.ServerName.Ip6 {
+                hi: std.bytes.load_u64_be(o, 0u64),
+                lo: std.bytes.load_u64_be(o, 8u64),
+            }
+        },
+    }
+}
+
+priv fn tls_trust_store(trust: TlsTrust) -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    match trust {
+        .System => tls.TrustStore.system() catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+        .CaPem { pem } => tls.TrustStore.from_pem(std.bytes.of_str(pem).view_of()) catch {
+            e => fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+}
+
+/// Drives a non-blocking `tls.io.Handshake` to completion using write-only `.Writable` when
+/// `waiting.wants_write()` and `.Readable` otherwise, restoring `.Readable` on completion.
+priv fn drive_tls_handshake_deadline(
+    move init_hs: tls.io.Handshake,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> tls.io.Stream needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    loop (hs: tls.io.Handshake = move init_hs) {
+        let step_res = try hs.advance()
+        match move step_res {
+            .Ok(.Open { stream }) => {
+                restore_readable_quiet(mut poller, stream.borrow_fd())
+                break move stream
+            },
+            .Ok(.Waiting { hs: waiting }) => {
+                let interest: std.sys.Interest = if waiting.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                if (try set_poller_interest(mut poller, waiting.borrow_fd(), interest)) is .Err(e) {
+                    waiting.close()
+                    fail e.clone()
+                }
+                match try wait_poller_deadline(mut poller, deadline_ns) {
+                    .Ok(true) => continue(waiting),
+                    .Ok(false) => {
+                        waiting.close()
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        waiting.close()
+                        fail e.clone()
+                    },
+                }
+            },
+            .Err(e) => fail .TlsError { detail: std.text.show(e) },
+        }
+    }
+}
+
+/// Sends and flushes `data` over TLS 1.3 before `deadline_ns` using write-only
+/// `Interest.of(.Writable)` on backpressure and restoring `.Readable` on exit.
+priv fn send_tls_deadline(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    data: [u8],
+    deadline_ns: u64,
+    mut broken: bool,
+) -> (tls.io.Stream, Option<Error>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let off: u64 = 0u64
+    let cur: tls.io.Stream = move s
+    let need_restore: bool = false
+    let err: Option<Error> = .None
+
+    while off < data.len() {
+        if std.perf.now_ns() >= deadline_ns {
+            err = .Some(.Timeout)
+            break
+        }
+        let end: u64 = if data.len() - off > 16_384u64 { off + 16_384u64 } else { data.len() }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.write(data[off..end])
+        cur = move next
+        match flow {
+            .Moved { n } => { off += n },
+            .Blocked => {
+                if !need_restore {
+                    if (try set_poller_interest(mut poller, cur.borrow_fd(), std.sys.Interest.of(.Writable))) is .Err(e) {
+                        err = .Some(e.clone())
+                        break
+                    }
+                    need_restore = true
+                }
+                match try wait_poller_deadline(mut poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => { err = .Some(.Timeout); break },
+                    .Err(e) => { err = .Some(e.clone()); break },
+                }
+            },
+            .Ended => { err = .Some(.ConnectionClosed); break },
+            .Failed { error } => { err = .Some(.TlsError { detail: std.text.show(error) }); break },
+        }
+    }
+
+    while err.is_none() && cur.wants_write() {
+        if std.perf.now_ns() >= deadline_ns {
+            err = .Some(.Timeout)
+            break
+        }
+        match cur.flush() {
+            .Done => break,
+            .Pending => {
+                if !need_restore {
+                    if (try set_poller_interest(mut poller, cur.borrow_fd(), std.sys.Interest.of(.Writable))) is .Err(e) {
+                        err = .Some(e.clone())
+                        break
+                    }
+                    need_restore = true
+                }
+                match try wait_poller_deadline(mut poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => { err = .Some(.Timeout); break },
+                    .Err(e) => { err = .Some(e.clone()); break },
+                }
+            },
+            .Failed { error } => { err = .Some(.TlsError { detail: std.text.show(error) }); break },
+        }
+    }
+
+    if need_restore {
+        restore_readable_quiet(mut poller, cur.borrow_fd())
+    }
+    if err is .Some(.Timeout) {
+        if off > 0u64 || cur.wants_write() { broken = true }
+    } else if err.is_some() {
+        broken = true
+    }
+    (move cur, err)
+}
+
+/// Flushes any queued outbound TLS control records (e.g. KeyUpdate) using write-only `.Writable`
+/// interest, then restores `.Readable`.
+priv fn flush_tls_for_read(
+    mut cur: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> Option<Error> needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    if !cur.wants_write() { return .None }
+    let need_restore: bool = false
+    let err: Option<Error> = .None
+    while cur.wants_write() {
+        if std.perf.now_ns() >= deadline_ns {
+            err = .Some(.Timeout)
+            break
+        }
+        match cur.flush() {
+            .Done => break,
+            .Pending => {
+                if !need_restore {
+                    if (try set_poller_interest(mut poller, cur.borrow_fd(), std.sys.Interest.of(.Writable))) is .Err(e) {
+                        err = .Some(e.clone())
+                        break
+                    }
+                    need_restore = true
+                }
+                match try wait_poller_deadline(mut poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => { err = .Some(.Timeout); break },
+                    .Err(e) => { err = .Some(e.clone()); break },
+                }
+            },
+            .Failed { error } => { err = .Some(.TlsError { detail: std.text.show(error) }); break },
+        }
+    }
+    if need_restore {
+        restore_readable_quiet(mut poller, cur.borrow_fd())
+    }
+    err
+}
+
+/// Reads at least one decrypted TLS application record into `plain` before `deadline_ns`.
+/// Always polls with `.Readable` for reads (flushing queued outbound TLS records with write-only
+/// `.Writable` first when `cur.wants_write()` is set).
+priv fn recv_some_tls_deadline(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    mut plain: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> (tls.io.Stream, Option<Error>) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let cur: tls.io.Stream = move s
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return (move cur, .Some(.Timeout)) }
+        let (next, flow): (tls.io.Stream, tls.io.Flow) = cur.read(mut plain)
+        cur = move next
+        match flow {
+            .Moved { n } => if n > 0u64 { return (move cur, .None) },
+            .Blocked => {
+                if cur.wants_write() {
+                    if flush_tls_for_read(mut cur, mut poller, deadline_ns) is .Some(e) {
+                        return (move cur, .Some(e))
+                    }
+                    continue
+                }
+                match try wait_poller_deadline(mut poller, deadline_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => return (move cur, .Some(.Timeout)),
+                    .Err(e) => return (move cur, .Some(e.clone())),
+                }
+            },
+            .Ended => return (move cur, .Some(.ConnectionClosed)),
+            .Failed { error } => return (move cur, .Some(.TlsError { detail: std.text.show(error) })),
+        }
+    }
+}
+
+priv fn tls_shutdown_write_deadline(
+    move s: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    if std.perf.now_ns() >= deadline_ns {
+        let _ = s.shutdown_write().close()
+        return
+    }
+    let init_sd: tls.io.Shutdown = s.shutdown_write()
+    loop (sd: tls.io.Shutdown = move init_sd) {
+        match move sd {
+            .Done | .Failed { .. } => break,
+            .Pending { closing } => {
+                if (try set_poller_interest(mut poller, closing.borrow(), std.sys.Interest.of(.Writable))) is .Err(_) {
+                    closing.close()
+                    break
+                }
+                match try wait_poller_deadline(mut poller, deadline_ns) {
+                    .Ok(true) => continue(closing.finish()),
+                    _ => {
+                        closing.close()
+                        break
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn feed_framer_from_pending(
+    mut framer: net.pcep.Framer,
+    mut pending: std.bytes.Bytes,
+) fails { net.pcep.Error } {
+    let avail: u64 = framer.remaining_capacity()
+    if avail == 0u64 { fail .BufferOverflow }
+    let take: u64 = if pending.len() < avail { pending.len() } else { avail }
+    framer.push(pending.view_of()[0..take])?
+    pending.consume(take)
+}
+
+// ---------------------------------------------------------------------------
+// Live PCEP Peer (`Peer`) — Plain TCP and RFC 8253 StartTLS -> TLS 1.3
+// ---------------------------------------------------------------------------
+
+/// Linear PCEP transport speaker (PCC or PCE) combining `net.pcep.Session`, `net.pcep.Framer`,
+/// persistent `std.sys.Poller`, optional RFC 8253 TLS 1.3 stream, leftover decrypted plaintext
+/// staging buffer (`pending_plain`), and stream poisoning (`broken`).
+pub linear struct Peer {
+    priv plain_fd: Vec<std.os.Fd>,
+    priv tls_stream: Vec<tls.io.Stream>,
+    priv poller: std.sys.Poller,
+    priv fsm: net.pcep.Session,
+    priv framer: net.pcep.Framer,
+    priv pending_plain: std.bytes.Bytes,
+    priv peer_addr: std.sys.SocketAddr,
+    priv broken: bool = false,
+}
+
+/// Wraps an already-connected TCP `fd` into a plaintext [[Peer]] with custom framer buffer cap.
+pub fn Peer.from_fd_with_max_buffer(
+    move fd: std.os.Fd,
+    config: net.pcep.SessionConfig,
+    max_buffer: u64,
+) -> Peer needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    Peer {
+        plain_fd: [move fd],
+        tls_stream: [],
+        poller,
+        fsm: net.pcep.Session.new(config),
+        framer: net.pcep.Framer.with_max_buffer(max_buffer),
+        pending_plain: std.bytes.Bytes.new(),
+        peer_addr: std.sys.SocketAddr.unspecified(0u16),
+        broken: false,
+    }
+}
+
+/// Wraps an already-connected TCP `fd` into a plaintext [[Peer]] (default `DEFAULT_MAX_BUFFER`).
+pub fn Peer.from_fd(
+    move fd: std.os.Fd,
+    config: net.pcep.SessionConfig,
+) -> Peer needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    Peer.from_fd_with_max_buffer(move fd, config, net.pcep.DEFAULT_MAX_BUFFER)?
+}
+
+/// Dials a plain TCP PCEP peer (`addr`) and returns an unestablished [[Peer]] ready for
+/// [[Peer.establish]] (or optional `net.sockopt` tuning via [[Peer.borrow_fd]] + [[Peer.upgrade_starttls]]).
+pub fn Peer.connect(
+    addr: std.sys.SocketAddr,
+    config: net.pcep.SessionConfig,
+    timeout_ms: u32,
+) -> Peer needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = connect_tcp_nonblocking(addr, timeout_ms)?
+    let p: Peer = Peer.from_fd(move fd, config)?
+    p.peer_addr = addr
+    move p
+}
+
+/// Exposes the underlying TCP socket descriptor for optional `net.sockopt` tuning (TCP-MD5, GTSM, VRF).
+pub fn Peer.borrow_fd(p: Peer) -> Option<std.os.BorrowedFd> from { p } {
+    if !p.plain_fd.is_empty() { return .Some(p.plain_fd[0].borrow()) }
+    if !p.tls_stream.is_empty() { return .Some(p.tls_stream[0].borrow_fd()) }
+    .None
+}
+
+/// Returns `true` once the RFC 8253 StartTLS upgrade to TLS 1.3 has completed on `p`.
+pub fn Peer.is_tls(p: Peer) -> bool {
+    !p.tls_stream.is_empty()
+}
+
+/// Returns `true` if `p` has been poisoned by a framing, partial-write, TLS, or transport error.
+pub fn Peer.is_broken(p: Peer) -> bool {
+    p.broken
+}
+
+/// Returns the current PCEP FSM [[net.pcep.State]] of `p`.
+pub fn Peer.state(p: Peer) -> net.pcep.State {
+    p.fsm.state()
+}
+
+/// Returns the negotiated PCEP session metadata once `SessionUp` has been reached.
+pub fn Peer.negotiated(p: Peer) -> Option<net.pcep.NegotiatedSession> {
+    p.fsm.negotiated()
+}
+
+priv fn peer_send_raw_deadline(
+    mut p: Peer,
+    bytes: [u8],
+    deadline_ns: u64,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    if p.broken { fail .ConnectionClosed }
+    if bytes.is_empty() { return }
+    if !p.plain_fd.is_empty() {
+        let fd: std.os.Fd = p.plain_fd.pop() catch {
+            std.NotFound {} => { p.broken = true; fail .ConnectionClosed },
+        }
+        let res = try send_all_fd_deadline(fd, mut p.poller, bytes, deadline_ns, mut p.broken)
+        p.plain_fd.push(move fd)
+        res?
+        return
+    }
+    if !p.tls_stream.is_empty() {
+        let s0: tls.io.Stream = p.tls_stream.pop() catch {
+            std.NotFound {} => { p.broken = true; fail .ConnectionClosed },
+        }
+        let (s1, send_err) = send_tls_deadline(move s0, mut p.poller, bytes, deadline_ns, mut p.broken)
+        p.tls_stream.push(move s1)
+        if send_err is .Some(e) { fail e }
+        return
+    }
+    p.broken = true
+    fail .ConnectionClosed
+}
+
+priv fn peer_send_msg_deadline(
+    mut p: Peer,
+    msg: net.pcep.Message,
+    deadline_ns: u64,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if p.broken { fail .ConnectionClosed }
+    let wire: Vec<u8> = net.pcep.encode_message(msg) catch { e => fail .Protocol(e) }
+    peer_send_raw_deadline(mut p, wire.view_of(), deadline_ns)?
+    p.fsm.on_message_sent(now_ms())
+}
+
+priv fn peer_drain_buffered_one(mut p: Peer) -> Option<net.pcep.Message> fails { Error } {
+    loop {
+        let dec_res = try p.framer.next_message()
+        match dec_res {
+            .Ok(.Some(msg)) => return .Some(move msg),
+            .Ok(.None) => (),
+            .Err(e) => {
+                p.broken = true
+                fail .Protocol(e)
+            },
+        }
+        if p.pending_plain.is_empty() { return .None }
+        let feed_res = try feed_framer_from_pending(mut p.framer, mut p.pending_plain)
+        if feed_res is .Err(e) {
+            p.broken = true
+            fail .Protocol(e)
+        }
+    }
+}
+
+/// Reads the next complete PCEP message from `p` (plain TCP or TLS 1.3) before `deadline_ns`.
+/// Returns `.None` on deadline expiration; poisons `p.broken = true` on EOF, TLS, or framing error.
+priv fn peer_recv_msg_deadline(
+    mut p: Peer,
+    deadline_ns: u64,
+) -> Option<net.pcep.Message> needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    if p.broken { fail .ConnectionClosed }
+    if peer_drain_buffered_one(mut p)? is .Some(m) { return .Some(move m) }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return .None }
+        if p.framer.remaining_capacity() == 0u64 {
+            p.broken = true
+            fail .Protocol(.BufferOverflow)
+        }
+        if !p.plain_fd.is_empty() {
+            let avail: u64 = p.framer.remaining_capacity()
+            let want: u64 = if avail < 4096u64 { avail } else { 4096u64 }
+            let fd: std.os.Fd = p.plain_fd.pop() catch {
+                std.NotFound {} => { p.broken = true; fail .ConnectionClosed },
+            }
+            rx.clear()
+            let recv_res = try std.sys.Net.recv_upto(fd, mut rx, want)
+            p.plain_fd.push(move fd)
+            match recv_res {
+                .Ok(0u64) => {
+                    p.broken = true
+                    p.fsm.on_disconnected()
+                    fail .ConnectionClosed
+                },
+                .Ok(_) => {
+                    let push_res = try p.framer.push(rx.view_of())
+                    if push_res is .Err(e) {
+                        p.broken = true
+                        fail .Protocol(e)
+                    }
+                    if peer_drain_buffered_one(mut p)? is .Some(m) { return .Some(move m) }
+                },
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    match try wait_poller_deadline(mut p.poller, deadline_ns) {
+                        .Ok(true) => (),
+                        .Ok(false) => return .None,
+                        .Err(e) => {
+                            p.broken = true
+                            fail e.clone()
+                        },
+                    }
+                },
+                .Err(e) => {
+                    if is_eintr(e) { continue }
+                    p.broken = true
+                    p.fsm.on_disconnected()
+                    fail .Io(e)
+                },
+            }
+        } else if !p.tls_stream.is_empty() {
+            let s0: tls.io.Stream = p.tls_stream.pop() catch {
+                std.NotFound {} => { p.broken = true; fail .ConnectionClosed },
+            }
+            let (s1, recv_err) = recv_some_tls_deadline(
+                move s0,
+                mut p.poller,
+                mut p.pending_plain,
+                deadline_ns,
+            )
+            p.tls_stream.push(move s1)
+            match recv_err {
+                .Some(.Timeout) => return .None,
+                .Some(e) => {
+                    p.broken = true
+                    p.fsm.on_disconnected()
+                    fail e
+                },
+                .None => (),
+            }
+            if peer_drain_buffered_one(mut p)? is .Some(m) { return .Some(move m) }
+        } else {
+            p.broken = true
+            fail .ConnectionClosed
+        }
+    }
+}
+
+priv fn execute_fsm_sends(
+    mut p: Peer,
+    actions: Vec<net.pcep.Action>,
+    deadline_ns: u64,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    for i in 0..actions.len() {
+        if actions[i] is .Send(m) {
+            let res = try peer_send_msg_deadline(mut p, m, deadline_ns)
+            if res is .Err(e) {
+                p.broken = true
+                fail e
+            }
+        }
+    }
+}
+
+/// Executes outbound FSM sends permitted during the cleartext RFC 8253 StartTLS phase
+/// (strictly `StartTls` and `PcErr` only; never transmits `Open` or application messages in
+/// cleartext). Poisons `p.broken = true` on any send error.
+priv fn execute_starttls_cleartext_sends(
+    mut p: Peer,
+    actions: Vec<net.pcep.Action>,
+    deadline_ns: u64,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    for i in 0..actions.len() {
+        if actions[i] is .Send(m) {
+            if !(m.msg_type is .StartTls | .PcErr) {
+                p.broken = true
+                fail .TlsError { detail: "refusing to transmit non-StartTLS message in cleartext" }
+            }
+            let res = try peer_send_msg_deadline(mut p, m, deadline_ns)
+            if res is .Err(e) {
+                p.broken = true
+                fail e
+            }
+        }
+    }
+}
+
+priv fn upgrade_client_starttls_deadline(
+    mut p: Peer,
+    server_name: str,
+    move roots: tls.TrustStore,
+    deadline_ns: u64,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if p.broken || (p.fsm.state() is .Closed) { fail .ConnectionClosed }
+    if p.is_tls() { fail .TlsError { detail: "StartTLS already active" } }
+    if !(p.fsm.state() is .Idle) { fail .TlsError { detail: "StartTLS requires Idle session state" } }
+    if p.framer.buffered_len() != 0u64 || !p.pending_plain.is_empty() {
+        fail .TlsError { detail: "StartTLS requires empty receive buffer" }
+    }
+    let sn: tls.ServerName = tls_server_name(server_name, p.peer_addr)?
+    let seed: [u8; 32] = random_tls_seed()?
+
+    p.fsm.config.role = .Pcc
+    p.fsm.config.use_start_tls = true
+    p.fsm.config.allow_start_tls_fallback = false
+    let init_acts: Vec<net.pcep.Action> = p.fsm.on_connected(now_ms())
+    execute_starttls_cleartext_sends(mut p, init_acts, deadline_ns)?
+
+    // Wait for PCE's cleartext RFC 8253 StartTLS reply (or PCErr).
+    let .Some(reply) = peer_recv_msg_deadline(mut p, deadline_ns)? else {
+        match try peer_send_msg_deadline(
+            mut p,
+            net.pcep.Message.pcerr(net.pcep.ERR_TYPE_STARTTLS_FAILURE, net.pcep.ERR_VAL_STARTTLS_WAIT_EXPIRED),
+            deadline_from_ms(500u32),
+        ) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        p.fsm.on_disconnected()
+        p.broken = true
+        fail .Timeout
+    }
+    let acts: Vec<net.pcep.Action> = p.fsm.on_message(reply, now_ms())
+    let do_upgrade: bool = false
+    for i in 0..acts.len() {
+        if acts[i] is .StartTlsUpgrade { do_upgrade = true }
+    }
+    if do_upgrade && p.framer.buffered_len() != 0u64 {
+        p.broken = true
+        fail .TlsError { detail: "unexpected trailing plaintext bytes before StartTLS upgrade" }
+    }
+    execute_starttls_cleartext_sends(mut p, acts, deadline_ns)?
+    for i in 0..acts.len() {
+        match acts[i] {
+            .ReceivedError(errs) => {
+                p.broken = true
+                fail .PeerError(errs.clone())
+            },
+            .ReceivedClose(reason) => {
+                p.broken = true
+                fail .PeerClosed(reason)
+            },
+            .CloseConnection => {
+                p.broken = true
+                fail .ConnectionClosed
+            },
+            _ => (),
+        }
+    }
+    if !do_upgrade {
+        p.broken = true
+        fail .TlsError { detail: "StartTLS did not enter upgrade state" }
+    }
+
+    let fd: std.os.Fd = p.plain_fd.pop() catch {
+        std.NotFound {} => { p.broken = true; fail .ConnectionClosed },
+    }
+    let tls_cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: sn,
+        roots,
+    }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, now) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            p.broken = true
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    let stream: tls.io.Stream = match try drive_tls_handshake_deadline(move init_hs, mut p.poller, deadline_ns) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            p.broken = true
+            fail e
+        },
+    }
+    p.tls_stream.push(move stream)
+}
+
+/// Upgrades an unestablished plain TCP [[Peer]] in place via RFC 8253 §3.3 StartTLS -> TLS 1.3
+/// using an explicit [[tls.TrustStore]].
+pub fn Peer.upgrade_starttls_with_roots(
+    mut p: Peer,
+    server_name: str,
+    move roots: tls.TrustStore,
+    timeout_ms: u32,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    upgrade_client_starttls_deadline(mut p, server_name, move roots, deadline_ns)?
+}
+
+/// Upgrades an unestablished plain TCP [[Peer]] in place via RFC 8253 §3.3 StartTLS -> TLS 1.3
+/// using `trust` (`System` or `CaPem`).
+pub fn Peer.upgrade_starttls(
+    mut p: Peer,
+    server_name: str,
+    trust: TlsTrust,
+    timeout_ms: u32,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let roots: tls.TrustStore = tls_trust_store(trust)?
+    p.upgrade_starttls_with_roots(server_name, move roots, timeout_ms)?
+}
+
+/// Connects to a PCEP server over TCP, exchanges cleartext RFC 8253 `StartTls` messages, and
+/// upgrades the SAME TCP socket to TLS 1.3 using an explicit [[tls.TrustStore]]. Call
+/// [[Peer.establish]] afterward to execute the encrypted PCEP `Open` + `Keepalive` handshake.
+pub fn Peer.connect_starttls_with_roots(
+    options: StartTlsOptions,
+    move roots: tls.TrustStore,
+    config: net.pcep.SessionConfig,
+) -> Peer needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(options.timeout_ms)
+    let fd: std.os.Fd = connect_tcp_nonblocking(options.addr, options.timeout_ms)?
+    let p: Peer = Peer.from_fd_with_max_buffer(move fd, config, options.max_buffer)?
+    p.peer_addr = options.addr
+    let up = try upgrade_client_starttls_deadline(mut p, options.server_name, move roots, deadline_ns)
+    if up is .Err(e) {
+        Peer.close(move p)
+        fail e
+    }
+    move p
+}
+
+/// Connects to a PCEP server via RFC 8253 StartTLS -> TLS 1.3 using `options.trust`.
+pub fn Peer.connect_starttls(
+    options: StartTlsOptions,
+    config: net.pcep.SessionConfig,
+) -> Peer needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let roots: tls.TrustStore = tls_trust_store(options.trust)?
+    Peer.connect_starttls_with_roots(options, move roots, config)?
+}
+
+/// Drives the RFC 5440 §5.6 PCEP `Open` + `Keepalive` handshake (over plain TCP or over the
+/// upgraded RFC 8253 TLS 1.3 stream) until `SessionUp` or cumulative `timeout_ms`.
+/// Processes one message at a time so pipelined post-`SessionUp` messages stay buffered.
+pub fn Peer.establish(
+    mut p: Peer,
+    timeout_ms: u32,
+) -> net.pcep.NegotiatedSession needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if p.broken || (p.fsm.state() is .Closed) { fail .ConnectionClosed }
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    if p.fsm.state() is .StartTlsWait {
+        if !p.is_tls() {
+            fail .TlsError { detail: "StartTLS required by SessionConfig" }
+        }
+        let init_acts: Vec<net.pcep.Action> = p.fsm.on_tls_established(now_ms())
+        execute_fsm_sends(mut p, init_acts, deadline_ns)?
+    } else if p.fsm.state() is .Idle {
+        if p.fsm.config.use_start_tls && !p.is_tls() {
+            fail .TlsError { detail: "StartTLS required by SessionConfig" }
+        }
+        let init_acts: Vec<net.pcep.Action> = p.fsm.on_connected(now_ms())
+        execute_fsm_sends(mut p, init_acts, deadline_ns)?
+    }
+
+    loop {
+        if p.fsm.state() is .SessionUp {
+            if p.fsm.negotiated() is .Some(neg) { return neg }
+            fail .NotSessionUp
+        }
+        if p.fsm.state() is .Closed { fail .ConnectionClosed }
+
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        let rem_ns: u64 = deadline_ns - now
+        let slice_ns: u64 = if rem_ns < 100_000_000u64 { rem_ns } else { 100_000_000u64 }
+        let slice_dl: u64 = std.u64.saturating_add(now, slice_ns)
+
+        if peer_recv_msg_deadline(mut p, slice_dl)? is .Some(msg) {
+            let acts: Vec<net.pcep.Action> = p.fsm.on_message(msg, now_ms())
+            execute_fsm_sends(mut p, acts, deadline_ns)?
+            for i in 0..acts.len() {
+                match acts[i] {
+                    .SessionUp(neg) => return neg.clone(),
+                    .ReceivedError(errs) => {
+                        if p.fsm.state() is .Closed {
+                            p.broken = true
+                            fail .PeerError(errs.clone())
+                        }
+                    },
+                    .ReceivedClose(reason) => {
+                        p.broken = true
+                        fail .PeerClosed(reason)
+                    },
+                    .CloseConnection => {
+                        p.broken = true
+                        fail .ConnectionClosed
+                    },
+                    _ => (),
+                }
+            }
+            continue
+        }
+
+        let tick_acts: Vec<net.pcep.Action> = p.fsm.on_tick(now_ms())
+        if !tick_acts.is_empty() {
+            execute_fsm_sends(mut p, tick_acts, deadline_ns)?
+            if p.fsm.state() is .Closed {
+                p.broken = true
+                fail .Timeout
+            }
+        }
+    }
+}
+
+/// Encodes and sends one PCEP [[net.pcep.Message]] within `timeout_ms` (updating the FSM Keepalive timer).
+pub fn Peer.send_message_timeout(
+    mut p: Peer,
+    msg: net.pcep.Message,
+    timeout_ms: u32,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if p.broken || (p.fsm.state() is .Closed) { fail .ConnectionClosed }
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    peer_send_msg_deadline(mut p, msg, deadline_ns)?
+}
+
+/// Encodes and sends one PCEP [[net.pcep.Message]] with a 30-second cumulative deadline.
+pub fn Peer.send_message(
+    mut p: Peer,
+    msg: net.pcep.Message,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    p.send_message_timeout(msg, 30_000u32)?
+}
+
+/// Sends raw pre-encoded bytes over the active transport (plain TCP or TLS 1.3).
+pub fn Peer.send_raw(
+    mut p: Peer,
+    bytes: [u8],
+    timeout_ms: u32,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    peer_send_raw_deadline(mut p, bytes, deadline_ns)?
+}
+
+/// Receives and decodes the next raw PCEP [[net.pcep.Message]] within `timeout_ms`, returning
+/// `.None` on timeout. Does not drive FSM timers; use [[Peer.poll_actions]] for full FSM stepping.
+pub fn Peer.recv_message(
+    mut p: Peer,
+    timeout_ms: u32,
+) -> Option<net.pcep.Message> needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    peer_recv_msg_deadline(mut p, deadline_ns)?
+}
+
+/// Waits up to cumulative `timeout_ms` for inbound PCEP messages or timer ticks, automatically
+/// sending any FSM-generated outbound messages (such as `Keepalive` or `Close`) and returning all
+/// resulting [[net.pcep.Action]] values. Stops draining immediately if the session closes.
+pub fn Peer.poll_actions(
+    mut p: Peer,
+    timeout_ms: u32,
+) -> Vec<net.pcep.Action> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if p.broken || (p.fsm.state() is .Closed) { fail .ConnectionClosed }
+    let out: Vec<net.pcep.Action> = []
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+
+    // Drain any already-buffered complete messages first (stopping immediately on Close).
+    while !(p.fsm.state() is .Closed) {
+        let .Some(msg) = peer_drain_buffered_one(mut p)? else { break }
+        let acts: Vec<net.pcep.Action> = p.fsm.on_message(msg, now_ms())
+        execute_fsm_sends(mut p, acts, deadline_ns)?
+        for i in 0..acts.len() { out.push(acts[i].clone()) }
+        if p.fsm.state() is .Closed {
+            p.broken = true
+            return out
+        }
+    }
+    if !out.is_empty() { return out }
+
+    loop {
+        let tick_acts: Vec<net.pcep.Action> = p.fsm.on_tick(now_ms())
+        if !tick_acts.is_empty() {
+            execute_fsm_sends(mut p, tick_acts, deadline_ns)?
+            for i in 0..tick_acts.len() { out.push(tick_acts[i].clone()) }
+            if p.fsm.state() is .Closed { p.broken = true }
+            return out
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return out }
+        let rem_ns: u64 = deadline_ns - now
+        let slice_ns: u64 = if rem_ns < 100_000_000u64 { rem_ns } else { 100_000_000u64 }
+        let slice_dl: u64 = std.u64.saturating_add(now, slice_ns)
+
+        if peer_recv_msg_deadline(mut p, slice_dl)? is .Some(msg) {
+            let acts: Vec<net.pcep.Action> = p.fsm.on_message(msg, now_ms())
+            execute_fsm_sends(mut p, acts, deadline_ns)?
+            for i in 0..acts.len() { out.push(acts[i].clone()) }
+            if p.fsm.state() is .Closed { p.broken = true }
+            return out
+        }
+    }
+}
+
+/// Sends an RFC 5440 §6.8 `Close` message with `reason` (best-effort within 2s) and closes `p`.
+pub fn Peer.shutdown(
+    move p: Peer,
+    reason: net.pcep.CloseReason,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !p.broken {
+        let acts: Vec<net.pcep.Action> = p.fsm.initiate_close(reason)
+        let deadline_ns: u64 = deadline_from_ms(2_000u32)
+        match try execute_fsm_sends(mut p, acts, deadline_ns) {
+            .Ok(_) => (),
+            .Err(_) => { p.broken = true },
+        }
+    }
+    Peer.close(move p)
+}
+
+/// Closes `p`, performing a bounded TLS `close_notify` when TLS is active and not poisoned.
+pub fn Peer.close(move p: Peer) needs { tls.Tls, std.sys.Net, std.sys.Poll } {
+    let Peer { plain_fd, tls_stream, poller, broken, .. } = move p
+    let deadline_ns: u64 = deadline_from_ms(500u32)
+    for s in move tls_stream {
+        if broken {
+            let _ = s.shutdown_write().close()
+        } else {
+            tls_shutdown_write_deadline(move s, mut poller, deadline_ns)
+        }
+    }
+    close_poller_quiet(mut poller)
+    for fd in move plain_fd {
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live PCEP Listener (`Listener`) — Plain TCP & RFC 8253 StartTLS -> TLS 1.3
+// ---------------------------------------------------------------------------
+
+/// Linear TCP listener for a PCEP server (PCE), supporting plain TCP (`accept`) and
+/// RFC 8253 PCEP-over-TLS 1.3 (`accept_starttls`), with `borrow_fd()` for `net.sockopt`.
+pub linear struct Listener {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv max_buffer: u64,
+}
+
+/// Binds a non-blocking PCEP TCP listener on `bind_addr` with custom per-peer framer buffer cap.
+pub fn Listener.bind_with_max_buffer(
+    bind_addr: std.sys.SocketAddr,
+    max_buffer: u64,
+) -> Listener needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {}) catch {
+        e => fail .Io(e)
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    Listener { fd, poller, max_buffer }
+}
+
+/// Binds a non-blocking PCEP TCP listener on `bind_addr` (`DEFAULT_MAX_BUFFER`).
+pub fn Listener.bind(
+    bind_addr: std.sys.SocketAddr,
+) -> Listener needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    Listener.bind_with_max_buffer(bind_addr, net.pcep.DEFAULT_MAX_BUFFER)?
+}
+
+/// Exposes the underlying listening TCP socket descriptor for optional `net.sockopt` tuning.
+pub fn Listener.borrow_fd(l: Listener) -> std.os.BorrowedFd from { l } {
+    l.fd.borrow()
+}
+
+/// Returns the bound local TCP port of `l`.
+pub fn Listener.local_port(l: Listener) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(l.fd) catch { e => fail .Io(e) }
+}
+
+priv fn accept_fd_deadline(
+    mut l: Listener,
+    deadline_ns: u64,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        let acc = try std.sys.Net.accept_nonblocking(l.fd)
+        match move acc {
+            .Ok(conn) => return .Some(move conn),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_poller_deadline(mut l.poller, deadline_ns)? { return .None }
+            },
+            .Err(e) => {
+                if is_eintr(e) { continue }
+                fail .Io(e)
+            },
+        }
+    }
+}
+
+/// Accepts one inbound plain TCP PCEP connection within `timeout_ms`, returning `.None` on timeout.
+pub fn Listener.accept(
+    mut l: Listener,
+    config: net.pcep.SessionConfig,
+    timeout_ms: u32,
+) -> Option<Peer> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let .Some(conn) = accept_fd_deadline(mut l, deadline_ns)? else { return .None }
+    .Some(Peer.from_fd_with_max_buffer(move conn, config, l.max_buffer)?)
+}
+
+priv fn accept_server_starttls_deadline(
+    mut p: Peer,
+    tls_server: tls.Server,
+    deadline_ns: u64,
+) needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if p.broken || (p.fsm.state() is .Closed) { fail .ConnectionClosed }
+    if p.is_tls() { fail .TlsError { detail: "StartTLS already active" } }
+    if !(p.fsm.state() is .Idle) { fail .TlsError { detail: "StartTLS requires Idle session state" } }
+    if p.framer.buffered_len() != 0u64 || !p.pending_plain.is_empty() {
+        fail .TlsError { detail: "StartTLS requires empty receive buffer" }
+    }
+    let seed: [u8; 32] = random_tls_seed()?
+    p.fsm.config.role = .Pce
+    p.fsm.config.use_start_tls = true
+    p.fsm.config.allow_start_tls_fallback = false
+    let _ = p.fsm.on_connected(now_ms())
+
+    // Wait for PCC's cleartext RFC 8253 StartTLS message.
+    let .Some(first_msg) = peer_recv_msg_deadline(mut p, deadline_ns)? else {
+        match try peer_send_msg_deadline(
+            mut p,
+            net.pcep.Message.pcerr(net.pcep.ERR_TYPE_STARTTLS_FAILURE, net.pcep.ERR_VAL_STARTTLS_WAIT_EXPIRED),
+            deadline_from_ms(500u32),
+        ) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        p.fsm.on_disconnected()
+        p.broken = true
+        fail .Timeout
+    }
+    let acts: Vec<net.pcep.Action> = p.fsm.on_message(first_msg, now_ms())
+    let do_upgrade: bool = false
+    for i in 0..acts.len() {
+        if acts[i] is .StartTlsUpgrade { do_upgrade = true }
+    }
+    if do_upgrade && p.framer.buffered_len() != 0u64 {
+        p.broken = true
+        fail .TlsError { detail: "unexpected trailing plaintext bytes before server StartTLS upgrade" }
+    }
+    // Transmit PCE's StartTLS reply (or PCErr(25, 2) if PCC sent a non-StartTLS message).
+    execute_starttls_cleartext_sends(mut p, acts, deadline_ns)?
+    if !do_upgrade {
+        p.broken = true
+        fail .TlsError { detail: "peer did not initiate RFC 8253 StartTLS" }
+    }
+
+    let fd: std.os.Fd = p.plain_fd.pop() catch {
+        std.NotFound {} => { p.broken = true; fail .ConnectionClosed },
+    }
+    let init_hs: tls.io.Handshake = match try tls.io.Handshake.server_manual(tls_server, move fd, seed) {
+        .Ok(h) => move h,
+        .Err(e) => {
+            p.broken = true
+            fail .TlsError { detail: std.text.show(e) }
+        },
+    }
+    let stream: tls.io.Stream = match try drive_tls_handshake_deadline(move init_hs, mut p.poller, deadline_ns) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            p.broken = true
+            fail e
+        },
+    }
+    p.tls_stream.push(move stream)
+}
+
+/// Accepts one inbound TCP connection, exchanges cleartext RFC 8253 `StartTls` messages, and
+/// upgrades the SAME TCP socket to TLS 1.3 via `tls.io.Handshake.server_manual` (reusing an
+/// open `tls.Server`). Returns `.None` if no TCP connection arrives before `timeout_ms`.
+/// Call [[Peer.establish]] on the returned [[Peer]] to complete the encrypted `Open` + `Keepalive`.
+pub fn Listener.accept_starttls(
+    mut l: Listener,
+    tls_server: tls.Server,
+    config: net.pcep.SessionConfig,
+    timeout_ms: u32,
+) -> Option<Peer> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let .Some(conn) = accept_fd_deadline(mut l, deadline_ns)? else { return .None }
+    let p: Peer = Peer.from_fd_with_max_buffer(move conn, config, l.max_buffer)?
+    let up = try accept_server_starttls_deadline(mut p, tls_server, deadline_ns)
+    if up is .Err(e) {
+        Peer.close(move p)
+        fail e
+    }
+    .Some(move p)
+}
+
+/// Convenience one-shot wrapper around [[Listener.accept_starttls]] that opens and closes a
+/// [[tls.Server]] from `server_config`.
+pub fn Listener.accept_starttls_with_config(
+    mut l: Listener,
+    move server_config: tls.ServerConfig,
+    config: net.pcep.SessionConfig,
+    timeout_ms: u32,
+) -> Option<Peer> needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let tls_server: tls.Server = tls.Tls.open_server(move server_config) catch {
+        _ => fail .TlsError { detail: "open_server failed" },
+    }
+    let res = try l.accept_starttls(tls_server, config, timeout_ms)
+    tls.Tls.close_server(move tls_server)
+    res?
+}
+
+/// Closes the PCEP TCP listener and releases its poller.
+pub fn Listener.close(move l: Listener) needs { std.sys.Net, std.sys.Poll } {
+    let Listener { fd, poller, .. } = move l
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}

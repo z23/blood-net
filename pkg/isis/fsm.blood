@@ -1,0 +1,553 @@
+/// Sans-I/O IS-IS Adjacency State Machines (`namespace net.isis`):
+/// - RFC 5303 Point-to-Point Three-Way Handshake FSM ([[Adjacency]])
+/// - ISO/IEC 10589 §8.4.5 Broadcast LAN Adjacency & Preemptive DIS Election ([[LanCircuit]], [[elect_dis]])
+namespace net.isis
+
+// ---------------------------------------------------------------------------
+// Shared Hello TLV extraction & validation helpers
+// ---------------------------------------------------------------------------
+
+/// Reason an inbound IIH PDU was rejected by an adjacency FSM.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum RejectReason {
+    ZeroHoldingTime,
+    DuplicateSystemId,
+    LevelMismatch,
+    AreaMismatch,
+    ProtocolMismatch,
+    MissingThreeWayTlv,
+    NeighborMismatch,
+}
+
+priv fn extract_areas(tlvs: Vec<Tlv>) -> Vec<AreaAddress> {
+    let out: Vec<AreaAddress> = []
+    for i in 0..tlvs.len() {
+        if tlvs[i] is .AreaAddresses(xs) {
+            for j in 0..xs.len() {
+                out.push(xs[j].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_protocols(tlvs: Vec<Tlv>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..tlvs.len() {
+        if tlvs[i] is .ProtocolsSupported(xs) {
+            for j in 0..xs.len() {
+                out.push(xs[j])
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_is_neighbors(tlvs: Vec<Tlv>) -> Vec<MacAddr> {
+    let out: Vec<MacAddr> = []
+    for i in 0..tlvs.len() {
+        if tlvs[i] is .IsNeighbors(xs) {
+            for j in 0..xs.len() {
+                out.push(xs[j])
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_p2p_three_way(tlvs: Vec<Tlv>) -> Option<P2pThreeWay> {
+    for i in 0..tlvs.len() {
+        if tlvs[i] is .P2pThreeWay(tw) {
+            return .Some(tw)
+        }
+    }
+    .None
+}
+
+priv fn areas_overlap(a: Vec<AreaAddress>, b: Vec<AreaAddress>) -> bool {
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            if a[i] == b[j] { return true }
+        }
+    }
+    false
+}
+
+priv fn intersect_protocols(local: Vec<u8>, remote: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..local.len() {
+        if remote.contains(local[i]) && !out.contains(local[i]) {
+            out.push(local[i])
+        }
+    }
+    out
+}
+
+priv fn negotiate_p2p_circuit_type(
+    local: CircuitType,
+    remote: CircuitType,
+    has_area_overlap: bool,
+) -> Result<CircuitType, RejectReason> {
+    match (local, remote) {
+        (.L1, .L2) | (.L2, .L1) => .Err(.LevelMismatch),
+        (.L1, .L1) | (.L1, .L1L2) | (.L1L2, .L1) => {
+            if has_area_overlap { .Ok(.L1) } else { .Err(.AreaMismatch) }
+        },
+        (.L2, .L2) | (.L2, .L1L2) | (.L1L2, .L2) => .Ok(.L2),
+        (.L1L2, .L1L2) => {
+            if has_area_overlap { .Ok(.L1L2) } else { .Ok(.L2) }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5303 Point-to-Point Three-Way Adjacency FSM
+// ---------------------------------------------------------------------------
+
+/// Local configuration for a Point-to-Point IS-IS circuit ([[Adjacency]]).
+@derive(std.Eq, std.Show)
+pub struct AdjacencyConfig {
+    pub local_system_id: SystemId,
+    pub local_extended_circuit_id: u32,
+    pub local_circuit_id: u8 = 1u8,
+    pub circuit_type: CircuitType = .L1L2,
+    pub areas: Vec<AreaAddress>,
+    pub protocols: Vec<u8>,
+    pub holding_time: u16 = 30u16,
+}
+
+/// Event emitted by [[Adjacency.on_p2p_hello]] or [[Adjacency.tick]].
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum AdjacencyEvent {
+    StateChanged { from: P2pThreeWayState, to: P2pThreeWayState },
+    Refreshed,
+    HoldTimerExpired,
+    Rejected(RejectReason),
+}
+
+/// Sans-I/O RFC 5303 Point-to-Point Three-Way Adjacency state machine.
+@derive(std.Eq, std.Show)
+pub struct Adjacency {
+    pub config: AdjacencyConfig,
+    pub state: P2pThreeWayState,
+    pub neighbor_system_id: Option<SystemId>,
+    pub neighbor_extended_circuit_id: Option<u32>,
+    pub neighbor_holding_time: u16,
+    pub remaining_hold_secs: u16,
+    pub negotiated_circuit_type: Option<CircuitType>,
+    pub negotiated_protocols: Vec<u8>,
+}
+
+/// Initializes a new RFC 5303 P2P [[Adjacency]] in `P2pThreeWayState.Down`.
+pub fn Adjacency.new(config: AdjacencyConfig) -> Adjacency {
+    Adjacency {
+        config: config.clone(),
+        state: .Down,
+        neighbor_system_id: .None,
+        neighbor_extended_circuit_id: .None,
+        neighbor_holding_time: 0u16,
+        remaining_hold_secs: 0u16,
+        negotiated_circuit_type: .None,
+        negotiated_protocols: [],
+    }
+}
+
+priv fn adjacency_reset_down(mut adj: Adjacency) {
+    adj.state = .Down
+    adj.neighbor_system_id = .None
+    adj.neighbor_extended_circuit_id = .None
+    adj.neighbor_holding_time = 0u16
+    adj.remaining_hold_secs = 0u16
+    adj.negotiated_circuit_type = .None
+    adj.negotiated_protocols.clear()
+}
+
+/// Processes an inbound [[P2pIih]] per ISO 10589 §8.2 and RFC 5303 §3.2 Table 1.
+pub fn Adjacency.on_p2p_hello(mut adj: Adjacency, hello: P2pIih) -> AdjacencyEvent {
+    if hello.holding_time == 0u16 {
+        return .Rejected(.ZeroHoldingTime)
+    }
+    if hello.source_id == adj.config.local_system_id {
+        return .Rejected(.DuplicateSystemId)
+    }
+
+    let remote_areas: Vec<AreaAddress> = extract_areas(hello.tlvs)
+    let has_area_overlap: bool = areas_overlap(adj.config.areas, remote_areas)
+    let negotiated_level: CircuitType = match negotiate_p2p_circuit_type(
+        adj.config.circuit_type,
+        hello.circuit_type,
+        has_area_overlap,
+    ) {
+        .Ok(lvl) => lvl,
+        .Err(reason) => return .Rejected(reason),
+    }
+
+    let remote_protos: Vec<u8> = extract_protocols(hello.tlvs)
+    let common_protos: Vec<u8> = intersect_protocols(adj.config.protocols, remote_protos)
+    if !adj.config.protocols.is_empty() && common_protos.is_empty() {
+        return .Rejected(.ProtocolMismatch)
+    }
+
+    let .Some(tw) = extract_p2p_three_way(hello.tlvs) else {
+        return .Rejected(.MissingThreeWayTlv)
+    }
+
+    // RFC 5303 §3.2: if Neighbor System ID or Neighbor Extended Local Circuit ID is present
+    // and does not match our local values, discard the PDU without mutating adjacency state.
+    if tw.neighbor_system_id is .Some(ns) && ns != adj.config.local_system_id {
+        return .Rejected(.NeighborMismatch)
+    }
+    if tw.neighbor_extended_local_circuit_id is .Some(ncid)
+        && ncid != adj.config.local_extended_circuit_id
+    {
+        return .Rejected(.NeighborMismatch)
+    }
+
+    let prev_state: P2pThreeWayState = adj.state
+
+    // If neighbor System ID or Extended Circuit ID changed while active, treat as a restart.
+    let effective_state: P2pThreeWayState = if prev_state != .Down {
+        if adj.neighbor_system_id != .Some(hello.source_id)
+            || adj.neighbor_extended_circuit_id != tw.extended_local_circuit_id
+        {
+            .Down
+        } else {
+            prev_state
+        }
+    } else {
+        .Down
+    }
+
+    // RFC 5303 §3.2 Table 1 state transitions (present neighbor fields already verified above).
+    let next_state: P2pThreeWayState = match (effective_state, tw.adj_state) {
+        (.Down, .Down) => .Initializing,
+        (.Down, .Initializing) => .Up,
+        (.Down, .Up) => .Down,
+        (.Initializing, .Down) => .Initializing,
+        (.Initializing, .Initializing) => .Up,
+        (.Initializing, .Up) => .Up,
+        (.Up, .Down) => .Initializing,
+        (.Up, .Initializing) => .Up,
+        (.Up, .Up) => .Up,
+    }
+
+    if next_state == .Down {
+        adjacency_reset_down(mut adj)
+    } else {
+        adj.state = next_state
+        adj.neighbor_system_id = .Some(hello.source_id)
+        adj.neighbor_extended_circuit_id = tw.extended_local_circuit_id
+        adj.neighbor_holding_time = hello.holding_time
+        adj.remaining_hold_secs = hello.holding_time
+        adj.negotiated_circuit_type = .Some(negotiated_level)
+        adj.negotiated_protocols = move common_protos
+    }
+
+    if next_state != prev_state {
+        .StateChanged { from: prev_state, to: next_state }
+    } else {
+        .Refreshed
+    }
+}
+
+/// Advances the adjacency holding timer by `elapsed_secs`, tearing down the adjacency on expiry.
+pub fn Adjacency.tick(mut adj: Adjacency, elapsed_secs: u16) -> Option<AdjacencyEvent> {
+    if adj.state == .Down || elapsed_secs == 0u16 {
+        return .None
+    }
+    if adj.remaining_hold_secs > elapsed_secs {
+        adj.remaining_hold_secs -= elapsed_secs
+        return .None
+    }
+    adjacency_reset_down(mut adj)
+    .Some(.HoldTimerExpired)
+}
+
+/// Builds an outbound RFC 5303 [[Pdu.P2pIih]] reflecting `adj`'s current three-way state.
+pub fn Adjacency.build_hello(adj: Adjacency) -> Pdu {
+    let tlvs: Vec<Tlv> = [
+        .AreaAddresses(adj.config.areas.clone()),
+        .ProtocolsSupported(adj.config.protocols.clone()),
+        .P2pThreeWay(P2pThreeWay {
+            adj_state: adj.state,
+            extended_local_circuit_id: .Some(adj.config.local_extended_circuit_id),
+            neighbor_system_id: adj.neighbor_system_id,
+            neighbor_extended_local_circuit_id: adj.neighbor_extended_circuit_id,
+        }),
+    ]
+    .P2pIih(P2pIih {
+        max_area_addresses: DEFAULT_MAX_AREA_ADDRESSES,
+        circuit_type: adj.config.circuit_type,
+        source_id: adj.config.local_system_id,
+        holding_time: adj.config.holding_time,
+        local_circuit_id: adj.config.local_circuit_id,
+        tlvs,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Broadcast LAN Adjacency & ISO 10589 §8.4.5 DIS Election
+// ---------------------------------------------------------------------------
+
+/// Candidate participating in ISO 10589 §8.4.5 Designated Intermediate System (DIS) election.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct DisCandidate {
+    pub system_id: SystemId,
+    pub pseudonode_id: u8,
+    pub snpa: MacAddr,
+    pub priority: u8,
+}
+
+/// Elects the ISO 10589 §8.4.5 Designated Intermediate System (DIS) from `candidates`:
+/// highest `priority` (`0..=127`; priority `0` remains eligible), breaking ties by highest
+/// unsigned 6-byte SNPA MAC address.
+pub fn elect_dis(candidates: [DisCandidate]) -> Option<DisCandidate> {
+    if candidates.is_empty() { return .None }
+    let best: DisCandidate = candidates[0]
+    for i in 1..candidates.len() {
+        let c: DisCandidate = candidates[i]
+        let c_prio: u8 = c.priority & 0x7fu8
+        let best_prio: u8 = best.priority & 0x7fu8
+        let beats: bool = if c_prio != best_prio {
+            c_prio > best_prio
+        } else {
+            MacAddr.cmp(c.snpa, best.snpa) == .Greater
+        }
+        if beats {
+            best = c
+        }
+    }
+    .Some(best)
+}
+
+/// State of a broadcast LAN neighbor adjacency.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum LanNeighborState {
+    Initializing,
+    Up,
+}
+
+/// Tracked neighbor on a broadcast LAN circuit.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct LanNeighbor {
+    pub system_id: SystemId,
+    pub snpa: MacAddr,
+    pub priority: u8,
+    pub advertised_lan_id: LanId,
+    pub state: LanNeighborState,
+    pub remaining_hold_secs: u16,
+}
+
+/// Configuration for a level-specific broadcast LAN circuit ([[LanCircuit]]).
+@derive(std.Eq, std.Show)
+pub struct LanConfig {
+    pub level: Level,
+    pub local_system_id: SystemId,
+    pub local_snpa: MacAddr,
+    pub local_priority: u8 = 64u8,
+    pub local_pseudonode_id: u8 = 1u8,
+    pub circuit_type: CircuitType = .L1L2,
+    pub areas: Vec<AreaAddress>,
+    pub protocols: Vec<u8>,
+    pub holding_time: u16 = 30u16,
+}
+
+/// Event emitted by [[LanCircuit.on_lan_hello]] or [[LanCircuit.tick]].
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum LanEvent {
+    NeighborInit { system_id: SystemId },
+    NeighborUp { system_id: SystemId },
+    NeighborExpired { system_id: SystemId },
+    DisChanged { old_dis: LanId, new_dis: LanId },
+    Refreshed,
+    Rejected(RejectReason),
+}
+
+/// Sans-I/O broadcast LAN adjacency table and preemptive ISO 10589 §8.4.5 DIS election engine.
+@derive(std.Eq, std.Show)
+pub struct LanCircuit {
+    pub config: LanConfig,
+    pub neighbors: Vec<LanNeighbor>,
+    pub designated_is: LanId,
+}
+
+/// Initializes a new broadcast [[LanCircuit]] with the local IS initially acting as DIS.
+pub fn LanCircuit.new(config: LanConfig) -> LanCircuit {
+    let self_dis: LanId = LanId.new(config.local_system_id, config.local_pseudonode_id)
+    LanCircuit { config: config.clone(), neighbors: [], designated_is: self_dis }
+}
+
+priv fn find_lan_neighbor_idx(nbrs: Vec<LanNeighbor>, sys_id: SystemId) -> Option<u64> {
+    for i in 0..nbrs.len() {
+        if nbrs[i].system_id == sys_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn recompute_lan_dis(mut c: LanCircuit) -> Option<LanEvent> {
+    let cands: Vec<DisCandidate> = [DisCandidate {
+        system_id: c.config.local_system_id,
+        pseudonode_id: c.config.local_pseudonode_id,
+        snpa: c.config.local_snpa,
+        priority: c.config.local_priority & 0x7fu8,
+    }]
+    for i in 0..c.neighbors.len() {
+        if c.neighbors[i].state == .Up {
+            let nbr: LanNeighbor = c.neighbors[i]
+            cands.push(DisCandidate {
+                system_id: nbr.system_id,
+                pseudonode_id: nbr.advertised_lan_id.pseudonode_id,
+                snpa: nbr.snpa,
+                priority: nbr.priority & 0x7fu8,
+            })
+        }
+    }
+    let .Some(winner) = elect_dis(cands.view_of()) else { return .None }
+    let next_dis: LanId = if winner.system_id == c.config.local_system_id {
+        LanId.new(c.config.local_system_id, c.config.local_pseudonode_id)
+    } else if find_lan_neighbor_idx(c.neighbors, winner.system_id) is .Some(idx) {
+        c.neighbors[idx].advertised_lan_id
+    } else {
+        LanId.new(winner.system_id, winner.pseudonode_id)
+    }
+    if next_dis != c.designated_is {
+        let old_dis: LanId = c.designated_is
+        c.designated_is = next_dis
+        return .Some(.DisChanged { old_dis, new_dis: next_dis })
+    }
+    .None
+}
+
+/// Processes an inbound LAN IIH (`level` indicates whether it arrived as L1 or L2 LAN IIH) from
+/// link-layer source `src_snpa`, updating neighbor state and running preemptive DIS election.
+pub fn LanCircuit.on_lan_hello(
+    mut c: LanCircuit,
+    level: Level,
+    src_snpa: MacAddr,
+    hello: LanIih,
+) -> Vec<LanEvent> {
+    if level != c.config.level || !hello.circuit_type.supports(c.config.level) {
+        return [.Rejected(.LevelMismatch)]
+    }
+    if hello.holding_time == 0u16 {
+        return [.Rejected(.ZeroHoldingTime)]
+    }
+    if hello.source_id == c.config.local_system_id {
+        return [.Rejected(.DuplicateSystemId)]
+    }
+    if c.config.level == .L1 {
+        let remote_areas: Vec<AreaAddress> = extract_areas(hello.tlvs)
+        if !areas_overlap(c.config.areas, remote_areas) {
+            return [.Rejected(.AreaMismatch)]
+        }
+    }
+    let remote_protos: Vec<u8> = extract_protocols(hello.tlvs)
+    let common_protos: Vec<u8> = intersect_protocols(c.config.protocols, remote_protos)
+    if !c.config.protocols.is_empty() && common_protos.is_empty() {
+        return [.Rejected(.ProtocolMismatch)]
+    }
+
+    let seen_macs: Vec<MacAddr> = extract_is_neighbors(hello.tlvs)
+    let peer_sees_us: bool = seen_macs.contains(c.config.local_snpa)
+    let next_nbr_state: LanNeighborState = if peer_sees_us { .Up } else { .Initializing }
+
+    let events: Vec<LanEvent> = []
+    let entry: LanNeighbor = LanNeighbor {
+        system_id: hello.source_id,
+        snpa: src_snpa,
+        priority: hello.priority & 0x7fu8,
+        advertised_lan_id: hello.lan_id,
+        state: next_nbr_state,
+        remaining_hold_secs: hello.holding_time,
+    }
+
+    if find_lan_neighbor_idx(c.neighbors, hello.source_id) is .Some(idx) {
+        let prev_state: LanNeighborState = c.neighbors[idx].state
+        c.neighbors[idx] = entry
+        if prev_state != next_nbr_state {
+            if next_nbr_state == .Up {
+                events.push(.NeighborUp { system_id: hello.source_id })
+            } else {
+                events.push(.NeighborInit { system_id: hello.source_id })
+            }
+        }
+    } else {
+        c.neighbors.push(entry)
+        if next_nbr_state == .Up {
+            events.push(.NeighborUp { system_id: hello.source_id })
+        } else {
+            events.push(.NeighborInit { system_id: hello.source_id })
+        }
+    }
+
+    if recompute_lan_dis(mut c) is .Some(dis_ev) {
+        events.push(dis_ev)
+    }
+    if events.is_empty() {
+        events.push(.Refreshed)
+    }
+    events
+}
+
+/// Advances all LAN neighbor holding timers by `elapsed_secs`, removing expired neighbors and
+/// re-electing the DIS if needed.
+pub fn LanCircuit.tick(mut c: LanCircuit, elapsed_secs: u16) -> Vec<LanEvent> {
+    let events: Vec<LanEvent> = []
+    if elapsed_secs == 0u16 { return events }
+    let kept: Vec<LanNeighbor> = Vec.with_capacity(c.neighbors.len())
+    for i in 0..c.neighbors.len() {
+        let nbr: LanNeighbor = c.neighbors[i]
+        if nbr.remaining_hold_secs > elapsed_secs {
+            kept.push(LanNeighbor {
+                system_id: nbr.system_id,
+                snpa: nbr.snpa,
+                priority: nbr.priority,
+                advertised_lan_id: nbr.advertised_lan_id,
+                state: nbr.state,
+                remaining_hold_secs: nbr.remaining_hold_secs - elapsed_secs,
+            })
+        } else {
+            events.push(.NeighborExpired { system_id: nbr.system_id })
+        }
+    }
+    c.neighbors = move kept
+    if recompute_lan_dis(mut c) is .Some(dis_ev) {
+        events.push(dis_ev)
+    }
+    events
+}
+
+/// Builds an outbound level-appropriate LAN IIH PDU listing all known neighbor SNPAs in TLV 6,
+/// chunked into at most [[MAX_IS_NEIGHBORS_PER_TLV]] (42) MACs per TLV per ISO/IEC 10589 §9.5.
+pub fn LanCircuit.build_hello(c: LanCircuit) -> Pdu {
+    let tlvs: Vec<Tlv> = [
+        .AreaAddresses(c.config.areas.clone()),
+        .ProtocolsSupported(c.config.protocols.clone()),
+    ]
+    let at: u64 = 0u64
+    while at < c.neighbors.len() {
+        let rem: u64 = c.neighbors.len() - at
+        let take: u64 = if rem > MAX_IS_NEIGHBORS_PER_TLV { MAX_IS_NEIGHBORS_PER_TLV } else { rem }
+        let chunk: Vec<MacAddr> = Vec.with_capacity(take)
+        for j in 0..take {
+            chunk.push(c.neighbors[at + j].snpa)
+        }
+        tlvs.push(.IsNeighbors(move chunk))
+        at += take
+    }
+    let iih: LanIih = LanIih {
+        max_area_addresses: DEFAULT_MAX_AREA_ADDRESSES,
+        circuit_type: c.config.circuit_type,
+        source_id: c.config.local_system_id,
+        holding_time: c.config.holding_time,
+        priority: c.config.local_priority & 0x7fu8,
+        lan_id: c.designated_is,
+        tlvs,
+    }
+    match c.config.level {
+        .L1 => .L1LanIih(move iih),
+        .L2 => .L2LanIih(move iih),
+    }
+}
