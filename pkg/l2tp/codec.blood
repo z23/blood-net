@@ -1,0 +1,525 @@
+/// L2TPv2 (RFC 2661 §3.1) and L2TPv3 (RFC 3931 §4.1.1 over IP protocol 115 & §4.1.2 over UDP)
+/// wire packet encoders and decoders (`namespace net.l2tp`).
+namespace net.l2tp
+
+/// Peeks the 4-bit L2TP version field (`VERSION_2` or `VERSION_3`) from a UDP/1701 datagram
+/// per RFC 3931 §4.1.2.1 coexistence rules.
+pub fn peek_udp_version(raw: [u8]) -> u8 fails { Error } {
+    if raw.len() < 2u64 { fail .Truncated }
+    let flags: u16 = std.bytes.load_u16_be(raw, 0u64)
+    let ver: u8 = (flags & FLAG_VERSION_MASK).to_u8()
+    if ver != VERSION_2 && ver != VERSION_3 {
+        fail .BadVersion { version: ver }
+    }
+    ver
+}
+
+// --- L2TPv2 Codecs (RFC 2661 §3.1) ---
+
+/// Encodes an L2TPv2 Control Packet (`T=1, L=1, S=1, O=0, P=0, Ver=2`, 12-byte header + AVPs).
+///
+/// An empty `pkt.avps` produces a 12-byte Zero-Length Body (ZLB) ACK.
+pub fn encode_v2_control(pkt: V2ControlPacket) -> Vec<u8> fails { Error } {
+    let avp_bytes: Vec<u8> = encode_avps(pkt.avps.view_of())?
+    let total_len: u64 = V2_CONTROL_HEADER_LEN + avp_bytes.len()
+    if total_len > 65_535u64 {
+        fail .BadLength { expected: 65_535u64, got: total_len }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    let flags: u16 = FLAG_TYPE | FLAG_LENGTH | FLAG_SEQUENCE | VERSION_2.to_u16()
+    out.push_u16_be(flags)
+    out.push_u16_be(total_len.to_u16())
+    out.push_u16_be(pkt.tunnel_id)
+    out.push_u16_be(pkt.session_id)
+    out.push_u16_be(pkt.ns)
+    out.push_u16_be(pkt.nr)
+    out.push_bytes(avp_bytes.view_of())
+    out.into_vec()
+}
+
+priv fn u16_slice_contains(haystack: [u16], needle: u16) -> bool {
+    for i in 0..haystack.len() {
+        if haystack[i] == needle { return true }
+    }
+    false
+}
+
+/// Encodes an L2TPv2 Control Packet while hiding every AVP whose attribute type appears in
+/// `hide_types` per RFC 2661 §4.3.
+///
+/// Automatically inserts `Avp.RandomVector(random_vector)` immediately before the first hidden
+/// AVP (unless a `RandomVector` AVP is already present earlier in `pkt.avps`).
+pub fn encode_v2_control_with_hidden(
+    pkt: V2ControlPacket,
+    secret: [u8],
+    random_vector: [u8],
+    hide_types: [u16],
+    padding: [u8],
+) -> Vec<u8> fails { Error } {
+    if secret.len() == 0u64 { fail .InvalidSecret }
+    if !hide_types.is_empty() && random_vector.len() == 0u64 {
+        fail .MissingRandomVector
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pkt.avps.len() * 16u64 + 32u64)
+    let rv_emitted: bool = false
+    let active_rv: Vec<u8> = copy_slice(random_vector, 0u64, random_vector.len())
+
+    for i in 0..pkt.avps.len() {
+        let avp: Avp = pkt.avps[i]
+        let atype: u16 = avp.attr_type()
+        let (vendor_id, is_already_hidden): (u16, bool) = match avp {
+            .Raw { vendor_id, hidden, .. } => (vendor_id, hidden),
+            _ => (VENDOR_IETF, false),
+        }
+        if avp is .RandomVector(rv) {
+            active_rv = rv.clone()
+            rv_emitted = true
+            push_avp(mut body, avp)?
+        } else if vendor_id == VENDOR_IETF && !is_already_hidden && u16_slice_contains(hide_types, atype) {
+            if !is_avp_hideable(atype) {
+                fail .NonHideableAvp { attr_type: atype }
+            }
+            if !rv_emitted {
+                push_avp(mut body, .RandomVector(active_rv.clone()))?
+                rv_emitted = true
+            }
+            let hwire: Vec<u8> = encode_hidden_avp(avp, secret, active_rv.view_of(), padding)?
+            body.push_bytes(hwire.view_of())
+        } else {
+            push_avp(mut body, avp)?
+        }
+    }
+
+    let avp_bytes: Vec<u8> = body.into_vec()
+    let total_len: u64 = V2_CONTROL_HEADER_LEN + avp_bytes.len()
+    if total_len > 65_535u64 {
+        fail .BadLength { expected: 65_535u64, got: total_len }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    let flags: u16 = FLAG_TYPE | FLAG_LENGTH | FLAG_SEQUENCE | VERSION_2.to_u16()
+    out.push_u16_be(flags)
+    out.push_u16_be(total_len.to_u16())
+    out.push_u16_be(pkt.tunnel_id)
+    out.push_u16_be(pkt.session_id)
+    out.push_u16_be(pkt.ns)
+    out.push_u16_be(pkt.nr)
+    out.push_bytes(avp_bytes.view_of())
+    out.into_vec()
+}
+
+/// Encodes an L2TPv2 Data Packet (`T=0, Ver=2`) with optional `Length`, `Ns`/`Nr`, `Offset`,
+/// `Priority`, and raw PPP frame payload.
+pub fn encode_v2_data(pkt: V2DataPacket) -> Vec<u8> fails { Error } {
+    let has_seq: bool = pkt.sequence is .Some(_)
+    let has_off: bool = pkt.offset_pad is .Some(_)
+    let off_len: u64 = match pkt.offset_pad {
+        .Some(pad) => {
+            if pad.len() > 65_535u64 {
+                fail .BadLength { expected: 65_535u64, got: pad.len() }
+            }
+            2u64 + pad.len()
+        },
+        .None => 0u64,
+    }
+    let hdr_len: u64 = V2_DATA_MIN_HEADER_LEN
+        + (if pkt.include_length { 2u64 } else { 0u64 })
+        + (if has_seq { 4u64 } else { 0u64 })
+        + off_len
+    let total_len: u64 = hdr_len + pkt.payload.len()
+    if pkt.include_length && total_len > 65_535u64 {
+        fail .BadLength { expected: 65_535u64, got: total_len }
+    }
+
+    let flags: u16 = VERSION_2.to_u16()
+        | (if pkt.include_length { FLAG_LENGTH } else { 0u16 })
+        | (if has_seq { FLAG_SEQUENCE } else { 0u16 })
+        | (if has_off { FLAG_OFFSET } else { 0u16 })
+        | (if pkt.priority { FLAG_PRIORITY } else { 0u16 })
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    out.push_u16_be(flags)
+    if pkt.include_length {
+        out.push_u16_be(total_len.to_u16())
+    }
+    out.push_u16_be(pkt.tunnel_id)
+    out.push_u16_be(pkt.session_id)
+    if pkt.sequence is .Some(seq) {
+        out.push_u16_be(seq.ns)
+        out.push_u16_be(seq.nr)
+    }
+    if pkt.offset_pad is .Some(pad) {
+        out.push_u16_be(pad.len().to_u16())
+        out.push_bytes(pad.view_of())
+    }
+    out.push_bytes(pkt.payload.view_of())
+    out.into_vec()
+}
+
+/// Encodes any L2TPv2 Control or Data packet.
+pub fn encode_v2_packet(pkt: V2Packet) -> Vec<u8> fails { Error } {
+    match pkt {
+        .Control(c) => encode_v2_control(c)?,
+        .Data(d) => encode_v2_data(d)?,
+    }
+}
+
+priv fn decode_v2_control_inner(
+    raw: [u8],
+    secret: Option<[u8]>,
+) -> V2ControlPacket fails { Error } {
+    if raw.len() < V2_CONTROL_HEADER_LEN { fail .Truncated }
+    let flags: u16 = std.bytes.load_u16_be(raw, 0u64)
+    let ver: u8 = (flags & FLAG_VERSION_MASK).to_u8()
+    if ver != VERSION_2 { fail .BadVersion { version: ver } }
+    if (flags & FLAG_TYPE) == 0u16 { fail .UnexpectedPacketType }
+    // RFC 2661 §3.1: Control messages MUST set L=1, S=1, O=0, P=0.
+    let must_set: u16 = FLAG_LENGTH | FLAG_SEQUENCE
+    let must_clear: u16 = FLAG_OFFSET | FLAG_PRIORITY
+    if (flags & must_set) != must_set || (flags & must_clear) != 0u16 {
+        fail .BadFlags { flags }
+    }
+    let length: u64 = std.bytes.load_u16_be(raw, 2u64).to_u64()
+    if length < V2_CONTROL_HEADER_LEN {
+        fail .BadLength { expected: V2_CONTROL_HEADER_LEN, got: length }
+    }
+    if length > raw.len() {
+        fail .Truncated
+    }
+    let tunnel_id: u16 = std.bytes.load_u16_be(raw, 4u64)
+    let session_id: u16 = std.bytes.load_u16_be(raw, 6u64)
+    let ns: u16 = std.bytes.load_u16_be(raw, 8u64)
+    let nr: u16 = std.bytes.load_u16_be(raw, 10u64)
+
+    let avp_slice: [u8] = raw[V2_CONTROL_HEADER_LEN..length]
+    let avps: Vec<Avp> = match secret {
+        .Some(sec) => decode_avps_with_secret(avp_slice, sec)?,
+        .None => decode_avps(avp_slice)?,
+    }
+    validate_control_message_type(avps.view_of())?
+    V2ControlPacket { tunnel_id, session_id, ns, nr, avps }
+}
+
+/// Decodes an L2TPv2 Control Packet without unhiding `H=1` AVPs.
+pub fn decode_v2_control(raw: [u8]) -> V2ControlPacket fails { Error } {
+    decode_v2_control_inner(raw, .None)?
+}
+
+/// Decodes an L2TPv2 Control Packet and automatically unhides any `H=1` AVPs using `secret`
+/// and the preceding `RandomVector (36)` AVP per RFC 2661 §4.3.
+pub fn decode_v2_control_with_secret(
+    raw: [u8],
+    secret: [u8],
+) -> V2ControlPacket fails { Error } {
+    if secret.len() == 0u64 { fail .InvalidSecret }
+    decode_v2_control_inner(raw, .Some(secret))?
+}
+
+/// Decodes an L2TPv2 Data Packet (`T=0, Ver=2`).
+pub fn decode_v2_data(raw: [u8]) -> V2DataPacket fails { Error } {
+    if raw.len() < V2_DATA_MIN_HEADER_LEN { fail .Truncated }
+    let flags: u16 = std.bytes.load_u16_be(raw, 0u64)
+    let ver: u8 = (flags & FLAG_VERSION_MASK).to_u8()
+    if ver != VERSION_2 { fail .BadVersion { version: ver } }
+    if (flags & FLAG_TYPE) != 0u16 { fail .UnexpectedPacketType }
+
+    let include_length: bool = (flags & FLAG_LENGTH) != 0u16
+    let has_seq: bool = (flags & FLAG_SEQUENCE) != 0u16
+    let has_off: bool = (flags & FLAG_OFFSET) != 0u16
+    let priority: bool = (flags & FLAG_PRIORITY) != 0u16
+
+    let pos: u64 = 2u64
+    let end: u64 = raw.len()
+    if include_length {
+        if raw.len() - pos < 2u64 { fail .Truncated }
+        let declared: u64 = std.bytes.load_u16_be(raw, pos).to_u64()
+        pos += 2u64
+        if declared > raw.len() { fail .Truncated }
+        end = declared
+    }
+    if end < pos || end - pos < 4u64 {
+        if include_length { fail .BadLength { expected: pos + 4u64, got: end } }
+        fail .Truncated
+    }
+    let tunnel_id: u16 = std.bytes.load_u16_be(raw, pos)
+    let session_id: u16 = std.bytes.load_u16_be(raw, pos + 2u64)
+    pos += 4u64
+
+    let sequence: Option<SequencePair> = if has_seq {
+        if end - pos < 4u64 {
+            if include_length { fail .BadLength { expected: pos + 4u64, got: end } }
+            fail .Truncated
+        }
+        let ns: u16 = std.bytes.load_u16_be(raw, pos)
+        let nr: u16 = std.bytes.load_u16_be(raw, pos + 2u64)
+        pos += 4u64
+        .Some(SequencePair { ns, nr })
+    } else {
+        .None
+    }
+
+    let offset_pad: Option<Vec<u8>> = if has_off {
+        if end - pos < 2u64 {
+            if include_length { fail .BadLength { expected: pos + 2u64, got: end } }
+            fail .Truncated
+        }
+        let off_size: u64 = std.bytes.load_u16_be(raw, pos).to_u64()
+        pos += 2u64
+        if off_size > end - pos {
+            if include_length { fail .BadLength { expected: pos + off_size, got: end } }
+            fail .Truncated
+        }
+        let pad: Vec<u8> = copy_slice(raw, pos, pos + off_size)
+        pos += off_size
+        .Some(move pad)
+    } else {
+        .None
+    }
+
+    V2DataPacket {
+        include_length,
+        priority,
+        tunnel_id,
+        session_id,
+        sequence,
+        offset_pad,
+        payload: copy_slice(raw, pos, end),
+    }
+}
+
+/// Decodes any L2TPv2 Control or Data packet (without unhiding `H=1` AVPs).
+pub fn decode_v2_packet(raw: [u8]) -> V2Packet fails { Error } {
+    if raw.len() < V2_DATA_MIN_HEADER_LEN { fail .Truncated }
+    let flags: u16 = std.bytes.load_u16_be(raw, 0u64)
+    let ver: u8 = (flags & FLAG_VERSION_MASK).to_u8()
+    if ver != VERSION_2 { fail .BadVersion { version: ver } }
+    if (flags & FLAG_TYPE) != 0u16 {
+        .Control(decode_v2_control(raw)?)
+    } else {
+        .Data(decode_v2_data(raw)?)
+    }
+}
+
+/// Decodes any L2TPv2 Control or Data packet, unhiding `H=1` AVPs in Control packets with `secret`.
+pub fn decode_v2_packet_with_secret(raw: [u8], secret: [u8]) -> V2Packet fails { Error } {
+    if secret.len() == 0u64 { fail .InvalidSecret }
+    if raw.len() < V2_DATA_MIN_HEADER_LEN { fail .Truncated }
+    let flags: u16 = std.bytes.load_u16_be(raw, 0u64)
+    let ver: u8 = (flags & FLAG_VERSION_MASK).to_u8()
+    if ver != VERSION_2 { fail .BadVersion { version: ver } }
+    if (flags & FLAG_TYPE) != 0u16 {
+        .Control(decode_v2_control_with_secret(raw, secret)?)
+    } else {
+        .Data(decode_v2_data(raw)?)
+    }
+}
+
+// --- L2TPv3 Common Helpers (RFC 3931 §3.2.1 & §4.1) ---
+
+priv fn validate_cookie_len(len: u64) fails { Error } {
+    if len != 0u64 && len != 4u64 && len != 8u64 {
+        fail .BadCookieLength { len }
+    }
+}
+
+priv fn push_v3_control_body(
+    mut out: std.bytes.Bytes,
+    pkt: V3ControlPacket,
+) fails { Error } {
+    let avp_bytes: Vec<u8> = encode_avps(pkt.avps.view_of())?
+    let ctrl_len: u64 = V3_CONTROL_HEADER_LEN + avp_bytes.len()
+    if ctrl_len > 65_535u64 {
+        fail .BadLength { expected: 65_535u64, got: ctrl_len }
+    }
+    let flags: u16 = FLAG_TYPE | FLAG_LENGTH | FLAG_SEQUENCE | VERSION_3.to_u16()
+    out.push_u16_be(flags)
+    out.push_u16_be(ctrl_len.to_u16())
+    out.push_u32_be(pkt.control_conn_id)
+    out.push_u16_be(pkt.ns)
+    out.push_u16_be(pkt.nr)
+    out.push_bytes(avp_bytes.view_of())
+}
+
+priv fn decode_v3_control_at(
+    raw: [u8],
+    offset: u64,
+    secret: Option<[u8]>,
+) -> V3ControlPacket fails { Error } {
+    if raw.len() < offset || raw.len() - offset < V3_CONTROL_HEADER_LEN {
+        fail .Truncated
+    }
+    let flags: u16 = std.bytes.load_u16_be(raw, offset)
+    let ver: u8 = (flags & FLAG_VERSION_MASK).to_u8()
+    if ver != VERSION_3 { fail .BadVersion { version: ver } }
+    if (flags & FLAG_TYPE) == 0u16 { fail .UnexpectedPacketType }
+    let must_set: u16 = FLAG_LENGTH | FLAG_SEQUENCE
+    if (flags & must_set) != must_set { fail .BadFlags { flags } }
+
+    let ctrl_len: u64 = std.bytes.load_u16_be(raw, offset + 2u64).to_u64()
+    if ctrl_len < V3_CONTROL_HEADER_LEN {
+        fail .BadLength { expected: V3_CONTROL_HEADER_LEN, got: ctrl_len }
+    }
+    if ctrl_len > raw.len() - offset {
+        fail .Truncated
+    }
+    let control_conn_id: u32 = std.bytes.load_u32_be(raw, offset + 4u64)
+    let ns: u16 = std.bytes.load_u16_be(raw, offset + 8u64)
+    let nr: u16 = std.bytes.load_u16_be(raw, offset + 10u64)
+    let avp_slice: [u8] = raw[offset + V3_CONTROL_HEADER_LEN..offset + ctrl_len]
+    let avps: Vec<Avp> = match secret {
+        .Some(sec) => decode_avps_with_secret(avp_slice, sec)?,
+        .None => decode_avps(avp_slice)?,
+    }
+    validate_control_message_type(avps.view_of())?
+    V3ControlPacket { control_conn_id, ns, nr, avps }
+}
+
+priv fn decode_v3_data_at(
+    raw: [u8],
+    sid_offset: u64,
+    fmt: V3SessionFormat,
+) -> V3DataPacket fails { Error } {
+    validate_cookie_len(fmt.cookie_len)?
+    if raw.len() < sid_offset || raw.len() - sid_offset < 4u64 {
+        fail .Truncated
+    }
+    let session_id: u32 = std.bytes.load_u32_be(raw, sid_offset)
+    if session_id == 0u32 { fail .ZeroSessionId }
+    let rem_after_sid: u64 = raw.len() - sid_offset - 4u64
+    if fmt.cookie_len > rem_after_sid || fmt.l2_sublayer_len > rem_after_sid - fmt.cookie_len {
+        fail .Truncated
+    }
+    let cookie_start: u64 = sid_offset + 4u64
+    let l2ss_start: u64 = cookie_start + fmt.cookie_len
+    let payload_start: u64 = l2ss_start + fmt.l2_sublayer_len
+    V3DataPacket {
+        session_id,
+        cookie: copy_slice(raw, cookie_start, l2ss_start),
+        l2_sublayer: copy_slice(raw, l2ss_start, payload_start),
+        payload: copy_slice(raw, payload_start, raw.len()),
+    }
+}
+
+// --- L2TPv3 Over UDP Codecs (RFC 3931 §4.1.2) ---
+
+/// Encodes an L2TPv3 Control Packet over UDP (RFC 3931 §3.2.1 / §4.1.2):
+/// 12-byte header (`T=1, L=1, S=1, Ver=3`, `Length`, `Control Connection ID`, `Ns`, `Nr`) + AVPs.
+pub fn encode_v3_udp_control(pkt: V3ControlPacket) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(V3_CONTROL_HEADER_LEN + pkt.avps.len() * 12u64)
+    push_v3_control_body(mut out, pkt)?
+    out.into_vec()
+}
+
+/// Encodes an L2TPv3 Data Packet over UDP (RFC 3931 §4.1.2.1):
+/// `flags(2: T=0, Ver=3) + reserved(2: 0) + session_id(4, != 0) + cookie + l2_sublayer + payload`.
+pub fn encode_v3_udp_data(pkt: V3DataPacket) -> Vec<u8> fails { Error } {
+    if pkt.session_id == 0u32 { fail .ZeroSessionId }
+    validate_cookie_len(pkt.cookie.len())?
+    let total: u64 = V3_UDP_DATA_MIN_HEADER_LEN
+        + pkt.cookie.len()
+        + pkt.l2_sublayer.len()
+        + pkt.payload.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u16_be(VERSION_3.to_u16())
+    out.push_u16_be(0u16)
+    out.push_u32_be(pkt.session_id)
+    out.push_bytes(pkt.cookie.view_of())
+    out.push_bytes(pkt.l2_sublayer.view_of())
+    out.push_bytes(pkt.payload.view_of())
+    out.into_vec()
+}
+
+/// Encodes any L2TPv3 Control or Data packet using RFC 3931 §4.1.2 UDP encapsulation.
+pub fn encode_v3_udp_packet(pkt: V3Packet) -> Vec<u8> fails { Error } {
+    match pkt {
+        .Control(c) => encode_v3_udp_control(c)?,
+        .Data(d) => encode_v3_udp_data(d)?,
+    }
+}
+
+/// Decodes an L2TPv3 Control or Data packet from RFC 3931 §4.1.2 UDP encapsulation.
+///
+/// Uses the leading `T` bit (bit 15) and `Ver == 3` (bits 3..0) to distinguish Control (`T=1`)
+/// from Data (`T=0`) per RFC 3931 §4.1.2.1.
+pub fn decode_v3_udp_packet(raw: [u8], fmt: V3SessionFormat) -> V3Packet fails { Error } {
+    if raw.len() < 4u64 { fail .Truncated }
+    let flags: u16 = std.bytes.load_u16_be(raw, 0u64)
+    let ver: u8 = (flags & FLAG_VERSION_MASK).to_u8()
+    if ver != VERSION_3 { fail .BadVersion { version: ver } }
+    if (flags & FLAG_TYPE) != 0u16 {
+        .Control(decode_v3_control_at(raw, 0u64, .None)?)
+    } else {
+        .Data(decode_v3_data_at(raw, 4u64, fmt)?)
+    }
+}
+
+/// Decodes an L2TPv3 Control packet over UDP and automatically unhides any `H=1` AVPs.
+pub fn decode_v3_udp_control_with_secret(
+    raw: [u8],
+    secret: [u8],
+) -> V3ControlPacket fails { Error } {
+    if secret.len() == 0u64 { fail .InvalidSecret }
+    decode_v3_control_at(raw, 0u64, .Some(secret))?
+}
+
+// --- L2TPv3 Over IP Codecs (IP Protocol 115, RFC 3931 §4.1.1) ---
+
+/// Encodes an L2TPv3 Control Packet over IP protocol 115 (RFC 3931 §4.1.1.2):
+/// 4-byte zero Session ID (`0x0000_0000`) + 12-byte Control Header (`Length` excludes the 4 zero
+/// bytes per §4.1.1.2) + AVPs.
+pub fn encode_v3_ip_control(pkt: V3ControlPacket) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(V3_IP_CONTROL_HEADER_LEN + pkt.avps.len() * 12u64)
+    out.push_u32_be(0u32)
+    push_v3_control_body(mut out, pkt)?
+    out.into_vec()
+}
+
+/// Encodes an L2TPv3 Data Packet over IP protocol 115 (RFC 3931 §4.1.1.1):
+/// non-zero `session_id(4)` + optional `cookie` (0/4/8B) + optional `l2_sublayer` + `payload`.
+pub fn encode_v3_ip_data(pkt: V3DataPacket) -> Vec<u8> fails { Error } {
+    if pkt.session_id == 0u32 { fail .ZeroSessionId }
+    validate_cookie_len(pkt.cookie.len())?
+    let total: u64 = V3_IP_DATA_MIN_HEADER_LEN
+        + pkt.cookie.len()
+        + pkt.l2_sublayer.len()
+        + pkt.payload.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_be(pkt.session_id)
+    out.push_bytes(pkt.cookie.view_of())
+    out.push_bytes(pkt.l2_sublayer.view_of())
+    out.push_bytes(pkt.payload.view_of())
+    out.into_vec()
+}
+
+/// Encodes any L2TPv3 Control or Data packet using RFC 3931 §4.1.1 IP encapsulation.
+pub fn encode_v3_ip_packet(pkt: V3Packet) -> Vec<u8> fails { Error } {
+    match pkt {
+        .Control(c) => encode_v3_ip_control(c)?,
+        .Data(d) => encode_v3_ip_data(d)?,
+    }
+}
+
+/// Decodes an L2TPv3 Control or Data packet from RFC 3931 §4.1.1 IP protocol 115 encapsulation.
+///
+/// Demultiplexes by the leading 32-bit Session ID: `0x0000_0000` indicates a Control packet
+/// (§4.1.1.2) followed by the 12-byte Control Header; any non-zero Session ID indicates a Data
+/// packet (§4.1.1.1).
+pub fn decode_v3_ip_packet(raw: [u8], fmt: V3SessionFormat) -> V3Packet fails { Error } {
+    if raw.len() < V3_IP_DATA_MIN_HEADER_LEN { fail .Truncated }
+    let sid: u32 = std.bytes.load_u32_be(raw, 0u64)
+    if sid == 0u32 {
+        .Control(decode_v3_control_at(raw, 4u64, .None)?)
+    } else {
+        .Data(decode_v3_data_at(raw, 0u64, fmt)?)
+    }
+}
+
+/// Decodes an L2TPv3 Control packet over IP protocol 115 and automatically unhides `H=1` AVPs.
+pub fn decode_v3_ip_control_with_secret(
+    raw: [u8],
+    secret: [u8],
+) -> V3ControlPacket fails { Error } {
+    if secret.len() == 0u64 { fail .InvalidSecret }
+    if raw.len() < V3_IP_CONTROL_HEADER_LEN { fail .Truncated }
+    if std.bytes.load_u32_be(raw, 0u64) != 0u32 { fail .UnexpectedPacketType }
+    decode_v3_control_at(raw, 4u64, .Some(secret))?
+}

@@ -1,0 +1,1423 @@
+/// Broadband Forum TR-069 CWMP HTTP transport client (`http.Client`), RFC 2617 / RFC 7616
+/// HTTP Digest & Basic authentication helpers, and server-side [[CwmpHandler]] dispatcher
+/// (`namespace net.tr069`).
+namespace net.tr069
+
+// --- HTTP Digest & Basic Authentication (RFC 2617 / RFC 7616) ---
+
+/// Supported HTTP Digest hash algorithms (RFC 2617 MD5 & RFC 7616 SHA-256).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum DigestAlgorithm {
+    Md5,
+    Md5Sess,
+    Sha256,
+    Sha256Sess,
+}
+
+/// Wire name for `alg` as sent in `algorithm=...`.
+pub fn DigestAlgorithm.as_str(alg: DigestAlgorithm) -> str {
+    match alg {
+        .Md5 => "MD5",
+        .Md5Sess => "MD5-sess",
+        .Sha256 => "SHA-256",
+        .Sha256Sess => "SHA-256-sess",
+    }
+}
+
+/// Parses an RFC 2617 / RFC 7616 Digest `algorithm` token (case-insensitive).
+pub fn DigestAlgorithm.parse(text: str) -> DigestAlgorithm fails { Error } {
+    let raw: [u8] = trim_ascii_bytes(text)
+    if ascii_eq_ignore_case(raw, b"md5") { return .Md5 }
+    if ascii_eq_ignore_case(raw, b"md5-sess") { return .Md5Sess }
+    if ascii_eq_ignore_case(raw, b"sha-256") { return .Sha256 }
+    if ascii_eq_ignore_case(raw, b"sha-256-sess") { return .Sha256Sess }
+    fail .Auth { detail: "unsupported Digest algorithm '${text}'" }
+}
+
+/// Parsed HTTP Digest challenge parameters from a `WWW-Authenticate: Digest ...` header.
+@derive(std.Eq, std.Show)
+pub struct DigestChallenge {
+    pub realm: str = "",
+    pub nonce: str = "",
+    pub opaque: Option<str> = .None,
+    pub qop: Option<str> = .None,
+    pub algorithm: DigestAlgorithm = .Md5,
+    pub stale: bool = false,
+    pub domain: Option<str> = .None,
+    pub charset: Option<str> = .None,
+}
+
+/// Parsed HTTP `WWW-Authenticate` challenge.
+@derive(std.Eq, std.Show)
+pub enum AuthChallenge {
+    Basic { realm: str },
+    Digest(DigestChallenge),
+}
+
+/// Username and redacted [[Secret]] password for HTTP Basic or Digest authentication.
+@derive(std.Eq, std.Show)
+pub struct DigestCredentials {
+    pub username: str = "",
+    pub password: Secret = Secret.empty(),
+}
+
+/// Zeroizes the embedded password bytes in `creds`.
+pub fn DigestCredentials.wipe(mut creds: DigestCredentials) {
+    creds.password.wipe()
+}
+
+/// Request-specific inputs to RFC 2617 / RFC 7616 Digest authorization calculation.
+@derive(std.Eq, std.Show)
+pub struct DigestRequest {
+    pub method: str = "GET",
+    pub uri: str = "/",
+    pub cnonce: str = "",
+    pub nc: u32 = 1u32,
+}
+
+priv struct AuthParam {
+    key: str,
+    value: str,
+}
+
+priv fn validate_no_crlf(text: str, label: str) fails { Error } {
+    let raw: [u8] = text
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b == '\r' || b == '\n' || b == 0u8 {
+            fail .Auth { detail: "invalid control character in Digest ${label}" }
+        }
+    }
+}
+
+priv fn escape_quoted_str(s: str) -> str {
+    let raw: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_one_auth_param(raw: [u8], mut pos: u64) -> AuthParam fails { Error } {
+    let n: u64 = raw.len()
+    let k_start: u64 = pos
+    while pos < n && raw[pos] != '=' && raw[pos] != ',' && !is_ascii_space(raw[pos]) {
+        pos += 1u64
+    }
+    let k_end: u64 = pos
+    if k_end == k_start {
+        fail .Auth { detail: "empty parameter name in auth header" }
+    }
+    while pos < n && is_ascii_space(raw[pos]) { pos += 1u64 }
+    if pos >= n || raw[pos] != '=' {
+        fail .Auth { detail: "missing '=' after auth parameter name" }
+    }
+    pos += 1u64
+    while pos < n && is_ascii_space(raw[pos]) { pos += 1u64 }
+    if pos >= n {
+        fail .Auth { detail: "missing auth parameter value" }
+    }
+    let key: str = std.text.from_utf8_slice(raw[k_start..k_end]) catch {
+        std.Malformed { .. } => fail .Auth { detail: "non-UTF-8 auth parameter name" }
+    }
+    let val: str = ""
+    if raw[pos] == '"' {
+        pos += 1u64
+        let vbuf: Vec<u8> = []
+        let closed: bool = false
+        while pos < n {
+            let b: u8 = raw[pos]
+            pos += 1u64
+            if b == '\\' {
+                if pos >= n {
+                    fail .Auth { detail: "truncated escape sequence in quoted auth parameter" }
+                }
+                vbuf.push(raw[pos])
+                pos += 1u64
+            } else if b == '"' {
+                closed = true
+                break
+            } else {
+                vbuf.push(b)
+            }
+        }
+        if !closed {
+            fail .Auth { detail: "unterminated quoted string in auth header" }
+        }
+        val = std.text.from_utf8_slice(vbuf.view_of()) catch {
+            std.Malformed { .. } => fail .Auth { detail: "non-UTF-8 quoted auth parameter value" }
+        }
+    } else {
+        let v_start: u64 = pos
+        while pos < n && raw[pos] != ',' && !is_ascii_space(raw[pos]) {
+            if raw[pos] == '"' || raw[pos] == '=' {
+                fail .Auth { detail: "unexpected character in unquoted auth parameter value" }
+            }
+            pos += 1u64
+        }
+        if pos == v_start {
+            fail .Auth { detail: "empty unquoted auth parameter value" }
+        }
+        val = std.text.from_utf8_slice(raw[v_start..pos]) catch {
+            std.Malformed { .. } => fail .Auth { detail: "non-UTF-8 auth parameter value" }
+        }
+    }
+    AuthParam { key, value: val }
+}
+
+priv fn peek_is_auth_param(raw: [u8], pos: u64) -> bool {
+    let n: u64 = raw.len()
+    let p: u64 = pos
+    while p < n && is_ascii_space(raw[p]) { p += 1u64 }
+    let start: u64 = p
+    while p < n && raw[p] != '=' && raw[p] != ',' && !is_ascii_space(raw[p]) {
+        p += 1u64
+    }
+    if p == start { return false }
+    while p < n && is_ascii_space(raw[p]) { p += 1u64 }
+    if p >= n || raw[p] != '=' { return false }
+    p += 1u64
+    while p < n && is_ascii_space(raw[p]) { p += 1u64 }
+    p < n && raw[p] != ',' && raw[p] != '='
+}
+
+priv fn parse_auth_params(raw: [u8]) -> Vec<AuthParam> fails { Error } {
+    let out: Vec<AuthParam> = []
+    let pos: u64 = 0u64
+    let n: u64 = raw.len()
+    while pos < n && is_ascii_space(raw[pos]) { pos += 1u64 }
+    while pos < n {
+        let p: AuthParam = parse_one_auth_param(raw, mut pos)?
+        out.push(move p)
+        while pos < n && is_ascii_space(raw[pos]) { pos += 1u64 }
+        if pos >= n { break }
+        if raw[pos] != ',' {
+            fail .Auth { detail: "missing ',' delimiter between auth parameters" }
+        }
+        while pos < n && (is_ascii_space(raw[pos]) || raw[pos] == ',') {
+            pos += 1u64
+        }
+    }
+    out
+}
+
+priv fn build_digest_challenge_from_params(params: [AuthParam]) -> DigestChallenge fails { Error } {
+    let realm: Option<str> = .None
+    let nonce: Option<str> = .None
+    let opaque: Option<str> = .None
+    let qop: Option<str> = .None
+    let algorithm: DigestAlgorithm = .Md5
+    let saw_alg: bool = false
+    let stale: bool = false
+    let domain: Option<str> = .None
+    let charset: Option<str> = .None
+
+    for i in 0..params.len() {
+        let k_raw: [u8] = params[i].key
+        let v: str = params[i].value
+        if ascii_eq_ignore_case(k_raw, b"realm") {
+            if realm is .Some(_) { fail .Auth { detail: "duplicate 'realm' parameter in Digest challenge" } }
+            realm = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k_raw, b"nonce") {
+            if nonce is .Some(_) { fail .Auth { detail: "duplicate 'nonce' parameter in Digest challenge" } }
+            nonce = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k_raw, b"opaque") {
+            if opaque is .Some(_) { fail .Auth { detail: "duplicate 'opaque' parameter in Digest challenge" } }
+            opaque = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k_raw, b"qop") {
+            if qop is .Some(_) { fail .Auth { detail: "duplicate 'qop' parameter in Digest challenge" } }
+            qop = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k_raw, b"algorithm") {
+            if saw_alg { fail .Auth { detail: "duplicate 'algorithm' parameter in Digest challenge" } }
+            algorithm = DigestAlgorithm.parse(v)?
+            saw_alg = true
+        } else if ascii_eq_ignore_case(k_raw, b"stale") {
+            stale = ascii_eq_ignore_case(trim_ascii_bytes(v), b"true")
+        } else if ascii_eq_ignore_case(k_raw, b"domain") {
+            domain = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k_raw, b"charset") {
+            charset = .Some(v.clone())
+        }
+    }
+
+    let .Some(realm_val) = realm else {
+        fail .Auth { detail: "Digest challenge missing required 'realm' parameter" }
+    }
+    let .Some(nonce_val) = nonce else {
+        fail .Auth { detail: "Digest challenge missing required 'nonce' parameter" }
+    }
+    DigestChallenge {
+        realm: realm_val,
+        nonce: nonce_val,
+        opaque,
+        qop,
+        algorithm,
+        stale,
+        domain,
+        charset,
+    }
+}
+
+/// Parses an RFC 2617 / RFC 7616 `WWW-Authenticate: Digest ...` challenge header value.
+pub fn parse_digest_challenge(header_value: str) -> DigestChallenge fails { Error } {
+    let trimmed: [u8] = trim_ascii_bytes(header_value)
+    if !bytes_starts_with_ignore_case(trimmed, b"digest") {
+        fail .Auth { detail: "WWW-Authenticate header is not a Digest challenge" }
+    }
+    if trimmed.len() <= 6u64 || !is_ascii_space(trimmed[6]) {
+        fail .Auth { detail: "malformed Digest challenge header" }
+    }
+    let params: Vec<AuthParam> = parse_auth_params(trimmed[7..trimmed.len()])?
+    build_digest_challenge_from_params(params.view_of())?
+}
+
+/// Parses one or more comma-separated HTTP `WWW-Authenticate` challenges (RFC 9110 §11.6.1),
+/// returning all supported Basic and Digest challenges found in header order.
+pub fn parse_www_authenticate_all(header_value: str) -> Vec<AuthChallenge> fails { Error } {
+    let raw: [u8] = trim_ascii_bytes(header_value)
+    if raw.is_empty() {
+        fail .Auth { detail: "empty WWW-Authenticate header" }
+    }
+    let out: Vec<AuthChallenge> = []
+    let pos: u64 = 0u64
+    let n: u64 = raw.len()
+    let saw_any_challenge: bool = false
+    let last_err: Option<Error> = .None
+
+    while pos < n {
+        while pos < n && (is_ascii_space(raw[pos]) || raw[pos] == ',') {
+            pos += 1u64
+        }
+        if pos >= n { break }
+
+        let s_start: u64 = pos
+        while pos < n && raw[pos] != ',' && raw[pos] != '=' && !is_ascii_space(raw[pos]) {
+            pos += 1u64
+        }
+        let s_end: u64 = pos
+        if s_end == s_start || (pos < n && raw[pos] == '=') {
+            fail .Auth { detail: "malformed scheme in WWW-Authenticate header" }
+        }
+        let scheme: [u8] = raw[s_start..s_end]
+        saw_any_challenge = true
+
+        while pos < n && is_ascii_space(raw[pos]) { pos += 1u64 }
+
+        let is_basic: bool = ascii_eq_ignore_case(scheme, b"basic")
+        let is_digest: bool = ascii_eq_ignore_case(scheme, b"digest")
+
+        let params: Vec<AuthParam> = []
+        if pos < n && raw[pos] == ',' {
+            pos += 1u64
+        } else if pos < n {
+            if !is_basic && !is_digest && !peek_is_auth_param(raw, pos) {
+                while pos < n && raw[pos] != ',' && !is_ascii_space(raw[pos]) {
+                    pos += 1u64
+                }
+                while pos < n && is_ascii_space(raw[pos]) { pos += 1u64 }
+                if pos < n {
+                    if raw[pos] != ',' {
+                        fail .Auth { detail: "missing ',' delimiter after auth challenge" }
+                    }
+                    pos += 1u64
+                }
+            } else {
+                loop {
+                    let p: AuthParam = parse_one_auth_param(raw, mut pos)?
+                    params.push(move p)
+                    while pos < n && is_ascii_space(raw[pos]) { pos += 1u64 }
+                    if pos >= n { break }
+                    if raw[pos] != ',' {
+                        fail .Auth { detail: "missing ',' delimiter between auth parameters" }
+                    }
+                    while pos < n && (is_ascii_space(raw[pos]) || raw[pos] == ',') {
+                        pos += 1u64
+                    }
+                    if pos >= n { break }
+                    if !peek_is_auth_param(raw, pos) {
+                        break
+                    }
+                }
+            }
+        }
+
+        if is_digest {
+            match try build_digest_challenge_from_params(params.view_of()) {
+                .Ok(dc) => out.push(.Digest(dc)),
+                .Err(e) => {
+                    last_err = .Some(e)
+                },
+            }
+        } else if is_basic {
+            let realm: str = ""
+            for i in 0..params.len() {
+                if ascii_eq_ignore_case(params[i].key, b"realm") {
+                    realm = params[i].value.clone()
+                }
+            }
+            out.push(.Basic { realm })
+        }
+    }
+
+    if !out.is_empty() {
+        return out
+    }
+    if last_err is .Some(e) {
+        fail e
+    }
+    if !saw_any_challenge {
+        fail .Auth { detail: "empty WWW-Authenticate header" }
+    }
+    fail .Auth { detail: "unsupported WWW-Authenticate scheme" }
+}
+
+priv fn pick_strongest_challenge(challenges: [AuthChallenge]) -> Option<AuthChallenge> {
+    let best: Option<AuthChallenge> = .None
+    for i in 0..challenges.len() {
+        match challenges[i] {
+            .Digest(dc) => {
+                if dc.algorithm is .Sha256 || dc.algorithm is .Sha256Sess {
+                    return .Some(.Digest(dc.clone()))
+                }
+                match best {
+                    .Some(.Digest(_)) => (),
+                    _ => { best = .Some(.Digest(dc.clone())) },
+                }
+            },
+            .Basic { realm } => {
+                if best is .None {
+                    best = .Some(.Basic { realm: realm.clone() })
+                }
+            },
+        }
+    }
+    best
+}
+
+/// Parses an HTTP `WWW-Authenticate` header (including comma-separated multi-challenge headers)
+/// into the strongest supported Basic or Digest [[AuthChallenge]].
+pub fn parse_www_authenticate(header_value: str) -> AuthChallenge fails { Error } {
+    let all: Vec<AuthChallenge> = parse_www_authenticate_all(header_value)?
+    let .Some(best) = pick_strongest_challenge(all.view_of()) else {
+        fail .Auth { detail: "unsupported WWW-Authenticate scheme" }
+    }
+    best
+}
+
+priv fn digest_hash_hex(alg: DigestAlgorithm, data: [u8]) -> str {
+    match alg {
+        .Md5 | .Md5Sess => {
+            let d: [u8; 16] = std.crypto.md5(data)
+            let hex: str = bytes_to_hex_lower(d)
+            std.crypto.Wipe.wipe_in_place(mut d)
+            hex
+        },
+        .Sha256 | .Sha256Sess => {
+            let d: [u8; 32] = std.crypto.sha256(data)
+            let hex: str = bytes_to_hex_lower(d)
+            std.crypto.Wipe.wipe_in_place(mut d)
+            hex
+        },
+    }
+}
+
+priv fn format_nc_hex(nc: u32) -> str {
+    let buf: [u8; 8] = [
+        HEX_LOWER[((nc >> 28u32) & 0x0Fu32).to_u64()],
+        HEX_LOWER[((nc >> 24u32) & 0x0Fu32).to_u64()],
+        HEX_LOWER[((nc >> 20u32) & 0x0Fu32).to_u64()],
+        HEX_LOWER[((nc >> 16u32) & 0x0Fu32).to_u64()],
+        HEX_LOWER[((nc >> 12u32) & 0x0Fu32).to_u64()],
+        HEX_LOWER[((nc >> 8u32) & 0x0Fu32).to_u64()],
+        HEX_LOWER[((nc >> 4u32) & 0x0Fu32).to_u64()],
+        HEX_LOWER[(nc & 0x0Fu32).to_u64()],
+    ]
+    std.text.from_utf8_slice(buf) catch {
+        std.Malformed { .. } => "00000001"
+    }
+}
+
+priv fn select_digest_qop(qop_opt: Option<str>) -> Option<str> fails { Error } {
+    let .Some(qop_list) = qop_opt else { return .None }
+    let raw: [u8] = qop_list
+    let start: u64 = 0u64
+    let n: u64 = raw.len()
+    while start <= n {
+        let end: u64 = start
+        while end < n && raw[end] != ',' {
+            end += 1u64
+        }
+        let tok: [u8] = trim_ascii_bytes(raw[start..end])
+        if ascii_eq_ignore_case(tok, b"auth") {
+            return .Some("auth")
+        }
+        if end >= n { break }
+        start = end + 1u64
+    }
+    fail .Auth { detail: "unsupported Digest qop '${qop_list}'; only 'auth' is supported" }
+}
+
+priv fn compute_digest_response_hex(
+    challenge: DigestChallenge,
+    creds: DigestCredentials,
+    req: DigestRequest,
+    selected_qop: Option<str>,
+    nc_hex: str,
+) -> str {
+    let a1_buf: Vec<u8> = []
+    a1_buf.push_bytes(creds.username)
+    a1_buf.push(':')
+    a1_buf.push_bytes(challenge.realm)
+    a1_buf.push(':')
+    a1_buf.push_bytes(creds.password.bytes())
+    let ha1: str = digest_hash_hex(challenge.algorithm, a1_buf.view_of())
+    std.crypto.Wipe.wipe_in_place(mut a1_buf)
+
+    if challenge.algorithm is .Md5Sess || challenge.algorithm is .Sha256Sess {
+        let sess_buf: Vec<u8> = []
+        sess_buf.push_bytes(ha1)
+        sess_buf.push(':')
+        sess_buf.push_bytes(challenge.nonce)
+        sess_buf.push(':')
+        sess_buf.push_bytes(req.cnonce)
+        std.text.zeroize(mut ha1)
+        ha1 = digest_hash_hex(challenge.algorithm, sess_buf.view_of())
+        std.crypto.Wipe.wipe_in_place(mut sess_buf)
+    }
+
+    let a2_buf: Vec<u8> = []
+    a2_buf.push_bytes(req.method)
+    a2_buf.push(':')
+    a2_buf.push_bytes(req.uri)
+    let ha2: str = digest_hash_hex(challenge.algorithm, a2_buf.view_of())
+    std.crypto.Wipe.wipe_in_place(mut a2_buf)
+
+    let resp_buf: Vec<u8> = []
+    resp_buf.push_bytes(ha1)
+    resp_buf.push(':')
+    resp_buf.push_bytes(challenge.nonce)
+    if selected_qop is .Some(q) {
+        resp_buf.push(':')
+        resp_buf.push_bytes(nc_hex)
+        resp_buf.push(':')
+        resp_buf.push_bytes(req.cnonce)
+        resp_buf.push(':')
+        resp_buf.push_bytes(q)
+    }
+    resp_buf.push(':')
+    resp_buf.push_bytes(ha2)
+    let digest_hex: str = digest_hash_hex(challenge.algorithm, resp_buf.view_of())
+
+    std.crypto.Wipe.wipe_in_place(mut resp_buf)
+    std.text.zeroize(mut ha1)
+    std.text.zeroize(mut ha2)
+    digest_hex
+}
+
+/// Builds an RFC 2617 / RFC 7616 `Authorization: Digest ...` header value, wiping all
+/// temporary password and HA1 buffers before returning.
+pub fn build_digest_authorization(
+    challenge: DigestChallenge,
+    creds: DigestCredentials,
+    req: DigestRequest,
+) -> str fails { Error } {
+    validate_no_crlf(creds.username, "username")?
+    validate_no_crlf(challenge.realm, "realm")?
+    validate_no_crlf(challenge.nonce, "nonce")?
+    validate_no_crlf(req.uri, "uri")?
+    validate_no_crlf(req.cnonce, "cnonce")?
+    if challenge.opaque is .Some(op) {
+        validate_no_crlf(op, "opaque")?
+    }
+
+    let selected_qop: Option<str> = select_digest_qop(challenge.qop)?
+    let needs_cnonce: bool = (selected_qop is .Some(_))
+        || (challenge.algorithm is .Md5Sess)
+        || (challenge.algorithm is .Sha256Sess)
+    if needs_cnonce && req.cnonce.is_empty() {
+        fail .Auth { detail: "Digest cnonce must not be empty when qop or -sess algorithm is used" }
+    }
+    if (selected_qop is .Some(_)) && req.nc == 0u32 {
+        fail .Auth { detail: "Digest nc must be >= 1 when qop is used" }
+    }
+
+    let nc_hex: str = format_nc_hex(req.nc)
+    let response_hex: str = compute_digest_response_hex(challenge, creds, req, selected_qop, nc_hex)
+
+    let out: str = "Digest username=\""
+    out.push(escape_quoted_str(creds.username))
+    out.push("\", realm=\"")
+    out.push(escape_quoted_str(challenge.realm))
+    out.push("\", nonce=\"")
+    out.push(escape_quoted_str(challenge.nonce))
+    out.push("\", uri=\"")
+    out.push(escape_quoted_str(req.uri))
+    out.push("\", algorithm=")
+    out.push(challenge.algorithm.as_str())
+    if selected_qop is .Some(q) {
+        out.push(", qop=")
+        out.push(q)
+        out.push(", nc=")
+        out.push(nc_hex)
+        out.push(", cnonce=\"")
+        out.push(escape_quoted_str(req.cnonce))
+        out.push("\"")
+    } else if (challenge.algorithm is .Md5Sess) || (challenge.algorithm is .Sha256Sess) {
+        out.push(", cnonce=\"")
+        out.push(escape_quoted_str(req.cnonce))
+        out.push("\"")
+    }
+    out.push(", response=\"")
+    out.push(response_hex)
+    out.push("\"")
+    if challenge.opaque is .Some(op) {
+        out.push(", opaque=\"")
+        out.push(escape_quoted_str(op))
+        out.push("\"")
+    }
+    out
+}
+
+priv fn is_ascii_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_valid_nc_hex(nc_str: str) -> bool {
+    let raw: [u8] = nc_str
+    if raw.len() != 8u64 { return false }
+    let any_nonzero: bool = false
+    for i in 0..8u64 {
+        let b: u8 = raw[i]
+        if !is_ascii_hex_digit(b) { return false }
+        if b != '0' { any_nonzero = true }
+    }
+    any_nonzero
+}
+
+/// Verifies an incoming `Authorization: Digest ...` header in constant time (`std.crypto.ct_eq`).
+pub fn verify_digest_authorization(
+    auth_header: str,
+    challenge: DigestChallenge,
+    creds: DigestCredentials,
+    req: DigestRequest,
+) -> bool fails { Error } {
+    let trimmed: [u8] = trim_ascii_bytes(auth_header)
+    if !bytes_starts_with_ignore_case(trimmed, b"digest") || trimmed.len() <= 6u64 || !is_ascii_space(trimmed[6]) {
+        return false
+    }
+    let params: Vec<AuthParam> = parse_auth_params(trimmed[7..trimmed.len()])?
+    let got_user: Option<str> = .None
+    let got_realm: Option<str> = .None
+    let got_nonce: Option<str> = .None
+    let got_uri: Option<str> = .None
+    let got_resp: Option<str> = .None
+    let got_qop: Option<str> = .None
+    let got_nc: Option<str> = .None
+    let got_cnonce: Option<str> = .None
+    let got_alg: Option<str> = .None
+    let got_opaque: Option<str> = .None
+
+    for i in 0..params.len() {
+        let k: [u8] = params[i].key
+        for j in 0..i {
+            if ascii_eq_ignore_case(params[j].key, k) {
+                return false
+            }
+        }
+        let v: str = params[i].value
+        if ascii_eq_ignore_case(k, b"username") {
+            if got_user is .Some(_) { return false }
+            got_user = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k, b"realm") {
+            if got_realm is .Some(_) { return false }
+            got_realm = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k, b"nonce") {
+            if got_nonce is .Some(_) { return false }
+            got_nonce = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k, b"uri") {
+            if got_uri is .Some(_) { return false }
+            got_uri = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k, b"response") {
+            if got_resp is .Some(_) { return false }
+            got_resp = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k, b"qop") {
+            if got_qop is .Some(_) { return false }
+            got_qop = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k, b"nc") {
+            if got_nc is .Some(_) { return false }
+            got_nc = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k, b"cnonce") {
+            if got_cnonce is .Some(_) { return false }
+            got_cnonce = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k, b"algorithm") {
+            if got_alg is .Some(_) { return false }
+            got_alg = .Some(v.clone())
+        } else if ascii_eq_ignore_case(k, b"opaque") {
+            if got_opaque is .Some(_) { return false }
+            got_opaque = .Some(v.clone())
+        }
+    }
+
+    let .Some(user_val) = got_user else { return false }
+    let .Some(realm_val) = got_realm else { return false }
+    let .Some(nonce_val) = got_nonce else { return false }
+    let .Some(uri_val) = got_uri else { return false }
+    let .Some(resp_val) = got_resp else { return false }
+
+    if user_val != creds.username || realm_val != challenge.realm || nonce_val != challenge.nonce || uri_val != req.uri {
+        return false
+    }
+    if got_alg is .Some(alg_str) {
+        let .Ok(parsed_alg) = (try DigestAlgorithm.parse(alg_str)) else {
+            return false
+        }
+        if parsed_alg != challenge.algorithm {
+            return false
+        }
+    }
+    if challenge.opaque is .Some(want_op) {
+        match got_opaque {
+            .Some(got_op) => {
+                if got_op != want_op { return false }
+            },
+            .None => return false,
+        }
+    }
+
+    let selected_qop: Option<str> = select_digest_qop(challenge.qop)?
+    let is_sess: bool = (challenge.algorithm is .Md5Sess) || (challenge.algorithm is .Sha256Sess)
+    let eff_cnonce: str = ""
+    let eff_nc: str = ""
+
+    match selected_qop {
+        .Some(q) => {
+            let .Some(q_val) = got_qop else { return false }
+            if !ascii_eq_ignore_case(q_val, q) { return false }
+            let .Some(cn_val) = got_cnonce else { return false }
+            if cn_val.is_empty() { return false }
+            let .Some(nc_val) = got_nc else { return false }
+            if !is_valid_nc_hex(nc_val) { return false }
+            if req.nc > 0u32 {
+                let want_nc: str = format_nc_hex(req.nc)
+                if !ascii_eq_ignore_case(nc_val, want_nc) { return false }
+            }
+            eff_cnonce = cn_val
+            eff_nc = nc_val
+        },
+        .None => {
+            if got_qop is .Some(_) { return false }
+            if is_sess {
+                let .Some(cn_val) = got_cnonce else { return false }
+                if cn_val.is_empty() { return false }
+                eff_cnonce = cn_val
+            }
+        },
+    }
+
+    let verify_req: DigestRequest = DigestRequest {
+        method: req.method.clone(),
+        uri: uri_val,
+        cnonce: eff_cnonce,
+        nc: req.nc,
+    }
+    let expected: str = compute_digest_response_hex(challenge, creds, verify_req, selected_qop, eff_nc)
+    let ok: bool = std.crypto.ct_eq(resp_val, expected)
+    std.text.zeroize(mut expected)
+    ok
+}
+
+/// Builds an HTTP `Authorization: Basic ...` header value from `creds`, rejecting `:` and control
+/// characters in `creds.username` per RFC 7617 §2 and wiping intermediate buffers.
+pub fn build_basic_authorization(creds: DigestCredentials) -> str fails { Error } {
+    let u_raw: [u8] = creds.username
+    for i in 0..u_raw.len() {
+        let b: u8 = u_raw[i]
+        if b == ':' || b == '\r' || b == '\n' || b == 0u8 {
+            fail .Auth { detail: "invalid character in Basic auth username" }
+        }
+    }
+    let raw: Vec<u8> = []
+    raw.push_bytes(creds.username)
+    raw.push(':')
+    raw.push_bytes(creds.password.bytes())
+    let b64: str = encode_base64(raw.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    let out: str = "Basic "
+    out.push(b64)
+    std.text.zeroize(mut b64)
+    out
+}
+
+priv fn generate_digest_cnonce() -> str needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64) catch {
+        std.os.Errno { code } =>
+            fail .Auth { detail: "CSPRNG failure generating Digest cnonce (errno ${code})" }
+    }
+    if raw.len() != 16u64 {
+        fail .Auth { detail: "CSPRNG returned short byte count for Digest cnonce" }
+    }
+    let hex: str = bytes_to_hex_lower(raw.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    hex
+}
+
+// --- CWMP HTTP Session Client (`http.Client`) ---
+
+priv const MAX_CWMP_COOKIES: u64 = 64u64
+priv const MAX_CWMP_COOKIE_HEADER_BYTES: u64 = 8_192u64
+
+/// Authentication mode for a CWMP ACS or Connection Request client.
+@derive(std.Eq, std.Show)
+pub enum CwmpAuth {
+    Basic(DigestCredentials),
+    Digest(DigestCredentials),
+}
+
+/// Zeroizes the embedded password bytes inside `auth`.
+pub fn CwmpAuth.wipe(mut auth: CwmpAuth) {
+    let prev: CwmpAuth = std.mem.replace<CwmpAuth>(
+        mut auth,
+        .Basic(DigestCredentials {}),
+    )
+    auth = match move prev {
+        .Basic(creds) => {
+            creds.wipe()
+            .Basic(creds)
+        },
+        .Digest(creds) => {
+            creds.wipe()
+            .Digest(creds)
+        },
+    }
+}
+
+/// One HTTP session cookie (`name=value`) persisted across CWMP POST turns.
+@derive(std.Eq, std.Show)
+pub struct CwmpCookie {
+    pub name: str,
+    pub value: str,
+    pub secure: bool = false,
+}
+
+/// Long-lived configuration for [[CwmpHttpClient]].
+@derive(std.Eq, std.Show)
+pub struct CwmpClientConfig {
+    pub acs_url: str,
+    pub auth: Option<CwmpAuth> = .None,
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default(),
+    pub max_response_bytes: u64 = 4_194_304u64,
+    /// Optional deterministic Digest `cnonce` override (for tests); `.None` generates a fresh
+    /// 16-byte (32-hex-char) CSPRNG `cnonce` per challenge.
+    pub cnonce: Option<str> = .None,
+}
+
+/// Zeroizes embedded authentication credentials inside `config`.
+pub fn CwmpClientConfig.wipe(mut config: CwmpClientConfig) {
+    let prev: Option<CwmpAuth> = std.mem.replace<Option<CwmpAuth>>(mut config.auth, .None)
+    if prev is .Some(auth) {
+        auth.wipe()
+    }
+    config.auth = .None
+}
+
+/// Result of one CWMP HTTP POST exchange.
+@derive(std.Eq, std.Show)
+pub enum CwmpHttpResponse {
+    /// HTTP 200 OK carrying a decoded SOAP/CWMP envelope.
+    Envelope(CwmpEnvelope),
+    /// HTTP 204 No Content (or empty HTTP 200) indicating turn termination / no more RPCs.
+    Empty,
+    /// HTTP 401 Unauthorized carrying the parsed `WWW-Authenticate` Basic/Digest challenge.
+    Unauthorized(AuthChallenge),
+    /// HTTP 500 carrying a decoded SOAP Fault envelope.
+    SoapFault { status: u16, envelope: CwmpEnvelope },
+}
+
+/// Reusable TR-069 CWMP HTTP session client over Blood's `http.Client` (testable with `http.Client.Stub`).
+///
+/// Tracks `Set-Cookie` -> `Cookie` state across multi-POST CWMP sessions and handles HTTP 200,
+/// HTTP 204, HTTP 401 Basic/Digest challenges, and HTTP 500 SOAP Faults.
+@derive(std.Eq, std.Show)
+pub struct CwmpHttpClient {
+    pub config: CwmpClientConfig,
+    pub cookies: Vec<CwmpCookie> = [],
+    pub digest_challenge: Option<DigestChallenge> = .None,
+    pub digest_nc: u32 = 0u32,
+    pub digest_cnonce: Option<str> = .None,
+}
+
+/// Creates a new [[CwmpHttpClient]] with empty cookie jar and default session state.
+pub fn CwmpHttpClient.new(move config: CwmpClientConfig) -> CwmpHttpClient {
+    CwmpHttpClient { config }
+}
+
+/// Clears all stored session cookies from `client`, zeroizing their values.
+pub fn CwmpHttpClient.clear_cookies(mut client: CwmpHttpClient) {
+    for i in 0..client.cookies.len() {
+        std.text.zeroize(mut client.cookies[i].value)
+    }
+    client.cookies.clear()
+}
+
+/// Zeroizes authentication credentials and session cookies held by `client`.
+pub fn CwmpHttpClient.wipe(mut client: CwmpHttpClient) {
+    client.config.wipe()
+    client.clear_cookies()
+    client.digest_challenge = .None
+    client.digest_nc = 0u32
+    client.digest_cnonce = .None
+}
+
+priv fn is_https_url(url: str) -> bool {
+    let trimmed: [u8] = trim_ascii_bytes(url)
+    bytes_starts_with_ignore_case(trimmed, b"https://")
+}
+
+/// Formats the current session cookies as an HTTP `Cookie` header value, omitting `Secure`
+/// cookies unless `acs_url` uses `https://`, or `.None` when no eligible cookies exist.
+pub fn CwmpHttpClient.cookie_header(client: CwmpHttpClient) -> Option<str> {
+    if client.cookies.is_empty() {
+        return .None
+    }
+    let allow_secure: bool = is_https_url(client.config.acs_url)
+    let out: str = ""
+    let emitted: u64 = 0u64
+    for i in 0..client.cookies.len() {
+        if client.cookies[i].secure && !allow_secure {
+            continue
+        }
+        if emitted > 0u64 { out.push("; ") }
+        out.push(client.cookies[i].name)
+        out.push("=")
+        out.push(client.cookies[i].value)
+        emitted += 1u64
+    }
+    if emitted == 0u64 { .None } else { .Some(out) }
+}
+
+priv fn extract_url_request_uri(url: str) -> str {
+    let raw: [u8] = url
+    // Strip #fragment first (RFC 3986 §3.5).
+    let end: u64 = 0u64
+    while end < raw.len() && raw[end] != '#' {
+        end += 1u64
+    }
+    let no_frag: [u8] = raw[0u64..end]
+    if no_frag.is_empty() { return "/" }
+
+    // Only recognize scheme:// BEFORE any '/', '?', or '#'.
+    let scheme_sep: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < no_frag.len() {
+        let b: u8 = no_frag[i]
+        if b == '/' || b == '?' {
+            break
+        }
+        if b == ':' && i + 2u64 < no_frag.len()
+            && no_frag[i + 1u64] == '/'
+            && no_frag[i + 2u64] == '/'
+        {
+            scheme_sep = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+
+    let path_slice: [u8] = match scheme_sep {
+        .Some(sep) => {
+            let start: u64 = sep + 3u64
+            while start < no_frag.len() && no_frag[start] != '/' && no_frag[start] != '?' {
+                start += 1u64
+            }
+            if start >= no_frag.len() { return "/" }
+            no_frag[start..no_frag.len()]
+        },
+        .None => no_frag,
+    }
+    if path_slice.is_empty() { return "/" }
+    let path_str: str = std.text.from_utf8_slice(path_slice) catch {
+        std.Malformed { .. } => return "/"
+    }
+    if path_slice[0u64] == '?' {
+        let out: str = "/"
+        out.push(path_str)
+        return out
+    }
+    path_str
+}
+
+priv fn is_valid_cookie_name(bytes: [u8]) -> bool {
+    if bytes.is_empty() { return false }
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b <= 0x20u8 || b >= 0x7Fu8 { return false }
+        if b == '(' || b == ')' || b == '<' || b == '>' || b == '@'
+            || b == ',' || b == ';' || b == ':' || b == '\\' || b == '"'
+            || b == '/' || b == '[' || b == ']' || b == '?' || b == '='
+            || b == '{' || b == '}'
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_cookie_value(bytes: [u8]) -> bool {
+    let inner: [u8] = if bytes.len() >= 2u64
+        && bytes[0u64] == '"'
+        && bytes[bytes.len() - 1u64] == '"'
+    {
+        bytes[1u64..bytes.len() - 1u64]
+    } else {
+        bytes
+    }
+    for i in 0..inner.len() {
+        let b: u8 = inner[i]
+        if b <= 0x20u8 || b >= 0x7Fu8 { return false }
+        if b == '"' || b == ',' || b == ';' || b == '\\' { return false }
+    }
+    true
+}
+
+priv fn parse_max_age_expires(val: [u8]) -> Option<bool> {
+    if val.is_empty() { return .None }
+    let start: u64 = 0u64
+    let is_neg: bool = false
+    if val[0u64] == '-' {
+        is_neg = true
+        start = 1u64
+    }
+    if start >= val.len() { return .None }
+    let all_zero: bool = true
+    for i in start..val.len() {
+        let b: u8 = val[i]
+        if b < '0' || b > '9' { return .None }
+        if b != '0' { all_zero = false }
+    }
+    .Some(is_neg || all_zero)
+}
+
+priv fn projected_cookie_header_len(
+    cookies: [CwmpCookie],
+    replace_idx: Option<u64>,
+    name_len: u64,
+    val_len: u64,
+) -> u64 {
+    let total: u64 = 0u64
+    let count: u64 = 0u64
+    for i in 0..cookies.len() {
+        let (nl, vl): (u64, u64) = match replace_idx {
+            .Some(idx) if idx == i => (name_len, val_len),
+            _ => (cookies[i].name.len(), cookies[i].value.len()),
+        }
+        if count > 0u64 { total = std.u64.saturating_add(total, 2u64) }
+        total = std.u64.saturating_add(total, std.u64.saturating_add(nl + 1u64, vl))
+        count += 1u64
+    }
+    if replace_idx is .None {
+        if count > 0u64 { total = std.u64.saturating_add(total, 2u64) }
+        total = std.u64.saturating_add(total, std.u64.saturating_add(name_len + 1u64, val_len))
+    }
+    total
+}
+
+priv fn ingest_set_cookie(mut cookies: Vec<CwmpCookie>, header_val: str) {
+    let raw: [u8] = header_val
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if b == '\r' || b == '\n' || b == 0u8 { return }
+    }
+    let semi: u64 = 0u64
+    while semi < raw.len() && raw[semi] != ';' {
+        semi += 1u64
+    }
+    let pair: [u8] = trim_ascii_bytes(raw[0..semi])
+    let eq: u64 = 0u64
+    while eq < pair.len() && pair[eq] != '=' {
+        eq += 1u64
+    }
+    if eq == 0u64 || eq >= pair.len() { return }
+    let name_bytes: [u8] = trim_ascii_bytes(pair[0..eq])
+    let val_bytes: [u8] = trim_ascii_bytes(pair[eq + 1u64..pair.len()])
+    if !is_valid_cookie_name(name_bytes) || !is_valid_cookie_value(val_bytes) {
+        return
+    }
+    let name: str = std.text.from_utf8_slice(name_bytes) catch {
+        std.Malformed { .. } => return
+    }
+    let value: str = std.text.from_utf8_slice(val_bytes) catch {
+        std.Malformed { .. } => return
+    }
+
+    let secure: bool = false
+    let expire: bool = false
+    let pos: u64 = semi
+    while pos < raw.len() {
+        if raw[pos] == ';' { pos += 1u64 }
+        let start: u64 = pos
+        while pos < raw.len() && raw[pos] != ';' {
+            pos += 1u64
+        }
+        let attr: [u8] = trim_ascii_bytes(raw[start..pos])
+        if attr.is_empty() { continue }
+        if ascii_eq_ignore_case(attr, b"secure") {
+            secure = true
+            continue
+        }
+        let aeq: u64 = 0u64
+        while aeq < attr.len() && attr[aeq] != '=' {
+            aeq += 1u64
+        }
+        if aeq < attr.len() {
+            let ak: [u8] = trim_ascii_bytes(attr[0..aeq])
+            let av: [u8] = trim_ascii_bytes(attr[aeq + 1u64..attr.len()])
+            if ascii_eq_ignore_case(ak, b"max-age") {
+                if parse_max_age_expires(av) is .Some(exp) {
+                    expire = exp
+                }
+            }
+        }
+    }
+
+    let existing_idx: Option<u64> = .None
+    for i in 0..cookies.len() {
+        if cookies[i].name == name {
+            existing_idx = .Some(i)
+            break
+        }
+    }
+
+    if expire {
+        if existing_idx is .Some(idx) {
+            std.text.zeroize(mut cookies[idx].value)
+            let kept: Vec<CwmpCookie> = Vec.with_capacity(cookies.len())
+            for i in 0..cookies.len() {
+                if i != idx {
+                    kept.push(cookies[i].clone())
+                }
+            }
+            cookies = move kept
+        }
+        return
+    }
+
+    if existing_idx is .None && cookies.len() >= MAX_CWMP_COOKIES {
+        return
+    }
+    let proj_len: u64 = projected_cookie_header_len(
+        cookies.view_of(),
+        existing_idx,
+        name.len(),
+        value.len(),
+    )
+    if proj_len > MAX_CWMP_COOKIE_HEADER_BYTES {
+        return
+    }
+
+    match existing_idx {
+        .Some(idx) => {
+            std.text.zeroize(mut cookies[idx].value)
+            cookies[idx].value = value
+            cookies[idx].secure = secure
+        },
+        .None => {
+            cookies.push(CwmpCookie { name, value, secure })
+        },
+    }
+}
+
+priv fn ingest_response_cookies(mut cookies: Vec<CwmpCookie>, headers: http.ClientHeaders) {
+    let set_cookies: Vec<str> = headers.get_all("Set-Cookie")
+    for i in 0..set_cookies.len() {
+        ingest_set_cookie(mut cookies, set_cookies[i])
+    }
+}
+
+priv fn select_www_authenticate(headers: http.ClientHeaders) -> AuthChallenge fails { Error } {
+    let all: Vec<str> = headers.get_all("WWW-Authenticate")
+    if all.is_empty() {
+        fail .Auth { detail: "HTTP 401 response missing WWW-Authenticate header" }
+    }
+    let collected: Vec<AuthChallenge> = []
+    for i in 0..all.len() {
+        let parsed = try parse_www_authenticate_all(all[i])
+        if parsed is .Ok(list) {
+            for j in 0..list.len() {
+                collected.push(list[j].clone())
+            }
+        }
+    }
+    if pick_strongest_challenge(collected.view_of()) is .Some(best) {
+        return best
+    }
+    parse_www_authenticate(all[0])?
+}
+
+priv fn format_http_client_err(err: http.ClientError) -> Error {
+    .Http { detail: err.describe() }
+}
+
+priv fn apply_cwmp_auth_header(
+    move req: http.ClientRequest,
+    mut client: CwmpHttpClient,
+    method: str,
+) -> http.ClientRequest needs { std.sys.Random } fails { Error } {
+    let r: http.ClientRequest = move req
+    match client.config.auth {
+        .None => (),
+        .Some(.Basic(creds)) => {
+            let hdr: str = build_basic_authorization(creds)?
+            r = r.with_header("Authorization", hdr) catch {
+                _ => {
+                    std.text.zeroize(mut hdr)
+                    fail .Auth { detail: "failed to attach Basic Authorization header" }
+                }
+            }
+            std.text.zeroize(mut hdr)
+        },
+        .Some(.Digest(creds)) => {
+            if client.digest_challenge is .Some(ch) {
+                client.digest_nc = std.u32.saturating_add(client.digest_nc, 1u32)
+                let active_cnonce: str = match client.config.cnonce {
+                    .Some(override_cn) => override_cn.clone(),
+                    .None => match client.digest_cnonce {
+                        .Some(existing) => existing.clone(),
+                        .None => {
+                            let fresh: str = generate_digest_cnonce()?
+                            client.digest_cnonce = .Some(fresh.clone())
+                            fresh
+                        },
+                    },
+                }
+                let dreq: DigestRequest = DigestRequest {
+                    method: method.clone(),
+                    uri: extract_url_request_uri(client.config.acs_url),
+                    cnonce: active_cnonce,
+                    nc: client.digest_nc,
+                }
+                let hdr: str = build_digest_authorization(ch, creds, dreq)?
+                r = r.with_header("Authorization", hdr) catch {
+                    _ => {
+                        std.text.zeroize(mut hdr)
+                        fail .Auth { detail: "failed to attach Digest Authorization header" }
+                    }
+                }
+                std.text.zeroize(mut hdr)
+            }
+        },
+    }
+    r
+}
+
+/// Sends one CWMP SOAP envelope (or empty POST for [[CwmpBody.Empty]]) over `http.Client`.
+///
+/// Updates stored session cookies from any `Set-Cookie` headers and handles HTTP 200, 204,
+/// 401 (Basic/Digest challenge), and 500 SOAP Fault responses.
+pub fn CwmpHttpClient.post_envelope(
+    mut client: CwmpHttpClient,
+    env: CwmpEnvelope,
+) -> CwmpHttpResponse needs { http.Client, std.sys.Random } fails { Error } {
+    let has_download_secret: bool = env.body is .Download { .. }
+    let xml_body: str = encode_cwmp_envelope(env)
+    let exec_res: Result<http.ClientResponse, Error> = try {
+        let req: http.ClientRequest = http.ClientRequest.post(client.config.acs_url)
+            .with_timeout(client.config.timeout)
+            .with_max_response_bytes(client.config.max_response_bytes)
+
+        if !xml_body.is_empty() {
+            req = req.with_header("Content-Type", "text/xml; charset=utf-8") catch {
+                _ => fail .Http { detail: "failed to set CWMP Content-Type header" }
+            }
+            req = req.with_header("SOAPAction", "\"\"") catch {
+                _ => fail .Http { detail: "failed to set CWMP SOAPAction header" }
+            }
+            req = req.with_text_body(xml_body)
+        }
+
+        if client.cookie_header() is .Some(cookie_val) {
+            req = req.with_header("Cookie", cookie_val) catch {
+                _ => fail .Http { detail: "failed to set CWMP Cookie header" }
+            }
+        }
+
+        req = apply_cwmp_auth_header(move req, mut client, "POST")?
+
+        http.Client.execute(req) catch {
+            e => fail format_http_client_err(e)
+        }
+    }
+    if has_download_secret {
+        std.text.zeroize(mut xml_body)
+    }
+    let resp: http.ClientResponse = exec_res?
+    ingest_response_cookies(mut client.cookies, resp.headers)
+
+    if resp.status == 204u16 {
+        return .Empty
+    }
+    if resp.status == 401u16 {
+        let ch: AuthChallenge = select_www_authenticate(resp.headers)?
+        if ch is .Digest(dc) {
+            client.digest_challenge = .Some(dc.clone())
+            client.digest_nc = 0u32
+            client.digest_cnonce = .None
+        }
+        return .Unauthorized(ch)
+    }
+    if resp.status == 200u16 {
+        let text: str = resp.text() catch { e => fail format_http_client_err(e) }
+        if trim_ascii_bytes(text).is_empty() {
+            return .Empty
+        }
+        let decoded: CwmpEnvelope = decode_cwmp_envelope(text)?
+        if decoded.is_empty() {
+            return .Empty
+        }
+        return .Envelope(decoded)
+    }
+    if resp.status == 500u16 {
+        let text: str = resp.text() catch { e => fail format_http_client_err(e) }
+        let decoded: CwmpEnvelope = decode_cwmp_envelope(text) catch {
+            _ => fail .Http { detail: "HTTP 500 response did not contain a valid CWMP SOAP Fault" }
+        }
+        return .SoapFault { status: 500u16, envelope: decoded }
+    }
+    fail .Http { detail: "unexpected CWMP HTTP status ${resp.status}" }
+}
+
+/// Sends an empty CWMP HTTP POST (terminating the CPE's request turn in a CWMP session).
+pub fn CwmpHttpClient.post_empty(
+    mut client: CwmpHttpClient,
+) -> CwmpHttpResponse needs { http.Client, std.sys.Random } fails { Error } {
+    client.post_envelope(CwmpEnvelope { body: .Empty })?
+}
+
+/// Sends `env` and automatically performs one RFC 2617 / RFC 7616 Digest retry if the ACS
+/// responds with HTTP 401 Unauthorized and `client.config.auth` is `.Some(.Digest(_))`.
+pub fn CwmpHttpClient.post_authenticated(
+    mut client: CwmpHttpClient,
+    env: CwmpEnvelope,
+) -> CwmpHttpResponse needs { http.Client, std.sys.Random } fails { Error } {
+    let first: CwmpHttpResponse = client.post_envelope(env)?
+    match first {
+        .Unauthorized(.Digest(_)) => {
+            if client.config.auth is .Some(.Digest(_)) {
+                return client.post_envelope(env)?
+            }
+            first
+        },
+        _ => first,
+    }
+}
+
+/// Configuration for sending a TR-069 ACS -> CPE HTTP Connection Request (`GET`).
+@derive(std.Eq, std.Show)
+pub struct ConnectionRequestConfig {
+    pub url: str,
+    pub auth: Option<CwmpAuth> = .None,
+    /// Optional deterministic Digest `cnonce` override (for tests); `.None` generates a fresh
+    /// 16-byte (32-hex-char) CSPRNG `cnonce`.
+    pub cnonce: Option<str> = .None,
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default(),
+    pub max_response_bytes: u64 = 65_536u64,
+}
+
+/// Zeroizes embedded authentication credentials inside `config`.
+pub fn ConnectionRequestConfig.wipe(mut config: ConnectionRequestConfig) {
+    let prev: Option<CwmpAuth> = std.mem.replace<Option<CwmpAuth>>(mut config.auth, .None)
+    if prev is .Some(auth) {
+        auth.wipe()
+    }
+    config.auth = .None
+}
+
+/// Sends a TR-069 Connection Request (`GET`) to a CPE's `ConnectionRequestURL`, automatically
+/// responding to an HTTP 401 Digest or Basic challenge when `config.auth` is provided.
+pub fn send_connection_request(
+    config: ConnectionRequestConfig,
+) -> u16 needs { http.Client, std.sys.Random } fails { Error } {
+    let req1: http.ClientRequest = http.ClientRequest.get(config.url)
+        .with_timeout(config.timeout)
+        .with_max_response_bytes(config.max_response_bytes)
+    if config.auth is .Some(.Basic(creds)) {
+        let hdr: str = build_basic_authorization(creds)?
+        req1 = req1.with_header("Authorization", hdr) catch {
+            _ => {
+                std.text.zeroize(mut hdr)
+                fail .Auth { detail: "failed to attach Basic Authorization header" }
+            }
+        }
+        std.text.zeroize(mut hdr)
+    }
+    let resp1: http.ClientResponse = http.Client.execute(req1) catch {
+        e => fail format_http_client_err(e)
+    }
+    if resp1.status != 401u16 {
+        return resp1.status
+    }
+    let .Some(.Digest(creds)) = config.auth else {
+        return 401u16
+    }
+    let ch: AuthChallenge = select_www_authenticate(resp1.headers)?
+    let .Digest(dc) = ch else {
+        return 401u16
+    }
+    let active_cnonce: str = match config.cnonce {
+        .Some(c) => c.clone(),
+        .None => generate_digest_cnonce()?,
+    }
+    let dreq: DigestRequest = DigestRequest {
+        method: "GET",
+        uri: extract_url_request_uri(config.url),
+        cnonce: active_cnonce,
+        nc: 1u32,
+    }
+    let auth_val: str = build_digest_authorization(dc, creds, dreq)?
+    let req2: http.ClientRequest = http.ClientRequest.get(config.url)
+        .with_timeout(config.timeout)
+        .with_max_response_bytes(config.max_response_bytes)
+    req2 = req2.with_header("Authorization", auth_val) catch {
+        _ => {
+            std.text.zeroize(mut auth_val)
+            fail .Auth { detail: "failed to attach Digest Authorization header" }
+        }
+    }
+    std.text.zeroize(mut auth_val)
+    let resp2: http.ClientResponse = http.Client.execute(req2) catch {
+        e => fail format_http_client_err(e)
+    }
+    resp2.status
+}
+
+// --- Server-Side CWMP Handler & Pure XML Dispatcher ---
+
+/// Reusable unopinionated CWMP SOAP envelope handler trait for ACS or CPE HTTP servers.
+pub trait CwmpHandler {
+    /// Processes one decoded [[CwmpEnvelope]] (including [[CwmpBody.Empty]] for empty POSTs).
+    /// Returning `.None` (or an `.Empty` envelope) signals HTTP 204 No Content.
+    fn handle_envelope(mut h: Self, env: CwmpEnvelope) -> Option<CwmpEnvelope> fails { Error };
+}
+
+/// Pure XML-in / XML-out CWMP dispatcher over any [[CwmpHandler]] implementation.
+///
+/// Decodes `xml_body` (mapping empty body to [[CwmpBody.Empty]]), invokes `h.handle_envelope`,
+/// and serializes any non-empty response envelope back to SOAP 1.1 XML (`.None` maps to HTTP 204).
+pub fn dispatch_cwmp_xml<H: CwmpHandler>(mut h: H, xml_body: str) -> Option<str> fails { Error } {
+    let req: CwmpEnvelope = decode_cwmp_envelope(xml_body)?
+    let reply: Option<CwmpEnvelope> = h.handle_envelope(req)?
+    match reply {
+        .None => .None,
+        .Some(out_env) => {
+            if out_env.is_empty() {
+                .None
+            } else {
+                .Some(encode_cwmp_envelope(out_env))
+            }
+        },
+    }
+}

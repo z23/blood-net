@@ -1,0 +1,157 @@
+/// Pure-Blood Layer-2 & link-control protocol codecs (`namespace net.l2`):
+///
+/// - `eth.blood`: Ethernet II / IEEE 802.3 LLC/SNAP, 802.1Q / 802.1ad QinQ VLAN tag stacking,
+///   `MacAddr`, EtherType constants, and IEEE 802.3 CRC-32 FCS.
+/// - `nd.blood`: ARP (RFC 826 / RFC 5227) and ICMPv6 Neighbor Discovery (RFC 4861 / RFC 8106)
+///   with overflow-safe `u64` IPv6 pseudo-header checksums.
+/// - `discovery.blood`: LLDP (IEEE 802.1AB) and Cisco Discovery Protocol v2 (CDP).
+/// - `control.blood`: LACP & Marker PDU (IEEE 802.1AX / 802.3ad) and STP/RSTP/MSTP BPDU
+///   (IEEE 802.1D / 802.1w / 802.1s / 802.1Q).
+/// - `security.blood`: EAPOL / IEEE 802.1X, inner EAP (RFC 3748), and MACsec SecTAG
+///   (IEEE 802.1AE).
+///
+/// Strictly pure `caps: []`, `deps: []`, zero FFI, zero `std.Unsafe`.
+namespace net.l2
+
+/// IPv6 Next Header value for ICMPv6 (RFC 4443 / RFC 8200).
+pub const ICMPV6_NEXT_HEADER: u8 = 58
+
+/// Error raised by `net.l2` encoders, decoders, and validators.
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    Truncated,
+    TrailingBytes { extra: u64 },
+    BadMacSyntax,
+    BadFcs { expected: u32, got: u32 },
+    TooManyVlanTags { max: u64 },
+    BadVlanId { got: u16 },
+    BadVlanPcp { got: u8 },
+    BadTpid { got: u16 },
+    BadFrameLength { declared: u16, available: u64 },
+    BadLength { expected: u64, got: u64 },
+    BadVersion { got: u8 },
+    BadSubtype { got: u8 },
+    BadType { got: u16 },
+    BadChecksum { expected: u16, got: u16 },
+    BadArpHardware { htype: u16, hlen: u8 },
+    BadArpProtocol { ptype: u16, plen: u8 },
+    BadArpOperation { got: u16 },
+    BadIcmpv6Code { got: u8 },
+    BadNdpOptionLength { opt_type: u8, units: u8 },
+    TooManyOptions { max: u64 },
+    BadLldpOrder { expected_type: u8, got_type: u8 },
+    MissingLldpEnd,
+    BadLldpTlv { tlv_type: u8, length: u16 },
+    BadCdpTlvLength { tlv_type: u16, length: u16 },
+    BadLacpTlv { expected_type: u8, got_type: u8, expected_len: u8, got_len: u8 },
+    BadBpduProtocol { got: u16 },
+    BadBpduType { version: u8, bpdu_type: u8 },
+    BadMstLength { got: u16 },
+    BadEapolType { got: u8 },
+    BadEapCode { got: u8 },
+    BadSecTagVersion,
+    BadSecTagFlags { tci_an: u8 },
+    BadSecTagShortLength { sl: u8 },
+    PayloadTooLarge { max: u64, got: u64 },
+    BadUtf8,
+}
+
+priv fn copy_slice(data: [u8], start: u64, end: u64) -> Vec<u8> requires start <= end && end <= data.len() {
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    for i in start..end { out.push(data[i]) }
+    out
+}
+
+priv fn capped_cap(requested: u64, remaining_bytes: u64, min_elem_bytes: u64) -> u64 {
+    let max_possible: u64 = if min_elem_bytes == 0u64 {
+        remaining_bytes
+    } else {
+        remaining_bytes / min_elem_bytes
+    }
+    if requested < max_possible { requested } else { max_possible }
+}
+
+priv fn decode_utf8(data: [u8], start: u64, end: u64) -> str fails { Error } {
+    if start > end || end > data.len() { fail .Truncated }
+    std.text.from_utf8_slice(data[start..end]) catch {
+        std.Malformed { .. } => fail .BadUtf8
+    }
+}
+
+priv fn read_ipv4_at(data: [u8], pos: u64) -> [u8; 4] fails { Error } {
+    if pos > data.len() || data.len() - pos < 4u64 { fail .Truncated }
+    [data[pos], data[pos + 1u64], data[pos + 2u64], data[pos + 3u64]]
+}
+
+priv fn read_ipv6_at(data: [u8], pos: u64) -> [u8; 16] fails { Error } {
+    if pos > data.len() || data.len() - pos < 16u64 { fail .Truncated }
+    [
+        data[pos], data[pos + 1u64], data[pos + 2u64], data[pos + 3u64],
+        data[pos + 4u64], data[pos + 5u64], data[pos + 6u64], data[pos + 7u64],
+        data[pos + 8u64], data[pos + 9u64], data[pos + 10u64], data[pos + 11u64],
+        data[pos + 12u64], data[pos + 13u64], data[pos + 14u64], data[pos + 15u64],
+    ]
+}
+
+priv fn checksum_acc_bytes(initial: u64, data: [u8]) -> u64 {
+    let acc: u64 = initial
+    let len: u64 = data.len()
+    let i: u64 = 0u64
+    while i + 1u64 < len {
+        let word: u64 = (data[i].to_u64() << 8u64) | data[i + 1u64].to_u64()
+        acc += word
+        i += 2u64
+    }
+    if i < len {
+        acc += data[i].to_u64() << 8u64
+    }
+    acc
+}
+
+priv fn checksum_fold_u64(acc: u64) -> u16 {
+    let s: u64 = acc
+    while s > 0xffffu64 {
+        s = (s & 0xffffu64) + (s >> 16u64)
+    }
+    (s ^ 0xffffu64).to_u16()
+}
+
+/// Computes the standard RFC 1071 one's-complement internet checksum over `data` using
+/// overflow-safe `u64` accumulation. Odd-length buffers are right-padded with one zero octet.
+pub fn rfc1071_checksum(data: [u8]) -> u16 {
+    checksum_fold_u64(checksum_acc_bytes(0u64, data))
+}
+
+/// Returns `true` iff `data` (including its checksum field) validates under RFC 1071.
+pub fn verify_rfc1071_checksum(data: [u8]) -> bool {
+    rfc1071_checksum(data) == 0u16
+}
+
+/// Computes the RFC 4443 §2.3 / RFC 8200 §8.1 ICMPv6 checksum over `payload` with the IPv6
+/// pseudo-header (`src`, `dst`, 32-bit `payload.len()`, `next_hdr = 58`) using overflow-safe
+/// `u64` accumulation.
+pub fn icmpv6_checksum(src: [u8; 16], dst: [u8; 16], payload: [u8]) -> u16 {
+    let acc: u64 = checksum_acc_bytes(0u64, src)
+    acc = checksum_acc_bytes(acc, dst)
+    let plen: u64 = payload.len() & 0xffff_ffffu64
+    acc += (plen >> 16u64) & 0xffffu64
+    acc += plen & 0xffffu64
+    acc += ICMPV6_NEXT_HEADER.to_u64()
+    acc = checksum_acc_bytes(acc, payload)
+    checksum_fold_u64(acc)
+}
+
+/// Returns `true` iff `packet` validates its RFC 4443 §2.3 ICMPv6 checksum against `src` and `dst`.
+pub fn verify_icmpv6_checksum(src: [u8; 16], dst: [u8; 16], packet: [u8]) -> bool {
+    if packet.len() < 4u64 { return false }
+    icmpv6_checksum(src, dst, packet) == 0u16
+}
+
+/// Computes the expected ICMPv6 checksum when bytes `[2..4]` of `packet` are zeroed.
+priv fn expected_icmpv6_with_zeroed(src: [u8; 16], dst: [u8; 16], packet: [u8]) -> u16 {
+    if packet.len() < 4u64 { return 0u16 }
+    let copy: Vec<u8> = copy_slice(packet, 0u64, packet.len())
+    copy[2] = 0u8
+    copy[3] = 0u8
+    icmpv6_checksum(src, dst, copy.view_of())
+}

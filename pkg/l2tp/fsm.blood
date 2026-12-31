@@ -1,0 +1,1510 @@
+/// Sans-I/O L2TPv2 (RFC 2661) Tunnel and Session finite state machines with 16-bit modular
+/// sequence numbering (§5.8), retransmit queue, ZLB ACK generation, Hello keepalive, and
+/// CHAP-like Challenge/Response tunnel authentication (§5.1.1) (`namespace net.l2tp`).
+namespace net.l2tp
+
+// --- RFC 2661 §5.8 16-Bit Modular Sequence Number Arithmetic ---
+
+/// Signed modular difference `(a - b)` wrapped to `i16` (positive when `a` is ahead of `b` by
+/// `< 32768`, negative when behind, `0` when equal).
+@overflow(wrap)
+pub fn seq_diff(a: u16, b: u16) -> i16 {
+    (a - b).to_i16()
+}
+
+/// Returns `true` if `a` strictly precedes `b` in 16-bit modular sequence space.
+pub fn seq_lt(a: u16, b: u16) -> bool {
+    seq_diff(a, b) < 0i16
+}
+
+/// Returns `true` if `a` precedes or equals `b` in 16-bit modular sequence space.
+pub fn seq_le(a: u16, b: u16) -> bool {
+    seq_diff(a, b) <= 0i16
+}
+
+/// Returns `(seq + 1) mod 65536`.
+@overflow(wrap)
+pub fn seq_next(seq: u16) -> u16 {
+    seq + 1u16
+}
+
+/// Returns `true` if `seq` falls within `[base, base + min(window, 32767))` modulo 65536.
+pub fn seq_in_window(seq: u16, base: u16, window: u16) -> bool {
+    let eff_win: u16 = if window > 32_767u16 { 32_767u16 } else { window }
+    let d: i16 = seq_diff(seq, base)
+    d >= 0i16 && d.to_u16() < eff_win
+}
+
+// --- Tunnel FSM Types ---
+
+/// Role of the local L2TPv2 tunnel endpoint.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum TunnelRole {
+    /// L2TP Access Concentrator (control connection initiator).
+    Lac,
+    /// L2TP Network Server (control connection responder).
+    Lns,
+}
+
+/// L2TPv2 Tunnel Control Connection FSM state (RFC 2661 §7.2).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum TunnelState {
+    Idle,
+    WaitCtlReply,
+    WaitCtlConn,
+    Established,
+    Closed,
+}
+
+/// Configuration for a [[TunnelMachine]]. Implements redacted `std.Show`.
+pub struct TunnelConfig {
+    pub role: TunnelRole,
+    /// Local non-zero 16-bit Tunnel ID assigned to this control connection.
+    pub local_tunnel_id: u16,
+    pub host_name: str = "blood-l2tp",
+    pub vendor_name: str = "blood-net",
+    pub firmware_revision: u16 = 0x0100u16,
+    pub framing_capabilities: u32 = FRAMING_ALL,
+    pub bearer_capabilities: u32 = BEARER_ALL,
+    pub receive_window_size: u16 = DEFAULT_RECEIVE_WINDOW,
+    /// Optional shared secret for RFC 2661 §5.1.1 Challenge auth and §4.3 AVP hiding.
+    pub secret: Option<SharedSecret> = .None,
+    /// Optional challenge bytes to send to the peer (`SCCRQ` for LAC, `SCCRP` for LNS).
+    pub local_challenge: Option<Vec<u8>> = .None,
+    /// When `true` and `secret` is `.Some`, live transport hides RFC-hideable AVPs (`VendorName`,
+    /// `PrivateGroupId`, `ProxyAuthenName`, `ProxyAuthenResponse`, `CallingNumber`, `CalledNumber`).
+    pub hide_avps: bool = false,
+    /// Idle interval before sending a `Hello` keepalive (`0` disables automatic Hello).
+    pub hello_interval_ms: u32 = 60_000u32,
+    /// Initial retransmission timeout in milliseconds (exponentially backed off up to 8s).
+    pub rto_initial_ms: u32 = 1000u32,
+    /// Maximum retransmission attempts before declaring the control channel dead.
+    pub max_retransmits: u8 = 5u8,
+}
+
+pub impl std.Show for TunnelConfig {
+    fn show(cfg: TunnelConfig, mut out: str) {
+        out.push("TunnelConfig { role: ")
+        std.Show.show(cfg.role, mut out)
+        out.push(", local_tunnel_id: ")
+        std.Show.show(cfg.local_tunnel_id, mut out)
+        out.push(", host_name: ")
+        std.Show.show(cfg.host_name, mut out)
+        out.push(", has_secret: ")
+        std.Show.show(cfg.secret is .Some(_), mut out)
+        out.push(", hide_avps: ")
+        std.Show.show(cfg.hide_avps, mut out)
+        out.push(" }")
+    }
+}
+
+priv fn clone_tunnel_config(cfg: TunnelConfig) -> TunnelConfig {
+    let sec: Option<SharedSecret> = match cfg.secret {
+        .Some(s) => .Some(s.clone_secret()),
+        .None => .None,
+    }
+    let ch: Option<Vec<u8>> = match cfg.local_challenge {
+        .Some(c) => .Some(c.clone()),
+        .None => .None,
+    }
+    TunnelConfig {
+        role: cfg.role,
+        local_tunnel_id: cfg.local_tunnel_id,
+        host_name: cfg.host_name.clone(),
+        vendor_name: cfg.vendor_name.clone(),
+        firmware_revision: cfg.firmware_revision,
+        framing_capabilities: cfg.framing_capabilities,
+        bearer_capabilities: cfg.bearer_capabilities,
+        receive_window_size: cfg.receive_window_size,
+        secret: move sec,
+        local_challenge: move ch,
+        hide_avps: cfg.hide_avps,
+        hello_interval_ms: cfg.hello_interval_ms,
+        rto_initial_ms: cfg.rto_initial_ms,
+        max_retransmits: cfg.max_retransmits,
+    }
+}
+
+/// An unacknowledged outbound control message held in the reliable delivery retransmit queue.
+@derive(std.Eq, std.Show)
+pub struct PendingControlPacket {
+    pub tunnel_id: u16,
+    pub session_id: u16,
+    pub ns: u16,
+    pub avps: Vec<Avp>,
+    pub retransmit_count: u8,
+    pub next_retry_ns: u64,
+}
+
+/// Event emitted by [[TunnelMachine]] transitions.
+@derive(std.Eq, std.Show)
+pub enum TunnelEvent {
+    None,
+    AckReceived { nr: u16 },
+    DuplicateIgnored { ns: u16 },
+    OutOfOrder { expected: u16, got: u16 },
+    Established { remote_tunnel_id: u16, peer_host_name: str },
+    HelloReceived,
+    SessionControl { session_id: u16, msg_type: ControlMessageType, avps: Vec<Avp> },
+    Closed { result_code: u16, error_code: u16, error_msg: str },
+    AuthFailed,
+    UnsupportedMandatoryAvp { vendor_id: u16, attr_type: u16 },
+    TimedOut,
+}
+
+/// Result of a single sans-I/O [[TunnelMachine]] step: packets to transmit + observed event.
+@derive(std.Eq, std.Show)
+pub struct TunnelStep {
+    pub outbound: Vec<V2ControlPacket>,
+    pub event: TunnelEvent,
+}
+
+/// Sans-I/O L2TPv2 Tunnel Control Connection FSM with reliable `Ns`/`Nr` sequencing, retransmit
+/// queue, ZLB ACKs, Hello keepalive, and Challenge/Response authentication.
+pub struct TunnelMachine {
+    pub role: TunnelRole,
+    pub state: TunnelState,
+    pub local_tunnel_id: u16,
+    pub remote_tunnel_id: u16,
+    pub local_host_name: str,
+    pub vendor_name: str,
+    pub firmware_revision: u16,
+    pub framing_capabilities: u32,
+    pub bearer_capabilities: u32,
+    pub local_rws: u16,
+    pub peer_rws: u16,
+    pub peer_host_name: str,
+    pub peer_vendor_name: str,
+    pub next_ns: u16,
+    pub expected_nr: u16,
+    pub peer_ack_nr: u16,
+    pub tx_queue: Vec<PendingControlPacket>,
+    priv secret: Option<SharedSecret>,
+    priv local_challenge: Option<Vec<u8>>,
+    pub hello_interval_ms: u32,
+    pub rto_initial_ms: u32,
+    pub max_retransmits: u8,
+    pub last_rx_ns: u64,
+    pub last_hello_tx_ns: u64,
+}
+
+pub impl std.Show for TunnelMachine {
+    fn show(t: TunnelMachine, mut out: str) {
+        out.push("TunnelMachine { role: ")
+        std.Show.show(t.role, mut out)
+        out.push(", state: ")
+        std.Show.show(t.state, mut out)
+        out.push(", local_tid: ")
+        std.Show.show(t.local_tunnel_id, mut out)
+        out.push(", remote_tid: ")
+        std.Show.show(t.remote_tunnel_id, mut out)
+        out.push(", next_ns: ")
+        std.Show.show(t.next_ns, mut out)
+        out.push(", expected_nr: ")
+        std.Show.show(t.expected_nr, mut out)
+        out.push(", in_flight: ")
+        std.Show.show(t.tx_queue.len(), mut out)
+        out.push(" }")
+    }
+}
+
+/// Creates a new [[TunnelMachine]] in `.Idle` state from `config`.
+pub fn TunnelMachine.new(config: TunnelConfig) -> TunnelMachine fails { Error } {
+    if config.local_tunnel_id == 0u16 {
+        fail .InvalidState { detail: "local_tunnel_id must be non-zero" }
+    }
+    if config.local_challenge is .Some(ch) {
+        if config.secret is .None {
+            fail .InvalidSecret
+        }
+        if ch.is_empty() {
+            fail .BadAvpLength { attr_type: AVP_CHALLENGE, len: 0u64 }
+        }
+    }
+    let eff_rws: u16 = if config.receive_window_size == 0u16 {
+        DEFAULT_RECEIVE_WINDOW
+    } else {
+        config.receive_window_size
+    }
+    let cfg: TunnelConfig = clone_tunnel_config(config)
+    TunnelMachine {
+        role: cfg.role,
+        state: .Idle,
+        local_tunnel_id: cfg.local_tunnel_id,
+        remote_tunnel_id: 0u16,
+        local_host_name: cfg.host_name,
+        vendor_name: cfg.vendor_name,
+        firmware_revision: cfg.firmware_revision,
+        framing_capabilities: cfg.framing_capabilities,
+        bearer_capabilities: cfg.bearer_capabilities,
+        local_rws: eff_rws,
+        peer_rws: DEFAULT_RECEIVE_WINDOW,
+        peer_host_name: "",
+        peer_vendor_name: "",
+        next_ns: 0u16,
+        expected_nr: 0u16,
+        peer_ack_nr: 0u16,
+        tx_queue: [],
+        secret: cfg.secret,
+        local_challenge: cfg.local_challenge,
+        hello_interval_ms: cfg.hello_interval_ms,
+        rto_initial_ms: if cfg.rto_initial_ms == 0u32 { 1000u32 } else { cfg.rto_initial_ms },
+        max_retransmits: cfg.max_retransmits,
+        last_rx_ns: 0u64,
+        last_hello_tx_ns: 0u64,
+    }
+}
+
+/// Sets or replaces the local challenge bytes sent during handshake (requires a configured secret).
+pub fn TunnelMachine.set_local_challenge(
+    mut t: TunnelMachine,
+    challenge: [u8],
+) fails { Error } {
+    if t.secret is .None { fail .InvalidSecret }
+    if challenge.len() == 0u64 {
+        fail .BadAvpLength { attr_type: AVP_CHALLENGE, len: 0u64 }
+    }
+    t.local_challenge = .Some(copy_slice(challenge, 0u64, challenge.len()))
+}
+
+/// Number of unacknowledged control packets currently in the retransmit queue.
+pub fn TunnelMachine.in_flight_count(t: TunnelMachine) -> u64 {
+    t.tx_queue.len()
+}
+
+priv const MAX_TX_QUEUE_LEN: u64 = 32_768u64
+
+/// Returns `true` if `t`'s peer receive window permits sending another control message.
+pub fn TunnelMachine.peer_window_available(t: TunnelMachine) -> bool {
+    let cap: u64 = if t.peer_rws.to_u64() < MAX_TX_QUEUE_LEN {
+        t.peer_rws.to_u64()
+    } else {
+        MAX_TX_QUEUE_LEN
+    }
+    t.tx_queue.len() < cap
+}
+
+/// Securely zeroizes the shared secret and challenge buffers held by `t`.
+pub fn TunnelMachine.wipe(mut t: TunnelMachine) {
+    match move t.secret {
+        .Some(s) => {
+            s.wipe()
+            t.secret = .None
+        },
+        .None => {
+            t.secret = .None
+        },
+    }
+    match move t.local_challenge {
+        .Some(ch) => {
+            std.crypto.Wipe.wipe_in_place(mut ch)
+            t.local_challenge = .None
+        },
+        .None => {
+            t.local_challenge = .None
+        },
+    }
+}
+
+priv fn rto_backoff_ns(rto_initial_ms: u32, retries: u8) -> u64 {
+    let shift: u64 = if retries > 4u8 { 4u64 } else { retries.to_u64() }
+    let mult: u64 = 1u64 << shift
+    let ms: u64 = std.u64.saturating_mul(rto_initial_ms.to_u64(), mult)
+    let capped_ms: u64 = if ms > 8_000u64 { 8_000u64 } else { ms }
+    capped_ms * 1_000_000u64
+}
+
+/// Builds a Zero-Length Body (ZLB) ACK carrying the current `(next_ns, expected_nr)`.
+pub fn TunnelMachine.zlb_ack(t: TunnelMachine) -> V2ControlPacket {
+    V2ControlPacket {
+        tunnel_id: t.remote_tunnel_id,
+        session_id: 0u16,
+        ns: t.next_ns,
+        nr: t.expected_nr,
+        avps: [],
+    }
+}
+
+priv fn queue_and_build_control(
+    mut t: TunnelMachine,
+    tunnel_id: u16,
+    session_id: u16,
+    move avps: Vec<Avp>,
+    now_ns: u64,
+) -> V2ControlPacket {
+    let ns: u16 = t.next_ns
+    let nr: u16 = t.expected_nr
+    t.next_ns = seq_next(ns)
+    let retry_at: u64 = std.u64.saturating_add(now_ns, rto_backoff_ns(t.rto_initial_ms, 0u8))
+    t.tx_queue.push(PendingControlPacket {
+        tunnel_id,
+        session_id,
+        ns,
+        avps: avps.clone(),
+        retransmit_count: 0u8,
+        next_retry_ns: retry_at,
+    })
+    V2ControlPacket { tunnel_id, session_id, ns, nr, avps }
+}
+
+priv fn prune_acked_packets(mut t: TunnelMachine, peer_nr: u16) {
+    if seq_lt(t.peer_ack_nr, peer_nr) && seq_le(peer_nr, t.next_ns) {
+        t.peer_ack_nr = peer_nr
+    }
+    let kept: Vec<PendingControlPacket> = Vec.with_capacity(t.tx_queue.len())
+    for i in 0..t.tx_queue.len() {
+        if !seq_lt(t.tx_queue[i].ns, t.peer_ack_nr) {
+            kept.push(t.tx_queue[i].clone())
+        }
+    }
+    t.tx_queue = move kept
+}
+
+priv fn build_stopccn_avps(
+    local_tunnel_id: u16,
+    result_code: u16,
+    error_code: u16,
+    error_msg: str,
+) -> Vec<Avp> {
+    [
+        .MessageType(.StopCcn),
+        .AssignedTunnelId(local_tunnel_id),
+        .ResultCode { result_code, error_code, error_msg: error_msg.clone() },
+    ]
+}
+
+/// Initiates an L2TPv2 tunnel handshake as LAC by emitting `SCCRQ` (`Idle -> WaitCtlReply`).
+pub fn TunnelMachine.initiate(
+    mut t: TunnelMachine,
+    now_ns: u64,
+) -> TunnelStep fails { Error } {
+    if !(t.role is .Lac) {
+        fail .InvalidState { detail: "only LAC role can initiate SCCRQ" }
+    }
+    if !(t.state is .Idle) {
+        fail .InvalidState { detail: "tunnel must be Idle to initiate SCCRQ" }
+    }
+    let avps: Vec<Avp> = [
+        .MessageType(.Sccrq),
+        .ProtocolVersion { version: PROTOCOL_VERSION_MAJOR, revision: PROTOCOL_VERSION_REVISION },
+        .HostName(t.local_host_name.clone()),
+        .FramingCapabilities(t.framing_capabilities),
+        .BearerCapabilities(t.bearer_capabilities),
+        .FirmwareRevision(t.firmware_revision),
+        .VendorName(t.vendor_name.clone()),
+        .AssignedTunnelId(t.local_tunnel_id),
+        .ReceiveWindowSize(t.local_rws),
+    ]
+    if t.local_challenge is .Some(ch) {
+        avps.push(.Challenge(ch.clone()))
+    }
+    let pkt: V2ControlPacket = queue_and_build_control(mut t, 0u16, 0u16, move avps, now_ns)
+    t.state = .WaitCtlReply
+    t.last_rx_ns = now_ns
+    t.last_hello_tx_ns = now_ns
+    TunnelStep { outbound: [move pkt], event: .None }
+}
+
+/// Sends a `Hello` keepalive control message on an `Established` tunnel.
+pub fn TunnelMachine.send_hello(
+    mut t: TunnelMachine,
+    now_ns: u64,
+) -> TunnelStep fails { Error } {
+    if !(t.state is .Established) {
+        fail .InvalidState { detail: "tunnel must be Established to send Hello" }
+    }
+    if !t.peer_window_available() {
+        fail .InvalidState { detail: "peer receive window is full" }
+    }
+    let pkt: V2ControlPacket = queue_and_build_control(
+        mut t,
+        t.remote_tunnel_id,
+        0u16,
+        [.MessageType(.Hello)],
+        now_ns,
+    )
+    t.last_hello_tx_ns = now_ns
+    TunnelStep { outbound: [move pkt], event: .None }
+}
+
+/// Queues and emits a session-level control message (`ICRQ`, `ICRP`, `ICCN`, `OCRQ`, `OCRP`,
+/// `OCCN`, `CDN`, `WEN`, `SLI`) over the tunnel's reliable control channel.
+pub fn TunnelMachine.send_session_control(
+    mut t: TunnelMachine,
+    remote_session_id: u16,
+    avps: [Avp],
+    now_ns: u64,
+) -> TunnelStep fails { Error } {
+    if !(t.state is .Established) {
+        fail .InvalidState { detail: "tunnel must be Established for session control" }
+    }
+    if !t.peer_window_available() {
+        fail .InvalidState { detail: "peer receive window is full" }
+    }
+    let owned: Vec<Avp> = [avps[i].clone() for i in 0..avps.len()]
+    let pkt: V2ControlPacket = queue_and_build_control(
+        mut t,
+        t.remote_tunnel_id,
+        remote_session_id,
+        move owned,
+        now_ns,
+    )
+    TunnelStep { outbound: [move pkt], event: .None }
+}
+
+/// Tears down the tunnel by emitting `StopCCN` and transitioning to `.Closed`.
+pub fn TunnelMachine.close_tunnel(
+    mut t: TunnelMachine,
+    result_code: u16,
+    error_code: u16,
+    error_msg: str,
+    now_ns: u64,
+) -> TunnelStep {
+    if t.state is .Closed {
+        return TunnelStep { outbound: [], event: .None }
+    }
+    let avps: Vec<Avp> = build_stopccn_avps(t.local_tunnel_id, result_code, error_code, error_msg)
+    let pkt: V2ControlPacket = queue_and_build_control(
+        mut t,
+        t.remote_tunnel_id,
+        0u16,
+        move avps,
+        now_ns,
+    )
+    t.state = .Closed
+    TunnelStep {
+        outbound: [move pkt],
+        event: .Closed { result_code, error_code, error_msg: error_msg.clone() },
+    }
+}
+
+priv fn handle_sccrq(
+    mut t: TunnelMachine,
+    avps: [Avp],
+    pkt_nr: u16,
+    now_ns: u64,
+) -> TunnelStep fails { Error } {
+    if !(t.role is .Lns) || !(t.state is .Idle) {
+        fail .InvalidState { detail: "unexpected SCCRQ for current role/state" }
+    }
+    // Validate all mandatory SCCRQ AVPs BEFORE mutating any tunnel state or sequence numbers.
+    let .Some(peer_tid) = find_assigned_tunnel_id(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_ASSIGNED_TUNNEL_ID }
+    }
+    if peer_tid == 0u16 { fail .BadAvpValue { attr_type: AVP_ASSIGNED_TUNNEL_ID } }
+    let .Some((ver, _rev)) = find_protocol_version(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_PROTOCOL_VERSION }
+    }
+    let .Some(peer_host) = find_host_name(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_HOST_NAME }
+    }
+    if find_framing_capabilities(avps) is .None {
+        fail .MissingMandatoryAvp { attr_type: AVP_FRAMING_CAPABILITIES }
+    }
+
+    t.last_rx_ns = now_ns
+    prune_acked_packets(mut t, pkt_nr)
+    t.expected_nr = seq_next(t.expected_nr)
+    t.remote_tunnel_id = peer_tid
+
+    if find_unsupported_mandatory_avp(avps) is .Some((vid, atype)) {
+        let stop_avps: Vec<Avp> = build_stopccn_avps(
+            t.local_tunnel_id,
+            STOP_RESULT_GENERAL_ERROR,
+            ERR_CODE_UNKNOWN_MANDATORY_AVP,
+            "unsupported mandatory AVP",
+        )
+        let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move stop_avps, now_ns)
+        t.state = .Closed
+        return TunnelStep {
+            outbound: [move pkt],
+            event: .UnsupportedMandatoryAvp { vendor_id: vid, attr_type: atype },
+        }
+    }
+
+    if ver != PROTOCOL_VERSION_MAJOR {
+        let stop_avps: Vec<Avp> = build_stopccn_avps(
+            t.local_tunnel_id,
+            STOP_RESULT_UNSUPPORTED_VERSION,
+            PROTOCOL_VERSION_MAJOR.to_u16(),
+            "unsupported protocol version",
+        )
+        let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move stop_avps, now_ns)
+        t.state = .Closed
+        return TunnelStep {
+            outbound: [move pkt],
+            event: .Closed {
+                result_code: STOP_RESULT_UNSUPPORTED_VERSION,
+                error_code: PROTOCOL_VERSION_MAJOR.to_u16(),
+                error_msg: "unsupported protocol version",
+            },
+        }
+    }
+
+    if find_receive_window_size(avps) is .Some(rws) {
+        if rws == 0u16 {
+            let stop_avps: Vec<Avp> = build_stopccn_avps(
+                t.local_tunnel_id,
+                STOP_RESULT_GENERAL_ERROR,
+                ERR_CODE_BAD_VALUE,
+                "receive window size must be non-zero",
+            )
+            let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move stop_avps, now_ns)
+            t.state = .Closed
+            return TunnelStep {
+                outbound: [move pkt],
+                event: .Closed {
+                    result_code: STOP_RESULT_GENERAL_ERROR,
+                    error_code: ERR_CODE_BAD_VALUE,
+                    error_msg: "receive window size must be non-zero",
+                },
+            }
+        }
+        t.peer_rws = rws
+    }
+    t.peer_host_name = peer_host
+    if find_vendor_name(avps) is .Some(vn) { t.peer_vendor_name = vn }
+
+    let reply_avps: Vec<Avp> = [
+        .MessageType(.Sccrp),
+        .ProtocolVersion { version: PROTOCOL_VERSION_MAJOR, revision: PROTOCOL_VERSION_REVISION },
+        .HostName(t.local_host_name.clone()),
+        .FramingCapabilities(t.framing_capabilities),
+        .BearerCapabilities(t.bearer_capabilities),
+        .FirmwareRevision(t.firmware_revision),
+        .VendorName(t.vendor_name.clone()),
+        .AssignedTunnelId(t.local_tunnel_id),
+        .ReceiveWindowSize(t.local_rws),
+    ]
+    // Answer peer's Challenge if present (RFC 2661 §5.1.1: ID byte = 2 for SCCRP).
+    if find_challenge(avps) is .Some(peer_ch) {
+        let .Some(sec) = t.secret else {
+            let stop_avps: Vec<Avp> = build_stopccn_avps(
+                t.local_tunnel_id,
+                STOP_RESULT_NOT_AUTHORIZED,
+                0u16,
+                "missing shared secret for challenge",
+            )
+            let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move stop_avps, now_ns)
+            t.state = .Closed
+            return TunnelStep { outbound: [move pkt], event: .AuthFailed }
+        }
+        let resp: [u8; 16] = compute_challenge_response(
+            ControlMessageType.Sccrp.to_auth_byte(),
+            sec.bytes(),
+            peer_ch.view_of(),
+        )
+        reply_avps.push(.ChallengeResponse(resp))
+    }
+    if t.local_challenge is .Some(ch) {
+        reply_avps.push(.Challenge(ch.clone()))
+    }
+    let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move reply_avps, now_ns)
+    t.state = .WaitCtlConn
+    TunnelStep { outbound: [move pkt], event: .None }
+}
+
+priv fn handle_sccrp(
+    mut t: TunnelMachine,
+    avps: [Avp],
+    pkt_nr: u16,
+    now_ns: u64,
+) -> TunnelStep fails { Error } {
+    if !(t.role is .Lac) || !(t.state is .WaitCtlReply) {
+        fail .InvalidState { detail: "unexpected SCCRP for current role/state" }
+    }
+    // Validate all mandatory SCCRP AVPs BEFORE mutating any tunnel state or sequence numbers.
+    let .Some(peer_tid) = find_assigned_tunnel_id(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_ASSIGNED_TUNNEL_ID }
+    }
+    if peer_tid == 0u16 { fail .BadAvpValue { attr_type: AVP_ASSIGNED_TUNNEL_ID } }
+    let .Some((ver, _rev)) = find_protocol_version(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_PROTOCOL_VERSION }
+    }
+    let .Some(peer_host) = find_host_name(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_HOST_NAME }
+    }
+    if find_framing_capabilities(avps) is .None {
+        fail .MissingMandatoryAvp { attr_type: AVP_FRAMING_CAPABILITIES }
+    }
+
+    t.last_rx_ns = now_ns
+    prune_acked_packets(mut t, pkt_nr)
+    t.expected_nr = seq_next(t.expected_nr)
+    t.remote_tunnel_id = peer_tid
+
+    if find_unsupported_mandatory_avp(avps) is .Some((vid, atype)) {
+        let stop_avps: Vec<Avp> = build_stopccn_avps(
+            t.local_tunnel_id,
+            STOP_RESULT_GENERAL_ERROR,
+            ERR_CODE_UNKNOWN_MANDATORY_AVP,
+            "unsupported mandatory AVP",
+        )
+        let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move stop_avps, now_ns)
+        t.state = .Closed
+        return TunnelStep {
+            outbound: [move pkt],
+            event: .UnsupportedMandatoryAvp { vendor_id: vid, attr_type: atype },
+        }
+    }
+
+    if ver != PROTOCOL_VERSION_MAJOR {
+        let stop_avps: Vec<Avp> = build_stopccn_avps(
+            t.local_tunnel_id,
+            STOP_RESULT_UNSUPPORTED_VERSION,
+            PROTOCOL_VERSION_MAJOR.to_u16(),
+            "unsupported protocol version",
+        )
+        let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move stop_avps, now_ns)
+        t.state = .Closed
+        return TunnelStep {
+            outbound: [move pkt],
+            event: .Closed {
+                result_code: STOP_RESULT_UNSUPPORTED_VERSION,
+                error_code: PROTOCOL_VERSION_MAJOR.to_u16(),
+                error_msg: "unsupported protocol version",
+            },
+        }
+    }
+
+    if find_receive_window_size(avps) is .Some(rws) {
+        if rws == 0u16 {
+            let stop_avps: Vec<Avp> = build_stopccn_avps(
+                t.local_tunnel_id,
+                STOP_RESULT_GENERAL_ERROR,
+                ERR_CODE_BAD_VALUE,
+                "receive window size must be non-zero",
+            )
+            let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move stop_avps, now_ns)
+            t.state = .Closed
+            return TunnelStep {
+                outbound: [move pkt],
+                event: .Closed {
+                    result_code: STOP_RESULT_GENERAL_ERROR,
+                    error_code: ERR_CODE_BAD_VALUE,
+                    error_msg: "receive window size must be non-zero",
+                },
+            }
+        }
+        t.peer_rws = rws
+    }
+
+    // Verify peer's ChallengeResponse if we challenged the LNS in SCCRQ.
+    if t.local_challenge is .Some(my_ch) {
+        let auth_ok: bool = match (t.secret, find_challenge_response(avps)) {
+            (.Some(sec), .Some(resp)) => verify_challenge_response(
+                ControlMessageType.Sccrp.to_auth_byte(),
+                sec.bytes(),
+                my_ch.view_of(),
+                resp,
+            ),
+            _ => false,
+        }
+        if !auth_ok {
+            let stop_avps: Vec<Avp> = build_stopccn_avps(
+                t.local_tunnel_id,
+                STOP_RESULT_NOT_AUTHORIZED,
+                0u16,
+                "challenge authentication failed",
+            )
+            let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move stop_avps, now_ns)
+            t.state = .Closed
+            return TunnelStep { outbound: [move pkt], event: .AuthFailed }
+        }
+    }
+
+    t.peer_host_name = peer_host
+    if find_vendor_name(avps) is .Some(vn) { t.peer_vendor_name = vn }
+
+    let scccn_avps: Vec<Avp> = [.MessageType(.Scccn)]
+    // Answer peer's Challenge if LNS challenged us in SCCRP (ID byte = 3 for SCCCN).
+    if find_challenge(avps) is .Some(peer_ch) {
+        let .Some(sec) = t.secret else {
+            let stop_avps: Vec<Avp> = build_stopccn_avps(
+                t.local_tunnel_id,
+                STOP_RESULT_NOT_AUTHORIZED,
+                0u16,
+                "missing shared secret for challenge",
+            )
+            let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move stop_avps, now_ns)
+            t.state = .Closed
+            return TunnelStep { outbound: [move pkt], event: .AuthFailed }
+        }
+        let resp: [u8; 16] = compute_challenge_response(
+            ControlMessageType.Scccn.to_auth_byte(),
+            sec.bytes(),
+            peer_ch.view_of(),
+        )
+        scccn_avps.push(.ChallengeResponse(resp))
+    }
+
+    let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move scccn_avps, now_ns)
+    t.state = .Established
+    t.last_hello_tx_ns = now_ns
+    TunnelStep {
+        outbound: [move pkt],
+        event: .Established {
+            remote_tunnel_id: t.remote_tunnel_id,
+            peer_host_name: t.peer_host_name.clone(),
+        },
+    }
+}
+
+priv fn handle_scccn(
+    mut t: TunnelMachine,
+    avps: [Avp],
+    pkt_nr: u16,
+    now_ns: u64,
+) -> TunnelStep fails { Error } {
+    if !(t.role is .Lns) || !(t.state is .WaitCtlConn) {
+        fail .InvalidState { detail: "unexpected SCCCN for current role/state" }
+    }
+    t.last_rx_ns = now_ns
+    prune_acked_packets(mut t, pkt_nr)
+    t.expected_nr = seq_next(t.expected_nr)
+
+    if find_unsupported_mandatory_avp(avps) is .Some((vid, atype)) {
+        let stop_avps: Vec<Avp> = build_stopccn_avps(
+            t.local_tunnel_id,
+            STOP_RESULT_GENERAL_ERROR,
+            ERR_CODE_UNKNOWN_MANDATORY_AVP,
+            "unsupported mandatory AVP",
+        )
+        let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move stop_avps, now_ns)
+        t.state = .Closed
+        return TunnelStep {
+            outbound: [move pkt],
+            event: .UnsupportedMandatoryAvp { vendor_id: vid, attr_type: atype },
+        }
+    }
+    if t.local_challenge is .Some(my_ch) {
+        let auth_ok: bool = match (t.secret, find_challenge_response(avps)) {
+            (.Some(sec), .Some(resp)) => verify_challenge_response(
+                ControlMessageType.Scccn.to_auth_byte(),
+                sec.bytes(),
+                my_ch.view_of(),
+                resp,
+            ),
+            _ => false,
+        }
+        if !auth_ok {
+            let stop_avps: Vec<Avp> = build_stopccn_avps(
+                t.local_tunnel_id,
+                STOP_RESULT_NOT_AUTHORIZED,
+                0u16,
+                "challenge authentication failed",
+            )
+            let pkt: V2ControlPacket = queue_and_build_control(mut t, t.remote_tunnel_id, 0u16, move stop_avps, now_ns)
+            t.state = .Closed
+            return TunnelStep { outbound: [move pkt], event: .AuthFailed }
+        }
+    }
+    t.state = .Established
+    t.last_hello_tx_ns = now_ns
+    let zlb: V2ControlPacket = t.zlb_ack()
+    TunnelStep {
+        outbound: [move zlb],
+        event: .Established {
+            remote_tunnel_id: t.remote_tunnel_id,
+            peer_host_name: t.peer_host_name.clone(),
+        },
+    }
+}
+
+priv fn session_msg_needs_immediate_zlb(m: ControlMessageType) -> bool {
+    match m {
+        .Iccn => true,
+        .Occn => true,
+        .Cdn => true,
+        .Wen => true,
+        .Sli => true,
+        _ => false,
+    }
+}
+
+/// Processes an inbound decoded [[V2ControlPacket]] (including ZLB ACKs), updating `Ns`/`Nr`,
+/// pruning acknowledged retransmits, enforcing authentication and state transitions, and returning
+/// any outbound replies or ZLB ACKs together with the resulting [[TunnelEvent]].
+pub fn TunnelMachine.on_control(
+    mut t: TunnelMachine,
+    pkt: V2ControlPacket,
+    now_ns: u64,
+) -> TunnelStep fails { Error } {
+    // Validate first-AVP MessageType requirement before touching any tunnel state.
+    let msg_type_opt: Option<ControlMessageType> = if pkt.is_zlb() {
+        .None
+    } else {
+        validate_control_message_type(pkt.avps.view_of())?
+        match pkt.avps[0u64] {
+            .MessageType(m) => .Some(m),
+            _ => fail .MissingMandatoryAvp { attr_type: AVP_MESSAGE_TYPE },
+        }
+    }
+
+    // While Idle, ONLY an LNS accepting an initial SCCRQ (tunnel_id == 0, Ns == 0) is valid.
+    // Any other packet (ZLB, non-SCCRQ, wrong tunnel_id, Ns != 0, or missing mandatory AVPs)
+    // is rejected with Err before mutating any state, sequence numbers, or peer IDs.
+    if t.state is .Idle {
+        if !(t.role is .Lns) {
+            fail .InvalidState { detail: "unexpected control packet while tunnel is Idle" }
+        }
+        let .Some(.Sccrq) = msg_type_opt else {
+            fail .InvalidState { detail: "only SCCRQ is valid while LNS is Idle" }
+        }
+        if pkt.tunnel_id != 0u16 {
+            fail .UnknownTunnelId { got: pkt.tunnel_id }
+        }
+        if pkt.ns != 0u16 {
+            fail .InvalidState { detail: "initial SCCRQ must have Ns == 0" }
+        }
+        return handle_sccrq(mut t, pkt.avps.view_of(), pkt.nr, now_ns)?
+    }
+
+    let is_lns_dup_sccrq: bool = (t.role is .Lns)
+        && (t.state is .WaitCtlConn)
+        && (msg_type_opt is .Some(.Sccrq))
+        && pkt.ns == 0u16
+
+    if is_lns_dup_sccrq {
+        if pkt.tunnel_id != 0u16 {
+            fail .UnknownTunnelId { got: pkt.tunnel_id }
+        }
+    } else if pkt.tunnel_id != t.local_tunnel_id {
+        fail .UnknownTunnelId { got: pkt.tunnel_id }
+    }
+
+    // ZLB ACK: never advances expected_nr and never triggers a reply ZLB.
+    if pkt.is_zlb() {
+        t.last_rx_ns = now_ns
+        prune_acked_packets(mut t, pkt.nr)
+        return TunnelStep { outbound: [], event: .AckReceived { nr: pkt.nr } }
+    }
+
+    let .Some(msg_type) = msg_type_opt else {
+        fail .MissingMandatoryAvp { attr_type: AVP_MESSAGE_TYPE }
+    }
+
+    // Duplicate control message (Ns < expected_nr): emit ZLB ACK with current Nr and ignore.
+    if seq_lt(pkt.ns, t.expected_nr) {
+        t.last_rx_ns = now_ns
+        prune_acked_packets(mut t, pkt.nr)
+        let out: Vec<V2ControlPacket> = if t.remote_tunnel_id != 0u16 {
+            [t.zlb_ack()]
+        } else {
+            []
+        }
+        return TunnelStep { outbound: move out, event: .DuplicateIgnored { ns: pkt.ns } }
+    }
+
+    // Out-of-order future message (Ns > expected_nr): do not advance expected_nr.
+    if pkt.ns != t.expected_nr {
+        t.last_rx_ns = now_ns
+        prune_acked_packets(mut t, pkt.nr)
+        let out: Vec<V2ControlPacket> = if t.remote_tunnel_id != 0u16 {
+            [t.zlb_ack()]
+        } else {
+            []
+        }
+        return TunnelStep {
+            outbound: move out,
+            event: .OutOfOrder { expected: t.expected_nr, got: pkt.ns },
+        }
+    }
+
+    if t.state is .Closed {
+        t.last_rx_ns = now_ns
+        prune_acked_packets(mut t, pkt.nr)
+        t.expected_nr = seq_next(t.expected_nr)
+        let out: Vec<V2ControlPacket> = if t.remote_tunnel_id != 0u16 {
+            [t.zlb_ack()]
+        } else {
+            []
+        }
+        return TunnelStep { outbound: move out, event: .None }
+    }
+
+    match msg_type {
+        .Sccrq => fail .InvalidState { detail: "unexpected SCCRQ for current role/state" },
+        .Sccrp => handle_sccrp(mut t, pkt.avps.view_of(), pkt.nr, now_ns)?,
+        .Scccn => handle_scccn(mut t, pkt.avps.view_of(), pkt.nr, now_ns)?,
+        .Hello => {
+            if !(t.state is .Established) {
+                fail .InvalidState { detail: "Hello received before tunnel Established" }
+            }
+            t.last_rx_ns = now_ns
+            prune_acked_packets(mut t, pkt.nr)
+            t.expected_nr = seq_next(t.expected_nr)
+            if find_unsupported_mandatory_avp(pkt.avps.view_of()) is .Some((vid, atype)) {
+                let stop_avps: Vec<Avp> = build_stopccn_avps(
+                    t.local_tunnel_id,
+                    STOP_RESULT_GENERAL_ERROR,
+                    ERR_CODE_UNKNOWN_MANDATORY_AVP,
+                    "unsupported mandatory AVP",
+                )
+                let stop_pkt: V2ControlPacket = queue_and_build_control(
+                    mut t,
+                    t.remote_tunnel_id,
+                    0u16,
+                    move stop_avps,
+                    now_ns,
+                )
+                t.state = .Closed
+                return TunnelStep {
+                    outbound: [move stop_pkt],
+                    event: .UnsupportedMandatoryAvp { vendor_id: vid, attr_type: atype },
+                }
+            }
+            let zlb: V2ControlPacket = t.zlb_ack()
+            TunnelStep { outbound: [move zlb], event: .HelloReceived }
+        },
+        .StopCcn => {
+            t.last_rx_ns = now_ns
+            prune_acked_packets(mut t, pkt.nr)
+            t.expected_nr = seq_next(t.expected_nr)
+            let (rc, ec, msg): (u16, u16, str) = match find_result_code(pkt.avps.view_of()) {
+                .Some(triple) => triple,
+                .None => (0u16, 0u16, ""),
+            }
+            if t.remote_tunnel_id == 0u16 {
+                if find_assigned_tunnel_id(pkt.avps.view_of()) is .Some(tid) && tid != 0u16 {
+                    t.remote_tunnel_id = tid
+                }
+            }
+            t.state = .Closed
+            t.tx_queue.clear()
+            let out: Vec<V2ControlPacket> = if t.remote_tunnel_id != 0u16 {
+                [t.zlb_ack()]
+            } else {
+                []
+            }
+            if find_unsupported_mandatory_avp(pkt.avps.view_of()) is .Some((vid, atype)) {
+                return TunnelStep {
+                    outbound: move out,
+                    event: .UnsupportedMandatoryAvp { vendor_id: vid, attr_type: atype },
+                }
+            }
+            TunnelStep {
+                outbound: move out,
+                event: .Closed { result_code: rc, error_code: ec, error_msg: msg },
+            }
+        },
+        .Icrq | .Icrp | .Iccn | .Ocrq | .Ocrp | .Occn | .Cdn | .Wen | .Sli => {
+            if !(t.state is .Established) {
+                fail .InvalidState { detail: "session control message received before tunnel Established" }
+            }
+            t.last_rx_ns = now_ns
+            prune_acked_packets(mut t, pkt.nr)
+            t.expected_nr = seq_next(t.expected_nr)
+            if (msg_type is .Wen || msg_type is .Sli) {
+                if find_unsupported_mandatory_avp(pkt.avps.view_of()) is .Some((vid, atype)) {
+                    let zlb: V2ControlPacket = t.zlb_ack()
+                    return TunnelStep {
+                        outbound: [move zlb],
+                        event: .UnsupportedMandatoryAvp { vendor_id: vid, attr_type: atype },
+                    }
+                }
+            }
+            let out: Vec<V2ControlPacket> = if session_msg_needs_immediate_zlb(msg_type) {
+                [t.zlb_ack()]
+            } else {
+                []
+            }
+            TunnelStep {
+                outbound: move out,
+                event: .SessionControl {
+                    session_id: pkt.session_id,
+                    msg_type,
+                    avps: pkt.avps.clone(),
+                },
+            }
+        },
+        _ => {
+            t.last_rx_ns = now_ns
+            prune_acked_packets(mut t, pkt.nr)
+            t.expected_nr = seq_next(t.expected_nr)
+            if find_unsupported_mandatory_avp(pkt.avps.view_of()) is .Some((vid, atype)) {
+                let stop_avps: Vec<Avp> = build_stopccn_avps(
+                    t.local_tunnel_id,
+                    STOP_RESULT_GENERAL_ERROR,
+                    ERR_CODE_UNKNOWN_MANDATORY_AVP,
+                    "unsupported mandatory AVP",
+                )
+                let stop_pkt: V2ControlPacket = queue_and_build_control(
+                    mut t,
+                    t.remote_tunnel_id,
+                    0u16,
+                    move stop_avps,
+                    now_ns,
+                )
+                t.state = .Closed
+                return TunnelStep {
+                    outbound: [move stop_pkt],
+                    event: .UnsupportedMandatoryAvp { vendor_id: vid, attr_type: atype },
+                }
+            }
+            let zlb: V2ControlPacket = t.zlb_ack()
+            TunnelStep { outbound: [move zlb], event: .None }
+        },
+    }
+}
+
+/// Drives periodic timers: retransmits overdue unacknowledged control packets (with exponential
+/// backoff up to 8s and closing on exhaustion) and emits `Hello` keepalives when idle.
+pub fn TunnelMachine.tick(mut t: TunnelMachine, now_ns: u64) -> TunnelStep {
+    if (t.state is .Closed) && t.tx_queue.is_empty() {
+        return TunnelStep { outbound: [], event: .None }
+    }
+    let outbound: Vec<V2ControlPacket> = []
+    for i in 0..t.tx_queue.len() {
+        if now_ns >= t.tx_queue[i].next_retry_ns {
+            if t.tx_queue[i].retransmit_count >= t.max_retransmits {
+                t.state = .Closed
+                t.tx_queue.clear()
+                return TunnelStep { outbound: [], event: .TimedOut }
+            }
+            t.tx_queue[i].retransmit_count += 1u8
+            let backoff: u64 = rto_backoff_ns(t.rto_initial_ms, t.tx_queue[i].retransmit_count)
+            t.tx_queue[i].next_retry_ns = std.u64.saturating_add(now_ns, backoff)
+            outbound.push(V2ControlPacket {
+                tunnel_id: t.tx_queue[i].tunnel_id,
+                session_id: t.tx_queue[i].session_id,
+                ns: t.tx_queue[i].ns,
+                nr: t.expected_nr,
+                avps: t.tx_queue[i].avps.clone(),
+            })
+        }
+    }
+    if outbound.is_empty() && (t.state is .Established) && t.hello_interval_ms > 0u32 && t.tx_queue.is_empty() {
+        let interval_ns: u64 = t.hello_interval_ms.to_u64() * 1_000_000u64
+        if now_ns >= std.u64.saturating_add(t.last_rx_ns, interval_ns)
+            && now_ns >= std.u64.saturating_add(t.last_hello_tx_ns, interval_ns)
+        {
+            let pkt: V2ControlPacket = queue_and_build_control(
+                mut t,
+                t.remote_tunnel_id,
+                0u16,
+                [.MessageType(.Hello)],
+                now_ns,
+            )
+            t.last_hello_tx_ns = now_ns
+            outbound.push(move pkt)
+        }
+    }
+    TunnelStep { outbound: move outbound, event: .None }
+}
+
+// --- Session Control FSM (RFC 2661 §7.4 - §7.5) ---
+
+/// L2TPv2 Session FSM state.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SessionState {
+    Idle,
+    WaitReply,
+    WaitConnect,
+    Established,
+    Closed,
+}
+
+/// Direction of an L2TPv2 call/session.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum SessionDirection {
+    /// Incoming Call initiated by LAC (`ICRQ -> ICRP -> ICCN`).
+    Incoming,
+    /// Outgoing Call initiated by LNS (`OCRQ -> OCRP -> OCCN`).
+    Outgoing,
+}
+
+/// Configuration for a [[SessionMachine]].
+@derive(std.Eq, std.Show)
+pub struct SessionConfig {
+    /// Local non-zero 16-bit Session ID.
+    pub local_session_id: u16,
+    pub direction: SessionDirection = .Incoming,
+    pub tx_connect_speed: u32 = 100_000_000u32,
+    pub rx_connect_speed: u32 = 100_000_000u32,
+    pub framing_type: u32 = FRAMING_SYNC,
+    pub bearer_type: u32 = BEARER_DIGITAL,
+    pub sequencing_required: bool = false,
+    pub called_number: str = "",
+    pub calling_number: str = "",
+}
+
+/// Outbound session control message produced by [[SessionMachine]] (destination `session_id` + AVPs).
+@derive(std.Eq, std.Show)
+pub struct SessionControlMessage {
+    pub remote_session_id: u16,
+    pub avps: Vec<Avp>,
+}
+
+/// Sans-I/O L2TPv2 Session FSM (`ICRQ/ICRP/ICCN`, `OCRQ/OCRP/OCCN`, `CDN`, and PPP data framing).
+@derive(std.Eq, std.Show)
+pub struct SessionMachine {
+    pub local_session_id: u16,
+    pub remote_session_id: u16,
+    pub call_serial_number: u32,
+    pub state: SessionState,
+    pub direction: SessionDirection,
+    pub tx_connect_speed: u32,
+    pub rx_connect_speed: u32,
+    pub framing_type: u32,
+    pub bearer_type: u32,
+    pub sequencing_required: bool,
+    pub data_ns: u16,
+    pub data_nr: u16,
+    pub called_number: str,
+    pub calling_number: str,
+    pub disconnect_result: Option<(u16, u16, str)>,
+}
+
+/// Creates a new [[SessionMachine]] in `.Idle` state.
+pub fn SessionMachine.new(config: SessionConfig) -> SessionMachine fails { Error } {
+    if config.local_session_id == 0u16 {
+        fail .InvalidState { detail: "local_session_id must be non-zero" }
+    }
+    SessionMachine {
+        local_session_id: config.local_session_id,
+        remote_session_id: 0u16,
+        call_serial_number: 0u32,
+        state: .Idle,
+        direction: config.direction,
+        tx_connect_speed: config.tx_connect_speed,
+        rx_connect_speed: config.rx_connect_speed,
+        framing_type: config.framing_type,
+        bearer_type: config.bearer_type,
+        sequencing_required: config.sequencing_required,
+        data_ns: 0u16,
+        data_nr: 0u16,
+        called_number: config.called_number.clone(),
+        calling_number: config.calling_number.clone(),
+        disconnect_result: .None,
+    }
+}
+
+/// LAC: initiates an Incoming Call (`Idle -> WaitReply`) and returns the `ICRQ` message.
+pub fn SessionMachine.initiate_incoming(
+    mut s: SessionMachine,
+    call_serial_number: u32,
+) -> SessionControlMessage fails { Error } {
+    if !(s.state is .Idle) {
+        fail .InvalidState { detail: "session must be Idle to send ICRQ" }
+    }
+    s.direction = .Incoming
+    s.call_serial_number = call_serial_number
+    let avps: Vec<Avp> = [
+        .MessageType(.Icrq),
+        .AssignedSessionId(s.local_session_id),
+        .CallSerialNumber(call_serial_number),
+        .BearerType(s.bearer_type),
+    ]
+    if !s.called_number.is_empty() { avps.push(.CalledNumber(s.called_number.clone())) }
+    if !s.calling_number.is_empty() { avps.push(.CallingNumber(s.calling_number.clone())) }
+    s.state = .WaitReply
+    SessionControlMessage { remote_session_id: 0u16, avps }
+}
+
+/// LNS: handles an inbound `ICRQ` (`Idle -> WaitConnect`) and returns the `ICRP` reply.
+pub fn SessionMachine.on_icrq(
+    mut s: SessionMachine,
+    avps: [Avp],
+) -> SessionControlMessage fails { Error } {
+    if !(s.state is .Idle) {
+        fail .InvalidState { detail: "session must be Idle to accept ICRQ" }
+    }
+    if find_unsupported_mandatory_avp(avps) is .Some((vendor_id, attr_type)) {
+        fail .UnsupportedMandatoryAvp { vendor_id, attr_type }
+    }
+    let .Some(peer_sid) = find_assigned_session_id(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_ASSIGNED_SESSION_ID }
+    }
+    if peer_sid == 0u16 { fail .BadAvpValue { attr_type: AVP_ASSIGNED_SESSION_ID } }
+    let .Some(serial) = find_call_serial_number(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_CALL_SERIAL_NUMBER }
+    }
+    s.direction = .Incoming
+    s.remote_session_id = peer_sid
+    s.call_serial_number = serial
+    if find_bearer_type(avps) is .Some(bt) { s.bearer_type = bt }
+    s.state = .WaitConnect
+    SessionControlMessage {
+        remote_session_id: peer_sid,
+        avps: [
+            .MessageType(.Icrp),
+            .AssignedSessionId(s.local_session_id),
+        ],
+    }
+}
+
+/// LAC: handles an inbound `ICRP` (`WaitReply -> Established`) and returns the `ICCN` message.
+pub fn SessionMachine.on_icrp(
+    mut s: SessionMachine,
+    avps: [Avp],
+) -> SessionControlMessage fails { Error } {
+    if !(s.state is .WaitReply) {
+        fail .InvalidState { detail: "session must be WaitReply to accept ICRP" }
+    }
+    if find_unsupported_mandatory_avp(avps) is .Some((vendor_id, attr_type)) {
+        fail .UnsupportedMandatoryAvp { vendor_id, attr_type }
+    }
+    let .Some(peer_sid) = find_assigned_session_id(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_ASSIGNED_SESSION_ID }
+    }
+    if peer_sid == 0u16 { fail .BadAvpValue { attr_type: AVP_ASSIGNED_SESSION_ID } }
+    s.remote_session_id = peer_sid
+    let out_avps: Vec<Avp> = [
+        .MessageType(.Iccn),
+        .TxConnectSpeed(s.tx_connect_speed),
+        .FramingType(s.framing_type),
+        .RxConnectSpeed(s.rx_connect_speed),
+    ]
+    if s.sequencing_required {
+        out_avps.push(.SequencingRequired)
+    }
+    s.state = .Established
+    SessionControlMessage { remote_session_id: peer_sid, avps: move out_avps }
+}
+
+/// LNS: handles an inbound `ICCN` (`WaitConnect -> Established`).
+pub fn SessionMachine.on_iccn(mut s: SessionMachine, avps: [Avp]) fails { Error } {
+    if !(s.state is .WaitConnect) {
+        fail .InvalidState { detail: "session must be WaitConnect to accept ICCN" }
+    }
+    if find_unsupported_mandatory_avp(avps) is .Some((vendor_id, attr_type)) {
+        fail .UnsupportedMandatoryAvp { vendor_id, attr_type }
+    }
+    let .Some(tx_bps) = find_tx_connect_speed(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_TX_CONNECT_SPEED }
+    }
+    let .Some(framing) = find_framing_type(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_FRAMING_TYPE }
+    }
+    s.tx_connect_speed = tx_bps
+    s.framing_type = framing
+    if find_rx_connect_speed(avps) is .Some(rx_bps) { s.rx_connect_speed = rx_bps }
+    if has_sequencing_required(avps) { s.sequencing_required = true }
+    s.state = .Established
+}
+
+/// LNS: initiates an Outgoing Call (`Idle -> WaitReply`) and returns the `OCRQ` message.
+pub fn SessionMachine.initiate_outgoing(
+    mut s: SessionMachine,
+    call_serial_number: u32,
+    min_bps: u32,
+    max_bps: u32,
+) -> SessionControlMessage fails { Error } {
+    if !(s.state is .Idle) {
+        fail .InvalidState { detail: "session must be Idle to send OCRQ" }
+    }
+    s.direction = .Outgoing
+    s.call_serial_number = call_serial_number
+    let avps: Vec<Avp> = [
+        .MessageType(.Ocrq),
+        .AssignedSessionId(s.local_session_id),
+        .CallSerialNumber(call_serial_number),
+        .MinimumBps(min_bps),
+        .MaximumBps(max_bps),
+        .BearerType(s.bearer_type),
+        .FramingType(s.framing_type),
+        .CalledNumber(s.called_number.clone()),
+    ]
+    s.state = .WaitReply
+    SessionControlMessage { remote_session_id: 0u16, avps }
+}
+
+/// LAC: handles an inbound `OCRQ` (`Idle -> WaitConnect`) and returns the `OCRP` reply.
+pub fn SessionMachine.on_ocrq(
+    mut s: SessionMachine,
+    avps: [Avp],
+) -> SessionControlMessage fails { Error } {
+    if !(s.state is .Idle) {
+        fail .InvalidState { detail: "session must be Idle to accept OCRQ" }
+    }
+    if find_unsupported_mandatory_avp(avps) is .Some((vendor_id, attr_type)) {
+        fail .UnsupportedMandatoryAvp { vendor_id, attr_type }
+    }
+    let .Some(peer_sid) = find_assigned_session_id(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_ASSIGNED_SESSION_ID }
+    }
+    if peer_sid == 0u16 { fail .BadAvpValue { attr_type: AVP_ASSIGNED_SESSION_ID } }
+    let .Some(serial) = find_call_serial_number(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_CALL_SERIAL_NUMBER }
+    }
+    let .Some(min_bps) = find_minimum_bps(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_MINIMUM_BPS }
+    }
+    let .Some(max_bps) = find_maximum_bps(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_MAXIMUM_BPS }
+    }
+    if max_bps < min_bps {
+        fail .BadAvpValue { attr_type: AVP_MAXIMUM_BPS }
+    }
+    let .Some(bearer) = find_bearer_type(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_BEARER_TYPE }
+    }
+    let .Some(framing) = find_framing_type(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_FRAMING_TYPE }
+    }
+    let .Some(called) = find_called_number(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_CALLED_NUMBER }
+    }
+    s.direction = .Outgoing
+    s.remote_session_id = peer_sid
+    s.call_serial_number = serial
+    s.bearer_type = bearer
+    s.framing_type = framing
+    s.called_number = called
+    s.state = .WaitConnect
+    SessionControlMessage {
+        remote_session_id: peer_sid,
+        avps: [
+            .MessageType(.Ocrp),
+            .AssignedSessionId(s.local_session_id),
+        ],
+    }
+}
+
+/// LAC: completes an Outgoing Call (`WaitConnect -> Established`) and returns `OCCN`.
+pub fn SessionMachine.complete_outgoing(
+    mut s: SessionMachine,
+) -> SessionControlMessage fails { Error } {
+    if !(s.state is .WaitConnect) {
+        fail .InvalidState { detail: "session must be WaitConnect to send OCCN" }
+    }
+    let avps: Vec<Avp> = [
+        .MessageType(.Occn),
+        .TxConnectSpeed(s.tx_connect_speed),
+        .FramingType(s.framing_type),
+        .RxConnectSpeed(s.rx_connect_speed),
+    ]
+    if s.sequencing_required { avps.push(.SequencingRequired) }
+    s.state = .Established
+    SessionControlMessage { remote_session_id: s.remote_session_id, avps }
+}
+
+/// LNS: handles an inbound `OCRP` (`WaitReply -> WaitConnect`).
+pub fn SessionMachine.on_ocrp(mut s: SessionMachine, avps: [Avp]) fails { Error } {
+    if !(s.state is .WaitReply) {
+        fail .InvalidState { detail: "session must be WaitReply to accept OCRP" }
+    }
+    if find_unsupported_mandatory_avp(avps) is .Some((vendor_id, attr_type)) {
+        fail .UnsupportedMandatoryAvp { vendor_id, attr_type }
+    }
+    let .Some(peer_sid) = find_assigned_session_id(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_ASSIGNED_SESSION_ID }
+    }
+    if peer_sid == 0u16 { fail .BadAvpValue { attr_type: AVP_ASSIGNED_SESSION_ID } }
+    s.remote_session_id = peer_sid
+    s.state = .WaitConnect
+}
+
+/// LNS: handles an inbound `OCCN` (`WaitConnect -> Established`).
+pub fn SessionMachine.on_occn(mut s: SessionMachine, avps: [Avp]) fails { Error } {
+    if !(s.state is .WaitConnect) {
+        fail .InvalidState { detail: "session must be WaitConnect to accept OCCN" }
+    }
+    if find_unsupported_mandatory_avp(avps) is .Some((vendor_id, attr_type)) {
+        fail .UnsupportedMandatoryAvp { vendor_id, attr_type }
+    }
+    let .Some(tx_bps) = find_tx_connect_speed(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_TX_CONNECT_SPEED }
+    }
+    let .Some(framing) = find_framing_type(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_FRAMING_TYPE }
+    }
+    s.tx_connect_speed = tx_bps
+    s.framing_type = framing
+    if find_rx_connect_speed(avps) is .Some(rx_bps) { s.rx_connect_speed = rx_bps }
+    if has_sequencing_required(avps) { s.sequencing_required = true }
+    s.state = .Established
+}
+
+/// Disconnects the session by producing a `CDN` message and transitioning to `.Closed`.
+pub fn SessionMachine.disconnect(
+    mut s: SessionMachine,
+    result_code: u16,
+    error_code: u16,
+    error_msg: str,
+) -> SessionControlMessage fails { Error } {
+    if s.state is .Closed {
+        fail .InvalidState { detail: "session already Closed" }
+    }
+    s.state = .Closed
+    s.disconnect_result = .Some((result_code, error_code, error_msg.clone()))
+    SessionControlMessage {
+        remote_session_id: s.remote_session_id,
+        avps: [
+            .MessageType(.Cdn),
+            .ResultCode { result_code, error_code, error_msg: error_msg.clone() },
+            .AssignedSessionId(s.local_session_id),
+        ],
+    }
+}
+
+/// Handles an inbound `CDN` message, recording the disconnect result and transitioning to `.Closed`.
+pub fn SessionMachine.on_cdn(mut s: SessionMachine, avps: [Avp]) fails { Error } {
+    if find_unsupported_mandatory_avp(avps) is .Some((vendor_id, attr_type)) {
+        fail .UnsupportedMandatoryAvp { vendor_id, attr_type }
+    }
+    let .Some(res) = find_result_code(avps) else {
+        fail .MissingMandatoryAvp { attr_type: AVP_RESULT_CODE }
+    }
+    s.disconnect_result = .Some(res)
+    s.state = .Closed
+}
+
+/// Encapsulates a raw PPP frame into an L2TPv2 Data packet for `remote_tunnel_id`.
+///
+/// Includes `Ns`/`Nr` sequence numbers and increments `s.data_ns` when `s.sequencing_required`
+/// is enabled.
+pub fn SessionMachine.encapsulate_data(
+    mut s: SessionMachine,
+    remote_tunnel_id: u16,
+    ppp_frame: [u8],
+) -> V2DataPacket fails { Error } {
+    if !(s.state is .Established) {
+        fail .InvalidState { detail: "session must be Established to send data" }
+    }
+    let seq: Option<SequencePair> = if s.sequencing_required {
+        let pair: SequencePair = SequencePair { ns: s.data_ns, nr: s.data_nr }
+        s.data_ns = seq_next(s.data_ns)
+        .Some(pair)
+    } else {
+        .None
+    }
+    V2DataPacket {
+        include_length: true,
+        priority: false,
+        tunnel_id: remote_tunnel_id,
+        session_id: s.remote_session_id,
+        sequence: seq,
+        offset_pad: .None,
+        payload: copy_slice(ppp_frame, 0u64, ppp_frame.len()),
+    }
+}
+
+/// Validates and decapsulates an inbound L2TPv2 Data packet, returning its raw PPP frame payload.
+///
+/// Rejects packets for mismatched session IDs and drops stale data sequence numbers when
+/// `s.sequencing_required` is enabled.
+pub fn SessionMachine.decapsulate_data(
+    mut s: SessionMachine,
+    pkt: V2DataPacket,
+) -> Vec<u8> fails { Error } {
+    if !(s.state is .Established) {
+        fail .InvalidState { detail: "session must be Established to receive data" }
+    }
+    if pkt.session_id != s.local_session_id {
+        fail .UnknownSessionId { got: pkt.session_id }
+    }
+    if s.sequencing_required {
+        let .Some(seq) = pkt.sequence else {
+            fail .BadFlags { flags: VERSION_2.to_u16() }
+        }
+        if seq_lt(seq.ns, s.data_nr) {
+            fail .InvalidState { detail: "stale out-of-order data frame" }
+        }
+        s.data_nr = seq_next(seq.ns)
+    } else if pkt.sequence is .Some(seq) {
+        s.data_nr = seq_next(seq.ns)
+    }
+    pkt.payload.clone()
+}

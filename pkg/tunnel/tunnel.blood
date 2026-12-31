@@ -1,0 +1,126 @@
+/// Pure-Blood carrier, ISP, and cloud-fabric encapsulation, overlay, and segment-routing
+/// wire codecs (`namespace net.tunnel`).
+///
+/// Strictly pure `caps: []`, `deps: []`, zero FFI, zero `std.Unsafe`, overflow-safe `u64`
+/// RFC 1071 checksums, and OOM-safe bounded decoding on untrusted wire inputs.
+///
+/// - Shared errors, EtherTypes, and overflow-safe RFC 1071 checksums: `tunnel.blood`
+/// - MPLS label stacks & Pseudowire Control Word / G-ACh (RFC 3032/4385/5462/5586/6790): `mpls.blood`
+/// - GRE & NVGRE (RFC 2784/2890/7637): `gre.blood`
+/// - VXLAN & VXLAN-GPE (RFC 7348 / draft-ietf-nvo3-vxlan-gpe): `vxlan.blood`
+/// - GENEVE with variable-length TLV options (RFC 8926): `geneve.blood`
+/// - IP-in-IP, 6in4, 4in6, 6in6 & RFC 6040 ECN/DSCP propagation (RFC 2003/2473/4213/6040): `ipinip.blood`
+/// - SRv6 Segment Routing Header & HMAC-SHA-256 authentication (RFC 8754): `srh.blood`
+namespace net.tunnel
+
+// Common IEEE 802.3 EtherTypes used across GRE, NVGRE, GENEVE, and MPLS encapsulations.
+
+/// EtherType for IPv4 (`0x0800`).
+pub const ETHERTYPE_IPV4: u16 = 0x0800
+/// EtherType for Transparent Ethernet Bridging (`0x6558`, RFC 1701 / GRETAP / NVGRE / GENEVE).
+pub const ETHERTYPE_TEB: u16 = 0x6558
+/// EtherType for IPv6 (`0x86DD`).
+pub const ETHERTYPE_IPV6: u16 = 0x86dd
+/// EtherType for MPLS Unicast (`0x8847`, RFC 3032).
+pub const ETHERTYPE_MPLS_UNICAST: u16 = 0x8847
+/// EtherType for MPLS Multicast (`0x8848`, RFC 3032).
+pub const ETHERTYPE_MPLS_MULTICAST: u16 = 0x8848
+/// EtherType for Network Service Header (`0x894F`, RFC 8300).
+pub const ETHERTYPE_NSH: u16 = 0x894f
+
+/// Error raised by `net.tunnel` encoders, decoders, and header validators.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Error {
+    /// Input ended before the expected header, option, segment, or payload bytes.
+    Truncated,
+    /// Unexpected trailing bytes remained after an exact-length wire structure.
+    TrailingBytes { remaining: u64 },
+    /// Wire version field was unsupported or invalid.
+    BadVersion { got: u8 },
+    /// Header length, total length, payload length, or IHL was invalid or exceeded bounds.
+    BadLength,
+    /// Encapsulated protocol number, next header, or EtherType did not match expectations.
+    BadProtocol { got: u16 },
+    /// Reserved bits or required header flag invariants were violated.
+    BadFlags { got: u16 },
+    /// RFC 1071 one's-complement checksum verification failed.
+    BadChecksum,
+    /// A bounded bitfield (e.g., 20-bit label, 3-bit TC, 24-bit VNI/VSID, 6-bit DSCP) exceeded range.
+    FieldOutOfRange,
+    /// MPLS label stack was empty, lacked a single bottom-of-stack marker, or exceeded `MAX_MPLS_DEPTH`.
+    BadLabelStack,
+    /// MPLS top label TTL expired (`<= 1` on decrement per RFC 3032 §3.16).
+    TtlExpired,
+    /// Pseudowire Control Word (`0000`) or Associated Channel Header (`0001`) first nibble was invalid.
+    BadFirstNibble { got: u8 },
+    /// GENEVE option length or total options size violated 4-byte alignment or RFC 8926 bounds.
+    BadOptionLength,
+    /// GENEVE packet contained a critical option while header `C` flag was clear (RFC 8926 §3.4).
+    MissingCriticalFlag,
+    /// Outer or inner IP version nibble did not match the expected address family (`4` or `6`).
+    BadIpVersion { expected: u8, got: u8 },
+    /// SRv6 SRH routing type, segment list bounds, or `segments_left` invariant was invalid.
+    BadSrh,
+    /// SRv6 SRH TLV alignment, `PadN` zero-fill, duplicate HMAC TLV, or TLV length was invalid.
+    BadSrhTlv,
+    /// SRv6 HMAC-SHA-256 key was empty or authentication verification failed.
+    BadHmac,
+}
+
+/// Computes the RFC 1071 one's-complement 16-bit internet checksum over `data` using
+/// overflow-safe `u64` accumulation with periodic carry folding.
+pub fn rfc1071_checksum(data: [u8]) -> u16 {
+    let sum: u64 = 0u64
+    let len: u64 = data.len()
+    let i: u64 = 0u64
+    while i + 1u64 < len {
+        let word: u64 = (data[i].to_u64() << 8u64) | data[i + 1u64].to_u64()
+        sum += word
+        if (sum >> 48u64) != 0u64 {
+            sum = (sum & 0xffffu64) + (sum >> 16u64)
+        }
+        i += 2u64
+    }
+    if i < len {
+        sum += data[i].to_u64() << 8u64
+    }
+    while (sum >> 16u64) != 0u64 {
+        sum = (sum & 0xffffu64) + (sum >> 16u64)
+    }
+    (~sum & 0xffffu64).to_u16()
+}
+
+/// Returns `true` when `data` (including its 16-bit checksum field) validates under RFC 1071.
+pub fn verify_rfc1071_checksum(data: [u8]) -> bool {
+    rfc1071_checksum(data) == 0u16
+}
+
+// --- Shared internal byte helpers ---
+
+priv fn copy_slice(data: [u8], start: u64, end: u64) -> Vec<u8> requires start <= end && end <= data.len() {
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    for i in start..end {
+        out.push(data[i])
+    }
+    out
+}
+
+priv fn load_u24_be(data: [u8], at: u64) -> u32 requires at + 3u64 <= data.len() {
+    (data[at].to_u32() << 16u32)
+        | (data[at + 1u64].to_u32() << 8u32)
+        | data[at + 2u64].to_u32()
+}
+
+priv fn push_u24_be(mut out: std.bytes.Bytes, value: u32) {
+    out.push_byte(((value >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((value >> 8u32) & 0xffu32).to_u8())
+    out.push_byte((value & 0xffu32).to_u8())
+}
+
+priv fn copy_16(data: [u8], at: u64) -> [u8; 16] requires at + 16u64 <= data.len() {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        out[i] = data[at + i]
+    }
+    out
+}

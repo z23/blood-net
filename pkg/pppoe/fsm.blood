@@ -1,0 +1,2649 @@
+/// Sans-I/O PPPoE Discovery & RFC 1661 Option Negotiation State Machines (`namespace net.pppoe`):
+/// - [[DiscoveryClient]]: RFC 2516 / RFC 4638 client discovery FSM (`Idle -> PadiSent -> PadrSent -> SessionEstablished -> Terminated`)
+/// - [[AccessConcentrator]]: ISP/BNG Access Concentrator with stateless HMAC-SHA-256 anti-DoS
+///   `AC-Cookie` generation & constant-time verification (`std.crypto.ct_eq`), HashDoS-safe
+///   `std.SecureMap` session table, and RFC 4638 baby-jumbo MTU negotiation
+/// - [[LcpFsm]] & [[NcpFsm]]: complete RFC 1661 §4.1 10-state option negotiation automata driving
+///   LCP (MRU, MagicNumber, AuthProtocol, Echo-Request/Echo-Reply), IPCP (IPv4 + DNS), and
+///   IPv6CP (64-bit EUI-64 Interface-Identifier) to `Opened`
+///
+/// Pure `needs {}`, zero FFI, zero `std.Unsafe`.
+namespace net.pppoe
+
+priv const AC_COOKIE_DOMAIN: str = "pppoe-ac-cookie-v1"
+priv const AC_COOKIE_LEN: u64 = 32
+
+priv fn min_u16(a: u16, b: u16) -> u16 {
+    if a < b { a } else { b }
+}
+
+priv fn mac_eq(a: [u8; 6], b: [u8; 6]) -> bool {
+    a[0] == b[0]
+        && a[1] == b[1]
+        && a[2] == b[2]
+        && a[3] == b[3]
+        && a[4] == b[4]
+        && a[5] == b[5]
+}
+
+priv fn mac_to_u64(mac: [u8; 6]) -> u64 {
+    (mac[0].to_u64() << 40u64)
+        | (mac[1].to_u64() << 32u64)
+        | (mac[2].to_u64() << 24u64)
+        | (mac[3].to_u64() << 16u64)
+        | (mac[4].to_u64() << 8u64)
+        | mac[5].to_u64()
+}
+
+priv fn mac_host_uniq_key(client_mac: [u8; 6], host_uniq: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(6u64 + host_uniq.len())
+    for i in 0..6u64 { out.push(client_mac[i]) }
+    for i in 0..host_uniq.len() { out.push(host_uniq[i]) }
+    out
+}
+
+priv fn derive_sip_seed(secret: [u8], domain: str) -> [u8; 16] {
+    let dom: [u8] = domain
+    let digest: [u8; 32] = std.crypto.hmac_sha256(secret, dom)
+    let seed: [u8; 16] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11],
+        digest[12], digest[13], digest[14], digest[15],
+    ]
+    std.crypto.Wipe.wipe_in_place(mut digest)
+    seed
+}
+
+@overflow(wrap)
+priv fn next_magic_number(magic: u32) -> u32 {
+    let next: u32 = magic * 1664525u32 + 1013904223u32
+    let non_zero: u32 = if next == 0u32 { 1u32 } else { next }
+    if non_zero == magic {
+        let bumped: u32 = non_zero + 1u32
+        if bumped == 0u32 { 1u32 } else { bumped }
+    } else {
+        non_zero
+    }
+}
+
+priv fn ipv4_is_zero(ip: [u8; 4]) -> bool {
+    ip[0] == 0u8 && ip[1] == 0u8 && ip[2] == 0u8 && ip[3] == 0u8
+}
+
+priv fn ipv4_eq(a: [u8; 4], b: [u8; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+priv fn iid_is_zero(iid: [u8; 8]) -> bool {
+    iid[0] == 0u8
+        && iid[1] == 0u8
+        && iid[2] == 0u8
+        && iid[3] == 0u8
+        && iid[4] == 0u8
+        && iid[5] == 0u8
+        && iid[6] == 0u8
+        && iid[7] == 0u8
+}
+
+priv fn iid_eq(a: [u8; 8], b: [u8; 8]) -> bool {
+    a[0] == b[0]
+        && a[1] == b[1]
+        && a[2] == b[2]
+        && a[3] == b[3]
+        && a[4] == b[4]
+        && a[5] == b[5]
+        && a[6] == b[6]
+        && a[7] == b[7]
+}
+
+priv fn vec_contains_str(list: Vec<str>, target: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vec_contains_auth_mode(list: Vec<AuthMode>, target: AuthMode) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wrap_inc_u8(v: u8) -> u8 {
+    if v == 255u8 { 0u8 } else { v + 1u8 }
+}
+
+// ============================================================================
+// Stateless anti-DoS HMAC-SHA-256 AC-Cookie (RFC 2516 Appendix A)
+// ============================================================================
+
+/// Computes a stateless 32-byte HMAC-SHA-256 `AC-Cookie` bound to `(client_mac, host_uniq)`,
+/// zeroizing intermediate buffers before returning.
+pub fn compute_ac_cookie(secret: [u8], client_mac: [u8; 6], host_uniq: [u8]) -> [u8; 32] {
+    let dom: [u8] = AC_COOKIE_DOMAIN
+    let cap: u64 = std.u64.saturating_add(dom.len() + 14u64, host_uniq.len())
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    msg.push_bytes(dom)
+    msg.push_bytes(client_mac)
+    msg.push_u64_be(host_uniq.len())
+    msg.push_bytes(host_uniq)
+    let mac: [u8; 32] = std.crypto.hmac_sha256(secret, msg.view_of())
+    std.crypto.Wipe.wipe_in_place(mut msg)
+    mac
+}
+
+/// Verifies an `AC-Cookie` in constant time (`std.crypto.ct_eq`) against `(client_mac, host_uniq)`,
+/// zeroizing intermediate tags before returning.
+pub fn verify_ac_cookie(
+    secret: [u8],
+    client_mac: [u8; 6],
+    host_uniq: [u8],
+    cookie: [u8],
+) -> bool {
+    if cookie.len() != AC_COOKIE_LEN { return false }
+    let expected: [u8; 32] = compute_ac_cookie(secret, client_mac, host_uniq)
+    let ok: bool = std.crypto.ct_eq(cookie, expected)
+    std.crypto.Wipe.wipe_in_place(mut expected)
+    ok
+}
+
+// ============================================================================
+// PPPoE Discovery Client FSM (RFC 2516 / RFC 4638)
+// ============================================================================
+
+/// Lifecycle state of a [[DiscoveryClient]].
+@derive(std.Eq, std.Show, Copy)
+pub enum DiscoveryState {
+    Idle,
+    PadiSent,
+    PadrSent,
+    SessionEstablished,
+    Terminated,
+}
+
+/// Configuration for a PPPoE [[DiscoveryClient]].
+@derive(std.Eq, std.Show)
+pub struct DiscoveryClientConfig {
+    /// Requested PPPoE Service-Name (`""` means accept any service offered by the AC).
+    pub service_name: str = "",
+    /// Opaque `Host-Uniq` correlation token echoed by the AC on PADO/PADS.
+    pub host_uniq: Vec<u8> = [],
+    /// Optional RFC 4638 `PPP-Max-Payload` request (values `> 1492` advertise jumbo MTU, e.g. `1500`).
+    pub desired_max_payload: Option<u16> = .None,
+}
+
+/// Event produced by [[DiscoveryClient.on_packet]].
+@derive(std.Eq, std.Show)
+pub enum DiscoveryClientEvent {
+    SendPacket(DiscoveryPacket),
+    SessionConfirmed { session_id: u16, max_payload: u16 },
+    SessionTerminated { session_id: u16 },
+}
+
+priv fn show_mac(mac: [u8; 6], mut out: str) {
+    for i in 0..6u64 {
+        if i > 0u64 { out.push(":") }
+        push_hex_byte(mac[i], mut out)
+    }
+}
+
+priv fn show_opt_mac(opt: Option<[u8; 6]>, mut out: str) {
+    match opt {
+        .Some(mac) => {
+            out.push("Some(")
+            show_mac(mac, mut out)
+            out.push(")")
+        }
+        .None => out.push("None"),
+    }
+}
+
+/// Sans-I/O RFC 2516 / RFC 4638 PPPoE Discovery Client state machine.
+@derive(std.Eq)
+pub struct DiscoveryClient {
+    pub state: DiscoveryState,
+    pub service_name: str,
+    pub host_uniq: Vec<u8>,
+    pub desired_max_payload: Option<u16>,
+    pub session_id: u16,
+    pub ac_name: Option<str>,
+    pub ac_mac: Option<[u8; 6]>,
+    pub ac_cookie: Option<Vec<u8>>,
+    pub relay_session_id: Option<Vec<u8>>,
+    pub negotiated_service: Option<str>,
+    pub negotiated_max_payload: u16,
+    priv pending_max_payload: Option<u16>,
+}
+
+pub impl std.Show for DiscoveryClient {
+    fn show(c: DiscoveryClient, mut out: str) {
+        out.push("DiscoveryClient { state: ")
+        std.Show.show(c.state, mut out)
+        out.push(", service_name: \"")
+        out.push(c.service_name)
+        out.push("\", session_id: ")
+        std.Show.show(c.session_id, mut out)
+        out.push(", ac_name: ")
+        std.Show.show(c.ac_name, mut out)
+        out.push(", ac_mac: ")
+        show_opt_mac(c.ac_mac, mut out)
+        out.push(", negotiated_service: ")
+        std.Show.show(c.negotiated_service, mut out)
+        out.push(", negotiated_max_payload: ")
+        std.Show.show(c.negotiated_max_payload, mut out)
+        out.push(" }")
+    }
+}
+
+/// Creates a new [[DiscoveryClient]] in `DiscoveryState.Idle`.
+pub fn DiscoveryClient.new(config: DiscoveryClientConfig) -> DiscoveryClient {
+    DiscoveryClient {
+        state: .Idle,
+        service_name: config.service_name.clone(),
+        host_uniq: config.host_uniq.clone(),
+        desired_max_payload: config.desired_max_payload,
+        session_id: 0u16,
+        ac_name: .None,
+        ac_mac: .None,
+        ac_cookie: .None,
+        relay_session_id: .None,
+        negotiated_service: .None,
+        negotiated_max_payload: DEFAULT_PPP_MTU,
+        pending_max_payload: .None,
+    }
+}
+
+/// Returns the Access Concentrator Ethernet MAC address captured from `PADO`, if any.
+pub fn DiscoveryClient.ac_mac(c: DiscoveryClient) -> Option<[u8; 6]> {
+    c.ac_mac
+}
+
+/// Emits a `PADI` packet and transitions `Idle` (or retry `PadiSent`) -> `PadiSent`.
+pub fn DiscoveryClient.start(mut c: DiscoveryClient) -> DiscoveryPacket fails { Error } {
+    if !(c.state is .Idle | .PadiSent) {
+        fail .InvalidState
+    }
+    let tags: Vec<Tag> = [.ServiceName(c.service_name.clone())]
+    if !c.host_uniq.is_empty() {
+        tags.push(.HostUniq(c.host_uniq.clone()))
+    }
+    if c.desired_max_payload is .Some(mtu) {
+        if mtu > DEFAULT_PPP_MTU {
+            tags.push(.PppMaxPayload(mtu))
+        }
+    }
+    c.state = .PadiSent
+    DiscoveryPacket { code: .Padi, session_id: 0u16, tags }
+}
+
+priv fn check_client_host_uniq(expected: Vec<u8>, pkt: DiscoveryPacket) fails { Error } {
+    if expected.is_empty() { return }
+    let .Some(got) = pkt.find_host_uniq() else { fail .HostUniqMismatch }
+    if !std.bytes.eq(expected.view_of(), got.view_of()) {
+        fail .HostUniqMismatch
+    }
+}
+
+/// Processes an incoming `PADO` from `src_mac`, validates `Host-Uniq`, `AC-Name`, and `Service-Name`,
+/// captures `ac_mac` / `AC-Cookie` / `Relay-Session-Id` / RFC 4638 `PPP-Max-Payload`, transitions
+/// `PadiSent -> PadrSent`, and returns the `PADR` packet to send.
+pub fn DiscoveryClient.on_pado(
+    mut c: DiscoveryClient,
+    src_mac: [u8; 6],
+    pkt: DiscoveryPacket,
+) -> DiscoveryPacket fails { Error } {
+    if c.state != .PadiSent { fail .InvalidState }
+    if pkt.code != .Pado { fail .UnexpectedCode { got: pkt.code.to_u8() } }
+    if pkt.session_id != 0u16 { fail .BadSessionId { code: CODE_PADO, session_id: pkt.session_id } }
+    check_client_host_uniq(c.host_uniq, pkt)?
+    if pkt.first_error_tag() is .Some(err_tag) {
+        fail .RemoteError { tag_type: err_tag.tag_type() }
+    }
+    let .Some(ac_name) = pkt.find_ac_name() else {
+        fail .MissingTag { tag_type: TAG_AC_NAME }
+    }
+    let offered_services: Vec<str> = pkt.service_names()
+    if offered_services.is_empty() {
+        fail .MissingTag { tag_type: TAG_SERVICE_NAME }
+    }
+    let selected_service: str = if c.service_name.is_empty() {
+        offered_services[0].clone()
+    } else {
+        if !vec_contains_str(offered_services, c.service_name) {
+            fail .ServiceNameMismatch
+        }
+        c.service_name.clone()
+    }
+
+    let cookie: Option<Vec<u8>> = pkt.find_ac_cookie()
+    let relay: Option<Vec<u8>> = pkt.find_relay_session_id()
+    let candidate_mtu: Option<u16> = match (c.desired_max_payload, pkt.find_ppp_max_payload()) {
+        (.Some(want), .Some(offered)) => {
+            if want > DEFAULT_PPP_MTU && offered > DEFAULT_PPP_MTU {
+                .Some(min_u16(want, offered))
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+
+    let tags: Vec<Tag> = [.ServiceName(selected_service.clone())]
+    if !c.host_uniq.is_empty() {
+        tags.push(.HostUniq(c.host_uniq.clone()))
+    }
+    if cookie is .Some(ck) {
+        tags.push(.AcCookie(ck.clone()))
+    }
+    if relay is .Some(rs) {
+        tags.push(.RelaySessionId(rs.clone()))
+    }
+    if candidate_mtu is .Some(mtu) {
+        tags.push(.PppMaxPayload(mtu))
+    }
+
+    c.ac_name = .Some(ac_name)
+    c.ac_mac = .Some(src_mac)
+    c.ac_cookie = cookie
+    c.relay_session_id = relay
+    c.negotiated_service = .Some(selected_service)
+    c.pending_max_payload = candidate_mtu
+    c.state = .PadrSent
+
+    DiscoveryPacket { code: .Padr, session_id: 0u16, tags }
+}
+
+/// Processes an incoming `PADS` from `src_mac`, validates `ac_mac`, `Host-Uniq`, error tags,
+/// `Service-Name`, and non-zero `session_id`, confirms RFC 4638 `PPP-Max-Payload`, transitions
+/// `PadrSent -> SessionEstablished`, and returns the assigned `session_id`.
+pub fn DiscoveryClient.on_pads(
+    mut c: DiscoveryClient,
+    src_mac: [u8; 6],
+    pkt: DiscoveryPacket,
+) -> u16 fails { Error } {
+    if c.state != .PadrSent { fail .InvalidState }
+    if pkt.code != .Pads { fail .UnexpectedCode { got: pkt.code.to_u8() } }
+    let .Some(expected_mac) = c.ac_mac else { fail .InvalidState }
+    if !mac_eq(expected_mac, src_mac) {
+        fail .PeerMacMismatch
+    }
+    check_client_host_uniq(c.host_uniq, pkt)?
+    if pkt.first_error_tag() is .Some(err_tag) {
+        fail .RemoteError { tag_type: err_tag.tag_type() }
+    }
+    if pkt.session_id == 0u16 {
+        fail .BadSessionId { code: CODE_PADS, session_id: 0u16 }
+    }
+    let pads_services: Vec<str> = pkt.service_names()
+    if pads_services.is_empty() {
+        fail .MissingTag { tag_type: TAG_SERVICE_NAME }
+    }
+    let .Some(want_svc) = c.negotiated_service else { fail .InvalidState }
+    if pads_services.len() != 1u64 || pads_services[0] != want_svc {
+        fail .ServiceNameMismatch
+    }
+    let eff_mtu: u16 = match (c.pending_max_payload, pkt.find_ppp_max_payload()) {
+        (.Some(req), .Some(confirmed)) => {
+            if confirmed > DEFAULT_PPP_MTU && confirmed <= req {
+                confirmed
+            } else {
+                DEFAULT_PPP_MTU
+            }
+        }
+        _ => DEFAULT_PPP_MTU,
+    }
+    c.session_id = pkt.session_id
+    c.negotiated_max_payload = eff_mtu
+    c.state = .SessionEstablished
+    pkt.session_id
+}
+
+/// Processes an incoming `PADT` from `src_mac`, validating `ac_mac` and `session_id`, and
+/// transitions `SessionEstablished -> Terminated`.
+pub fn DiscoveryClient.on_padt(
+    mut c: DiscoveryClient,
+    src_mac: [u8; 6],
+    pkt: DiscoveryPacket,
+) fails { Error } {
+    if c.state != .SessionEstablished { fail .InvalidState }
+    if pkt.code != .Padt { fail .UnexpectedCode { got: pkt.code.to_u8() } }
+    let .Some(expected_mac) = c.ac_mac else { fail .InvalidState }
+    if !mac_eq(expected_mac, src_mac) {
+        fail .PeerMacMismatch
+    }
+    if pkt.session_id != c.session_id {
+        fail .SessionIdMismatch { expected: c.session_id, got: pkt.session_id }
+    }
+    c.state = .Terminated
+}
+
+/// Dispatches an inbound Discovery packet (`Pado`, `Pads`, or `Padt`) from `src_mac` through the client FSM.
+pub fn DiscoveryClient.on_packet(
+    mut c: DiscoveryClient,
+    src_mac: [u8; 6],
+    pkt: DiscoveryPacket,
+) -> DiscoveryClientEvent fails { Error } {
+    match pkt.code {
+        .Pado => .SendPacket(c.on_pado(src_mac, pkt)?),
+        .Pads => {
+            let sid: u16 = c.on_pads(src_mac, pkt)?
+            .SessionConfirmed { session_id: sid, max_payload: c.negotiated_max_payload }
+        }
+        .Padt => {
+            c.on_padt(src_mac, pkt)?
+            .SessionTerminated { session_id: c.session_id }
+        }
+        .Padi | .Padr => fail .UnexpectedCode { got: pkt.code.to_u8() },
+    }
+}
+
+/// Initiates client-side session teardown, transitioning `SessionEstablished -> Terminated`
+/// and returning the `PADT` packet to send.
+pub fn DiscoveryClient.terminate(mut c: DiscoveryClient) -> DiscoveryPacket fails { Error } {
+    if c.state != .SessionEstablished || c.session_id == 0u16 {
+        fail .InvalidState
+    }
+    c.state = .Terminated
+    DiscoveryPacket { code: .Padt, session_id: c.session_id, tags: [] }
+}
+
+/// Initiates client-side session teardown carrying an RFC 2516 `Generic-Error` reason.
+pub fn DiscoveryClient.terminate_with_error(
+    mut c: DiscoveryClient,
+    reason: str,
+) -> DiscoveryPacket fails { Error } {
+    if c.state != .SessionEstablished || c.session_id == 0u16 {
+        fail .InvalidState
+    }
+    c.state = .Terminated
+    DiscoveryPacket {
+        code: .Padt,
+        session_id: c.session_id,
+        tags: [.GenericError(reason.clone())],
+    }
+}
+
+// ============================================================================
+// PPPoE Access Concentrator / BNG FSM (RFC 2516 / RFC 4638)
+// ============================================================================
+
+/// Configuration for a BNG [[AccessConcentrator]].
+pub struct ConcentratorConfig {
+    /// Access Concentrator name advertised in `AC-Name` tags.
+    pub ac_name: str,
+    /// Master HMAC-SHA-256 key for stateless `AC-Cookie` generation and verification (must be non-empty).
+    pub cookie_secret: Secret,
+    /// Supported PPPoE Service-Names (empty accepts any requested service).
+    pub services: Vec<str> = [],
+    /// Maximum supported PPP payload size (`1492` default; `1500` enables RFC 4638 baby-jumbo).
+    pub max_payload: u16 = DEFAULT_PPP_MTU,
+    /// Maximum simultaneous active sessions (clamped to `1..=65535`).
+    pub max_sessions: u64 = 65535,
+    /// Maximum simultaneous active sessions per subscriber MAC address (clamped to `1..=65535`).
+    pub max_sessions_per_mac: u64 = 16u64,
+}
+
+pub impl std.Show for ConcentratorConfig {
+    fn show(cfg: ConcentratorConfig, mut out: str) {
+        out.push("ConcentratorConfig { ac_name: \"")
+        out.push(cfg.ac_name)
+        out.push("\", cookie_secret: <redacted>, services: ")
+        std.Show.show(cfg.services, mut out)
+        out.push(", max_payload: ")
+        std.Show.show(cfg.max_payload, mut out)
+        out.push(", max_sessions: ")
+        std.Show.show(cfg.max_sessions, mut out)
+        out.push(", max_sessions_per_mac: ")
+        std.Show.show(cfg.max_sessions_per_mac, mut out)
+        out.push(" }")
+    }
+}
+
+/// Active subscriber session tracked by [[AccessConcentrator]].
+@derive(std.Eq, std.Show)
+pub struct ActiveSession {
+    pub session_id: u16,
+    pub client_mac: [u8; 6],
+    pub service_name: str,
+    pub max_payload: u16,
+    pub host_uniq: Option<Vec<u8>> = .None,
+}
+
+/// Event emitted by [[AccessConcentrator.on_padr]] and [[AccessConcentrator.on_packet]].
+@derive(std.Eq, std.Show)
+pub enum ConcentratorEvent {
+    SendPado(DiscoveryPacket),
+    SessionOpened { session: ActiveSession, pads: DiscoveryPacket },
+    ServiceRejected { pads: DiscoveryPacket },
+    SessionClosed { session: ActiveSession },
+}
+
+/// Sans-I/O ISP/BNG PPPoE Access Concentrator with stateless HMAC-SHA-256 `AC-Cookie` anti-DoS
+/// protection and HashDoS-resistant session tracking.
+///
+/// `std.Show` redacts `cookie_secret`; call [[AccessConcentrator.wipe]] to zeroize the cookie key.
+pub struct AccessConcentrator {
+    pub ac_name: str,
+    pub services: Vec<str>,
+    pub max_payload: u16,
+    pub max_sessions: u64,
+    pub max_sessions_per_mac: u64,
+    priv cookie_secret: Secret,
+    priv sessions: std.SecureMap<u16, ActiveSession>,
+    priv mac_counts: std.SecureMap<u64, u64>,
+    priv host_uniq_sessions: std.SecureMap<Vec<u8>, u16>,
+    priv next_session_id: u16,
+}
+
+pub impl std.Show for AccessConcentrator {
+    fn show(ac: AccessConcentrator, mut out: str) {
+        out.push("AccessConcentrator { ac_name: \"")
+        out.push(ac.ac_name)
+        out.push("\", cookie_secret: <redacted>, active_sessions: ")
+        std.Show.show(ac.sessions.len(), mut out)
+        out.push(", max_payload: ")
+        std.Show.show(ac.max_payload, mut out)
+        out.push(" }")
+    }
+}
+
+/// Creates a new [[AccessConcentrator]], rejecting an empty `cookie_secret`.
+pub fn AccessConcentrator.new(config: ConcentratorConfig) -> AccessConcentrator fails { Error } {
+    if config.cookie_secret.is_empty() { fail .EmptySecret }
+    let seed_sessions: [u8; 16] = derive_sip_seed(config.cookie_secret.bytes(), "pppoe-sessions-v1")
+    let seed_macs: [u8; 16] = derive_sip_seed(config.cookie_secret.bytes(), "pppoe-mac-counts-v1")
+    let seed_hu: [u8; 16] = derive_sip_seed(config.cookie_secret.bytes(), "pppoe-host-uniq-v1")
+    let clamped_max: u64 = if config.max_sessions == 0u64 {
+        1u64
+    } else if config.max_sessions > 65535u64 {
+        65535u64
+    } else {
+        config.max_sessions
+    }
+    let clamped_per_mac: u64 = if config.max_sessions_per_mac == 0u64 {
+        1u64
+    } else if config.max_sessions_per_mac > 65535u64 {
+        65535u64
+    } else {
+        config.max_sessions_per_mac
+    }
+    let eff_mtu: u16 = if config.max_payload < DEFAULT_PPP_MTU {
+        DEFAULT_PPP_MTU
+    } else {
+        config.max_payload
+    }
+    AccessConcentrator {
+        ac_name: config.ac_name.clone(),
+        services: config.services.clone(),
+        max_payload: eff_mtu,
+        max_sessions: clamped_max,
+        max_sessions_per_mac: clamped_per_mac,
+        cookie_secret: config.cookie_secret.clone_secret(),
+        sessions: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed_sessions)),
+        mac_counts: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed_macs)),
+        host_uniq_sessions: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed_hu)),
+        next_session_id: 1u16,
+    }
+}
+
+/// Number of currently active subscriber sessions in `ac`.
+pub fn AccessConcentrator.active_session_count(ac: AccessConcentrator) -> u64 {
+    ac.sessions.len()
+}
+
+/// Looks up an active subscriber session by `session_id`.
+pub fn AccessConcentrator.get_session(ac: AccessConcentrator, session_id: u16) -> Option<ActiveSession> {
+    ac.sessions.get_cloned(session_id)
+}
+
+/// Securely zeroizes the AC's HMAC cookie secret and clears all tracked sessions.
+pub fn AccessConcentrator.wipe(mut ac: AccessConcentrator) {
+    ac.cookie_secret.wipe()
+    ac.sessions.clear()
+    ac.mac_counts.clear()
+    ac.host_uniq_sessions.clear()
+}
+
+/// Statelessly handles an incoming `PADI` from `client_mac`, computing an HMAC-SHA-256
+/// `AC-Cookie` bound to `(client_mac, host_uniq)` without allocating any session state.
+pub fn AccessConcentrator.on_padi(
+    ac: AccessConcentrator,
+    client_mac: [u8; 6],
+    pkt: DiscoveryPacket,
+) -> DiscoveryPacket fails { Error } {
+    if pkt.code != .Padi { fail .UnexpectedCode { got: pkt.code.to_u8() } }
+    if pkt.session_id != 0u16 { fail .BadSessionId { code: CODE_PADI, session_id: pkt.session_id } }
+    let req_services: Vec<str> = pkt.service_names()
+    if req_services.is_empty() {
+        fail .MissingTag { tag_type: TAG_SERVICE_NAME }
+    }
+    let req_svc: str = req_services[0].clone()
+    let offered: Vec<str> = if req_svc.is_empty() {
+        if ac.services.is_empty() { [""] } else { ac.services.clone() }
+    } else {
+        if !ac.services.is_empty() && !vec_contains_str(ac.services, req_svc) {
+            fail .ServiceNameMismatch
+        }
+        [req_svc]
+    }
+
+    let host_uniq_opt: Option<Vec<u8>> = pkt.find_host_uniq()
+    let cookie_arr: [u8; 32] = match host_uniq_opt {
+        .Some(hu) => compute_ac_cookie(ac.cookie_secret.bytes(), client_mac, hu.view_of()),
+        .None => compute_ac_cookie(ac.cookie_secret.bytes(), client_mac, []),
+    }
+    let cookie_vec: Vec<u8> = copy_slice(cookie_arr, 0u64, AC_COOKIE_LEN)
+
+    let tags: Vec<Tag> = [.AcName(ac.ac_name.clone())]
+    for i in 0..offered.len() {
+        tags.push(.ServiceName(offered[i].clone()))
+    }
+    tags.push(.AcCookie(cookie_vec))
+    if host_uniq_opt is .Some(hu) {
+        tags.push(.HostUniq(hu.clone()))
+    }
+    if pkt.find_relay_session_id() is .Some(rs) {
+        tags.push(.RelaySessionId(rs))
+    }
+    if pkt.find_ppp_max_payload() is .Some(req_mtu) {
+        if req_mtu > DEFAULT_PPP_MTU && ac.max_payload > DEFAULT_PPP_MTU {
+            tags.push(.PppMaxPayload(min_u16(req_mtu, ac.max_payload)))
+        }
+    }
+    DiscoveryPacket { code: .Pado, session_id: 0u16, tags }
+}
+
+priv fn allocate_session_id(mut ac: AccessConcentrator) -> u16 fails { Error } {
+    if ac.sessions.len() >= ac.max_sessions {
+        fail .SessionTableFull
+    }
+    let candidate: u16 = if ac.next_session_id == 0u16 { 1u16 } else { ac.next_session_id }
+    for _step in 0..65535u64 {
+        if !ac.sessions.contains(candidate) {
+            ac.next_session_id = if candidate == 65535u16 { 1u16 } else { candidate + 1u16 }
+            return candidate
+        }
+        candidate = if candidate == 65535u16 { 1u16 } else { candidate + 1u16 }
+    }
+    fail .SessionTableFull
+}
+
+priv fn ac_untrack_session(mut ac: AccessConcentrator, existing: ActiveSession) {
+    let mac_k: u64 = mac_to_u64(existing.client_mac)
+    if ac.mac_counts.get_cloned(mac_k) is .Some(cnt) {
+        if cnt <= 1u64 {
+            let _ = ac.mac_counts.remove(mac_k)
+        } else {
+            let _ = ac.mac_counts.insert(mac_k, cnt - 1u64)
+        }
+    }
+    if existing.host_uniq is .Some(hu) {
+        if !hu.is_empty() {
+            let hu_key: Vec<u8> = mac_host_uniq_key(existing.client_mac, hu.view_of())
+            if ac.host_uniq_sessions.get_cloned(hu_key.clone()) is .Some(mapped_sid) {
+                if mapped_sid == existing.session_id {
+                    let _ = ac.host_uniq_sessions.remove(hu_key)
+                }
+            }
+        }
+    }
+}
+
+/// Validates an incoming `PADR`'s stateless HMAC-SHA-256 `AC-Cookie` in constant time, deduplicates
+/// retransmitted `PADR`s for an active `(client_mac, host_uniq)`, enforces `max_sessions_per_mac`
+/// and `max_sessions`, allocates a unique `session_id` (`1..=65535`), and emits `PADS` (or a
+/// zero-session-ID `Service-Name-Error` `PADS` if the requested service is unsupported).
+pub fn AccessConcentrator.on_padr(
+    mut ac: AccessConcentrator,
+    client_mac: [u8; 6],
+    pkt: DiscoveryPacket,
+) -> ConcentratorEvent fails { Error } {
+    if pkt.code != .Padr { fail .UnexpectedCode { got: pkt.code.to_u8() } }
+    if pkt.session_id != 0u16 { fail .BadSessionId { code: CODE_PADR, session_id: pkt.session_id } }
+
+    let .Some(cookie) = pkt.find_ac_cookie() else { fail .InvalidCookie }
+    let host_uniq_opt: Option<Vec<u8>> = pkt.find_host_uniq()
+    let cookie_ok: bool = match host_uniq_opt {
+        .Some(hu) => verify_ac_cookie(ac.cookie_secret.bytes(), client_mac, hu.view_of(), cookie.view_of()),
+        .None => verify_ac_cookie(ac.cookie_secret.bytes(), client_mac, [], cookie.view_of()),
+    }
+    if !cookie_ok { fail .InvalidCookie }
+
+    let req_services: Vec<str> = pkt.service_names()
+    if req_services.is_empty() {
+        fail .MissingTag { tag_type: TAG_SERVICE_NAME }
+    }
+    let req_svc: str = req_services[0].clone()
+    let relay_opt: Option<Vec<u8>> = pkt.find_relay_session_id()
+
+    if !req_svc.is_empty() && !ac.services.is_empty() && !vec_contains_str(ac.services, req_svc) {
+        let err_tags: Vec<Tag> = [.ServiceNameError("unsupported service")]
+        if host_uniq_opt is .Some(hu) {
+            err_tags.push(.HostUniq(hu.clone()))
+        }
+        if relay_opt is .Some(rs) {
+            err_tags.push(.RelaySessionId(rs.clone()))
+        }
+        return .ServiceRejected {
+            pads: DiscoveryPacket { code: .Pads, session_id: 0u16, tags: err_tags },
+        }
+    }
+
+    // Idempotent PADR retransmit deduplication when Host-Uniq is non-empty.
+    if host_uniq_opt is .Some(hu) {
+        if !hu.is_empty() {
+            let hu_key: Vec<u8> = mac_host_uniq_key(client_mac, hu.view_of())
+            if ac.host_uniq_sessions.get_cloned(hu_key) is .Some(existing_sid) {
+                if ac.sessions.get_cloned(existing_sid) is .Some(existing) {
+                    let dup_tags: Vec<Tag> = [.ServiceName(existing.service_name.clone()), .HostUniq(hu.clone())]
+                    if relay_opt is .Some(rs) {
+                        dup_tags.push(.RelaySessionId(rs.clone()))
+                    }
+                    if existing.max_payload > DEFAULT_PPP_MTU {
+                        dup_tags.push(.PppMaxPayload(existing.max_payload))
+                    }
+                    return .SessionOpened {
+                        session: existing,
+                        pads: DiscoveryPacket { code: .Pads, session_id: existing_sid, tags: dup_tags },
+                    }
+                }
+            }
+        }
+    }
+
+    // Enforce per-MAC active session limit before allocating a new session ID.
+    let mac_k: u64 = mac_to_u64(client_mac)
+    let mac_active: u64 = ac.mac_counts.get_cloned(mac_k) ?? 0u64
+    if mac_active >= ac.max_sessions_per_mac {
+        fail .SessionTableFull
+    }
+
+    let accepted_svc: str = if req_svc.is_empty() && !ac.services.is_empty() {
+        ac.services[0].clone()
+    } else {
+        req_svc
+    }
+    let sid: u16 = allocate_session_id(mut ac)?
+    let eff_mtu: u16 = match pkt.find_ppp_max_payload() {
+        .Some(req_mtu) => {
+            if req_mtu > DEFAULT_PPP_MTU && ac.max_payload > DEFAULT_PPP_MTU {
+                min_u16(req_mtu, ac.max_payload)
+            } else {
+                DEFAULT_PPP_MTU
+            }
+        }
+        .None => DEFAULT_PPP_MTU,
+    }
+
+    let session: ActiveSession = ActiveSession {
+        session_id: sid,
+        client_mac,
+        service_name: accepted_svc.clone(),
+        max_payload: eff_mtu,
+        host_uniq: host_uniq_opt.clone(),
+    }
+    let _ = ac.sessions.insert(sid, session.clone())
+    let _ = ac.mac_counts.insert(mac_k, mac_active + 1u64)
+    if host_uniq_opt is .Some(hu) {
+        if !hu.is_empty() {
+            let _ = ac.host_uniq_sessions.insert(mac_host_uniq_key(client_mac, hu.view_of()), sid)
+        }
+    }
+
+    let pads_tags: Vec<Tag> = [.ServiceName(accepted_svc)]
+    if host_uniq_opt is .Some(hu) {
+        pads_tags.push(.HostUniq(hu.clone()))
+    }
+    if relay_opt is .Some(rs) {
+        pads_tags.push(.RelaySessionId(rs.clone()))
+    }
+    if eff_mtu > DEFAULT_PPP_MTU {
+        pads_tags.push(.PppMaxPayload(eff_mtu))
+    }
+    .SessionOpened {
+        session,
+        pads: DiscoveryPacket { code: .Pads, session_id: sid, tags: pads_tags },
+    }
+}
+
+/// Validates an incoming `PADT` against the owning `client_mac` and removes the session.
+pub fn AccessConcentrator.on_padt(
+    mut ac: AccessConcentrator,
+    client_mac: [u8; 6],
+    pkt: DiscoveryPacket,
+) -> ActiveSession fails { Error } {
+    if pkt.code != .Padt { fail .UnexpectedCode { got: pkt.code.to_u8() } }
+    if pkt.session_id == 0u16 { fail .BadSessionId { code: CODE_PADT, session_id: 0u16 } }
+    let .Some(existing) = ac.sessions.get_cloned(pkt.session_id) else {
+        fail .UnknownSession { session_id: pkt.session_id }
+    }
+    if !mac_eq(existing.client_mac, client_mac) {
+        fail .PeerMacMismatch
+    }
+    let _ = ac.sessions.remove(pkt.session_id)
+    ac_untrack_session(mut ac, existing)
+    existing
+}
+
+/// Dispatches an inbound Discovery packet (`Padi`, `Padr`, `Padt`) on the Access Concentrator.
+pub fn AccessConcentrator.on_packet(
+    mut ac: AccessConcentrator,
+    client_mac: [u8; 6],
+    pkt: DiscoveryPacket,
+) -> ConcentratorEvent fails { Error } {
+    match pkt.code {
+        .Padi => .SendPado(ac.on_padi(client_mac, pkt)?),
+        .Padr => ac.on_padr(client_mac, pkt)?,
+        .Padt => .SessionClosed { session: ac.on_padt(client_mac, pkt)? },
+        .Pado | .Pads => fail .UnexpectedCode { got: pkt.code.to_u8() },
+    }
+}
+
+/// AC-initiated teardown of `session_id`, removing the session and returning `PADT`.
+pub fn AccessConcentrator.terminate_session(
+    mut ac: AccessConcentrator,
+    session_id: u16,
+) -> DiscoveryPacket fails { Error } {
+    if session_id == 0u16 { fail .BadSessionId { code: CODE_PADT, session_id: 0u16 } }
+    let .Some(existing) = ac.sessions.remove(session_id) else {
+        fail .UnknownSession { session_id }
+    }
+    ac_untrack_session(mut ac, existing)
+    DiscoveryPacket { code: .Padt, session_id, tags: [] }
+}
+
+// ============================================================================
+// RFC 1661 §4.1 Option Negotiation Automaton — LCP (`LcpFsm`)
+// ============================================================================
+
+/// Standard RFC 1661 §4.1 PPP option negotiation states (0..9).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum PppState {
+    Initial,
+    Starting,
+    Closed,
+    Stopped,
+    Closing,
+    Stopping,
+    ReqSent,
+    AckRcvd,
+    AckSent,
+    Opened,
+}
+
+/// Supported PPP authentication protocol mode for LCP negotiation.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum AuthMode {
+    Pap,
+    ChapMd5,
+}
+
+/// Converts an [[AuthMode]] to its wire [[LcpOption]].
+pub fn AuthMode.to_lcp_option(mode: AuthMode) -> LcpOption {
+    match mode {
+        .Pap => LcpOption.auth_pap(),
+        .ChapMd5 => LcpOption.auth_chap_md5(),
+    }
+}
+
+/// Configuration for an RFC 1661 [[LcpFsm]].
+@derive(std.Eq, std.Show)
+pub struct LcpConfig {
+    /// Proposed local Maximum-Receive-Unit (`1492` default; `1500` for RFC 4638 baby-jumbo).
+    pub mru: u16 = DEFAULT_PPP_MTU,
+    /// Proposed local Magic-Number (`0` disables Magic-Number proposal).
+    pub magic_number: u32 = 0,
+    /// Authentication protocol demanded of the peer (typically `.Some(.ChapMd5)` or `.Some(.Pap)` on BNG).
+    pub local_auth: Option<AuthMode> = .None,
+    /// Authentication protocols permitted if the peer Naks `local_auth` (empty = strictly only `local_auth`).
+    pub allowed_local_auth: Vec<AuthMode> = [],
+    /// Authentication protocols this endpoint will accept when requested by the peer.
+    pub accepted_peer_auth: Vec<AuthMode> = [.ChapMd5, .Pap],
+    /// RFC 1661 §4.6 `Max-Configure` restart counter (default `10`).
+    pub max_configure: u8 = 10,
+    /// RFC 1661 §4.6 `Max-Terminate` restart counter (default `2`).
+    pub max_terminate: u8 = 2,
+    /// RFC 1661 §4.6 `Max-Failure` consecutive Configure-Nak bound before Configure-Reject (default `5`).
+    pub max_failure: u8 = 5,
+    /// Maximum consecutive Magic-Number loopback Configure-Naks before aborting to `Stopped` (default `5`).
+    pub max_loopback: u32 = 5,
+}
+
+/// Action emitted by [[LcpFsm]] transitions.
+@derive(std.Eq, std.Show)
+pub enum LcpAction {
+    LayerUp,
+    LayerDown,
+    LayerStarted,
+    LayerFinished,
+    SendPacket(LcpPacket),
+    EchoReplyReceived { identifier: u8, magic_number: u32, data: Vec<u8> },
+    ProtocolRejected { protocol: u16 },
+    LoopbackDetected { magic_number: u32 },
+    AuthFailed,
+}
+
+/// Sans-I/O RFC 1661 §4.1 LCP Option Negotiation FSM with Echo-Request/Echo-Reply keepalives.
+@derive(std.Eq, std.Show)
+pub struct LcpFsm {
+    pub state: PppState,
+    pub local_mru: u16,
+    pub peer_mru: u16,
+    pub local_magic: u32,
+    pub peer_magic: u32,
+    pub local_auth: Option<AuthMode>,
+    pub allowed_local_auth: Vec<AuthMode>,
+    pub peer_auth: Option<AuthMode>,
+    pub accepted_peer_auth: Vec<AuthMode>,
+    pub max_configure: u8,
+    pub max_terminate: u8,
+    pub max_failure: u8,
+    pub max_loopback: u32,
+    pub restart_count: u8,
+    pub failure_count: u8,
+    pub loopback_count: u32,
+    priv require_local_auth: bool,
+    priv propose_mru: bool,
+    priv propose_magic: bool,
+    priv propose_auth: bool,
+    priv next_id: u8,
+    priv last_req_id: u8,
+    priv has_sent_req: bool,
+    priv last_req_options: Vec<LcpOption>,
+}
+
+/// Creates a new [[LcpFsm]] in `PppState.Initial`.
+pub fn LcpFsm.new(config: LcpConfig) -> LcpFsm {
+    let eff_mru: u16 = if config.mru < MIN_PPP_MRU { MIN_PPP_MRU } else { config.mru }
+    let eff_allowed_local_auth: Vec<AuthMode> = match config.local_auth {
+        .Some(mode) => {
+            if config.allowed_local_auth.is_empty() {
+                [mode]
+            } else {
+                let list: Vec<AuthMode> = config.allowed_local_auth.clone()
+                if !vec_contains_auth_mode(list, mode) {
+                    list.push(mode)
+                }
+                list
+            }
+        }
+        .None => [],
+    }
+    LcpFsm {
+        state: .Initial,
+        local_mru: eff_mru,
+        peer_mru: DEFAULT_PPP_MTU,
+        local_magic: config.magic_number,
+        peer_magic: 0u32,
+        local_auth: config.local_auth,
+        allowed_local_auth: eff_allowed_local_auth,
+        peer_auth: .None,
+        accepted_peer_auth: config.accepted_peer_auth.clone(),
+        max_configure: if config.max_configure == 0u8 { 1u8 } else { config.max_configure },
+        max_terminate: if config.max_terminate == 0u8 { 1u8 } else { config.max_terminate },
+        max_failure: if config.max_failure == 0u8 { 1u8 } else { config.max_failure },
+        max_loopback: if config.max_loopback == 0u32 { 1u32 } else { config.max_loopback },
+        restart_count: 0u8,
+        failure_count: 0u8,
+        loopback_count: 0u32,
+        require_local_auth: config.local_auth is .Some(_),
+        propose_mru: true,
+        propose_magic: config.magic_number != 0u32,
+        propose_auth: config.local_auth is .Some(_),
+        next_id: 1u8,
+        last_req_id: 0u8,
+        has_sent_req: false,
+        last_req_options: [],
+    }
+}
+
+priv fn lcp_build_conf_req(mut f: LcpFsm) -> LcpPacket {
+    let id: u8 = f.next_id
+    f.next_id = wrap_inc_u8(f.next_id)
+    f.last_req_id = id
+    f.has_sent_req = true
+    let opts: Vec<LcpOption> = []
+    if f.propose_mru {
+        opts.push(.Mru(f.local_mru))
+    }
+    if f.propose_auth {
+        if f.local_auth is .Some(mode) {
+            opts.push(mode.to_lcp_option())
+        }
+    }
+    if f.propose_magic && f.local_magic != 0u32 {
+        opts.push(.MagicNumber(f.local_magic))
+    }
+    f.last_req_options = opts.clone()
+    .ConfigureRequest { identifier: id, options: opts }
+}
+
+priv fn lcp_build_term_req(mut f: LcpFsm) -> LcpPacket {
+    let id: u8 = f.next_id
+    f.next_id = wrap_inc_u8(f.next_id)
+    .TerminateRequest { identifier: id, data: [] }
+}
+
+priv fn lcp_scr(mut f: LcpFsm, mut acts: Vec<LcpAction>) {
+    if f.restart_count > 0u8 { f.restart_count -= 1u8 }
+    acts.push(.SendPacket(lcp_build_conf_req(mut f)))
+}
+
+priv fn lcp_str(mut f: LcpFsm, mut acts: Vec<LcpAction>) {
+    if f.restart_count > 0u8 { f.restart_count -= 1u8 }
+    acts.push(.SendPacket(lcp_build_term_req(mut f)))
+}
+
+/// Signals RFC 1661 Lower-Layer `Up` event.
+pub fn LcpFsm.up(mut f: LcpFsm) -> Vec<LcpAction> {
+    let acts: Vec<LcpAction> = []
+    match f.state {
+        .Initial => {
+            f.failure_count = 0u8
+            f.loopback_count = 0u32
+            f.state = .Closed
+        }
+        .Starting => {
+            f.failure_count = 0u8
+            f.loopback_count = 0u32
+            f.restart_count = f.max_configure
+            lcp_scr(mut f, mut acts)
+            f.state = .ReqSent
+        }
+        _ => {}
+    }
+    acts
+}
+
+/// Signals RFC 1661 Lower-Layer `Down` event.
+pub fn LcpFsm.down(mut f: LcpFsm) -> Vec<LcpAction> {
+    let acts: Vec<LcpAction> = []
+    f.failure_count = 0u8
+    f.loopback_count = 0u32
+    f.has_sent_req = false
+    f.last_req_options = []
+    match f.state {
+        .Closed | .Closing => f.state = .Initial,
+        .Stopped => {
+            acts.push(.LayerStarted)
+            f.state = .Starting
+        }
+        .Stopping | .ReqSent | .AckRcvd | .AckSent => f.state = .Starting,
+        .Opened => {
+            acts.push(.LayerDown)
+            f.state = .Starting
+        }
+        .Initial | .Starting => {}
+    }
+    acts
+}
+
+/// Signals RFC 1661 Administrative `Open` event.
+pub fn LcpFsm.open(mut f: LcpFsm) -> Vec<LcpAction> {
+    let acts: Vec<LcpAction> = []
+    match f.state {
+        .Initial => {
+            acts.push(.LayerStarted)
+            f.state = .Starting
+        }
+        .Closed => {
+            f.failure_count = 0u8
+            f.loopback_count = 0u32
+            f.restart_count = f.max_configure
+            lcp_scr(mut f, mut acts)
+            f.state = .ReqSent
+        }
+        .Closing => f.state = .Stopping,
+        _ => {}
+    }
+    acts
+}
+
+/// Signals RFC 1661 Administrative `Close` event.
+pub fn LcpFsm.close(mut f: LcpFsm) -> Vec<LcpAction> {
+    let acts: Vec<LcpAction> = []
+    f.failure_count = 0u8
+    f.loopback_count = 0u32
+    match f.state {
+        .Initial | .Closed | .Closing => {}
+        .Starting => {
+            acts.push(.LayerFinished)
+            f.state = .Initial
+        }
+        .Stopped => f.state = .Closed,
+        .Stopping => f.state = .Closing,
+        .ReqSent | .AckRcvd | .AckSent => {
+            f.restart_count = f.max_terminate
+            lcp_str(mut f, mut acts)
+            f.state = .Closing
+        }
+        .Opened => {
+            acts.push(.LayerDown)
+            f.restart_count = f.max_terminate
+            lcp_str(mut f, mut acts)
+            f.state = .Closing
+        }
+    }
+    acts
+}
+
+/// Signals RFC 1661 Restart-Timer expiration (`TO+` when `restart_count > 0`, `TO-` when `0`).
+pub fn LcpFsm.timeout(mut f: LcpFsm) -> Vec<LcpAction> {
+    let acts: Vec<LcpAction> = []
+    if f.restart_count > 0u8 {
+        match f.state {
+            .Closing | .Stopping => lcp_str(mut f, mut acts),
+            .ReqSent | .AckSent => lcp_scr(mut f, mut acts),
+            .AckRcvd => {
+                lcp_scr(mut f, mut acts)
+                f.state = .ReqSent
+            }
+            _ => {}
+        }
+    } else {
+        match f.state {
+            .Closing => {
+                acts.push(.LayerFinished)
+                f.state = .Closed
+            }
+            .Stopping | .ReqSent | .AckRcvd | .AckSent => {
+                acts.push(.LayerFinished)
+                f.state = .Stopped
+            }
+            _ => {}
+        }
+    }
+    acts
+}
+
+priv fn parse_auth_mode(protocol: u16, data: Vec<u8>) -> Option<AuthMode> {
+    if protocol == PROTO_PAP && data.is_empty() {
+        return .Some(.Pap)
+    }
+    if protocol == PROTO_CHAP && data.len() == 1u64 && data[0] == CHAP_ALG_MD5 {
+        return .Some(.ChapMd5)
+    }
+    .None
+}
+
+priv fn lcp_opts_has_magic(options: Vec<LcpOption>) -> bool {
+    for i in 0..options.len() {
+        if options[i] is .MagicNumber(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lcp_opts_has_auth(options: Vec<LcpOption>) -> bool {
+    for i in 0..options.len() {
+        if options[i] is .AuthProtocol { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lcp_eval_peer_options(
+    mut f: LcpFsm,
+    identifier: u8,
+    options: Vec<LcpOption>,
+    mut acts: Vec<LcpAction>,
+) -> (bool, LcpPacket) {
+    let rejected: Vec<LcpOption> = []
+    let naked: Vec<LcpOption> = []
+    let naked_orig: Vec<LcpOption> = []
+    let loopback_magic_nak: Option<u32> = .None
+    let cand_mru: u16 = DEFAULT_PPP_MTU
+    let cand_magic: u32 = 0u32
+    let cand_auth: Option<AuthMode> = .None
+
+    for i in 0..options.len() {
+        match options[i] {
+            .Mru(mru) => {
+                if mru < MIN_PPP_MRU {
+                    naked.push(.Mru(MIN_PPP_MRU))
+                    naked_orig.push(.Mru(mru))
+                } else {
+                    cand_mru = mru
+                }
+            }
+            .MagicNumber(magic) => {
+                if magic == 0u32 {
+                    let suggested: u32 = if f.local_magic == 0x1a2b_3c4du32 {
+                        next_magic_number(f.local_magic)
+                    } else {
+                        0x1a2b_3c4du32
+                    }
+                    naked.push(.MagicNumber(suggested))
+                    naked_orig.push(.MagicNumber(0u32))
+                } else if f.local_magic != 0u32 && magic == f.local_magic {
+                    acts.push(.LoopbackDetected { magic_number: magic })
+                    loopback_magic_nak = .Some(next_magic_number(magic))
+                } else {
+                    cand_magic = magic
+                }
+            }
+            .AuthProtocol { protocol, data } => {
+                if f.accepted_peer_auth.is_empty() {
+                    rejected.push(.AuthProtocol { protocol, data: data.clone() })
+                } else {
+                    match parse_auth_mode(protocol, data) {
+                        .Some(mode) => {
+                            if vec_contains_auth_mode(f.accepted_peer_auth, mode) {
+                                cand_auth = .Some(mode)
+                            } else {
+                                naked.push(f.accepted_peer_auth[0].to_lcp_option())
+                                naked_orig.push(.AuthProtocol { protocol, data: data.clone() })
+                            }
+                        }
+                        .None => {
+                            naked.push(f.accepted_peer_auth[0].to_lcp_option())
+                            naked_orig.push(.AuthProtocol { protocol, data: data.clone() })
+                        }
+                    }
+                }
+            }
+            .QualityProtocol { protocol, data } => {
+                rejected.push(.QualityProtocol { protocol, data: data.clone() })
+            }
+            .ProtocolFieldCompression => rejected.push(.ProtocolFieldCompression),
+            .AddressControlFieldCompression => rejected.push(.AddressControlFieldCompression),
+            .Unknown { opt_type, data } => {
+                rejected.push(.Unknown { opt_type, data: data.clone() })
+            }
+        }
+    }
+
+    if !rejected.is_empty() {
+        return (false, .ConfigureReject { identifier, options: rejected })
+    }
+    if !naked.is_empty() {
+        if f.failure_count >= f.max_failure {
+            return (false, .ConfigureReject { identifier, options: naked_orig })
+        }
+        f.failure_count += 1u8
+        if loopback_magic_nak is .Some(alt) {
+            naked.push(.MagicNumber(alt))
+        }
+        return (false, .ConfigureNak { identifier, options: naked })
+    }
+    if loopback_magic_nak is .Some(alt) {
+        return (false, .ConfigureNak { identifier, options: [.MagicNumber(alt)] })
+    }
+    f.failure_count = 0u8
+    f.peer_mru = cand_mru
+    f.peer_magic = cand_magic
+    f.peer_auth = cand_auth
+    (true, .ConfigureAck { identifier, options: options.clone() })
+}
+
+priv fn lcp_apply_conf_nak(mut f: LcpFsm, options: Vec<LcpOption>) -> bool {
+    let rejected_auth_nak: bool = false
+    for i in 0..options.len() {
+        match options[i] {
+            .Mru(suggested) => {
+                f.local_mru = if suggested < MIN_PPP_MRU { MIN_PPP_MRU } else { suggested }
+                f.propose_mru = true
+            }
+            .MagicNumber(suggested) => {
+                if suggested != 0u32 && suggested != f.local_magic {
+                    f.local_magic = suggested
+                } else {
+                    f.local_magic = next_magic_number(f.local_magic)
+                }
+                f.propose_magic = true
+            }
+            .AuthProtocol { protocol, data } => {
+                if f.propose_auth {
+                    match parse_auth_mode(protocol, data) {
+                        .Some(mode) => {
+                            if vec_contains_auth_mode(f.allowed_local_auth, mode) {
+                                f.local_auth = .Some(mode)
+                            } else {
+                                rejected_auth_nak = true
+                            }
+                        }
+                        .None => rejected_auth_nak = true,
+                    }
+                } else {
+                    rejected_auth_nak = true
+                }
+            }
+            _ => {}
+        }
+    }
+    rejected_auth_nak
+}
+
+priv fn lcp_apply_conf_rej(mut f: LcpFsm, options: Vec<LcpOption>) {
+    for i in 0..options.len() {
+        match options[i] {
+            .Mru(_) => f.propose_mru = false,
+            .MagicNumber(_) => {
+                f.propose_magic = false
+                f.local_magic = 0u32
+            }
+            .AuthProtocol { .. } => {
+                if !f.require_local_auth {
+                    f.propose_auth = false
+                    f.local_auth = .None
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn lcp_handle_rxj_catastrophic(mut f: LcpFsm, mut acts: Vec<LcpAction>) {
+    match f.state {
+        .Closed | .Closing => {
+            acts.push(.LayerFinished)
+            f.state = .Closed
+        }
+        .Stopped | .Stopping | .ReqSent | .AckRcvd | .AckSent => {
+            acts.push(.LayerFinished)
+            f.state = .Stopped
+        }
+        .Opened => {
+            acts.push(.LayerDown)
+            f.restart_count = f.max_terminate
+            lcp_str(mut f, mut acts)
+            f.state = .Stopping
+        }
+        .Initial | .Starting => {}
+    }
+}
+
+/// Processes an inbound RFC 1661 [[LcpPacket]] and returns the resulting [[LcpAction]] sequence.
+pub fn LcpFsm.on_packet(mut f: LcpFsm, pkt: LcpPacket) -> Vec<LcpAction> {
+    let acts: Vec<LcpAction> = []
+    match pkt {
+        .ConfigureRequest { identifier, options } => {
+            match f.state {
+                .Initial | .Starting | .Closing | .Stopping => {}
+                .Closed => acts.push(.SendPacket(.TerminateAck { identifier, data: [] })),
+                .Stopped => {
+                    f.failure_count = 0u8
+                    f.loopback_count = 0u32
+                    f.restart_count = f.max_configure
+                    lcp_scr(mut f, mut acts)
+                    let (ok, reply): (bool, LcpPacket) = lcp_eval_peer_options(mut f, identifier, options, mut acts)
+                    acts.push(.SendPacket(reply))
+                    f.state = if ok { .AckSent } else { .ReqSent }
+                }
+                .ReqSent => {
+                    let (ok, reply): (bool, LcpPacket) = lcp_eval_peer_options(mut f, identifier, options, mut acts)
+                    acts.push(.SendPacket(reply))
+                    if ok { f.state = .AckSent }
+                }
+                .AckRcvd => {
+                    let (ok, reply): (bool, LcpPacket) = lcp_eval_peer_options(mut f, identifier, options, mut acts)
+                    acts.push(.SendPacket(reply))
+                    if ok {
+                        f.state = .Opened
+                        acts.push(.LayerUp)
+                    }
+                }
+                .AckSent => {
+                    let (ok, reply): (bool, LcpPacket) = lcp_eval_peer_options(mut f, identifier, options, mut acts)
+                    acts.push(.SendPacket(reply))
+                    if !ok { f.state = .ReqSent }
+                }
+                .Opened => {
+                    acts.push(.LayerDown)
+                    f.restart_count = f.max_configure
+                    lcp_scr(mut f, mut acts)
+                    let (ok, reply): (bool, LcpPacket) = lcp_eval_peer_options(mut f, identifier, options, mut acts)
+                    acts.push(.SendPacket(reply))
+                    f.state = if ok { .AckSent } else { .ReqSent }
+                }
+            }
+        }
+        .ConfigureAck { identifier, options } => {
+            match f.state {
+                .Closed | .Stopped => acts.push(.SendPacket(.TerminateAck { identifier, data: [] })),
+                .ReqSent => {
+                    if f.has_sent_req && identifier == f.last_req_id && options == f.last_req_options {
+                        f.restart_count = f.max_configure
+                        f.loopback_count = 0u32
+                        f.state = .AckRcvd
+                    }
+                }
+                .AckRcvd => {
+                    if f.has_sent_req && identifier == f.last_req_id && options == f.last_req_options {
+                        lcp_scr(mut f, mut acts)
+                        f.state = .ReqSent
+                    }
+                }
+                .AckSent => {
+                    if f.has_sent_req && identifier == f.last_req_id && options == f.last_req_options {
+                        f.restart_count = f.max_configure
+                        f.loopback_count = 0u32
+                        f.state = .Opened
+                        acts.push(.LayerUp)
+                    }
+                }
+                .Opened => {
+                    if f.has_sent_req && identifier == f.last_req_id && options == f.last_req_options {
+                        acts.push(.LayerDown)
+                        lcp_scr(mut f, mut acts)
+                        f.state = .ReqSent
+                    }
+                }
+                _ => {}
+            }
+        }
+        .ConfigureNak { identifier, options } => {
+            match f.state {
+                .Closed | .Stopped => acts.push(.SendPacket(.TerminateAck { identifier, data: [] })),
+                .ReqSent | .AckRcvd | .AckSent | .Opened => {
+                    if f.has_sent_req && identifier == f.last_req_id {
+                        let is_loopback_nak: bool = f.propose_magic
+                            && f.local_magic != 0u32
+                            && lcp_opts_has_magic(options)
+                        if is_loopback_nak {
+                            f.loopback_count += 1u32
+                            if f.loopback_count >= f.max_loopback {
+                                if f.state == .Opened {
+                                    acts.push(.LayerDown)
+                                }
+                                acts.push(.LoopbackDetected { magic_number: f.local_magic })
+                                acts.push(.LayerFinished)
+                                f.state = .Stopped
+                                return acts
+                            }
+                        }
+                        if f.state == .Opened {
+                            acts.push(.LayerDown)
+                        }
+                        let rejected_auth_nak: bool = lcp_apply_conf_nak(mut f, options)
+                        if !is_loopback_nak && !rejected_auth_nak && (f.state is .ReqSent | .AckSent) {
+                            f.restart_count = f.max_configure
+                        }
+                        lcp_scr(mut f, mut acts)
+                        if f.state is .AckRcvd | .Opened {
+                            f.state = .ReqSent
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .ConfigureReject { identifier, options } => {
+            match f.state {
+                .Closed | .Stopped => acts.push(.SendPacket(.TerminateAck { identifier, data: [] })),
+                .ReqSent | .AckRcvd | .AckSent | .Opened => {
+                    if f.has_sent_req && identifier == f.last_req_id {
+                        if f.require_local_auth && lcp_opts_has_auth(options) {
+                            if f.state == .Opened {
+                                acts.push(.LayerDown)
+                            }
+                            acts.push(.AuthFailed)
+                            f.restart_count = f.max_terminate
+                            lcp_str(mut f, mut acts)
+                            f.state = .Closing
+                            return acts
+                        }
+                        if f.state == .Opened {
+                            acts.push(.LayerDown)
+                        }
+                        lcp_apply_conf_rej(mut f, options)
+                        if f.state is .ReqSent | .AckSent {
+                            f.restart_count = f.max_configure
+                        }
+                        lcp_scr(mut f, mut acts)
+                        if f.state is .AckRcvd | .Opened {
+                            f.state = .ReqSent
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .TerminateRequest { identifier, .. } => {
+            match f.state {
+                .Initial | .Starting => {}
+                .Closed | .Stopped | .Closing | .Stopping | .ReqSent => {
+                    acts.push(.SendPacket(.TerminateAck { identifier, data: [] }))
+                }
+                .AckRcvd | .AckSent => {
+                    acts.push(.SendPacket(.TerminateAck { identifier, data: [] }))
+                    f.state = .ReqSent
+                }
+                .Opened => {
+                    acts.push(.LayerDown)
+                    f.restart_count = 0u8
+                    acts.push(.SendPacket(.TerminateAck { identifier, data: [] }))
+                    f.state = .Stopping
+                }
+            }
+        }
+        .TerminateAck { .. } => {
+            match f.state {
+                .Closing => {
+                    acts.push(.LayerFinished)
+                    f.state = .Closed
+                }
+                .Stopping => {
+                    acts.push(.LayerFinished)
+                    f.state = .Stopped
+                }
+                .AckRcvd => f.state = .ReqSent,
+                .Opened => {
+                    acts.push(.LayerDown)
+                    lcp_scr(mut f, mut acts)
+                    f.state = .ReqSent
+                }
+                _ => {}
+            }
+        }
+        .CodeReject { rejected_packet, .. } => {
+            let catastrophic: bool = !rejected_packet.is_empty() && rejected_packet[0] >= 1u8 && rejected_packet[0] <= 7u8
+            if catastrophic {
+                lcp_handle_rxj_catastrophic(mut f, mut acts)
+            } else if f.state == .AckRcvd {
+                f.state = .ReqSent
+            }
+        }
+        .ProtocolReject { rejected_protocol, .. } => {
+            if f.state == .Opened {
+                if rejected_protocol == PROTO_LCP {
+                    lcp_handle_rxj_catastrophic(mut f, mut acts)
+                } else {
+                    acts.push(.ProtocolRejected { protocol: rejected_protocol })
+                }
+            }
+        }
+        .EchoRequest { identifier, magic_number, data } => {
+            if f.state == .Opened {
+                if f.local_magic != 0u32 && magic_number == f.local_magic {
+                    acts.push(.LoopbackDetected { magic_number })
+                }
+                acts.push(.SendPacket(.EchoReply {
+                    identifier,
+                    magic_number: f.local_magic,
+                    data: data.clone(),
+                }))
+            }
+        }
+        .EchoReply { identifier, magic_number, data } => {
+            if f.state == .Opened {
+                if f.local_magic != 0u32 && magic_number == f.local_magic {
+                    acts.push(.LoopbackDetected { magic_number })
+                }
+                acts.push(.EchoReplyReceived { identifier, magic_number, data: data.clone() })
+            }
+        }
+        .DiscardRequest { .. } => {}
+    }
+    acts
+}
+
+/// Handles an unrecognized LCP code (`RUC`), emitting a `Code-Reject` (`SCJ`) in states `>= Closed`.
+pub fn LcpFsm.on_unknown_code(mut f: LcpFsm, raw_packet: [u8]) -> Vec<LcpAction> {
+    let acts: Vec<LcpAction> = []
+    if f.state is .Initial | .Starting { return acts }
+    let id: u8 = f.next_id
+    f.next_id = wrap_inc_u8(f.next_id)
+    acts.push(.SendPacket(.CodeReject {
+        identifier: id,
+        rejected_packet: copy_slice(raw_packet, 0u64, raw_packet.len()),
+    }))
+    acts
+}
+
+/// Builds an LCP `Echo-Request` keepalive packet when `f` is `Opened`.
+pub fn LcpFsm.send_echo_request(mut f: LcpFsm, data: Vec<u8>) -> LcpPacket fails { Error } {
+    if f.state != .Opened { fail .InvalidState }
+    let id: u8 = f.next_id
+    f.next_id = wrap_inc_u8(f.next_id)
+    .EchoRequest { identifier: id, magic_number: f.local_magic, data: data.clone() }
+}
+
+/// Builds an LCP `Protocol-Reject` packet when `f` is `Opened`.
+pub fn LcpFsm.send_protocol_reject(
+    mut f: LcpFsm,
+    rejected_protocol: u16,
+    rejected_info: [u8],
+) -> LcpPacket fails { Error } {
+    if f.state != .Opened { fail .InvalidState }
+    let id: u8 = f.next_id
+    f.next_id = wrap_inc_u8(f.next_id)
+    .ProtocolReject {
+        identifier: id,
+        rejected_protocol,
+        rejected_info: copy_slice(rejected_info, 0u64, rejected_info.len()),
+    }
+}
+
+// ============================================================================
+// RFC 1661 §4.1 Option Negotiation Automaton — NCP (IPCP & IPv6CP, `NcpFsm`)
+// ============================================================================
+
+/// Tagged NCP control packet for [[NcpFsm]] (either IPCP `0x8021` or IPv6CP `0x8057`).
+@derive(std.Eq, std.Show)
+pub enum NcpPacket {
+    Ipcp(IpcpPacket),
+    Ipv6cp(Ipv6cpPacket),
+}
+
+/// Configuration selecting IPCP (RFC 1332 / RFC 1877) or IPv6CP (RFC 5072) for [[NcpFsm]].
+@derive(std.Eq, Copy)
+pub enum NcpConfig {
+    /// IPCP negotiation (`local_ip = [0,0,0,0]` requests dynamic IP assignment from peer/BNG).
+    Ipcp {
+        local_ip: [u8; 4],
+        request_primary_dns: Option<[u8; 4]> = .None,
+        request_secondary_dns: Option<[u8; 4]> = .None,
+        assign_peer_ip: Option<[u8; 4]> = .None,
+        assign_primary_dns: Option<[u8; 4]> = .None,
+        assign_secondary_dns: Option<[u8; 4]> = .None,
+        max_configure: u8 = 10,
+        max_terminate: u8 = 2,
+        max_failure: u8 = 5,
+    },
+    /// IPv6CP negotiation (`local_iid = [0; 8]` requests dynamic Interface-Identifier from peer/BNG).
+    Ipv6cp {
+        local_iid: [u8; 8],
+        assign_peer_iid: Option<[u8; 8]> = .None,
+        max_configure: u8 = 10,
+        max_terminate: u8 = 2,
+        max_failure: u8 = 5,
+    },
+}
+
+priv fn show_ipv4(ip: [u8; 4], mut out: str) {
+    std.Show.show(ip[0], mut out)
+    out.push(".")
+    std.Show.show(ip[1], mut out)
+    out.push(".")
+    std.Show.show(ip[2], mut out)
+    out.push(".")
+    std.Show.show(ip[3], mut out)
+}
+
+priv fn show_opt_ipv4(opt: Option<[u8; 4]>, mut out: str) {
+    match opt {
+        .Some(ip) => {
+            out.push("Some(")
+            show_ipv4(ip, mut out)
+            out.push(")")
+        }
+        .None => out.push("None"),
+    }
+}
+
+priv fn push_hex_nibble(n: u8, mut out: str) {
+    match n & 0x0fu8 {
+        0u8 => out.push("0"),
+        1u8 => out.push("1"),
+        2u8 => out.push("2"),
+        3u8 => out.push("3"),
+        4u8 => out.push("4"),
+        5u8 => out.push("5"),
+        6u8 => out.push("6"),
+        7u8 => out.push("7"),
+        8u8 => out.push("8"),
+        9u8 => out.push("9"),
+        10u8 => out.push("a"),
+        11u8 => out.push("b"),
+        12u8 => out.push("c"),
+        13u8 => out.push("d"),
+        14u8 => out.push("e"),
+        _ => out.push("f"),
+    }
+}
+
+priv fn push_hex_byte(b: u8, mut out: str) {
+    push_hex_nibble(b >> 4u8, mut out)
+    push_hex_nibble(b, mut out)
+}
+
+priv fn show_iid(iid: [u8; 8], mut out: str) {
+    for i in 0..4u64 {
+        if i > 0u64 { out.push(":") }
+        push_hex_byte(iid[i * 2u64], mut out)
+        push_hex_byte(iid[i * 2u64 + 1u64], mut out)
+    }
+}
+
+priv fn show_opt_iid(opt: Option<[u8; 8]>, mut out: str) {
+    match opt {
+        .Some(iid) => {
+            out.push("Some(")
+            show_iid(iid, mut out)
+            out.push(")")
+        }
+        .None => out.push("None"),
+    }
+}
+
+pub impl std.Show for NcpConfig {
+    fn show(cfg: NcpConfig, mut out: str) {
+        match cfg {
+            .Ipcp {
+                local_ip,
+                request_primary_dns,
+                request_secondary_dns,
+                assign_peer_ip,
+                assign_primary_dns,
+                assign_secondary_dns,
+                ..
+            } => {
+                out.push("Ipcp { local_ip: ")
+                show_ipv4(local_ip, mut out)
+                out.push(", request_primary_dns: ")
+                show_opt_ipv4(request_primary_dns, mut out)
+                out.push(", request_secondary_dns: ")
+                show_opt_ipv4(request_secondary_dns, mut out)
+                out.push(", assign_peer_ip: ")
+                show_opt_ipv4(assign_peer_ip, mut out)
+                out.push(", assign_primary_dns: ")
+                show_opt_ipv4(assign_primary_dns, mut out)
+                out.push(", assign_secondary_dns: ")
+                show_opt_ipv4(assign_secondary_dns, mut out)
+                out.push(" }")
+            }
+            .Ipv6cp { local_iid, assign_peer_iid, .. } => {
+                out.push("Ipv6cp { local_iid: ")
+                show_iid(local_iid, mut out)
+                out.push(", assign_peer_iid: ")
+                show_opt_iid(assign_peer_iid, mut out)
+                out.push(" }")
+            }
+        }
+    }
+}
+
+/// Negotiated IPv4 / DNS parameters once an IPCP [[NcpFsm]] reaches `Opened`.
+@derive(std.Eq, Copy)
+pub struct NegotiatedIpv4 {
+    pub local_ip: [u8; 4],
+    pub peer_ip: [u8; 4],
+    pub primary_dns: Option<[u8; 4]>,
+    pub secondary_dns: Option<[u8; 4]>,
+}
+
+pub impl std.Show for NegotiatedIpv4 {
+    fn show(n: NegotiatedIpv4, mut out: str) {
+        out.push("NegotiatedIpv4 { local_ip: ")
+        show_ipv4(n.local_ip, mut out)
+        out.push(", peer_ip: ")
+        show_ipv4(n.peer_ip, mut out)
+        out.push(", primary_dns: ")
+        show_opt_ipv4(n.primary_dns, mut out)
+        out.push(", secondary_dns: ")
+        show_opt_ipv4(n.secondary_dns, mut out)
+        out.push(" }")
+    }
+}
+
+/// Negotiated 64-bit EUI-64 Interface-Identifiers once an IPv6CP [[NcpFsm]] reaches `Opened`.
+@derive(std.Eq, std.Show, Copy)
+pub struct NegotiatedIpv6 {
+    pub local_iid: [u8; 8],
+    pub peer_iid: [u8; 8],
+}
+
+/// Action emitted by [[NcpFsm]] transitions.
+@derive(std.Eq, std.Show)
+pub enum NcpAction {
+    LayerUp,
+    LayerDown,
+    LayerStarted,
+    LayerFinished,
+    SendPacket(NcpPacket),
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum NcpKind {
+    Ipcp,
+    Ipv6cp,
+}
+
+/// Sans-I/O RFC 1661 §4.1 Network Control Protocol FSM driving IPCP (`0x8021`) or IPv6CP (`0x8057`).
+@derive(std.Eq)
+pub struct NcpFsm {
+    pub state: PppState,
+    pub max_configure: u8,
+    pub max_terminate: u8,
+    pub max_failure: u8,
+    pub restart_count: u8,
+    pub failure_count: u8,
+    priv kind: NcpKind,
+    // IPCP state
+    priv local_ip: [u8; 4],
+    priv peer_ip: [u8; 4],
+    priv primary_dns: Option<[u8; 4]>,
+    priv secondary_dns: Option<[u8; 4]>,
+    priv assign_peer_ip: Option<[u8; 4]>,
+    priv assign_primary_dns: Option<[u8; 4]>,
+    priv assign_secondary_dns: Option<[u8; 4]>,
+    priv propose_ip: bool,
+    priv propose_primary_dns: bool,
+    priv propose_secondary_dns: bool,
+    // IPv6CP state
+    priv local_iid: [u8; 8],
+    priv peer_iid: [u8; 8],
+    priv assign_peer_iid: Option<[u8; 8]>,
+    priv propose_iid: bool,
+    // Common ID tracking
+    priv next_id: u8,
+    priv last_req_id: u8,
+    priv has_sent_req: bool,
+    priv last_ipcp_req_options: Vec<IpcpOption>,
+    priv last_ipv6cp_req_options: Vec<Ipv6cpOption>,
+}
+
+pub impl std.Show for NcpFsm {
+    fn show(f: NcpFsm, mut out: str) {
+        out.push("NcpFsm { kind: ")
+        std.Show.show(f.kind, mut out)
+        out.push(", state: ")
+        std.Show.show(f.state, mut out)
+        match f.kind {
+            .Ipcp => {
+                out.push(", local_ip: ")
+                show_ipv4(f.local_ip, mut out)
+                out.push(", peer_ip: ")
+                show_ipv4(f.peer_ip, mut out)
+            }
+            .Ipv6cp => {
+                out.push(", local_iid: ")
+                show_iid(f.local_iid, mut out)
+                out.push(", peer_iid: ")
+                show_iid(f.peer_iid, mut out)
+            }
+        }
+        out.push(" }")
+    }
+}
+
+/// Creates a new [[NcpFsm]] in `PppState.Initial`.
+pub fn NcpFsm.new(config: NcpConfig) -> NcpFsm {
+    match config {
+        .Ipcp {
+            local_ip,
+            request_primary_dns,
+            request_secondary_dns,
+            assign_peer_ip,
+            assign_primary_dns,
+            assign_secondary_dns,
+            max_configure,
+            max_terminate,
+            max_failure,
+        } => NcpFsm {
+            state: .Initial,
+            max_configure: if max_configure == 0u8 { 1u8 } else { max_configure },
+            max_terminate: if max_terminate == 0u8 { 1u8 } else { max_terminate },
+            max_failure: if max_failure == 0u8 { 1u8 } else { max_failure },
+            restart_count: 0u8,
+            failure_count: 0u8,
+            kind: .Ipcp,
+            local_ip,
+            peer_ip: [0u8, 0u8, 0u8, 0u8],
+            primary_dns: request_primary_dns,
+            secondary_dns: request_secondary_dns,
+            assign_peer_ip,
+            assign_primary_dns,
+            assign_secondary_dns,
+            propose_ip: true,
+            propose_primary_dns: request_primary_dns is .Some(_),
+            propose_secondary_dns: request_secondary_dns is .Some(_),
+            local_iid: [0u8; 8],
+            peer_iid: [0u8; 8],
+            assign_peer_iid: .None,
+            propose_iid: false,
+            next_id: 1u8,
+            last_req_id: 0u8,
+            has_sent_req: false,
+            last_ipcp_req_options: [],
+            last_ipv6cp_req_options: [],
+        },
+        .Ipv6cp {
+            local_iid,
+            assign_peer_iid,
+            max_configure,
+            max_terminate,
+            max_failure,
+        } => NcpFsm {
+            state: .Initial,
+            max_configure: if max_configure == 0u8 { 1u8 } else { max_configure },
+            max_terminate: if max_terminate == 0u8 { 1u8 } else { max_terminate },
+            max_failure: if max_failure == 0u8 { 1u8 } else { max_failure },
+            restart_count: 0u8,
+            failure_count: 0u8,
+            kind: .Ipv6cp,
+            local_ip: [0u8; 4],
+            peer_ip: [0u8; 4],
+            primary_dns: .None,
+            secondary_dns: .None,
+            assign_peer_ip: .None,
+            assign_primary_dns: .None,
+            assign_secondary_dns: .None,
+            propose_ip: false,
+            propose_primary_dns: false,
+            propose_secondary_dns: false,
+            local_iid,
+            peer_iid: [0u8; 8],
+            assign_peer_iid,
+            propose_iid: true,
+            next_id: 1u8,
+            last_req_id: 0u8,
+            has_sent_req: false,
+            last_ipcp_req_options: [],
+            last_ipv6cp_req_options: [],
+        },
+    }
+}
+
+/// Returns negotiated IPv4 / DNS parameters if `f` is an IPCP FSM.
+pub fn NcpFsm.negotiated_ipv4(f: NcpFsm) -> Option<NegotiatedIpv4> {
+    if f.kind != .Ipcp { return .None }
+    .Some(NegotiatedIpv4 {
+        local_ip: f.local_ip,
+        peer_ip: f.peer_ip,
+        primary_dns: f.primary_dns,
+        secondary_dns: f.secondary_dns,
+    })
+}
+
+/// Returns negotiated IPv6 Interface-Identifiers if `f` is an IPv6CP FSM.
+pub fn NcpFsm.negotiated_ipv6(f: NcpFsm) -> Option<NegotiatedIpv6> {
+    if f.kind != .Ipv6cp { return .None }
+    .Some(NegotiatedIpv6 {
+        local_iid: f.local_iid,
+        peer_iid: f.peer_iid,
+    })
+}
+
+priv fn ncp_build_conf_req(mut f: NcpFsm) -> NcpPacket {
+    let id: u8 = f.next_id
+    f.next_id = wrap_inc_u8(f.next_id)
+    f.last_req_id = id
+    f.has_sent_req = true
+    match f.kind {
+        .Ipcp => {
+            let opts: Vec<IpcpOption> = []
+            if f.propose_ip {
+                opts.push(.IpAddress(f.local_ip))
+            }
+            if f.propose_primary_dns {
+                if f.primary_dns is .Some(dns1) {
+                    opts.push(.PrimaryDns(dns1))
+                }
+            }
+            if f.propose_secondary_dns {
+                if f.secondary_dns is .Some(dns2) {
+                    opts.push(.SecondaryDns(dns2))
+                }
+            }
+            f.last_ipcp_req_options = opts.clone()
+            .Ipcp(.ConfigureRequest { identifier: id, options: opts })
+        }
+        .Ipv6cp => {
+            let opts: Vec<Ipv6cpOption> = []
+            if f.propose_iid {
+                opts.push(.InterfaceIdentifier(f.local_iid))
+            }
+            f.last_ipv6cp_req_options = opts.clone()
+            .Ipv6cp(.ConfigureRequest { identifier: id, options: opts })
+        }
+    }
+}
+
+priv fn ncp_build_term_req(mut f: NcpFsm) -> NcpPacket {
+    let id: u8 = f.next_id
+    f.next_id = wrap_inc_u8(f.next_id)
+    match f.kind {
+        .Ipcp => .Ipcp(.TerminateRequest { identifier: id, data: [] }),
+        .Ipv6cp => .Ipv6cp(.TerminateRequest { identifier: id, data: [] }),
+    }
+}
+
+priv fn ncp_build_term_ack(kind: NcpKind, identifier: u8) -> NcpPacket {
+    match kind {
+        .Ipcp => .Ipcp(.TerminateAck { identifier, data: [] }),
+        .Ipv6cp => .Ipv6cp(.TerminateAck { identifier, data: [] }),
+    }
+}
+
+priv fn ncp_scr(mut f: NcpFsm, mut acts: Vec<NcpAction>) {
+    if f.restart_count > 0u8 { f.restart_count -= 1u8 }
+    acts.push(.SendPacket(ncp_build_conf_req(mut f)))
+}
+
+priv fn ncp_str(mut f: NcpFsm, mut acts: Vec<NcpAction>) {
+    if f.restart_count > 0u8 { f.restart_count -= 1u8 }
+    acts.push(.SendPacket(ncp_build_term_req(mut f)))
+}
+
+/// Signals RFC 1661 Lower-Layer `Up` event (e.g. LCP reached `Opened` and auth succeeded).
+pub fn NcpFsm.up(mut f: NcpFsm) -> Vec<NcpAction> {
+    let acts: Vec<NcpAction> = []
+    match f.state {
+        .Initial => {
+            f.failure_count = 0u8
+            f.state = .Closed
+        }
+        .Starting => {
+            f.failure_count = 0u8
+            f.restart_count = f.max_configure
+            ncp_scr(mut f, mut acts)
+            f.state = .ReqSent
+        }
+        _ => {}
+    }
+    acts
+}
+
+/// Signals RFC 1661 Lower-Layer `Down` event.
+pub fn NcpFsm.down(mut f: NcpFsm) -> Vec<NcpAction> {
+    let acts: Vec<NcpAction> = []
+    f.failure_count = 0u8
+    f.has_sent_req = false
+    f.last_ipcp_req_options = []
+    f.last_ipv6cp_req_options = []
+    match f.state {
+        .Closed | .Closing => f.state = .Initial,
+        .Stopped => {
+            acts.push(.LayerStarted)
+            f.state = .Starting
+        }
+        .Stopping | .ReqSent | .AckRcvd | .AckSent => f.state = .Starting,
+        .Opened => {
+            acts.push(.LayerDown)
+            f.state = .Starting
+        }
+        .Initial | .Starting => {}
+    }
+    acts
+}
+
+/// Signals RFC 1661 Administrative `Open` event.
+pub fn NcpFsm.open(mut f: NcpFsm) -> Vec<NcpAction> {
+    let acts: Vec<NcpAction> = []
+    match f.state {
+        .Initial => {
+            acts.push(.LayerStarted)
+            f.state = .Starting
+        }
+        .Closed => {
+            f.failure_count = 0u8
+            f.restart_count = f.max_configure
+            ncp_scr(mut f, mut acts)
+            f.state = .ReqSent
+        }
+        .Closing => f.state = .Stopping,
+        _ => {}
+    }
+    acts
+}
+
+/// Signals RFC 1661 Administrative `Close` event.
+pub fn NcpFsm.close(mut f: NcpFsm) -> Vec<NcpAction> {
+    let acts: Vec<NcpAction> = []
+    f.failure_count = 0u8
+    match f.state {
+        .Initial | .Closed | .Closing => {}
+        .Starting => {
+            acts.push(.LayerFinished)
+            f.state = .Initial
+        }
+        .Stopped => f.state = .Closed,
+        .Stopping => f.state = .Closing,
+        .ReqSent | .AckRcvd | .AckSent => {
+            f.restart_count = f.max_terminate
+            ncp_str(mut f, mut acts)
+            f.state = .Closing
+        }
+        .Opened => {
+            acts.push(.LayerDown)
+            f.restart_count = f.max_terminate
+            ncp_str(mut f, mut acts)
+            f.state = .Closing
+        }
+    }
+    acts
+}
+
+/// Signals RFC 1661 Restart-Timer expiration (`TO+` / `TO-`).
+pub fn NcpFsm.timeout(mut f: NcpFsm) -> Vec<NcpAction> {
+    let acts: Vec<NcpAction> = []
+    if f.restart_count > 0u8 {
+        match f.state {
+            .Closing | .Stopping => ncp_str(mut f, mut acts),
+            .ReqSent | .AckSent => ncp_scr(mut f, mut acts),
+            .AckRcvd => {
+                ncp_scr(mut f, mut acts)
+                f.state = .ReqSent
+            }
+            _ => {}
+        }
+    } else {
+        match f.state {
+            .Closing => {
+                acts.push(.LayerFinished)
+                f.state = .Closed
+            }
+            .Stopping | .ReqSent | .AckRcvd | .AckSent => {
+                acts.push(.LayerFinished)
+                f.state = .Stopped
+            }
+            _ => {}
+        }
+    }
+    acts
+}
+
+priv fn ipcp_eval_peer_options(
+    mut f: NcpFsm,
+    identifier: u8,
+    options: Vec<IpcpOption>,
+) -> (bool, NcpPacket) {
+    let rejected: Vec<IpcpOption> = []
+    let naked: Vec<IpcpOption> = []
+    let naked_orig: Vec<IpcpOption> = []
+    let cand_peer_ip: [u8; 4] = f.peer_ip
+
+    for i in 0..options.len() {
+        match options[i] {
+            .IpAddress(ip) => {
+                match f.assign_peer_ip {
+                    .Some(assigned) => {
+                        if !ipv4_eq(ip, assigned) {
+                            naked.push(.IpAddress(assigned))
+                            naked_orig.push(.IpAddress(ip))
+                        } else {
+                            cand_peer_ip = ip
+                        }
+                    }
+                    .None => {
+                        if ipv4_is_zero(ip) {
+                            rejected.push(.IpAddress(ip))
+                        } else {
+                            cand_peer_ip = ip
+                        }
+                    }
+                }
+            }
+            .PrimaryDns(dns) => {
+                match f.assign_primary_dns {
+                    .Some(assigned) => {
+                        if !ipv4_eq(dns, assigned) {
+                            naked.push(.PrimaryDns(assigned))
+                            naked_orig.push(.PrimaryDns(dns))
+                        }
+                    }
+                    .None => rejected.push(.PrimaryDns(dns)),
+                }
+            }
+            .SecondaryDns(dns) => {
+                match f.assign_secondary_dns {
+                    .Some(assigned) => {
+                        if !ipv4_eq(dns, assigned) {
+                            naked.push(.SecondaryDns(assigned))
+                            naked_orig.push(.SecondaryDns(dns))
+                        }
+                    }
+                    .None => rejected.push(.SecondaryDns(dns)),
+                }
+            }
+            .PrimaryNbns(nbns) => rejected.push(.PrimaryNbns(nbns)),
+            .SecondaryNbns(nbns) => rejected.push(.SecondaryNbns(nbns)),
+            .Unknown { opt_type, data } => rejected.push(.Unknown { opt_type, data: data.clone() }),
+        }
+    }
+
+    if !rejected.is_empty() {
+        return (false, .Ipcp(.ConfigureReject { identifier, options: rejected }))
+    }
+    if !naked.is_empty() {
+        if f.failure_count >= f.max_failure {
+            return (false, .Ipcp(.ConfigureReject { identifier, options: naked_orig }))
+        }
+        f.failure_count += 1u8
+        return (false, .Ipcp(.ConfigureNak { identifier, options: naked }))
+    }
+    f.failure_count = 0u8
+    f.peer_ip = cand_peer_ip
+    (true, .Ipcp(.ConfigureAck { identifier, options: options.clone() }))
+}
+
+priv fn ipv6cp_eval_peer_options(
+    mut f: NcpFsm,
+    identifier: u8,
+    options: Vec<Ipv6cpOption>,
+) -> (bool, NcpPacket) {
+    let rejected: Vec<Ipv6cpOption> = []
+    let naked: Vec<Ipv6cpOption> = []
+    let naked_orig: Vec<Ipv6cpOption> = []
+    let cand_peer_iid: [u8; 8] = f.peer_iid
+
+    for i in 0..options.len() {
+        match options[i] {
+            .InterfaceIdentifier(iid) => {
+                if iid_is_zero(iid) {
+                    match f.assign_peer_iid {
+                        .Some(assigned) => {
+                            naked.push(.InterfaceIdentifier(assigned))
+                            naked_orig.push(.InterfaceIdentifier(iid))
+                        }
+                        .None => {
+                            let fallback: [u8; 8] = f.local_iid
+                            fallback[7] = fallback[7] ^ 0x01u8
+                            if iid_is_zero(fallback) { fallback[7] = 0x02u8 }
+                            naked.push(.InterfaceIdentifier(fallback))
+                            naked_orig.push(.InterfaceIdentifier(iid))
+                        }
+                    }
+                } else if !iid_is_zero(f.local_iid) && iid_eq(iid, f.local_iid) {
+                    let alt: [u8; 8] = match f.assign_peer_iid {
+                        .Some(assigned) => {
+                            if !iid_eq(assigned, f.local_iid) && !iid_is_zero(assigned) {
+                                assigned
+                            } else {
+                                let bumped: [u8; 8] = iid
+                                bumped[7] = bumped[7] ^ 0x01u8
+                                if iid_is_zero(bumped) { bumped[7] = 0x02u8 }
+                                bumped
+                            }
+                        }
+                        .None => {
+                            let bumped: [u8; 8] = iid
+                            bumped[7] = bumped[7] ^ 0x01u8
+                            if iid_is_zero(bumped) { bumped[7] = 0x02u8 }
+                            bumped
+                        }
+                    }
+                    naked.push(.InterfaceIdentifier(alt))
+                    naked_orig.push(.InterfaceIdentifier(iid))
+                } else {
+                    cand_peer_iid = iid
+                }
+            }
+            .Unknown { opt_type, data } => rejected.push(.Unknown { opt_type, data: data.clone() }),
+        }
+    }
+
+    if !rejected.is_empty() {
+        return (false, .Ipv6cp(.ConfigureReject { identifier, options: rejected }))
+    }
+    if !naked.is_empty() {
+        if f.failure_count >= f.max_failure {
+            return (false, .Ipv6cp(.ConfigureReject { identifier, options: naked_orig }))
+        }
+        f.failure_count += 1u8
+        return (false, .Ipv6cp(.ConfigureNak { identifier, options: naked }))
+    }
+    f.failure_count = 0u8
+    f.peer_iid = cand_peer_iid
+    (true, .Ipv6cp(.ConfigureAck { identifier, options: options.clone() }))
+}
+
+priv fn ipcp_apply_nak(mut f: NcpFsm, options: Vec<IpcpOption>) {
+    for i in 0..options.len() {
+        match options[i] {
+            .IpAddress(ip) => {
+                f.local_ip = ip
+                f.propose_ip = true
+            }
+            .PrimaryDns(dns) => {
+                f.primary_dns = .Some(dns)
+                f.propose_primary_dns = true
+            }
+            .SecondaryDns(dns) => {
+                f.secondary_dns = .Some(dns)
+                f.propose_secondary_dns = true
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn ipcp_apply_rej(mut f: NcpFsm, options: Vec<IpcpOption>) {
+    for i in 0..options.len() {
+        match options[i] {
+            .IpAddress(_) => f.propose_ip = false,
+            .PrimaryDns(_) => {
+                f.propose_primary_dns = false
+                f.primary_dns = .None
+            }
+            .SecondaryDns(_) => {
+                f.propose_secondary_dns = false
+                f.secondary_dns = .None
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn ipv6cp_apply_nak(mut f: NcpFsm, options: Vec<Ipv6cpOption>) {
+    for i in 0..options.len() {
+        if options[i] is .InterfaceIdentifier(iid) {
+            f.local_iid = iid
+            f.propose_iid = true
+        }
+    }
+}
+
+priv fn ipv6cp_apply_rej(mut f: NcpFsm, options: Vec<Ipv6cpOption>) {
+    for i in 0..options.len() {
+        if options[i] is .InterfaceIdentifier(_) {
+            f.propose_iid = false
+        }
+    }
+}
+
+priv fn ncp_step_rcr(mut f: NcpFsm, identifier: u8, ok: bool, move reply: NcpPacket, mut acts: Vec<NcpAction>) {
+    match f.state {
+        .Initial | .Starting | .Closing | .Stopping => {}
+        .Closed => acts.push(.SendPacket(ncp_build_term_ack(f.kind, identifier))),
+        .Stopped => {
+            f.restart_count = f.max_configure
+            ncp_scr(mut f, mut acts)
+            acts.push(.SendPacket(reply))
+            f.state = if ok { .AckSent } else { .ReqSent }
+        }
+        .ReqSent => {
+            acts.push(.SendPacket(reply))
+            if ok { f.state = .AckSent }
+        }
+        .AckRcvd => {
+            acts.push(.SendPacket(reply))
+            if ok {
+                f.state = .Opened
+                acts.push(.LayerUp)
+            }
+        }
+        .AckSent => {
+            acts.push(.SendPacket(reply))
+            if !ok { f.state = .ReqSent }
+        }
+        .Opened => {
+            acts.push(.LayerDown)
+            f.restart_count = f.max_configure
+            ncp_scr(mut f, mut acts)
+            acts.push(.SendPacket(reply))
+            f.state = if ok { .AckSent } else { .ReqSent }
+        }
+    }
+}
+
+priv fn ipcp_opts_has_zero_ip(options: Vec<IpcpOption>) -> bool {
+    for i in 0..options.len() {
+        if options[i] is .IpAddress(ip) {
+            if ipv4_is_zero(ip) { return true }
+        }
+    }
+    false
+}
+
+priv fn ipv6cp_opts_has_zero_iid(options: Vec<Ipv6cpOption>) -> bool {
+    for i in 0..options.len() {
+        if options[i] is .InterfaceIdentifier(iid) {
+            if iid_is_zero(iid) { return true }
+        }
+    }
+    false
+}
+
+priv fn ncp_step_rca(mut f: NcpFsm, identifier: u8, ack_valid: bool, mut acts: Vec<NcpAction>) {
+    match f.state {
+        .Closed | .Stopped => acts.push(.SendPacket(ncp_build_term_ack(f.kind, identifier))),
+        .ReqSent => {
+            if ack_valid {
+                f.restart_count = f.max_configure
+                f.state = .AckRcvd
+            }
+        }
+        .AckRcvd => {
+            if ack_valid {
+                ncp_scr(mut f, mut acts)
+                f.state = .ReqSent
+            }
+        }
+        .AckSent => {
+            if ack_valid {
+                f.restart_count = f.max_configure
+                f.state = .Opened
+                acts.push(.LayerUp)
+            }
+        }
+        .Opened => {
+            if ack_valid {
+                acts.push(.LayerDown)
+                ncp_scr(mut f, mut acts)
+                f.state = .ReqSent
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ncp_step_rcn(mut f: NcpFsm, identifier: u8, mut acts: Vec<NcpAction>) {
+    match f.state {
+        .Closed | .Stopped => acts.push(.SendPacket(ncp_build_term_ack(f.kind, identifier))),
+        .ReqSent | .AckSent => {
+            f.restart_count = f.max_configure
+            ncp_scr(mut f, mut acts)
+        }
+        .AckRcvd => {
+            ncp_scr(mut f, mut acts)
+            f.state = .ReqSent
+        }
+        .Opened => {
+            if f.has_sent_req && identifier == f.last_req_id {
+                acts.push(.LayerDown)
+                ncp_scr(mut f, mut acts)
+                f.state = .ReqSent
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ncp_step_rtr(mut f: NcpFsm, identifier: u8, mut acts: Vec<NcpAction>) {
+    match f.state {
+        .Initial | .Starting => {}
+        .Closed | .Stopped | .Closing | .Stopping | .ReqSent => {
+            acts.push(.SendPacket(ncp_build_term_ack(f.kind, identifier)))
+        }
+        .AckRcvd | .AckSent => {
+            acts.push(.SendPacket(ncp_build_term_ack(f.kind, identifier)))
+            f.state = .ReqSent
+        }
+        .Opened => {
+            acts.push(.LayerDown)
+            f.restart_count = 0u8
+            acts.push(.SendPacket(ncp_build_term_ack(f.kind, identifier)))
+            f.state = .Stopping
+        }
+    }
+}
+
+priv fn ncp_step_rta(mut f: NcpFsm, mut acts: Vec<NcpAction>) {
+    match f.state {
+        .Closing => {
+            acts.push(.LayerFinished)
+            f.state = .Closed
+        }
+        .Stopping => {
+            acts.push(.LayerFinished)
+            f.state = .Stopped
+        }
+        .AckRcvd => f.state = .ReqSent,
+        .Opened => {
+            acts.push(.LayerDown)
+            ncp_scr(mut f, mut acts)
+            f.state = .ReqSent
+        }
+        _ => {}
+    }
+}
+
+priv fn ncp_step_rxj_catastrophic(mut f: NcpFsm, mut acts: Vec<NcpAction>) {
+    match f.state {
+        .Closed | .Closing => {
+            acts.push(.LayerFinished)
+            f.state = .Closed
+        }
+        .Stopped | .Stopping | .ReqSent | .AckRcvd | .AckSent => {
+            acts.push(.LayerFinished)
+            f.state = .Stopped
+        }
+        .Opened => {
+            acts.push(.LayerDown)
+            f.restart_count = f.max_terminate
+            ncp_str(mut f, mut acts)
+            f.state = .Stopping
+        }
+        .Initial | .Starting => {}
+    }
+}
+
+/// Processes an inbound [[IpcpPacket]] on an IPCP-configured [[NcpFsm]].
+pub fn NcpFsm.on_ipcp(mut f: NcpFsm, pkt: IpcpPacket) -> Vec<NcpAction> fails { Error } {
+    if f.kind != .Ipcp { fail .ProtocolMismatch }
+    let acts: Vec<NcpAction> = []
+    match pkt {
+        .ConfigureRequest { identifier, options } => {
+            if f.state is .Initial | .Starting | .Closing | .Stopping | .Closed {
+                ncp_step_rcr(mut f, identifier, false, move .Ipcp(.TerminateAck { identifier, data: [] }), mut acts)
+            } else {
+                if f.state == .Stopped { f.failure_count = 0u8 }
+                let (ok, reply): (bool, NcpPacket) = ipcp_eval_peer_options(mut f, identifier, options)
+                ncp_step_rcr(mut f, identifier, ok, move reply, mut acts)
+            }
+        }
+        .ConfigureAck { identifier, options } => {
+            let ack_valid: bool = f.has_sent_req
+                && identifier == f.last_req_id
+                && options == f.last_ipcp_req_options
+                && !ipcp_opts_has_zero_ip(options)
+            ncp_step_rca(mut f, identifier, ack_valid, mut acts)
+        }
+        .ConfigureNak { identifier, options } => {
+            if f.state is .Closed | .Stopped {
+                ncp_step_rcn(mut f, identifier, mut acts)
+            } else if f.state is .ReqSent | .AckRcvd | .AckSent | .Opened {
+                if f.has_sent_req && identifier == f.last_req_id {
+                    ipcp_apply_nak(mut f, options)
+                    ncp_step_rcn(mut f, identifier, mut acts)
+                }
+            }
+        }
+        .ConfigureReject { identifier, options } => {
+            if f.state is .Closed | .Stopped {
+                ncp_step_rcn(mut f, identifier, mut acts)
+            } else if f.state is .ReqSent | .AckRcvd | .AckSent | .Opened {
+                if f.has_sent_req && identifier == f.last_req_id {
+                    ipcp_apply_rej(mut f, options)
+                    ncp_step_rcn(mut f, identifier, mut acts)
+                }
+            }
+        }
+        .TerminateRequest { identifier, .. } => ncp_step_rtr(mut f, identifier, mut acts),
+        .TerminateAck { .. } => ncp_step_rta(mut f, mut acts),
+        .CodeReject { rejected_packet, .. } => {
+            let catastrophic: bool = !rejected_packet.is_empty() && rejected_packet[0] >= 1u8 && rejected_packet[0] <= 7u8
+            if catastrophic {
+                ncp_step_rxj_catastrophic(mut f, mut acts)
+            } else if f.state == .AckRcvd {
+                f.state = .ReqSent
+            }
+        }
+    }
+    acts
+}
+
+/// Processes an inbound [[Ipv6cpPacket]] on an IPv6CP-configured [[NcpFsm]].
+pub fn NcpFsm.on_ipv6cp(mut f: NcpFsm, pkt: Ipv6cpPacket) -> Vec<NcpAction> fails { Error } {
+    if f.kind != .Ipv6cp { fail .ProtocolMismatch }
+    let acts: Vec<NcpAction> = []
+    match pkt {
+        .ConfigureRequest { identifier, options } => {
+            if f.state is .Initial | .Starting | .Closing | .Stopping | .Closed {
+                ncp_step_rcr(mut f, identifier, false, move .Ipv6cp(.TerminateAck { identifier, data: [] }), mut acts)
+            } else {
+                if f.state == .Stopped { f.failure_count = 0u8 }
+                let (ok, reply): (bool, NcpPacket) = ipv6cp_eval_peer_options(mut f, identifier, options)
+                ncp_step_rcr(mut f, identifier, ok, move reply, mut acts)
+            }
+        }
+        .ConfigureAck { identifier, options } => {
+            let ack_valid: bool = f.has_sent_req
+                && identifier == f.last_req_id
+                && options == f.last_ipv6cp_req_options
+                && !ipv6cp_opts_has_zero_iid(options)
+            ncp_step_rca(mut f, identifier, ack_valid, mut acts)
+        }
+        .ConfigureNak { identifier, options } => {
+            if f.state is .Closed | .Stopped {
+                ncp_step_rcn(mut f, identifier, mut acts)
+            } else if f.state is .ReqSent | .AckRcvd | .AckSent | .Opened {
+                if f.has_sent_req && identifier == f.last_req_id {
+                    ipv6cp_apply_nak(mut f, options)
+                    ncp_step_rcn(mut f, identifier, mut acts)
+                }
+            }
+        }
+        .ConfigureReject { identifier, options } => {
+            if f.state is .Closed | .Stopped {
+                ncp_step_rcn(mut f, identifier, mut acts)
+            } else if f.state is .ReqSent | .AckRcvd | .AckSent | .Opened {
+                if f.has_sent_req && identifier == f.last_req_id {
+                    ipv6cp_apply_rej(mut f, options)
+                    ncp_step_rcn(mut f, identifier, mut acts)
+                }
+            }
+        }
+        .TerminateRequest { identifier, .. } => ncp_step_rtr(mut f, identifier, mut acts),
+        .TerminateAck { .. } => ncp_step_rta(mut f, mut acts),
+        .CodeReject { rejected_packet, .. } => {
+            let catastrophic: bool = !rejected_packet.is_empty() && rejected_packet[0] >= 1u8 && rejected_packet[0] <= 7u8
+            if catastrophic {
+                ncp_step_rxj_catastrophic(mut f, mut acts)
+            } else if f.state == .AckRcvd {
+                f.state = .ReqSent
+            }
+        }
+    }
+    acts
+}
+
+/// Processes a tagged [[NcpPacket]] (IPCP or IPv6CP), failing `.ProtocolMismatch` if mismatched.
+pub fn NcpFsm.on_packet(mut f: NcpFsm, pkt: NcpPacket) -> Vec<NcpAction> fails { Error } {
+    match pkt {
+        .Ipcp(p) => f.on_ipcp(p)?,
+        .Ipv6cp(p) => f.on_ipv6cp(p)?,
+    }
+}
+
+/// Handles an unrecognized NCP code (`RUC`), emitting a `Code-Reject` (`SCJ`) in states `>= Closed`.
+pub fn NcpFsm.on_unknown_code(mut f: NcpFsm, raw_packet: [u8]) -> Vec<NcpAction> {
+    let acts: Vec<NcpAction> = []
+    if f.state is .Initial | .Starting { return acts }
+    let id: u8 = f.next_id
+    f.next_id = wrap_inc_u8(f.next_id)
+    let rej: Vec<u8> = copy_slice(raw_packet, 0u64, raw_packet.len())
+    match f.kind {
+        .Ipcp => acts.push(.SendPacket(.Ipcp(.CodeReject { identifier: id, rejected_packet: rej }))),
+        .Ipv6cp => acts.push(.SendPacket(.Ipv6cp(.CodeReject { identifier: id, rejected_packet: rej }))),
+    }
+    acts
+}
+
+/// Signals an LCP `Protocol-Reject` targeting this NCP (`RXJ-`), transitioning to `Stopped`/`Closed`.
+pub fn NcpFsm.on_protocol_reject(mut f: NcpFsm) -> Vec<NcpAction> {
+    let acts: Vec<NcpAction> = []
+    ncp_step_rxj_catastrophic(mut f, mut acts)
+    acts
+}
