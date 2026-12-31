@@ -3249,9 +3249,15 @@ priv fn reg_raw_server_custom_behaviors(
             let c_cl: Vec<u8> = test_raw_recv(mut p, dl)?
             let _ = decode_channel_simple(c_cl.view_of(), MSG_CHANNEL_CLOSE)?
 
-            // Finding 4: Server initiates rekey; client calls Client.rekey() while peer rekey is active,
-            // then client sends keepalive under the rotated keys before closing!
-            p.transport.initiate_rekey()?
+            // Finding 4: Sync on keepalive #1, coalesce REQUEST_SUCCESS + server KEXINIT in one flush
+            // so Client.rekey() deterministically drives an already-active peer rekey without racing!
+            let ka1_p: Vec<u8> = test_raw_recv(mut p, dl)?
+            let ka1: GlobalRequest = decode_global_request(ka1_p.view_of())?
+            assert ka1.request_name == GLOBAL_KEEPALIVE && ka1.want_reply
+            p.transport.send_packet(encode_request_success(b"").view_of())?
+            if !p.transport.is_rekeying() {
+                p.transport.initiate_rekey()?
+            }
             test_raw_drive_kex(mut p, dl)?
             let ka_p: Vec<u8> = test_raw_recv(mut p, dl)?
             let ka: GlobalRequest = decode_global_request(ka_p.view_of())?
@@ -3304,12 +3310,51 @@ priv fn reg_cli_ext_discard_req_close_rekey(
         assert (try client.channel_request(ch, .Shell, .Yes)) is .Err(.ChannelClosed { .. })
         client.channel_close(ch)?
 
-        // Finding 4: Peer initiates rekey; Client.rekey() drives active rekey cleanly, then verify post-rekey keepalive!
+        // Finding 4: Sync on keepalive #1 so server coalesces REQUEST_SUCCESS + KEXINIT,
+        // then Client.rekey() deterministically drives the active peer rekey before keepalive #2!
+        client.send_keepalive()?
         client.rekey()?
         client.send_keepalive()?
         true
     }
     Client.close(move client)
+    inner?
+}
+
+priv fn reg_cli_coalesced_close_disconnect(
+    port: u16,
+    srv_pub: PublicKey,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let dl: u64 = test_deadline_ns(3_000u32)
+    let p: TestRawPeer = test_raw_peer_connect(port, srv_pub, dl)?
+    let inner: Result<bool, Error> = try {
+        test_raw_start_userauth(mut p, dl)?
+        let pw: Vec<u8> = encode_userauth_request(UserAuthRequest {
+            username: "u",
+            service: SERVICE_CONNECTION,
+            method: .Password { password: std.bytes.of_str("pw") },
+        })
+        test_raw_send(mut p, pw.view_of(), dl)?
+        let p_ok: Vec<u8> = test_raw_recv(mut p, dl)?
+        assert p_ok.len() == 1u64 && p_ok[0] == MSG_USERAUTH_SUCCESS
+
+        let open_p: Vec<u8> = encode_channel_open(ChannelOpen {
+            kind: .Session,
+            sender_channel: 0u32,
+            initial_window_size: 4096u32,
+            maximum_packet_size: 256u32,
+        })
+        test_raw_send(mut p, open_p.view_of(), dl)?
+        let conf_p: Vec<u8> = test_raw_recv(mut p, dl)?
+        let conf: ChannelOpenConfirmation = decode_channel_open_confirmation(conf_p.view_of())?
+
+        // Queue CHANNEL_CLOSE and DISCONNECT into one single TCP burst so the server reads both together.
+        p.transport.send_packet(encode_channel_simple(MSG_CHANNEL_CLOSE, conf.sender_channel).view_of())?
+        p.transport.send_disconnect(.ByApplication, "coalesced-close-disconnect")?
+        test_raw_flush(mut p, dl)?
+        true
+    }
+    test_raw_peer_close(move p)
     inner?
 }
 
@@ -3404,5 +3449,23 @@ test "regression #4, #5, #9, #14: Client.exec no leak, channel_request close/sta
             cli_ok && srv_ok
         }
         assert ext_close_rekey_ok
+
+        // Case E: Coalesced [MSG_CHANNEL_CLOSE, MSG_DISCONNECT] burst delivers on_channel_close & exits cleanly.
+        let coalesced_ok: bool = scope {
+            let cli_task = fork { reg_cli_coalesced_close_disconnect(port, srv_pub.clone())? }
+            let auth_h: TestAuthHandler = TestAuthHandler {
+                allowed_user: "u",
+                allowed_password: std.bytes.of_str("pw"),
+                allowed_pubkey: .None,
+                require_mfa_otp: .None,
+                pubkey_passed: false,
+            }
+            let sess_h: RejectExecSession = RejectExecSession { close_callbacks: 0u32 }
+            let srv_res = try server.accept_one(mut auth_h, mut sess_h, 3_000u32)
+            let cli_ok: bool = cli_task.join()?
+            srv_res?
+            cli_ok && sess_h.close_callbacks == 1u32
+        }
+        assert coalesced_ok
     }
 }
