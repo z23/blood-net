@@ -1,0 +1,1095 @@
+/// Pure-Blood RFC 6242 NETCONF-over-SSH-2 client (`NativeSshSession`) and server bridge
+/// (`SshServerSession`) built directly on `net.ssh` (`namespace net.netconf`).
+///
+/// Zero `std.Unsafe`, zero FFI, zero subprocesses. Reuses `pkg/netconf` RFC 6242 1.0/1.1 framing,
+/// XML `<hello>`/`<rpc>`/`<rpc-reply>`/`<notification>` codecs, and `RpcHandler` dispatch.
+namespace net.netconf
+
+priv const SSH_READ_CHUNK_BYTES: u64 = 16_384u64
+priv const SSH_CLOSE_SESSION_BUDGET_MS: u32 = 2_000u32
+
+priv fn ssh_deadline_from_ms(timeout_ms: u32) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), timeout_ms.to_u64() * 1_000_000u64)
+}
+
+priv fn ssh_remaining_ms(deadline_ns: u64) -> u32 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns { return 0u32 }
+    let rem_ns: u64 = deadline_ns - now
+    let ms: u64 = (rem_ns + 999_999u64) / 1_000_000u64
+    if ms > 0xffff_ffffu64 { 0xffff_ffffu32 } else { ms.to_u32() }
+}
+
+priv fn map_ssh_err(e: net.ssh.Error) -> Error {
+    match e {
+        .Timeout => .Timeout,
+        .ConnectionClosed | .ConnectionBroken | .ChannelClosed { .. } => .SessionClosed,
+        .RandomFailed(errno) => .RandomFailed(errno),
+        .Io(ioe) => .Io(ioe.clone()),
+        other => .Ssh(other.clone()),
+    }
+}
+
+priv fn send_ssh_bytes(
+    mut client: net.ssh.Client,
+    channel: net.ssh.Channel,
+    frame: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    client.channel_write(channel, frame) catch { e => fail map_ssh_err(e) }
+}
+
+priv fn read_ssh_framed_msg_deadline(
+    mut client: net.ssh.Client,
+    channel: net.ssh.Channel,
+    mut dec: FrameDecoder,
+    mut pending_bytes: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    loop {
+        if dec.next_message()? is .Some(msg) {
+            return msg
+        }
+        if !pending_bytes.is_empty() {
+            let avail: u64 = dec.remaining_capacity()
+            if avail == 0u64 {
+                fail .FrameTooLarge
+            }
+            let take: u64 = if pending_bytes.len() > avail { avail } else { pending_bytes.len() }
+            dec.push(pending_bytes.view_of()[0..take])?
+            pending_bytes.consume(take)
+            continue
+        }
+        let rem_ms: u32 = ssh_remaining_ms(deadline_ns)
+        if rem_ms == 0u32 {
+            fail .Timeout
+        }
+        let chunk: Vec<u8> = client.channel_read_with_timeout(
+            channel,
+            SSH_READ_CHUNK_BYTES,
+            rem_ms,
+        ) catch { e => fail map_ssh_err(e) }
+        if chunk.is_empty() {
+            fail .SessionClosed
+        }
+        pending_bytes.push_bytes(chunk.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood RFC 6242 Client: NativeSshOptions & NativeSshSession
+// ---------------------------------------------------------------------------
+
+/// Options for connecting a pure-Blood RFC 6242 NETCONF-over-SSH-2 [[NativeSshSession]].
+///
+/// Defaults to fail-closed [[net.ssh.HostKeyVerifier.RejectAll]]; callers must supply a pinned
+/// key, SHA-256 fingerprint, `known_hosts` database, or (tests only) `.AcceptAnyInsecure`.
+pub struct NativeSshOptions {
+    pub auth: net.ssh.ClientAuth,
+    /// Fail-closed by default: rejects all server host keys until configured.
+    pub host_key_verifier: net.ssh.HostKeyVerifier = .RejectAll,
+    pub timeout_ms: u32 = 15_000u32,
+    /// Maximum single NETCONF message frame size in bytes (default 16 MiB).
+    pub max_frame_bytes: u64 = DEFAULT_MAX_FRAME_BYTES,
+    /// Maximum buffered interleaved `<notification>` messages before failing (default 1024).
+    pub max_pending_notifications: u64 = DEFAULT_MAX_PENDING_NOTIFICATIONS,
+    /// Client `<hello>` capabilities (empty defaults to `[CAP_BASE_1_0, CAP_BASE_1_1]`).
+    pub client_capabilities: Vec<str> = [],
+    pub software_version: str = net.ssh.DEFAULT_SOFTWARE_VERSION,
+    pub kex_algorithms: Vec<net.ssh.KexAlg> = [.Curve25519Sha256, .Curve25519Libssh],
+    pub host_key_algorithms: Vec<net.ssh.HostKeyAlg> = [
+        .SshEd25519,
+        .EcdsaSha2Nistp256,
+        .RsaSha2_256,
+        .RsaSha2_512,
+    ],
+    pub ciphers: Vec<net.ssh.CipherAlg> = [.ChaCha20Poly1305, .Aes256Gcm],
+    pub strict_kex: net.ssh.StrictKexMode = .Enabled,
+    pub ext_info: net.ssh.ExtInfoMode = .Enabled,
+}
+
+pub impl std.Show for NativeSshOptions {
+    fn show(options: NativeSshOptions, mut out: str) {
+        out.push("NativeSshOptions { auth: ")
+        std.Show.show(options.auth, mut out)
+        out.push(", host_key_verifier: ")
+        std.Show.show(options.host_key_verifier, mut out)
+        out.push(", timeout_ms: ")
+        std.Show.show(options.timeout_ms, mut out)
+        out.push(", max_frame_bytes: ")
+        std.Show.show(options.max_frame_bytes, mut out)
+        out.push(" }")
+    }
+}
+
+/// Volatile-wipes any secret credentials stored inside `options.auth`.
+pub fn NativeSshOptions.wipe(mut options: NativeSshOptions) {
+    options.auth.wipe()
+}
+
+/// Linear pure-Blood RFC 6242 NETCONF-over-SSH-2 client session over `net.ssh.Client` and the
+/// `"netconf"` SSH subsystem.
+///
+/// Supports automatic NETCONF 1.1 chunked framing negotiation (`:base:1.1`) with NETCONF 1.0 EOM
+/// fallback (`:base:1.0`), mandatory `message-id` verification, interleaved `<notification>`
+/// queueing, benign timeout resilience in [[NativeSshSession.read_notification]], and volatile
+/// session-key wiping on [[NativeSshSession.close]].
+pub linear struct NativeSshSession {
+    priv client: net.ssh.Client,
+    priv channel: net.ssh.Channel,
+    priv decoder: FrameDecoder,
+    priv pending_bytes: std.bytes.Bytes,
+    priv framing: Framing,
+    priv peer_hello: Hello,
+    priv session_id: u64,
+    priv next_msg_id: u64,
+    priv timeout_ms: u32,
+    priv max_pending_notifications: u64,
+    priv pending_notifications: Vec<Notification>,
+    priv pending_notif_head: u64,
+    priv broken: bool,
+    priv session_closed: bool,
+}
+
+/// Connects to `addr` over pure-Blood SSH-2, opens the `"netconf"` subsystem, exchanges RFC 6241
+/// `<hello>` messages, and negotiates RFC 6242 1.1 chunked or 1.0 EOM framing.
+///
+/// Always volatile-wipes `options.auth` credentials on both success and failure, and closes the
+/// SSH channel and TCP connection if subsystem setup or `<hello>` negotiation fails.
+pub fn NativeSshSession.connect(
+    addr: std.sys.SocketAddr,
+    move options: NativeSshOptions,
+) -> NativeSshSession needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if options.timeout_ms == 0u32 {
+        options.auth.wipe()
+        fail .Timeout
+    }
+    if options.max_frame_bytes == 0u64 {
+        options.auth.wipe()
+        fail .FrameTooLarge
+    }
+    let client_caps: Vec<str> = options.client_capabilities.clone()
+    let timeout_ms: u32 = options.timeout_ms
+    let max_frame_bytes: u64 = options.max_frame_bytes
+    let max_pending_notifications: u64 = options.max_pending_notifications
+    let deadline_ns: u64 = ssh_deadline_from_ms(timeout_ms)
+
+    let hello_frame: Vec<u8> = match try encode_frame_strict(build_hello(client_caps), .Eom) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            options.auth.wipe()
+            fail e
+        },
+    }
+
+    let ssh_cfg: net.ssh.ClientConfig = net.ssh.ClientConfig {
+        software_version: options.software_version.clone(),
+        kex_algorithms: move options.kex_algorithms,
+        host_key_algorithms: move options.host_key_algorithms,
+        ciphers: move options.ciphers,
+        strict_kex: options.strict_kex,
+        ext_info: options.ext_info,
+        timeout_ms,
+        host_key_verifier: move options.host_key_verifier,
+    }
+    let client: net.ssh.Client = net.ssh.Client.connect_with_config(
+        addr,
+        move ssh_cfg,
+        move options.auth,
+    ) catch { e => fail map_ssh_err(e) }
+
+    let dec: FrameDecoder = FrameDecoder.with_max_frame_bytes(.Eom, max_frame_bytes)
+    let pending_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ch_opt: Option<net.ssh.Channel> = .None
+    let setup_res: Result<(net.ssh.Channel, Hello, u64, Framing), Error> = try {
+        let ch: net.ssh.Channel = client.open_subsystem("netconf") catch { e => fail map_ssh_err(e) }
+        ch_opt = .Some(ch)
+        send_ssh_bytes(mut client, ch, hello_frame.view_of())?
+        let peer_xml: str = read_ssh_framed_msg_deadline(
+            mut client,
+            ch,
+            mut dec,
+            mut pending_bytes,
+            deadline_ns,
+        )?
+        let peer_hello: Hello = parse_hello(peer_xml)?
+        let sid: u64 = match peer_hello.session_id {
+            .Some(id) if id > 0u64 => id,
+            _ => fail .Xml { why: "server <hello> missing required positive <session-id>" },
+        }
+        let negotiated: Framing = negotiate_framing(client_caps, peer_hello)?
+        (ch, peer_hello, sid, negotiated)
+    }
+
+    match setup_res {
+        .Ok((channel, peer_hello, session_id, negotiated)) => {
+            dec.set_framing(negotiated)
+            NativeSshSession {
+                client: move client,
+                channel,
+                decoder: dec,
+                pending_bytes,
+                framing: negotiated,
+                peer_hello,
+                session_id,
+                next_msg_id: 1u64,
+                timeout_ms,
+                max_pending_notifications,
+                pending_notifications: [],
+                pending_notif_head: 0u64,
+                broken: false,
+                session_closed: false,
+            }
+        },
+        .Err(e) => {
+            if ch_opt is .Some(ch) && !client.is_broken() {
+                match try client.channel_close(ch) {
+                    .Ok(()) => (),
+                    .Err(_) => (),
+                }
+            }
+            net.ssh.Client.close(move client)
+            fail e
+        },
+    }
+}
+
+/// Borrows the underlying OS socket descriptor (for optional `net.sockopt` tuning).
+pub fn NativeSshSession.borrow_fd(s: NativeSshSession) -> std.os.BorrowedFd from { s } {
+    s.client.borrow_fd()
+}
+
+/// Returns the negotiated RFC 6242 framing mode (`.Chunked` or `.Eom`).
+pub fn NativeSshSession.framing(s: NativeSshSession) -> Framing { s.framing }
+
+/// Returns the server-assigned RFC 6241 `<session-id>` (`>= 1`).
+pub fn NativeSshSession.session_id(s: NativeSshSession) -> u64 { s.session_id }
+
+/// Returns the peer's full `<hello>` metadata.
+pub fn NativeSshSession.server_hello(s: NativeSshSession) -> view Hello { s.peer_hello }
+
+/// Returns the server capabilities advertised in the peer's `<hello>`.
+pub fn NativeSshSession.server_capabilities(s: NativeSshSession) -> Vec<str> {
+    s.peer_hello.capabilities.clone()
+}
+
+/// Returns the verified SSH server host key, if available.
+pub fn NativeSshSession.server_host_key(s: NativeSshSession) -> Option<net.ssh.PublicKey> {
+    s.client.server_host_key()
+}
+
+/// Returns `true` if the session has been poisoned by a fatal framing/protocol/I/O failure.
+pub fn NativeSshSession.is_broken(s: NativeSshSession) -> bool {
+    s.broken || s.client.is_broken()
+}
+
+/// Updates the maximum accepted NETCONF frame size in bytes on `s`.
+pub fn NativeSshSession.set_max_frame_bytes(mut s: NativeSshSession, max_bytes: u64) {
+    s.decoder.set_max_frame_bytes(max_bytes)
+}
+
+/// Updates the maximum buffered interleaved `<notification>` queue depth on `s`.
+pub fn NativeSshSession.set_max_pending_notifications(mut s: NativeSshSession, max_pending: u64) {
+    s.max_pending_notifications = max_pending
+}
+
+/// Sends an RPC body XML fragment over the SSH-2 `"netconf"` subsystem and returns the parsed
+/// [[RpcReply]].
+///
+/// Interleaved RFC 5277 / RFC 8641 `<notification>` frames arriving before the `<rpc-reply>` are
+/// queued internally (up to `max_pending_notifications`) and retrieved via
+/// [[NativeSshSession.next_notification]], [[NativeSshSession.take_notifications]], or
+/// [[NativeSshSession.read_notification]].
+/// Enforces mandatory `message-id` matching (RFC 6241 §4.2). Any transport, framing, timeout, or
+/// notification-cap failure poisons `s` so subsequent RPCs fail immediately with
+/// [[Error.SessionClosed]].
+pub fn NativeSshSession.rpc(
+    mut s: NativeSshSession,
+    body_xml: str,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed || s.client.is_broken() { fail .SessionClosed }
+    let msg_id: str = std.text.show(s.next_msg_id)
+    let rpc_xml: str = build_rpc(msg_id, body_xml)
+    let frame: Vec<u8> = encode_frame_strict(rpc_xml, s.framing)?
+    s.next_msg_id += 1u64
+    let deadline_ns: u64 = ssh_deadline_from_ms(s.timeout_ms)
+    if (try send_ssh_bytes(mut s.client, s.channel, frame.view_of())) is .Err(e) {
+        s.broken = true
+        fail e
+    }
+    loop {
+        let reply_xml: str = match try read_ssh_framed_msg_deadline(
+            mut s.client,
+            s.channel,
+            mut s.decoder,
+            mut s.pending_bytes,
+            deadline_ns,
+        ) {
+            .Ok(x) => x,
+            .Err(e) => {
+                s.broken = true
+                fail e
+            },
+        }
+        if is_notification_xml(reply_xml) {
+            let queued: u64 = s.pending_notifications.len() - s.pending_notif_head
+            if queued >= s.max_pending_notifications {
+                s.broken = true
+                fail .TooManyPendingNotifications { max: s.max_pending_notifications }
+            }
+            let notif: Notification = match try parse_notification(reply_xml) {
+                .Ok(n) => n,
+                .Err(e) => {
+                    s.broken = true
+                    fail e
+                },
+            }
+            s.pending_notifications.push(move notif)
+            continue
+        }
+        let reply: RpcReply = match try parse_rpc_reply(reply_xml) {
+            .Ok(r) => r,
+            .Err(e) => {
+                s.broken = true
+                fail e
+            },
+        }
+        if reply.message_id != msg_id {
+            s.broken = true
+            fail .UnexpectedMessageId { expected: msg_id, got: reply.message_id }
+        }
+        return reply
+    }
+}
+
+/// Sends RFC 6241 `<get>` with optional `filter`.
+pub fn NativeSshSession.get(
+    mut s: NativeSshSession,
+    filter: Filter,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed { fail .SessionClosed }
+    s.rpc(body_get_strict(filter)?)?
+}
+
+/// Sends `<get>` with RFC 6243 `<with-defaults>`.
+pub fn NativeSshSession.get_with_defaults(
+    mut s: NativeSshSession,
+    filter: Filter,
+    with_defaults: WithDefaults,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed { fail .SessionClosed }
+    s.rpc(body_get_with_defaults_strict(filter, with_defaults)?)?
+}
+
+/// Sends RFC 6241 `<get-config>` against `source` with optional `filter`.
+pub fn NativeSshSession.get_config(
+    mut s: NativeSshSession,
+    source: Datastore,
+    filter: Filter,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed { fail .SessionClosed }
+    s.rpc(body_get_config_strict(source, filter)?)?
+}
+
+/// Sends `<get-config>` against `source` with RFC 6243 `<with-defaults>`.
+pub fn NativeSshSession.get_config_with_defaults(
+    mut s: NativeSshSession,
+    source: Datastore,
+    filter: Filter,
+    with_defaults: WithDefaults,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed { fail .SessionClosed }
+    s.rpc(body_get_config_with_defaults_strict(source, filter, with_defaults)?)?
+}
+
+/// Sends RFC 6241 `<edit-config>` against `target`.
+pub fn NativeSshSession.edit_config(
+    mut s: NativeSshSession,
+    target: Datastore,
+    config_xml: str,
+    default_op: Option<DefaultOperation>,
+    error_opt: Option<ErrorOption>,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_edit_config(target, config_xml, default_op, error_opt))?
+}
+
+/// Sends `<edit-config>` with full RFC 6241 options (`<test-option>`, `<url>` target/source).
+pub fn NativeSshSession.edit_config_with(
+    mut s: NativeSshSession,
+    options: EditConfigOptions,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed { fail .SessionClosed }
+    s.rpc(body_edit_config_with(options)?)?
+}
+
+/// Sends RFC 6241 `<lock>` on `target`.
+pub fn NativeSshSession.lock(
+    mut s: NativeSshSession,
+    target: Datastore,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_lock(target))?
+}
+
+/// Sends RFC 6241 `<unlock>` on `target`.
+pub fn NativeSshSession.unlock(
+    mut s: NativeSshSession,
+    target: Datastore,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_unlock(target))?
+}
+
+/// Sends RFC 6241 `<commit/>`.
+pub fn NativeSshSession.commit(
+    mut s: NativeSshSession,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_commit_with(CommitOptions {}))?
+}
+
+/// Sends RFC 6241 `<commit>` with confirmed-commit and persist parameters.
+pub fn NativeSshSession.commit_with(
+    mut s: NativeSshSession,
+    options: CommitOptions,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_commit_with(options))?
+}
+
+/// Sends RFC 6241 `<cancel-commit>`.
+pub fn NativeSshSession.cancel_commit(
+    mut s: NativeSshSession,
+    persist_id: Option<str>,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_cancel_commit(persist_id))?
+}
+
+/// Sends RFC 6241 `<discard-changes/>`.
+pub fn NativeSshSession.discard_changes(
+    mut s: NativeSshSession,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_discard_changes())?
+}
+
+/// Sends RFC 6241 `<validate>` against `source`.
+pub fn NativeSshSession.validate(
+    mut s: NativeSshSession,
+    source: Datastore,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_validate(source))?
+}
+
+/// Sends RFC 6241 `<validate>` against any [[ConfigSource]] (datastore, `<url>`, or inline `<config>`).
+pub fn NativeSshSession.validate_source(
+    mut s: NativeSshSession,
+    source: ConfigSource,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_validate_source(source))?
+}
+
+/// Sends RFC 6241 `<copy-config>`.
+pub fn NativeSshSession.copy_config(
+    mut s: NativeSshSession,
+    target: Datastore,
+    source: ConfigSource,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_copy_config(target, source))?
+}
+
+/// Sends RFC 6241 `<delete-config>`.
+pub fn NativeSshSession.delete_config(
+    mut s: NativeSshSession,
+    target: Datastore,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_delete_config(target))?
+}
+
+/// Sends RFC 6241 `<kill-session>`.
+pub fn NativeSshSession.kill_session(
+    mut s: NativeSshSession,
+    session_id: u64,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_kill_session(session_id))?
+}
+
+/// Sends RFC 8526 NMDA `<get-data>`.
+pub fn NativeSshSession.get_data(
+    mut s: NativeSshSession,
+    options: GetDataOptions,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed { fail .SessionClosed }
+    s.rpc(body_get_data_strict(options)?)?
+}
+
+/// Sends RFC 8526 NMDA `<edit-data>`.
+pub fn NativeSshSession.edit_data(
+    mut s: NativeSshSession,
+    datastore: NmdaDatastore,
+    config_xml: str,
+    default_op: Option<DefaultOperation>,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_edit_data(datastore, config_xml, default_op))?
+}
+
+/// Sends RFC 8526 NMDA `<edit-data>` accepting `<config>` or `<url>` edit content.
+pub fn NativeSshSession.edit_data_with(
+    mut s: NativeSshSession,
+    datastore: NmdaDatastore,
+    source: ConfigSource,
+    default_op: Option<DefaultOperation>,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed { fail .SessionClosed }
+    s.rpc(body_edit_data_with(datastore, source, default_op)?)?
+}
+
+/// Invokes a YANG 1.1 `<action>` (RFC 7950 §7.15).
+pub fn NativeSshSession.invoke_action(
+    mut s: NativeSshSession,
+    action_xml: str,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_action(action_xml))?
+}
+
+/// Retrieves a YANG schema module via RFC 6022 `<get-schema>`.
+pub fn NativeSshSession.get_schema(
+    mut s: NativeSshSession,
+    identifier: str,
+    version: Option<str>,
+    format: Option<str>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let reply: RpcReply = s.rpc(body_get_schema(identifier, version, format))?
+    decode_get_schema_reply(reply)?
+}
+
+/// Acquires an RFC 5717 `<partial-lock>` and returns its [[PartialLockResult]].
+pub fn NativeSshSession.partial_lock(
+    mut s: NativeSshSession,
+    selects: Vec<str>,
+    namespaces: Vec<(str, str)>,
+) -> PartialLockResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed { fail .SessionClosed }
+    let reply: RpcReply = s.rpc(body_partial_lock(selects, namespaces)?)?
+    decode_partial_lock_reply(reply)?
+}
+
+/// Releases an RFC 5717 `<partial-lock>` via `<partial-unlock>`.
+pub fn NativeSshSession.partial_unlock(
+    mut s: NativeSshSession,
+    lock_id: u32,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_partial_unlock(lock_id))?
+}
+
+/// Sends RFC 5277 `<create-subscription>` to begin streaming asynchronous `<notification>` events.
+pub fn NativeSshSession.create_subscription(
+    mut s: NativeSshSession,
+    options: SubscriptionOptions,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed { fail .SessionClosed }
+    s.rpc(body_create_subscription_strict(options)?)?
+}
+
+/// Sends RFC 8639 / RFC 8641 `<establish-subscription>` and returns the assigned subscription ID.
+pub fn NativeSshSession.establish_subscription(
+    mut s: NativeSshSession,
+    options: EstablishSubscriptionOptions,
+) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed { fail .SessionClosed }
+    let reply: RpcReply = s.rpc(body_establish_subscription(options)?)?
+    decode_subscription_id_reply(reply)?
+}
+
+/// Sends RFC 8639 / RFC 8641 `<modify-subscription>`.
+pub fn NativeSshSession.modify_subscription(
+    mut s: NativeSshSession,
+    options: ModifySubscriptionOptions,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed { fail .SessionClosed }
+    s.rpc(body_modify_subscription(options)?)?
+}
+
+/// Sends RFC 8639 `<delete-subscription>`.
+pub fn NativeSshSession.delete_subscription(
+    mut s: NativeSshSession,
+    id: u32,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_delete_subscription(id))?
+}
+
+/// Sends RFC 8639 `<kill-subscription>`.
+pub fn NativeSshSession.kill_subscription(
+    mut s: NativeSshSession,
+    id: u32,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    s.rpc(body_kill_subscription(id))?
+}
+
+/// Pops the oldest buffered interleaved `<notification>` without performing network I/O.
+pub fn NativeSshSession.next_notification(mut s: NativeSshSession) -> Option<Notification> {
+    if s.pending_notif_head >= s.pending_notifications.len() {
+        s.pending_notifications.clear()
+        s.pending_notif_head = 0u64
+        return .None
+    }
+    let first: Notification = s.pending_notifications[s.pending_notif_head].clone()
+    s.pending_notif_head += 1u64
+    if s.pending_notif_head >= s.pending_notifications.len() {
+        s.pending_notifications.clear()
+        s.pending_notif_head = 0u64
+    } else if s.pending_notif_head >= 64u64 && s.pending_notif_head * 2u64 >= s.pending_notifications.len() {
+        let rem: u64 = s.pending_notifications.len() - s.pending_notif_head
+        let rest: Vec<Notification> = Vec.with_capacity(rem)
+        for i in s.pending_notif_head..s.pending_notifications.len() {
+            rest.push(s.pending_notifications[i].clone())
+        }
+        s.pending_notifications = move rest
+        s.pending_notif_head = 0u64
+    }
+    .Some(first)
+}
+
+/// Drains and returns all buffered interleaved `<notification>` messages.
+pub fn NativeSshSession.take_notifications(mut s: NativeSshSession) -> Vec<Notification> {
+    if s.pending_notif_head == 0u64 {
+        return std.mem.take(mut s.pending_notifications)
+    }
+    let rem: u64 = s.pending_notifications.len() - s.pending_notif_head
+    let out: Vec<Notification> = Vec.with_capacity(rem)
+    for i in s.pending_notif_head..s.pending_notifications.len() {
+        out.push(s.pending_notifications[i].clone())
+    }
+    s.pending_notifications.clear()
+    s.pending_notif_head = 0u64
+    out
+}
+
+/// Reads the next RFC 5277 / RFC 8641 `<notification>` (draining buffered interleaved
+/// notifications first), waiting up to `timeout_ms` on the SSH subsystem channel.
+///
+/// A benign read timeout fails [[Error.Timeout]] WITHOUT poisoning the session or the underlying
+/// [[net.ssh.Client]], so subsequent `read_notification` or RPC calls remain healthy.
+pub fn NativeSshSession.read_notification(
+    mut s: NativeSshSession,
+    timeout_ms: u32,
+) -> Notification needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if s.broken || s.session_closed || s.client.is_broken() { fail .SessionClosed }
+    if s.next_notification() is .Some(n) {
+        return n
+    }
+    let deadline_ns: u64 = ssh_deadline_from_ms(timeout_ms)
+    let raw: str = match try read_ssh_framed_msg_deadline(
+        mut s.client,
+        s.channel,
+        mut s.decoder,
+        mut s.pending_bytes,
+        deadline_ns,
+    ) {
+        .Ok(x) => x,
+        .Err(.Timeout) => fail .Timeout,
+        .Err(e) => {
+            s.broken = true
+            fail e
+        },
+    }
+    match try parse_notification(raw) {
+        .Ok(n) => n,
+        .Err(e) => {
+            s.broken = true
+            fail e
+        },
+    }
+}
+
+/// Sends RFC 6241 §7.8 `<close-session/>` and returns the peer's `<rpc-reply>`.
+/// Marks the session closed so subsequent RPCs fail [[Error.SessionClosed]] and
+/// [[NativeSshSession.close]] skips sending a duplicate `<close-session/>`.
+pub fn NativeSshSession.close_session(
+    mut s: NativeSshSession,
+) -> RpcReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let res = try s.rpc(body_close_session())
+    s.session_closed = true
+    res?
+}
+
+/// Sends a best-effort `<close-session/>` (when healthy and not already closed via
+/// [[NativeSshSession.close_session]]), closes the `"netconf"` SSH channel, and closes the
+/// underlying [[net.ssh.Client]] (wiping session keys).
+pub fn NativeSshSession.close(
+    move s: NativeSshSession,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let NativeSshSession {
+        client,
+        channel,
+        decoder,
+        pending_bytes,
+        framing,
+        next_msg_id,
+        timeout_ms,
+        broken,
+        session_closed,
+        ..
+    } = move s
+    if !broken && !session_closed && !client.is_broken() {
+        let msg_id: str = std.text.show(next_msg_id)
+        let frame_res = try encode_frame_strict(build_rpc(msg_id, body_close_session()), framing)
+        if frame_res is .Ok(frame) {
+            if (try send_ssh_bytes(mut client, channel, frame.view_of())) is .Ok(()) {
+                let budget_ms: u32 = if timeout_ms < SSH_CLOSE_SESSION_BUDGET_MS {
+                    timeout_ms
+                } else {
+                    SSH_CLOSE_SESSION_BUDGET_MS
+                }
+                let close_deadline: u64 = ssh_deadline_from_ms(budget_ms)
+                match try read_ssh_framed_msg_deadline(
+                    mut client,
+                    channel,
+                    mut decoder,
+                    mut pending_bytes,
+                    close_deadline,
+                ) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    if !client.is_broken() {
+        match try client.channel_close(channel) {
+            .Ok(()) => (),
+            .Err(_) => (),
+        }
+    }
+    net.ssh.Client.close(move client)
+}
+
+// ---------------------------------------------------------------------------
+// Server-Side SSH-2 NETCONF Subsystem Bridge: SshServerSession<H>
+// ---------------------------------------------------------------------------
+
+/// Configuration for server-side [[SshServerSession]].
+@derive(std.Eq, std.Show)
+pub struct SshServerOptions {
+    /// Server `<hello>` capabilities (empty defaults to `[CAP_BASE_1_0, CAP_BASE_1_1]`).
+    pub capabilities: Vec<str> = [],
+    /// Positive RFC 6241 `<session-id>` advertised in server `<hello>` (`0` normalizes to `1`).
+    pub session_id: u64 = 1u64,
+    pub max_frame_bytes: u64 = DEFAULT_MAX_FRAME_BYTES,
+}
+
+/// Delivery point for a server-queued `<notification>` on [[SshServerSession]].
+@derive(std.Eq, std.Show)
+pub enum NotificationTiming {
+    /// Emit immediately after `<hello>` framing negotiation completes.
+    AfterHello,
+    /// Emit immediately BEFORE the `<rpc-reply>` for `operation` (`""` matches any operation),
+    /// exercising RFC 5277 / RFC 8641 interleaved notification delivery during an active RPC.
+    BeforeReply { operation: str = "" },
+    /// Emit immediately AFTER the `<rpc-reply>` for `operation` (`""` matches any operation),
+    /// e.g. `"create-subscription"`.
+    AfterReply { operation: str = "" },
+}
+
+priv struct QueuedNotification {
+    pub timing: NotificationTiming,
+    pub xml: str,
+}
+
+/// Server-side RFC 6242 NETCONF-over-SSH-2 session bridge implementing [[net.ssh.SessionHandler]].
+///
+/// Handles SSH `"session"` channel opens and `"netconf"` subsystem requests, exchanges RFC 6241
+/// `<hello>` messages, negotiates NETCONF 1.1 chunked or 1.0 EOM framing, dispatches `<rpc>`
+/// requests through `H: RpcHandler` via [[dispatch_rpc_ex]], and pushes RFC 5277 / RFC 8641
+/// `<notification>` frames in the negotiated framing.
+pub struct SshServerSession<H: RpcHandler> {
+    pub handler: H,
+    priv options: SshServerOptions,
+    priv active_channel: Option<u32>,
+    priv decoder: FrameDecoder,
+    priv pending_in: std.bytes.Bytes,
+    priv framing: Framing,
+    priv hello_done: bool,
+    priv client_hello: Option<Hello>,
+    priv queued_notifications: Vec<QueuedNotification>,
+    priv closed: bool,
+}
+
+/// Wraps `handler` in an [[SshServerSession]] ready to pass into [[net.ssh.Server.accept_one]] or
+/// [[net.ssh.Server.serve_connection]].
+pub fn SshServerSession.new<H: RpcHandler>(
+    move handler: H,
+    options: SshServerOptions,
+) -> SshServerSession<H> {
+    let sid: u64 = if options.session_id == 0u64 { 1u64 } else { options.session_id }
+    let norm_opts: SshServerOptions = SshServerOptions {
+        capabilities: options.capabilities.clone(),
+        session_id: sid,
+        max_frame_bytes: options.max_frame_bytes,
+    }
+    SshServerSession {
+        handler: move handler,
+        options: norm_opts,
+        active_channel: .None,
+        decoder: FrameDecoder.with_max_frame_bytes(.Eom, options.max_frame_bytes),
+        pending_in: std.bytes.Bytes.new(),
+        framing: .Eom,
+        hello_done: false,
+        client_hello: .None,
+        queued_notifications: [],
+        closed: false,
+    }
+}
+
+/// Returns the active negotiated RFC 6242 framing mode (`.Eom` until `<hello>` upgrades it).
+pub fn SshServerSession.framing<H: RpcHandler>(s: SshServerSession<H>) -> Framing {
+    s.framing
+}
+
+/// Returns the peer client's `<hello>` once received and validated.
+pub fn SshServerSession.client_hello<H: RpcHandler>(s: SshServerSession<H>) -> Option<Hello> {
+    s.client_hello.clone()
+}
+
+/// Queues a raw `<notification>` XML document to be pushed at `timing` in the negotiated framing.
+pub fn SshServerSession.queue_notification_xml<H: RpcHandler>(
+    mut s: SshServerSession<H>,
+    timing: NotificationTiming,
+    notif_xml: str,
+) {
+    s.queued_notifications.push(QueuedNotification {
+        timing: timing.clone(),
+        xml: notif_xml.clone(),
+    })
+}
+
+/// Builds and queues an RFC 5277 / RFC 8641 `<notification>` to be pushed at `timing`.
+pub fn SshServerSession.queue_notification<H: RpcHandler>(
+    mut s: SshServerSession<H>,
+    timing: NotificationTiming,
+    event_time: str,
+    payload_xml: str,
+) {
+    let xml_doc: str = build_notification(event_time, payload_xml)
+    s.queued_notifications.push(QueuedNotification {
+        timing: timing.clone(),
+        xml: xml_doc,
+    })
+}
+
+/// Encodes a `<notification>` frame in `s`'s current negotiated framing for custom emission.
+pub fn SshServerSession.encode_notification<H: RpcHandler>(
+    s: SshServerSession<H>,
+    event_time: str,
+    payload_xml: str,
+) -> Vec<u8> fails { Error } {
+    let xml_doc: str = build_notification(event_time, payload_xml)
+    encode_frame_strict(xml_doc, s.framing)?
+}
+
+priv fn notification_matches_timing(
+    q: NotificationTiming,
+    phase: u8,
+    operation: str,
+) -> bool {
+    match q {
+        .AfterHello => phase == 0u8,
+        .BeforeReply { operation: want } => phase == 1u8 && (want.is_empty() || want == operation),
+        .AfterReply { operation: want } => phase == 2u8 && (want.is_empty() || want == operation),
+    }
+}
+
+priv fn flush_matching_notifications<H: RpcHandler>(
+    mut s: SshServerSession<H>,
+    phase: u8,
+    operation: str,
+    mut actions: Vec<net.ssh.SessionAction>,
+) {
+    if s.queued_notifications.is_empty() { return }
+    let remaining: Vec<QueuedNotification> = []
+    for i in 0..s.queued_notifications.len() {
+        let item: QueuedNotification = s.queued_notifications[i]
+        if notification_matches_timing(item.timing, phase, operation) {
+            if (try encode_frame_strict(item.xml, s.framing)) is .Ok(wire) {
+                actions.push(.SendData(move wire))
+            }
+        } else {
+            remaining.push(QueuedNotification {
+                timing: item.timing.clone(),
+                xml: item.xml.clone(),
+            })
+        }
+    }
+    s.queued_notifications = remaining
+}
+
+priv fn handle_server_netconf_msg<H: RpcHandler>(
+    mut s: SshServerSession<H>,
+    msg: str,
+    mut actions: Vec<net.ssh.SessionAction>,
+) {
+    if !s.hello_done {
+        let cli_hello: Hello = match try parse_hello(msg) {
+            .Ok(h) => h,
+            .Err(_) => {
+                s.closed = true
+                actions.push(.SendEof)
+                actions.push(.Close)
+                return
+            },
+        }
+        if cli_hello.session_id is .Some(_) {
+            s.closed = true
+            actions.push(.SendEof)
+            actions.push(.Close)
+            return
+        }
+        let negotiated: Framing = match try negotiate_framing(s.options.capabilities, cli_hello) {
+            .Ok(f) => f,
+            .Err(_) => {
+                s.closed = true
+                actions.push(.SendEof)
+                actions.push(.Close)
+                return
+            },
+        }
+        s.client_hello = .Some(cli_hello)
+        s.framing = negotiated
+        s.decoder.set_framing(negotiated)
+        s.hello_done = true
+        flush_matching_notifications(mut s, 0u8, "", mut actions)
+        return
+    }
+
+    let op_name: str = if !s.queued_notifications.is_empty() {
+        match try parse_rpc_request(msg) {
+            .Ok(req) => req.operation,
+            .Err(_) => "",
+        }
+    } else {
+        ""
+    }
+    flush_matching_notifications(mut s, 1u8, op_name, mut actions)
+
+    let (reply_xml, should_close): (str, bool) = dispatch_rpc_ex(mut s.handler, msg)
+    match try encode_frame_strict(reply_xml, s.framing) {
+        .Ok(wire) => actions.push(.SendData(move wire)),
+        .Err(_) => {
+            s.closed = true
+            actions.push(.SendEof)
+            actions.push(.Close)
+            return
+        },
+    }
+
+    if should_close {
+        s.closed = true
+        actions.push(.SendEof)
+        actions.push(.Close)
+    } else {
+        flush_matching_notifications(mut s, 2u8, op_name, mut actions)
+    }
+}
+
+pub impl<H: RpcHandler> net.ssh.SessionHandler for SshServerSession<H> {
+    fn on_channel_open(mut s: SshServerSession<H>, channel_id: u32, kind: net.ssh.ChannelOpenKind) -> bool {
+        let _ = channel_id
+        !s.closed && s.active_channel.is_none() && (kind is .Session)
+    }
+
+    fn on_channel_request(
+        mut s: SshServerSession<H>,
+        channel_id: u32,
+        request: net.ssh.ChannelRequestKind,
+    ) -> net.ssh.ChannelRequestOutcome {
+        if s.closed || s.active_channel.is_some() {
+            return net.ssh.ChannelRequestOutcome { accepted: false, actions: [] }
+        }
+        match request {
+            .Subsystem { name } if name == "netconf" => {
+                let srv_hello: str = build_server_hello(s.options.capabilities, s.options.session_id)
+                match try encode_frame_strict(srv_hello, .Eom) {
+                    .Ok(wire) => {
+                        s.active_channel = .Some(channel_id)
+                        net.ssh.ChannelRequestOutcome {
+                            accepted: true,
+                            actions: [.SendData(move wire)],
+                        }
+                    },
+                    .Err(_) => net.ssh.ChannelRequestOutcome { accepted: false, actions: [] },
+                }
+            },
+            _ => net.ssh.ChannelRequestOutcome { accepted: false, actions: [] },
+        }
+    }
+
+    fn on_channel_data(
+        mut s: SshServerSession<H>,
+        channel_id: u32,
+        data: [u8],
+    ) -> Vec<net.ssh.SessionAction> {
+        let actions: Vec<net.ssh.SessionAction> = []
+        if s.closed || s.active_channel != .Some(channel_id) {
+            return actions
+        }
+        let max_pending: u64 = std.u64.saturating_add(s.options.max_frame_bytes, 65_536u64)
+        if data.len() > max_pending || s.pending_in.len() > max_pending - data.len() {
+            s.closed = true
+            s.pending_in.clear()
+            actions.push(.SendEof)
+            actions.push(.Close)
+            return actions
+        }
+        s.pending_in.push_bytes(data)
+        loop {
+            if s.closed {
+                s.pending_in.clear()
+                break
+            }
+            match try s.decoder.next_message() {
+                .Ok(.Some(msg)) => {
+                    handle_server_netconf_msg(mut s, msg, mut actions)
+                    continue
+                },
+                .Ok(.None) => (),
+                .Err(_) => {
+                    s.closed = true
+                    s.pending_in.clear()
+                    actions.push(.SendEof)
+                    actions.push(.Close)
+                    break
+                },
+            }
+            if s.pending_in.is_empty() { break }
+            let avail: u64 = s.decoder.remaining_capacity()
+            if avail == 0u64 {
+                s.closed = true
+                s.pending_in.clear()
+                actions.push(.SendEof)
+                actions.push(.Close)
+                break
+            }
+            let take: u64 = if s.pending_in.len() > avail { avail } else { s.pending_in.len() }
+            if (try s.decoder.push(s.pending_in.view_of()[0..take])) is .Err(_) {
+                s.closed = true
+                s.pending_in.clear()
+                actions.push(.SendEof)
+                actions.push(.Close)
+                break
+            }
+            s.pending_in.consume(take)
+        }
+        actions
+    }
+
+    fn on_channel_eof(mut s: SshServerSession<H>, channel_id: u32) -> Vec<net.ssh.SessionAction> {
+        if s.active_channel == .Some(channel_id) && !s.closed {
+            s.closed = true
+            s.pending_in.clear()
+            return [.SendEof, .Close]
+        }
+        []
+    }
+
+    fn on_channel_close(mut s: SshServerSession<H>, channel_id: u32) {
+        if s.active_channel == .Some(channel_id) {
+            s.closed = true
+            s.pending_in.clear()
+            s.active_channel = .None
+        }
+    }
+}
