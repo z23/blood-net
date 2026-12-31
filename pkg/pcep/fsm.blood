@@ -1,0 +1,702 @@
+/// Sans-I/O RFC 5440 §5.6 & RFC 8253 §3.3 PCEP Session FSM (`namespace net.pcep`).
+///
+/// Manages StartTLS negotiation (`StartTlsWait`), Open parameter exchange and retry limit
+/// (`OpenWait` / `KeepWait`), active Keepalive & DeadTimer tracking (`SessionUp`), and clean
+/// `Close` / `PCErr` teardown (`Closed`) without performing any I/O.
+namespace net.pcep
+
+/// Local speaker role for RFC 8253 §3.3 StartTLS initiation (`Pcc` sends `StartTls` first;
+/// `Pce` waits for PCC's `StartTls` and replies with `StartTls`).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Role {
+    Pcc,
+    Pce,
+}
+
+/// RFC 5440 §5.6 & RFC 8253 §3.3 PCEP session states.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum State {
+    Idle,
+    StartTlsWait,
+    OpenWait,
+    KeepWait,
+    SessionUp,
+    Closed,
+}
+
+/// Configuration for a sans-I/O PCEP [[Session]].
+@derive(std.Eq, std.Show)
+pub struct SessionConfig {
+    pub role: Role = .Pcc,
+    /// Local Keepalive interval in seconds (`0` disables periodic outbound Keepalives).
+    pub keepalive_secs: u8 = 30u8,
+    /// Local DeadTimer in seconds advertised to peer (RFC 5440 default `120 = 4 * Keepalive`).
+    pub deadtimer_secs: u8 = 120u8,
+    /// Local PCEP Session ID (`SID`).
+    pub sid: u8 = 1u8,
+    /// Minimum acceptable remote Keepalive interval in seconds.
+    pub min_peer_keepalive_secs: u8 = 0u8,
+    /// Maximum acceptable remote Keepalive interval in seconds.
+    pub max_peer_keepalive_secs: u8 = 255u8,
+    /// Minimum acceptable remote DeadTimer in seconds (checked when peer Keepalive > 0).
+    pub min_peer_deadtimer_secs: u8 = 0u8,
+    /// Maximum acceptable remote DeadTimer in seconds (checked when peer Keepalive > 0).
+    pub max_peer_deadtimer_secs: u8 = 255u8,
+    /// Minimum local Keepalive accepted if peer proposes renegotiation via `PCErr(1, 4)`.
+    pub min_local_keepalive_secs: u8 = 0u8,
+    /// Maximum local Keepalive accepted if peer proposes renegotiation via `PCErr(1, 4)`.
+    pub max_local_keepalive_secs: u8 = 255u8,
+    /// `OpenWait` timeout in milliseconds (RFC 5440 §5.6: 60s default).
+    pub open_wait_ms: u64 = 60_000u64,
+    /// `KeepWait` timeout in milliseconds (RFC 5440 §5.6: 60s default).
+    pub keep_wait_ms: u64 = 60_000u64,
+    /// `StartTLSWait` timeout in milliseconds (RFC 8253 §3.3: 60s default).
+    pub start_tls_wait_ms: u64 = 60_000u64,
+    /// Enable RFC 8253 StartTLS negotiation prior to PCEP `Open`.
+    pub use_start_tls: bool = false,
+    /// Permit plaintext fallback if peer returns `PCErr(25, 4)` during `StartTlsWait`.
+    pub allow_start_tls_fallback: bool = false,
+    /// Maximum `Open` renegotiation attempts per RFC 5440 §5.6 (default `1` retry = 2 Open msgs).
+    pub max_open_retries: u8 = 1u8,
+    /// TLVs advertised in our outbound `OPEN` object (e.g. stateful PCE, SR-TE capability).
+    pub open_tlvs: Vec<Tlv> = [],
+}
+
+/// Summary of an established PCEP session negotiated during `OpenWait` / `KeepWait`.
+@derive(std.Eq, std.Show)
+pub struct NegotiatedSession {
+    pub local_sid: u8,
+    pub peer_sid: u8,
+    pub local_keepalive_secs: u8,
+    pub local_deadtimer_secs: u8,
+    pub peer_keepalive_secs: u8,
+    pub peer_deadtimer_secs: u8,
+    pub tls_active: bool,
+    pub local_open: OpenObject,
+    pub peer_open: OpenObject,
+}
+
+/// Returns `true` if both peers advertised `STATEFUL-PCE-CAPABILITY` with the `U` (active update) flag.
+pub fn NegotiatedSession.is_stateful_active(n: NegotiatedSession) -> bool {
+    match (n.local_open.stateful_flags(), n.peer_open.stateful_flags()) {
+        (.Some(lf), .Some(pf)) => ((lf & STATEFUL_FLAG_U) != 0u32) && ((pf & STATEFUL_FLAG_U) != 0u32),
+        _ => false,
+    }
+}
+
+/// Returns `true` if both peers advertised `STATEFUL-PCE-CAPABILITY` with the `I` (PCE-initiated) flag.
+pub fn NegotiatedSession.supports_lsp_instantiation(n: NegotiatedSession) -> bool {
+    match (n.local_open.stateful_flags(), n.peer_open.stateful_flags()) {
+        (.Some(lf), .Some(pf)) => ((lf & STATEFUL_FLAG_I) != 0u32) && ((pf & STATEFUL_FLAG_I) != 0u32),
+        _ => false,
+    }
+}
+
+/// Returns `true` if both peers advertised RFC 8664 SR-TE path setup capability (`PST_SR_TE`).
+pub fn NegotiatedSession.supports_sr_te(n: NegotiatedSession) -> bool {
+    n.local_open.supports_sr_te() && n.peer_open.supports_sr_te()
+}
+
+/// Action emitted by the sans-I/O [[Session]] FSM for the caller / I/O transport to execute.
+@derive(std.Eq, std.Show)
+pub enum Action {
+    /// Transmit a PCEP message on the transport.
+    Send(Message),
+    /// Upgrade the TCP socket in place to TLS 1.3 (RFC 8253 §3.3), then call [[Session.on_tls_established]].
+    StartTlsUpgrade,
+    /// Peer returned `PCErr(25, 4)` and policy permits cleartext fallback (RFC 8253 §3.4):
+    /// close the current TCP connection and open a new TCP connection for a cleartext session.
+    StartTlsFallback,
+    /// Session reached `SessionUp` with the negotiated parameters.
+    SessionUp(NegotiatedSession),
+    /// Application-level PCEP message received in `SessionUp` (`PCReq`/`PCRep`/`PCNtf`/`PCErr`/`PCRpt`/`PCUpd`/`PCInitiate`).
+    ReceivedMessage(Message),
+    /// `Keepalive` received in `SessionUp`.
+    ReceivedKeepalive,
+    /// `PCErr` received during handshake (`StartTlsWait`/`OpenWait`/`KeepWait`).
+    ReceivedError(Vec<ErrorObject>),
+    /// `Close` message received from peer.
+    ReceivedClose(CloseReason),
+    /// Peer DeadTimer expired without receiving any PCEP message.
+    DeadTimerExpired,
+    /// Close the underlying TCP / TLS transport connection.
+    CloseConnection,
+}
+
+/// Sans-I/O PCEP session state machine (RFC 5440 §5.6 + RFC 8253 §3.3).
+pub struct Session {
+    pub config: SessionConfig,
+    priv state: State,
+    priv tls_active: bool,
+    priv start_tls_received: bool,
+    priv local_ok: bool,
+    priv remote_ok: bool,
+    priv local_open_retries: u8,
+    priv remote_open_rejects: u8,
+    priv local_keepalive_secs: u8,
+    priv local_deadtimer_secs: u8,
+    priv peer_open: Option<OpenObject>,
+    priv negotiated: Option<NegotiatedSession>,
+    priv state_deadline_ms: Option<u64>,
+    priv last_rx_ms: u64,
+    priv last_tx_ms: u64,
+}
+
+/// Creates a new [[Session]] in [[State.Idle]].
+pub fn Session.new(config: SessionConfig) -> Session {
+    let local_deadtimer_secs: u8 = if config.keepalive_secs == 0u8 { 0u8 } else { config.deadtimer_secs }
+    Session {
+        local_keepalive_secs: config.keepalive_secs,
+        local_deadtimer_secs,
+        config: config.clone(),
+        state: .Idle,
+        tls_active: false,
+        start_tls_received: false,
+        local_ok: false,
+        remote_ok: false,
+        local_open_retries: 0u8,
+        remote_open_rejects: 0u8,
+        peer_open: .None,
+        negotiated: .None,
+        state_deadline_ms: .None,
+        last_rx_ms: 0u64,
+        last_tx_ms: 0u64,
+    }
+}
+
+/// Returns the current [[State]] of `s`.
+pub fn Session.state(s: Session) -> State {
+    s.state
+}
+
+/// Returns `true` if TLS has been established for `s`.
+pub fn Session.is_tls_active(s: Session) -> bool {
+    s.tls_active
+}
+
+/// Returns the negotiated session parameters once `SessionUp` has been reached.
+pub fn Session.negotiated(s: Session) -> Option<NegotiatedSession> {
+    s.negotiated.clone()
+}
+
+/// Returns the earliest upcoming timer deadline (ms) for `s`, if any timer is armed.
+pub fn Session.next_deadline_ms(s: Session) -> Option<u64> {
+    match s.state {
+        .StartTlsWait => if s.start_tls_received { .None } else { s.state_deadline_ms },
+        .OpenWait | .KeepWait => s.state_deadline_ms,
+        .SessionUp => {
+            let dead_opt: Option<u64> = match s.negotiated {
+                .Some(neg) => {
+                    if neg.peer_keepalive_secs > 0u8 && neg.peer_deadtimer_secs > 0u8 {
+                        .Some(std.u64.saturating_add(s.last_rx_ms, neg.peer_deadtimer_secs.to_u64() * 1000u64))
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            let ka_opt: Option<u64> = if s.local_keepalive_secs > 0u8 {
+                .Some(std.u64.saturating_add(s.last_tx_ms, s.local_keepalive_secs.to_u64() * 1000u64))
+            } else {
+                .None
+            }
+            match (dead_opt, ka_opt) {
+                (.Some(d), .Some(k)) => .Some(if d < k { d } else { k }),
+                (.Some(d), .None) => .Some(d),
+                (.None, .Some(k)) => .Some(k),
+                (.None, .None) => .None,
+            }
+        },
+        .Idle | .Closed => .None,
+    }
+}
+
+priv fn build_local_open(s: Session) -> OpenObject {
+    let deadtimer: u8 = if s.local_keepalive_secs == 0u8 { 0u8 } else { s.local_deadtimer_secs }
+    OpenObject {
+        version: VERSION,
+        flags: 0u8,
+        keepalive: s.local_keepalive_secs,
+        deadtimer,
+        sid: s.config.sid,
+        tlvs: s.config.open_tlvs.clone(),
+    }
+}
+
+priv fn enter_open_wait(mut s: Session, now_ms: u64, mut out: Vec<Action>) {
+    s.state = .OpenWait
+    s.local_ok = false
+    s.remote_ok = false
+    s.local_open_retries = 0u8
+    s.remote_open_rejects = 0u8
+    s.state_deadline_ms = .Some(std.u64.saturating_add(now_ms, s.config.open_wait_ms))
+    s.last_tx_ms = now_ms
+    out.push(.Send(Message.open(build_local_open(s))))
+}
+
+priv fn finish_session_up(mut s: Session, now_ms: u64, mut out: Vec<Action>) {
+    let peer_o: OpenObject = match s.peer_open {
+        .Some(po) => po.clone(),
+        .None => OpenObject {},
+    }
+    let neg: NegotiatedSession = NegotiatedSession {
+        local_sid: s.config.sid,
+        peer_sid: peer_o.sid,
+        local_keepalive_secs: s.local_keepalive_secs,
+        local_deadtimer_secs: s.local_deadtimer_secs,
+        peer_keepalive_secs: peer_o.keepalive,
+        peer_deadtimer_secs: peer_o.deadtimer,
+        tls_active: s.tls_active,
+        local_open: build_local_open(s),
+        peer_open: peer_o,
+    }
+    s.state = .SessionUp
+    s.state_deadline_ms = .None
+    s.last_rx_ms = now_ms
+    s.last_tx_ms = now_ms
+    s.negotiated = .Some(neg.clone())
+    out.push(.SessionUp(neg))
+}
+
+priv fn clamp_u8(val: u8, lo: u8, hi: u8) -> u8 {
+    if val < lo { lo } else if val > hi { hi } else { val }
+}
+
+priv fn peer_open_acceptable(cfg: SessionConfig, o: OpenObject) -> bool {
+    if o.version != VERSION { return false }
+    if o.keepalive < cfg.min_peer_keepalive_secs || o.keepalive > cfg.max_peer_keepalive_secs {
+        return false
+    }
+    if o.keepalive > 0u8 {
+        if o.deadtimer == 0u8 || o.deadtimer < o.keepalive {
+            return false
+        }
+        if o.deadtimer < cfg.min_peer_deadtimer_secs || o.deadtimer > cfg.max_peer_deadtimer_secs {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fail_and_close(mut s: Session, err_type: u8, err_val: u8, mut out: Vec<Action>) {
+    s.state = .Closed
+    s.state_deadline_ms = .None
+    out.push(.Send(Message.pcerr(err_type, err_val)))
+    out.push(.CloseConnection)
+}
+
+/// Notifies the FSM that the TCP transport has connected at monotonic timestamp `now_ms`.
+///
+/// - When `config.use_start_tls == false`: transitions `Idle -> OpenWait` and emits `Send(Open)`.
+/// - When `config.use_start_tls == true`: transitions `Idle -> StartTlsWait` (PCC emits `Send(StartTls)`;
+///   PCE awaits PCC's `StartTls`).
+pub fn Session.on_connected(mut s: Session, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if !(s.state is .Idle) { return out }
+    s.last_rx_ms = now_ms
+    s.last_tx_ms = now_ms
+    if s.config.use_start_tls {
+        s.state = .StartTlsWait
+        s.start_tls_received = false
+        s.state_deadline_ms = .Some(std.u64.saturating_add(now_ms, s.config.start_tls_wait_ms))
+        if s.config.role is .Pcc {
+            out.push(.Send(Message.start_tls()))
+        }
+    } else {
+        enter_open_wait(mut s, now_ms, mut out)
+    }
+    out
+}
+
+/// Notifies the FSM that the TLS 1.3 upgrade requested by [[Action.StartTlsUpgrade]] has completed.
+/// Transitions `StartTlsWait -> OpenWait` and emits `Send(Open)` over the encrypted channel.
+/// Ignored unless the peer's `StartTls` message has already been received.
+pub fn Session.on_tls_established(mut s: Session, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if !(s.state is .StartTlsWait) || !s.start_tls_received { return out }
+    s.tls_active = true
+    enter_open_wait(mut s, now_ms, mut out)
+    out
+}
+
+/// Records that an outbound application PCEP message was transmitted at `now_ms`, resetting the
+/// outbound Keepalive idle timer per RFC 5440 §7.3.
+pub fn Session.on_message_sent(mut s: Session, now_ms: u64) {
+    s.last_tx_ms = now_ms
+}
+
+priv fn handle_handshake_pcerr(mut s: Session, msg: Message, now_ms: u64, mut out: Vec<Action>) {
+    let errs: Vec<ErrorObject> = msg.errors()
+    let has_neg_err: bool = for i in 0..errs.len() {
+        if errs[i].error_type == ERR_TYPE_SESSION_FAILURE && errs[i].error_value == ERR_VAL_UNACCEPTABLE_NEG {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_neg_err && s.local_open_retries < s.config.max_open_retries {
+        if msg.find_open() is .Some(proposed) {
+            let ka_ok: bool = proposed.version == VERSION
+                && proposed.keepalive >= s.config.min_local_keepalive_secs
+                && proposed.keepalive <= s.config.max_local_keepalive_secs
+            let dt_ok: bool = if proposed.keepalive == 0u8 {
+                proposed.deadtimer == 0u8
+            } else {
+                proposed.deadtimer > 0u8 && proposed.deadtimer >= proposed.keepalive
+            }
+            if ka_ok && dt_ok {
+                s.local_keepalive_secs = proposed.keepalive
+                s.local_deadtimer_secs = proposed.deadtimer
+                s.local_open_retries += 1u8
+                s.last_tx_ms = now_ms
+                if s.state is .KeepWait {
+                    s.state_deadline_ms = .Some(std.u64.saturating_add(now_ms, s.config.keep_wait_ms))
+                }
+                out.push(.Send(Message.open(build_local_open(s))))
+                return
+            }
+        }
+        // Proposed parameters are unacceptable to us -> PCErr(1, 6) + close.
+        out.push(.ReceivedError(errs))
+        fail_and_close(mut s, ERR_TYPE_SESSION_FAILURE, ERR_VAL_UNACCEPTABLE_PCERR, mut out)
+        return
+    }
+    if has_neg_err {
+        // Retry limit exhausted -> PCErr(1, 6) + close.
+        out.push(.ReceivedError(errs))
+        fail_and_close(mut s, ERR_TYPE_SESSION_FAILURE, ERR_VAL_UNACCEPTABLE_PCERR, mut out)
+        return
+    }
+    s.state = .Closed
+    s.state_deadline_ms = .None
+    out.push(.ReceivedError(errs))
+    out.push(.CloseConnection)
+}
+
+/// Feeds one decoded inbound PCEP [[Message]] into the FSM at monotonic timestamp `now_ms`.
+pub fn Session.on_message(mut s: Session, msg: Message, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    match s.state {
+        .Idle | .Closed => return out,
+
+        .StartTlsWait => {
+            if msg.msg_type is .StartTls {
+                if s.start_tls_received {
+                    fail_and_close(mut s, ERR_TYPE_STARTTLS_FAILURE, ERR_VAL_STARTTLS_AFTER_OPEN, mut out)
+                    return out
+                }
+                s.start_tls_received = true
+                s.state_deadline_ms = .None
+                if s.config.role is .Pce {
+                    out.push(.Send(Message.start_tls()))
+                }
+                out.push(.StartTlsUpgrade)
+                return out
+            }
+            if msg.msg_type is .PcErr {
+                let errs: Vec<ErrorObject> = msg.errors()
+                let can_fallback: bool = for i in 0..errs.len() {
+                    if errs[i].error_type == ERR_TYPE_STARTTLS_FAILURE
+                        && errs[i].error_value == ERR_VAL_STARTTLS_CONN_FALLBACK
+                    {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                s.state = .Closed
+                s.state_deadline_ms = .None
+                out.push(.ReceivedError(errs))
+                if can_fallback
+                    && s.config.allow_start_tls_fallback
+                    && (s.config.role is .Pcc)
+                    && !s.start_tls_received
+                {
+                    out.push(.StartTlsFallback)
+                }
+                out.push(.CloseConnection)
+                return out
+            }
+            if msg.msg_type is .Close {
+                let reason: CloseReason = match msg.find_close() {
+                    .Some(c) => c.reason,
+                    .None => .NoExplanation,
+                }
+                s.state = .Closed
+                s.state_deadline_ms = .None
+                out.push(.ReceivedClose(reason))
+                out.push(.CloseConnection)
+                return out
+            }
+            fail_and_close(mut s, ERR_TYPE_STARTTLS_FAILURE, ERR_VAL_NON_STARTTLS_RECEIVED, mut out)
+            return out
+        },
+
+        .OpenWait => {
+            match msg.msg_type {
+                .StartTls => {
+                    fail_and_close(mut s, ERR_TYPE_STARTTLS_FAILURE, ERR_VAL_STARTTLS_AFTER_OPEN, mut out)
+                },
+                .Close => {
+                    let reason: CloseReason = match msg.find_close() {
+                        .Some(c) => c.reason,
+                        .None => .NoExplanation,
+                    }
+                    s.state = .Closed
+                    s.state_deadline_ms = .None
+                    out.push(.ReceivedClose(reason))
+                    out.push(.CloseConnection)
+                },
+                .PcErr => {
+                    handle_handshake_pcerr(mut s, msg, now_ms, mut out)
+                },
+                .Keepalive => {
+                    // Valid in OpenWait only if we previously rejected peer's Open (waiting for revised Open).
+                    if s.remote_open_rejects > 0u8 {
+                        s.local_ok = true
+                    } else {
+                        fail_and_close(mut s, ERR_TYPE_SESSION_FAILURE, ERR_VAL_INVALID_OPEN, mut out)
+                    }
+                },
+                .Open => {
+                    let .Some(peer_o) = msg.find_open() else {
+                        fail_and_close(mut s, ERR_TYPE_SESSION_FAILURE, ERR_VAL_INVALID_OPEN, mut out)
+                        return out
+                    }
+                    if peer_open_acceptable(s.config, peer_o) {
+                        s.peer_open = .Some(peer_o)
+                        s.remote_ok = true
+                        s.last_tx_ms = now_ms
+                        out.push(.Send(Message.keepalive()))
+                        if s.local_ok {
+                            finish_session_up(mut s, now_ms, mut out)
+                        } else {
+                            s.state = .KeepWait
+                            s.state_deadline_ms = .Some(std.u64.saturating_add(now_ms, s.config.keep_wait_ms))
+                        }
+                    } else if peer_o.version != VERSION {
+                        fail_and_close(
+                            mut s,
+                            ERR_TYPE_SESSION_FAILURE,
+                            ERR_VAL_VERSION_NOT_SUPPORTED,
+                            mut out,
+                        )
+                    } else if s.remote_open_rejects < s.config.max_open_retries {
+                        if s.config.min_peer_keepalive_secs > s.config.max_peer_keepalive_secs {
+                            fail_and_close(
+                                mut s,
+                                ERR_TYPE_SESSION_FAILURE,
+                                ERR_VAL_UNACCEPTABLE_NON_NEG,
+                                mut out,
+                            )
+                            return out
+                        }
+                        let prop_ka: u8 = clamp_u8(
+                            peer_o.keepalive,
+                            s.config.min_peer_keepalive_secs,
+                            s.config.max_peer_keepalive_secs,
+                        )
+                        if prop_ka > 0u8 && prop_ka > s.config.max_peer_deadtimer_secs {
+                            if s.config.max_peer_deadtimer_secs >= s.config.min_peer_keepalive_secs {
+                                prop_ka = s.config.max_peer_deadtimer_secs
+                            } else {
+                                fail_and_close(
+                                    mut s,
+                                    ERR_TYPE_SESSION_FAILURE,
+                                    ERR_VAL_UNACCEPTABLE_NON_NEG,
+                                    mut out,
+                                )
+                                return out
+                            }
+                        }
+                        let prop_dt: u8 = if prop_ka == 0u8 {
+                            0u8
+                        } else {
+                            let min_dt: u8 = if s.config.min_peer_deadtimer_secs > prop_ka {
+                                s.config.min_peer_deadtimer_secs
+                            } else {
+                                prop_ka
+                            }
+                            if min_dt > s.config.max_peer_deadtimer_secs {
+                                fail_and_close(
+                                    mut s,
+                                    ERR_TYPE_SESSION_FAILURE,
+                                    ERR_VAL_UNACCEPTABLE_NON_NEG,
+                                    mut out,
+                                )
+                                return out
+                            }
+                            let base_dt: u8 = if peer_o.deadtimer == 0u8 {
+                                let d4: u16 = prop_ka.to_u16() * 4u16
+                                if d4 > 255u16 { 255u8 } else { d4.to_u8() }
+                            } else {
+                                peer_o.deadtimer
+                            }
+                            clamp_u8(base_dt, min_dt, s.config.max_peer_deadtimer_secs)
+                        }
+                        s.remote_open_rejects += 1u8
+                        let proposed: OpenObject = OpenObject {
+                            version: VERSION,
+                            flags: 0u8,
+                            keepalive: prop_ka,
+                            deadtimer: prop_dt,
+                            sid: peer_o.sid,
+                            tlvs: peer_o.tlvs.clone(),
+                        }
+                        s.state_deadline_ms = .Some(std.u64.saturating_add(now_ms, s.config.open_wait_ms))
+                        out.push(.Send(Message.pcerr_with_open(
+                            ERR_TYPE_SESSION_FAILURE,
+                            ERR_VAL_UNACCEPTABLE_NEG,
+                            proposed,
+                        )))
+                    } else {
+                        fail_and_close(
+                            mut s,
+                            ERR_TYPE_SESSION_FAILURE,
+                            ERR_VAL_SECOND_UNACCEPTABLE_OPEN,
+                            mut out,
+                        )
+                    }
+                },
+                _ => {
+                    fail_and_close(mut s, ERR_TYPE_SESSION_FAILURE, ERR_VAL_INVALID_OPEN, mut out)
+                },
+            }
+            return out
+        },
+
+        .KeepWait => {
+            match msg.msg_type {
+                .StartTls => {
+                    fail_and_close(mut s, ERR_TYPE_STARTTLS_FAILURE, ERR_VAL_STARTTLS_AFTER_OPEN, mut out)
+                },
+                .Keepalive => {
+                    s.local_ok = true
+                    if s.remote_ok {
+                        finish_session_up(mut s, now_ms, mut out)
+                    }
+                },
+                .PcErr => {
+                    handle_handshake_pcerr(mut s, msg, now_ms, mut out)
+                },
+                .Close => {
+                    let reason: CloseReason = match msg.find_close() {
+                        .Some(c) => c.reason,
+                        .None => .NoExplanation,
+                    }
+                    s.state = .Closed
+                    s.state_deadline_ms = .None
+                    out.push(.ReceivedClose(reason))
+                    out.push(.CloseConnection)
+                },
+                _ => {
+                    fail_and_close(mut s, ERR_TYPE_SESSION_FAILURE, ERR_VAL_INVALID_OPEN, mut out)
+                },
+            }
+            return out
+        },
+
+        .SessionUp => {
+            s.last_rx_ms = now_ms
+            match msg.msg_type {
+                .Keepalive => {
+                    out.push(.ReceivedKeepalive)
+                },
+                .Close => {
+                    let reason: CloseReason = match msg.find_close() {
+                        .Some(c) => c.reason,
+                        .None => .NoExplanation,
+                    }
+                    s.state = .Closed
+                    s.state_deadline_ms = .None
+                    out.push(.ReceivedClose(reason))
+                    out.push(.CloseConnection)
+                },
+                .StartTls => {
+                    fail_and_close(mut s, ERR_TYPE_STARTTLS_FAILURE, ERR_VAL_STARTTLS_AFTER_OPEN, mut out)
+                },
+                .Open => {
+                    fail_and_close(mut s, ERR_TYPE_SESSION_FAILURE, ERR_VAL_INVALID_OPEN, mut out)
+                },
+                _ => {
+                    out.push(.ReceivedMessage(msg.clone()))
+                },
+            }
+            return out
+        },
+    }
+}
+
+/// Evaluates PCEP handshake, Keepalive, and DeadTimer deadlines at monotonic timestamp `now_ms`.
+pub fn Session.on_tick(mut s: Session, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    match s.state {
+        .Idle | .Closed => return out,
+        .StartTlsWait => {
+            if !s.start_tls_received {
+                if s.state_deadline_ms is .Some(dl) && now_ms >= dl {
+                    fail_and_close(mut s, ERR_TYPE_STARTTLS_FAILURE, ERR_VAL_STARTTLS_WAIT_EXPIRED, mut out)
+                }
+            }
+        },
+        .OpenWait => {
+            if s.state_deadline_ms is .Some(dl) && now_ms >= dl {
+                fail_and_close(mut s, ERR_TYPE_SESSION_FAILURE, ERR_VAL_OPENWAIT_EXPIRED, mut out)
+            }
+        },
+        .KeepWait => {
+            if s.state_deadline_ms is .Some(dl) && now_ms >= dl {
+                fail_and_close(mut s, ERR_TYPE_SESSION_FAILURE, ERR_VAL_KEEPWAIT_EXPIRED, mut out)
+            }
+        },
+        .SessionUp => {
+            if s.negotiated is .Some(neg) {
+                if neg.peer_keepalive_secs > 0u8 && neg.peer_deadtimer_secs > 0u8 {
+                    let dead_at: u64 = std.u64.saturating_add(
+                        s.last_rx_ms,
+                        neg.peer_deadtimer_secs.to_u64() * 1000u64,
+                    )
+                    if now_ms >= dead_at {
+                        s.state = .Closed
+                        s.state_deadline_ms = .None
+                        out.push(.Send(Message.close(.DeadTimerExpired)))
+                        out.push(.DeadTimerExpired)
+                        out.push(.CloseConnection)
+                        return out
+                    }
+                }
+            }
+            if s.local_keepalive_secs > 0u8 {
+                let ka_at: u64 = std.u64.saturating_add(
+                    s.last_tx_ms,
+                    s.local_keepalive_secs.to_u64() * 1000u64,
+                )
+                if now_ms >= ka_at {
+                    s.last_tx_ms = now_ms
+                    out.push(.Send(Message.keepalive()))
+                }
+            }
+        },
+    }
+    out
+}
+
+/// Initiates an orderly RFC 5440 §6.8 session teardown, emitting `Send(Close)` and `CloseConnection`.
+pub fn Session.initiate_close(mut s: Session, reason: CloseReason) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if s.state is .Idle | .Closed {
+        s.state = .Closed
+        return out
+    }
+    s.state = .Closed
+    s.state_deadline_ms = .None
+    out.push(.Send(Message.close(reason)))
+    out.push(.CloseConnection)
+    out
+}
+
+/// Marks the session closed upon unexpected transport EOF or reset.
+pub fn Session.on_disconnected(mut s: Session) {
+    s.state = .Closed
+    s.state_deadline_ms = .None
+}

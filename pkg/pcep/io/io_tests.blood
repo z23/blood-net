@@ -1,0 +1,1000 @@
+/// Live loopback integration tests for `net.pcep.io`:
+/// - Plain TCP PCEP session (`Open`/`Keepalive`/`PCReq`/`PCRep`/`PCRpt`/`PCUpd`/`PCInitiate`/`Close`)
+///   with `tls.Disabled` and `borrow_fd()` hooks
+/// - Live RFC 8253 StartTLS -> TLS 1.3 PCEP session via `tls.Unaudited` with self-signed P-256 certs
+/// - Coalesced TLS records with small `max_buffer` (`pending_plain`) + oversized frame poisoning (`broken`)
+/// - Malformed framing poisoning, `Close` + trailing garbage safety, StartTLS rejection, and cumulative deadlines
+namespace net.pcep.io
+
+priv fn make_test_certs() -> (Vec<u8>, Vec<u8>, tls.TrustStore) needs { std.sys.Clock } fails { Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let validity: tls.CertValidity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: now.ns + 86_400_000_000_000i64 },
+    }
+    let ca_key: [u8; 32] = [0x31u8; 32]
+    let leaf_key: [u8; 32] = [0x47u8; 32]
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "blood-net pcep starttls test ca",
+        key: ca_key,
+        serial: [0x11u8; 16],
+        validity,
+    }) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(
+        "127.0.0.1",
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        [0x12u8; 16],
+    ) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der.view_of()) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    (move leaf_der, move ca_der, move roots)
+}
+
+priv fn make_test_server_config(leaf_der: [u8], ca_der: [u8]) -> tls.ServerConfig fails { Error } {
+    let skey: tls.ServerKey = tls.ServerKey.p256([0x47u8; 32]) catch {
+        e => fail .TlsError { detail: std.text.show(e) }
+    }
+    let id: tls.ServerIdentity = tls.ServerIdentity {
+        chain: [std.slice.to_vec(leaf_der), std.slice.to_vec(ca_der)],
+        key: move skey,
+        names: [],
+    }
+    tls.ServerConfig {
+        identities: [move id],
+        fallback: .Some(0u64),
+    }
+}
+
+priv fn stateful_sr_config(role: net.pcep.Role, sid: u8) -> net.pcep.SessionConfig {
+    net.pcep.SessionConfig {
+        role,
+        keepalive_secs: 30u8,
+        deadtimer_secs: 120u8,
+        sid,
+        open_tlvs: [
+            .StatefulPceCapability { flags: net.pcep.STATEFUL_FLAG_U | net.pcep.STATEFUL_FLAG_I | net.pcep.STATEFUL_FLAG_S },
+            net.pcep.Tlv.sr_te_capability(net.pcep.SR_CAP_FLAG_N, 12u8),
+            .LspDbVersion(100u64),
+        ],
+    }
+}
+
+priv fn sample_pcrpt(plsp_id: u32, name: str) -> net.pcep.Message {
+    net.pcep.Message.pcrpt([
+        net.pcep.Object.new(.Srp(net.pcep.SrpObject {
+            flags: 0u32,
+            srp_id: 1u32,
+            tlvs: [.PathSetupType(net.pcep.PST_SR_TE)],
+        })),
+        net.pcep.Object.new(.Lsp(net.pcep.LspObject {
+            plsp_id,
+            delegate: true,
+            admin_up: true,
+            operational: .Active,
+            tlvs: [net.pcep.Tlv.symbolic_name(name)],
+        })),
+        net.pcep.Object.new(.Ero([
+            .SrEro(net.pcep.SrEroSubobject.from_mpls_label(
+                false,
+                16001u32,
+                .Some(.Ipv4Node(std.sys.Ipv4Addr.from_octets([10u8, 0u8, 0u8, 1u8]))),
+            )),
+        ])),
+    ])
+}
+
+priv fn sample_pcupd(plsp_id: u32, srp_id: u32, label: u32) -> net.pcep.Message {
+    net.pcep.Message.pcupd([
+        net.pcep.Object.new(.Srp(net.pcep.SrpObject {
+            flags: 0u32,
+            srp_id,
+            tlvs: [.PathSetupType(net.pcep.PST_SR_TE)],
+        })),
+        net.pcep.Object.new(.Lsp(net.pcep.LspObject {
+            plsp_id,
+            delegate: true,
+            admin_up: true,
+            operational: .Up,
+        })),
+        net.pcep.Object.new(.Ero([
+            .SrEro(net.pcep.SrEroSubobject.from_mpls_label(false, label, .None)),
+        ])),
+    ])
+}
+
+priv fn sample_pcinitiate(srp_id: u32, name: str) -> net.pcep.Message {
+    net.pcep.Message.pcinitiate([
+        net.pcep.Object.new(.Srp(net.pcep.SrpObject {
+            flags: 0u32,
+            srp_id,
+            tlvs: [.PathSetupType(net.pcep.PST_SR_TE)],
+        })),
+        net.pcep.Object.new(.Lsp(net.pcep.LspObject {
+            plsp_id: 0u32,
+            admin_up: true,
+            create: true,
+            tlvs: [net.pcep.Tlv.symbolic_name(name)],
+        })),
+        net.pcep.Object.new(.Endpoints(.Ipv4 {
+            src: std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 1u8]),
+            dst: std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 1u8]),
+        })),
+        net.pcep.Object.new(.Ero([
+            .SrEro(net.pcep.SrEroSubobject.from_mpls_label(false, 24010u32, .None)),
+        ])),
+    ])
+}
+
+priv fn run_plain_pcc(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let pcc: Peer = Peer.connect(
+        std.sys.SocketAddr.localhost(port),
+        stateful_sr_config(.Pcc, 1u8),
+        3_000u32,
+    )?
+    let inner: Result<bool, Error> = try {
+        assert pcc.borrow_fd().is_some()
+        let neg: net.pcep.NegotiatedSession = pcc.establish(3_000u32)?
+        assert !neg.tls_active && neg.peer_sid == 2u8 && neg.supports_sr_te()
+
+        pcc.send_message(sample_pcrpt(42u32, "pcc-sr-lsp-1"))?
+
+        let saw_upd: bool = false
+        let saw_init: bool = false
+        let loops: u64 = 0u64
+        while (!saw_upd || !saw_init) && loops < 10u64 {
+            let acts: Vec<net.pcep.Action> = pcc.poll_actions(3_000u32)?
+            for i in 0..acts.len() {
+                if acts[i] is .ReceivedMessage(m) {
+                    if m.msg_type is .PcUpd { saw_upd = true }
+                    if m.msg_type is .PcInitiate { saw_init = true }
+                }
+            }
+            loops += 1u64
+        }
+        saw_upd && saw_init
+    }
+    Peer.shutdown(move pcc, .NoExplanation)
+    inner?
+}
+
+priv fn run_plain_pce(
+    move pce: Peer,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let res: Result<bool, Error> = try {
+        assert pce.borrow_fd().is_some()
+        let neg: net.pcep.NegotiatedSession = pce.establish(3_000u32)?
+        assert !pce.is_tls() && !neg.tls_active
+        assert neg.is_stateful_active() && neg.supports_lsp_instantiation() && neg.supports_sr_te()
+
+        // Receive PCRpt from PCC, reply with PCUpd and PCInitiate.
+        let acts1: Vec<net.pcep.Action> = pce.poll_actions(3_000u32)?
+        assert acts1.len() == 1u64
+        assert acts1[0] is .ReceivedMessage(net.pcep.Message { msg_type: .PcRpt, .. })
+
+        pce.send_message(sample_pcupd(42u32, 700u32, 16099u32))?
+        pce.send_message(sample_pcinitiate(701u32, "pce-init-sr01"))?
+
+        // Receive PCC's Close.
+        let acts2: Vec<net.pcep.Action> = pce.poll_actions(3_000u32)?
+        let saw_close: bool = for i in 0..acts2.len() {
+            if acts2[i] is .ReceivedClose(.NoExplanation) { break true }
+        } else {
+            false
+        }
+        saw_close && pce.state() == .Closed
+    }
+    Peer.close(move pce)
+    res?
+}
+
+test "live loopback plain TCP PCEP session exchanges Open, Keepalive, PCRpt, PCUpd, PCInitiate, and Close" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled } {
+        let listener: Listener = Listener.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer Listener.close(move listener)
+        let _lfd: std.os.BorrowedFd = listener.borrow_fd()
+        let port: u16 = listener.local_port()?
+
+        let ok: bool = scope {
+            let cli = fork { run_plain_pcc(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept(stateful_sr_config(.Pce, 2u8), 3_000u32)? {
+                    .Some(pce) => run_plain_pce(move pce)?,
+                    .None => false,
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok
+    }
+}
+
+priv fn run_starttls_pcc(
+    port: u16,
+    ca_der: [u8],
+    use_in_place_upgrade: bool,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der) catch { e => fail .TlsError { detail: std.text.show(e) } }
+
+    let pcc: Peer = if use_in_place_upgrade {
+        let plain: Peer = Peer.connect(
+            std.sys.SocketAddr.localhost(port),
+            stateful_sr_config(.Pcc, 11u8),
+            5_000u32,
+        )?
+        assert !plain.is_tls() && plain.borrow_fd().is_some()
+        let up_res = try plain.upgrade_starttls_with_roots("127.0.0.1", move roots, 5_000u32)
+        if up_res is .Err(e) {
+            Peer.close(move plain)
+            fail e
+        }
+        move plain
+    } else {
+        Peer.connect_starttls_with_roots(
+            StartTlsOptions {
+                addr: std.sys.SocketAddr.localhost(port),
+                server_name: "127.0.0.1",
+                timeout_ms: 5_000u32,
+            },
+            move roots,
+            stateful_sr_config(.Pcc, 11u8),
+        )?
+    }
+
+    let inner: Result<bool, Error> = try {
+        assert pcc.is_tls() && pcc.borrow_fd().is_some()
+        let neg: net.pcep.NegotiatedSession = pcc.establish(5_000u32)?
+        assert neg.tls_active && neg.peer_sid == 22u8 && neg.is_stateful_active() && neg.supports_sr_te()
+
+        pcc.send_message(sample_pcrpt(101u32, "pceps-tls13-lsp"))?
+        let saw_upd: bool = false
+        let saw_init: bool = false
+        let loops: u64 = 0u64
+        while (!saw_upd || !saw_init) && loops < 10u64 {
+            let acts: Vec<net.pcep.Action> = pcc.poll_actions(5_000u32)?
+            for i in 0..acts.len() {
+                if acts[i] is .ReceivedMessage(m) {
+                    if m.msg_type is .PcUpd { saw_upd = true }
+                    if m.msg_type is .PcInitiate { saw_init = true }
+                }
+            }
+            loops += 1u64
+        }
+        saw_upd && saw_init
+    }
+    Peer.shutdown(move pcc, .NoExplanation)
+    inner?
+}
+
+priv fn run_starttls_pce(
+    move pce: Peer,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let inner: Result<bool, Error> = try {
+        assert pce.is_tls() && pce.borrow_fd().is_some()
+        let neg: net.pcep.NegotiatedSession = pce.establish(5_000u32)?
+        assert neg.tls_active && neg.peer_sid == 11u8 && neg.supports_lsp_instantiation()
+
+        let acts1: Vec<net.pcep.Action> = pce.poll_actions(5_000u32)?
+        assert acts1.len() == 1u64
+        assert acts1[0] is .ReceivedMessage(m) && m.msg_type is .PcRpt
+            && (m.find_lsp() is .Some(l) && l.symbolic_path_name() == .Some("pceps-tls13-lsp"))
+
+        pce.send_message(sample_pcupd(101u32, 901u32, 16500u32))?
+        pce.send_message(sample_pcinitiate(902u32, "pceps-init-lsp"))?
+
+        let acts2: Vec<net.pcep.Action> = pce.poll_actions(5_000u32)?
+        let saw_close: bool = for i in 0..acts2.len() {
+            if acts2[i] is .ReceivedClose(.NoExplanation) { break true }
+        } else {
+            false
+        }
+        saw_close && pce.state() == .Closed
+    }
+    Peer.close(move pce)
+    inner?
+}
+
+priv fn run_untrusted_starttls_pcc(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let res = try Peer.connect_starttls_with_roots(
+        StartTlsOptions {
+            addr: std.sys.SocketAddr.localhost(port),
+            server_name: "127.0.0.1",
+            timeout_ms: 5_000u32,
+        },
+        tls.TrustStore.new(),
+        stateful_sr_config(.Pcc, 11u8),
+    )
+    match move res {
+        .Ok(p) => { Peer.close(move p); false },
+        .Err(.TlsError { .. }) => true,
+        .Err(_) => false,
+    }
+}
+
+test "live loopback RFC 8253 StartTLS -> TLS 1.3 PCEP session via tls.Unaudited (direct + in-place upgrade)" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let (leaf_der, ca_der, _roots) = make_test_certs()?
+        let scfg: tls.ServerConfig = make_test_server_config(leaf_der.view_of(), ca_der.view_of())?
+        let tls_server: tls.Server = tls.Tls.open_server(move scfg) catch {
+            _ => fail Error.TlsError { detail: "open_server failed" },
+        }
+        defer tls.Tls.close_server(move tls_server)
+        let listener: Listener = Listener.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer Listener.close(move listener)
+        let port: u16 = listener.local_port()?
+
+        // Pass 1: Peer.connect_starttls_with_roots <-> Listener.accept_starttls
+        let ok1: bool = scope {
+            let cli = fork { run_starttls_pcc(port, ca_der.view_of(), false)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept_starttls(tls_server, stateful_sr_config(.Pce, 22u8), 5_000u32)? {
+                    .Some(pce) => run_starttls_pce(move pce)?,
+                    .None => false,
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok1
+
+        // Pass 2: Peer.connect -> Peer.upgrade_starttls_with_roots <-> Listener.accept_starttls (reusing tls_server!)
+        let ok2: bool = scope {
+            let cli = fork { run_starttls_pcc(port, ca_der.view_of(), true)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept_starttls(tls_server, stateful_sr_config(.Pce, 22u8), 5_000u32)? {
+                    .Some(pce) => run_starttls_pce(move pce)?,
+                    .None => false,
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok2
+
+        // Pass 3: Untrusted CA (empty TrustStore) fails TLS verification cleanly.
+        let ok3: bool = scope {
+            let cli = fork { run_untrusted_starttls_pcc(port) }
+            let srv_res = try listener.accept_starttls(tls_server, stateful_sr_config(.Pce, 22u8), 5_000u32)
+            match move srv_res {
+                .Ok(.Some(p)) => Peer.close(move p),
+                .Ok(.None) => (),
+                .Err(_) => (),
+            }
+            cli.join()?
+        }
+        assert ok3
+    }
+}
+
+priv fn run_coalesced_tls_sender(
+    port: u16,
+    ca_der: [u8],
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(ca_der) catch { e => fail .TlsError { detail: std.text.show(e) } }
+    let pcc: Peer = Peer.connect_starttls_with_roots(
+        StartTlsOptions {
+            addr: std.sys.SocketAddr.localhost(port),
+            server_name: "127.0.0.1",
+            timeout_ms: 5_000u32,
+        },
+        move roots,
+        net.pcep.SessionConfig { role: .Pcc, sid: 1u8 },
+    )?
+    let inner: Result<bool, Error> = try {
+        let _ = pcc.establish(5_000u32)?
+        // Coalesce 5 PCRpt messages (each <= 96B, total > 200B > 96B server max_buffer) into ONE TLS write!
+        let burst: std.bytes.Bytes = std.bytes.Bytes.new()
+        for k in 1u32..6u32 {
+            let m: net.pcep.Message = sample_pcrpt(k, "lsp-tiny")
+            let w: Vec<u8> = net.pcep.encode_message(m) catch { e => fail .Protocol(e) }
+            assert w.len() <= 96u64
+            burst.push_bytes(w.view_of())
+        }
+        assert burst.len() > 200u64
+        pcc.send_raw(burst.view_of(), 5_000u32)?
+
+        // Now send a single 120-byte PCEP frame (> 96B server max_buffer) to trigger BufferOverflow + poisoning!
+        let huge: std.bytes.Bytes = std.bytes.Bytes.with_capacity(120u64)
+        huge.push_byte(0x20u8)
+        huge.push_byte(net.pcep.MSG_PCRPT)
+        huge.push_u16_be(120u16)
+        for _ in 0..116u64 { huge.push_byte(0u8) }
+        pcc.send_raw(huge.view_of(), 5_000u32)?
+        true
+    }
+    Peer.close(move pcc)
+    inner?
+}
+
+test "StartTLS Peer drains coalesced TLS records via pending_plain with small max_buffer and poisons on oversized frame" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let listener: Listener = Listener.bind_with_max_buffer(std.sys.SocketAddr.localhost(0u16), 96u64)?
+        defer Listener.close(move listener)
+        let port: u16 = listener.local_port()?
+        let (leaf_der, ca_der, _roots) = make_test_certs()?
+        let scfg: tls.ServerConfig = make_test_server_config(leaf_der.view_of(), ca_der.view_of())?
+
+        let ok: bool = scope {
+            let cli = fork { run_coalesced_tls_sender(port, ca_der.view_of())? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept_starttls_with_config(
+                    move scfg,
+                    net.pcep.SessionConfig { role: .Pce, sid: 2u8 },
+                    5_000u32,
+                )? {
+                    .None => false,
+                    .Some(pce) => {
+                        let inner: Result<bool, Error> = try {
+                            let _ = pce.establish(5_000u32)?
+                            // All 5 coalesced messages MUST decode in exact order with zero dropped bytes!
+                            for k in 1u32..6u32 {
+                                let m: net.pcep.Message = match pce.recv_message(5_000u32)? {
+                                    .Some(msg) => msg,
+                                    .None => fail Error.Timeout,
+                                }
+                                assert m.msg_type is .PcRpt
+                                assert m.find_lsp() is .Some(net.pcep.LspObject { plsp_id, .. }) && plsp_id == k
+                            }
+                            // Oversized single 120B frame MUST fail BufferOverflow AND set broken = true!
+                            let ovf = try pce.recv_message(5_000u32)
+                            assert ovf is .Err(.Protocol(.BufferOverflow))
+                            assert pce.is_broken()
+                            let after = try pce.recv_message(5_000u32)
+                            after is .Err(.ConnectionClosed)
+                        }
+                        Peer.close(move pce)
+                        inner?
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok
+    }
+}
+
+priv fn run_malformed_sender(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let p: Peer = Peer.connect(std.sys.SocketAddr.localhost(port), net.pcep.SessionConfig {}, 3_000u32)?
+    let res = try p.send_raw([0x40u8, 0x02u8, 0x00u8, 0x04u8], 3_000u32)
+    Peer.close(move p)
+    res.is_ok()
+}
+
+priv fn run_close_plus_garbage_sender(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let p: Peer = Peer.connect(std.sys.SocketAddr.localhost(port), net.pcep.SessionConfig { sid: 1u8 }, 3_000u32)?
+    let inner: Result<bool, Error> = try {
+        let _ = p.establish(3_000u32)?
+        let close_wire: Vec<u8> = net.pcep.encode_message(net.pcep.Message.close(.MalformedMessage)) catch {
+            e => fail Error.Protocol(e),
+        }
+        let combined: std.bytes.Bytes = std.bytes.Bytes.new()
+        combined.push_bytes(close_wire.view_of())
+        combined.push_bytes([0xffu8; 16]) // invalid version/type garbage right behind Close
+        p.send_raw(combined.view_of(), 3_000u32)?
+        true
+    }
+    Peer.close(move p)
+    inner?
+}
+
+priv fn run_non_starttls_client(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let p: Peer = Peer.connect(std.sys.SocketAddr.localhost(port), net.pcep.SessionConfig {}, 3_000u32)?
+    let inner: Result<bool, Error> = try {
+        p.send_message(net.pcep.Message.open(net.pcep.OpenObject {}))?
+        let reply: Option<net.pcep.Message> = p.recv_message(3_000u32)?
+        match reply {
+            .Some(m) => {
+                let errs: Vec<net.pcep.ErrorObject> = m.errors()
+                errs.len() == 1u64
+                    && errs[0].error_type == net.pcep.ERR_TYPE_STARTTLS_FAILURE
+                    && errs[0].error_value == net.pcep.ERR_VAL_NON_STARTTLS_RECEIVED
+            },
+            .None => false,
+        }
+    }
+    Peer.close(move p)
+    inner?
+}
+
+priv fn run_slow_drip_sender(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let p: Peer = Peer.connect(std.sys.SocketAddr.localhost(port), net.pcep.SessionConfig {}, 3_000u32)?
+    // Header claiming 40-byte Open, dripped 1 byte every 15ms (~120ms total for 8 bytes).
+    let partial: [u8; 8] = [0x20u8, 0x01u8, 0x00u8, 0x28u8, 0x01u8, 0x10u8, 0x00u8, 0x08u8]
+    for i in 0..8u64 {
+        match try p.send_raw(partial[i..(i + 1u64)], 1_000u32) {
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+    Peer.close(move p)
+    true
+}
+
+test "stream poisoning on malformed frames, Close + trailing garbage safety, StartTLS rejection, and cumulative deadline" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let listener: Listener = Listener.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer Listener.close(move listener)
+        let port: u16 = listener.local_port()?
+
+        // 1. Malformed version poisons Peer so subsequent reads immediately fail ConnectionClosed.
+        let ok_malformed: bool = scope {
+            let cli = fork { run_malformed_sender(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept(net.pcep.SessionConfig {}, 3_000u32)? {
+                    .None => false,
+                    .Some(p) => {
+                        let r1 = try p.recv_message(3_000u32)
+                        let broken_flag: bool = p.is_broken()
+                        let r2 = try p.recv_message(3_000u32)
+                        Peer.close(move p)
+                        (r1 is .Err(.Protocol(.UnsupportedVersion { got: 2u8 })))
+                            && broken_flag
+                            && (r2 is .Err(.ConnectionClosed))
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok_malformed
+
+        // 2. Close pipelined with trailing invalid garbage returns ReceivedClose cleanly and poisons afterward.
+        let ok_close_garbage: bool = scope {
+            let cli = fork { run_close_plus_garbage_sender(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept(net.pcep.SessionConfig { sid: 2u8 }, 3_000u32)? {
+                    .None => false,
+                    .Some(p) => {
+                        let inner: Result<bool, Error> = try {
+                            let _ = p.establish(3_000u32)?
+                            let acts: Vec<net.pcep.Action> = p.poll_actions(3_000u32)?
+                            let saw_close: bool = for i in 0..acts.len() {
+                                if acts[i] is .ReceivedClose(.MalformedMessage) { break true }
+                            } else {
+                                false
+                            }
+                            let after = try p.poll_actions(500u32)
+                            saw_close && p.is_broken() && (after is .Err(.ConnectionClosed))
+                        }
+                        Peer.close(move p)
+                        inner?
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok_close_garbage
+
+        // 3. RFC 8253 StartTLS server rejects non-StartTLS Open with PCErr(25, 2).
+        let (leaf_der, ca_der, _roots) = make_test_certs()?
+        let scfg: tls.ServerConfig = make_test_server_config(leaf_der.view_of(), ca_der.view_of())?
+        let ok_reject: bool = scope {
+            let cli = fork { run_non_starttls_client(port)? }
+            let srv_res = try listener.accept_starttls_with_config(move scfg, net.pcep.SessionConfig {}, 3_000u32)
+            let srv_rejected: bool = match move srv_res {
+                .Ok(.Some(p)) => { Peer.close(move p); false },
+                .Ok(.None) => false,
+                .Err(.TlsError { .. }) => true,
+                .Err(_) => false,
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_rejected
+        }
+        assert ok_reject
+
+        // 4. Slow-drip peer does NOT overrun cumulative recv_message deadline.
+        let ok_drip: bool = scope {
+            let cli = fork { run_slow_drip_sender(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept(net.pcep.SessionConfig {}, 3_000u32)? {
+                    .None => false,
+                    .Some(p) => {
+                        let t0: u64 = std.perf.now_ns()
+                        let r_res = try p.recv_message(45u32)
+                        let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+                        Peer.close(move p)
+                        (r_res is .Ok(.None)) && elapsed_ms < 500u64
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok_drip
+
+        // 5. Write error to abruptly closed peer poisons sender (`is_broken() == true`).
+        let ok_write_poison: bool = scope {
+            let cli = fork {
+                run_write_poison_sender(port)?
+            }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept(net.pcep.SessionConfig {}, 3_000u32)? {
+                    .None => false,
+                    .Some(p) => {
+                        Peer.close(move p)
+                        true
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok_write_poison
+
+        // 6. StartTLS server rejects pipelined trailing plaintext bytes after StartTls (injection defense).
+        let scfg2: tls.ServerConfig = make_test_server_config(leaf_der.view_of(), ca_der.view_of())?
+        let ok_inject: bool = scope {
+            let cli = fork {
+                run_starttls_injection_sender(port)?
+            }
+            let srv_res = try listener.accept_starttls_with_config(move scfg2, net.pcep.SessionConfig {}, 3_000u32)
+            let rejected: bool = match move srv_res {
+                .Ok(.Some(p)) => { Peer.close(move p); false },
+                .Ok(.None) => false,
+                .Err(.TlsError { .. }) => true,
+                .Err(_) => false,
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && rejected
+        }
+        assert ok_inject
+    }
+}
+
+priv fn run_write_poison_sender(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let p: Peer = Peer.connect(std.sys.SocketAddr.localhost(port), net.pcep.SessionConfig {}, 2_000u32)?
+    let chunk: Vec<u8> = Vec.with_capacity(65_536u64)
+    for _ in 0..65_536u64 { chunk.push(0x41u8) }
+    let failed: bool = false
+    for _ in 0..64u64 {
+        let r = try p.send_raw(chunk.view_of(), 2_000u32)
+        if r is .Err(_) {
+            failed = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    let poisoned_ok: bool = if failed && p.is_broken() {
+        let after = try p.send_message(net.pcep.Message.keepalive())
+        after is .Err(.ConnectionClosed)
+    } else {
+        false
+    }
+    Peer.close(move p)
+    poisoned_ok
+}
+
+priv fn run_starttls_injection_sender(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll } fails { Error } {
+    let p: Peer = Peer.connect(std.sys.SocketAddr.localhost(port), net.pcep.SessionConfig {}, 3_000u32)?
+    // Send valid 4-byte StartTls immediately followed by injected cleartext Keepalive in ONE write!
+    let injected: [u8; 8] = [0x20u8, 0x0du8, 0x00u8, 0x04u8, 0x20u8, 0x02u8, 0x00u8, 0x04u8]
+    let res = try p.send_raw(injected, 3_000u32)
+    Peer.close(move p)
+    res.is_ok()
+}
+
+priv fn run_silent_downgrade_client(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let p: Peer = Peer.connect(
+        std.sys.SocketAddr.localhost(port),
+        net.pcep.SessionConfig { role: .Pcc, use_start_tls: true },
+        3_000u32,
+    )?
+    let res = try p.establish(1_000u32)
+    let ok: bool = res is .Err(.TlsError { detail: "StartTLS required by SessionConfig" })
+    Peer.close(move p)
+    ok
+}
+
+priv fn run_pcerr_fallback_client(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let p: Peer = Peer.connect(
+        std.sys.SocketAddr.localhost(port),
+        net.pcep.SessionConfig {
+            role: .Pcc,
+            use_start_tls: true,
+            allow_start_tls_fallback: true,
+        },
+        3_000u32,
+    )?
+    let res = try p.upgrade_starttls_with_roots("127.0.0.1", tls.TrustStore.new(), 3_000u32)
+    let ok: bool = match res {
+        .Err(.PeerError(errs)) => errs.len() == 1u64
+            && errs[0].error_type == net.pcep.ERR_TYPE_STARTTLS_FAILURE
+            && errs[0].error_value == net.pcep.ERR_VAL_STARTTLS_CONN_FALLBACK
+            && p.is_broken(),
+        _ => false,
+    }
+    Peer.close(move p)
+    ok
+}
+
+priv fn run_upgrade_after_session_up_client(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let p: Peer = Peer.connect(
+        std.sys.SocketAddr.localhost(port),
+        net.pcep.SessionConfig { role: .Pcc, sid: 1u8 },
+        3_000u32,
+    )?
+    let inner: Result<bool, Error> = try {
+        let _ = p.establish(3_000u32)?
+        assert p.state() == .SessionUp
+        let up = try p.upgrade_starttls_with_roots("127.0.0.1", tls.TrustStore.new(), 1_000u32)
+        up is .Err(.TlsError { .. })
+    }
+    Peer.shutdown(move p, .NoExplanation)
+    inner?
+}
+
+priv fn run_deadtimer_client(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let p: Peer = Peer.connect(
+        std.sys.SocketAddr.localhost(port),
+        net.pcep.SessionConfig { role: .Pcc, keepalive_secs: 30u8, deadtimer_secs: 120u8, sid: 1u8 },
+        3_000u32,
+    )?
+    let inner: Result<bool, Error> = try {
+        let neg: net.pcep.NegotiatedSession = p.establish(3_000u32)?
+        assert neg.peer_keepalive_secs == 1u8 && neg.peer_deadtimer_secs == 1u8
+        let acts: Vec<net.pcep.Action> = p.poll_actions(2_500u32)?
+        let saw_dead: bool = for i in 0..acts.len() {
+            if acts[i] is .DeadTimerExpired { break true }
+        } else {
+            false
+        }
+        let closed_and_broken: bool = saw_dead && p.state() == .Closed && p.is_broken()
+        let poll_after = try p.poll_actions(200u32)
+        let send_after = try p.send_message(net.pcep.Message.keepalive())
+        closed_and_broken
+            && (poll_after is .Err(.ConnectionClosed))
+            && (send_after is .Err(.ConnectionClosed))
+    }
+    Peer.close(move p)
+    inner?
+}
+
+priv fn run_client_starttls_timeout(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let p: Peer = Peer.connect(
+        std.sys.SocketAddr.localhost(port),
+        net.pcep.SessionConfig { role: .Pcc, use_start_tls: true },
+        3_000u32,
+    )?
+    let res = try p.upgrade_starttls_with_roots("127.0.0.1", tls.TrustStore.new(), 80u32)
+    let ok: bool = (res is .Err(.Timeout)) && p.is_broken()
+    Peer.close(move p)
+    ok
+}
+
+priv fn run_zero_deadline_establish_client(
+    port: u16,
+) -> bool needs { tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let p: Peer = Peer.connect(
+        std.sys.SocketAddr.localhost(port),
+        net.pcep.SessionConfig { role: .Pcc, sid: 1u8 },
+        3_000u32,
+    )?
+    let r1 = try p.establish(0u32)
+    let broken_now: bool = p.is_broken()
+    let r2 = try p.establish(1_000u32)
+    let r3 = try p.send_message(net.pcep.Message.keepalive())
+    Peer.close(move p)
+    (r1 is .Err(.Timeout))
+        && broken_now
+        && (r2 is .Err(.ConnectionClosed))
+        && (r3 is .Err(.ConnectionClosed))
+}
+
+test "regression: StartTLS security guards, on_tick DeadTimer poisoning, client StartTLS timeout PCErr(25,5), execute_fsm_sends poisoning" {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
+        let listener: Listener = Listener.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer Listener.close(move listener)
+        let port: u16 = listener.local_port()?
+
+        // 11a. Peer.establish rejects silent StartTLS downgrade (no cleartext Open transmitted).
+        let ok_downgrade: bool = scope {
+            let cli = fork { run_silent_downgrade_client(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept(net.pcep.SessionConfig { role: .Pce }, 3_000u32)? {
+                    .None => false,
+                    .Some(p) => {
+                        let rx = try p.recv_message(500u32)
+                        Peer.close(move p)
+                        rx is .Err(.ConnectionClosed)
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok_downgrade
+
+        // 11b. PCErr(25, 4) during StartTLS MUST NOT leak cleartext Open even if allow_start_tls_fallback == true.
+        let ok_no_leak: bool = scope {
+            let cli = fork { run_pcerr_fallback_client(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept(net.pcep.SessionConfig { role: .Pce }, 3_000u32)? {
+                    .None => false,
+                    .Some(p) => {
+                        let inner: Result<bool, Error> = try {
+                            let m1: Option<net.pcep.Message> = p.recv_message(3_000u32)?
+                            assert m1 is .Some(net.pcep.Message { msg_type: .StartTls, .. })
+                            p.send_message(net.pcep.Message.pcerr(
+                                net.pcep.ERR_TYPE_STARTTLS_FAILURE,
+                                net.pcep.ERR_VAL_STARTTLS_CONN_FALLBACK,
+                            ))?
+                            // Client MUST NOT transmit Open over cleartext; must close socket.
+                            let m2 = try p.recv_message(500u32)
+                            m2 is .Err(.ConnectionClosed)
+                        }
+                        Peer.close(move p)
+                        inner?
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok_no_leak
+
+        // 11c. upgrade_starttls rejected after SessionUp.
+        let ok_post_up: bool = scope {
+            let cli = fork { run_upgrade_after_session_up_client(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept(net.pcep.SessionConfig { role: .Pce, sid: 2u8 }, 3_000u32)? {
+                    .None => false,
+                    .Some(p) => {
+                        let inner: Result<bool, Error> = try {
+                            let _ = p.establish(3_000u32)?
+                            let acts: Vec<net.pcep.Action> = p.poll_actions(3_000u32)?
+                            let saw_close: bool = for i in 0..acts.len() {
+                                if acts[i] is .ReceivedClose(.NoExplanation) { break true }
+                            } else {
+                                false
+                            }
+                            saw_close
+                        }
+                        Peer.close(move p)
+                        inner?
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok_post_up
+
+        // 12. poll_actions poisons Peer on on_tick DeadTimerExpired close and rejects subsequent send_message/poll_actions.
+        let ok_dead_poison: bool = scope {
+            let cli = fork { run_deadtimer_client(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept(
+                    net.pcep.SessionConfig { role: .Pce, keepalive_secs: 1u8, deadtimer_secs: 1u8, sid: 2u8 },
+                    3_000u32,
+                )? {
+                    .None => false,
+                    .Some(p) => {
+                        let inner: Result<bool, Error> = try {
+                            let _ = p.establish(3_000u32)?
+                            // Stay silent so client's 1s peer DeadTimer expires; expect Close(.DeadTimerExpired).
+                            let m: Option<net.pcep.Message> = p.recv_message(3_000u32)?
+                            m is .Some(msg) && msg.find_close() is .Some(net.pcep.CloseObject { reason: .DeadTimerExpired, .. })
+                        }
+                        Peer.close(move p)
+                        inner?
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok_dead_poison
+
+        // 13a. Client StartTlsWait timeout sends best-effort PCErr(25, 5), poisons Peer, and fails Timeout.
+        let ok_client_tls_to: bool = scope {
+            let cli = fork { run_client_starttls_timeout(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept(net.pcep.SessionConfig { role: .Pce }, 3_000u32)? {
+                    .None => false,
+                    .Some(p) => {
+                        let inner: Result<bool, Error> = try {
+                            let m1: Option<net.pcep.Message> = p.recv_message(3_000u32)?
+                            assert m1 is .Some(net.pcep.Message { msg_type: .StartTls, .. })
+                            // Stay silent so client's StartTlsWait times out and emits PCErr(25, 5).
+                            let m2: Option<net.pcep.Message> = p.recv_message(3_000u32)?
+                            match m2 {
+                                .Some(msg) => {
+                                    let errs: Vec<net.pcep.ErrorObject> = msg.errors()
+                                    errs.len() == 1u64
+                                        && errs[0].error_type == net.pcep.ERR_TYPE_STARTTLS_FAILURE
+                                        && errs[0].error_value == net.pcep.ERR_VAL_STARTTLS_WAIT_EXPIRED
+                                },
+                                .None => false,
+                            }
+                        }
+                        Peer.close(move p)
+                        inner?
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok_client_tls_to
+
+        // 13b. execute_fsm_sends poisons Peer on Timeout even at off == 0 (FSM already transitioned).
+        let ok_exec_poison: bool = scope {
+            let cli = fork { run_zero_deadline_establish_client(port)? }
+            let srv_res: Result<bool, Error> = try {
+                match listener.accept(net.pcep.SessionConfig { role: .Pce }, 3_000u32)? {
+                    .None => false,
+                    .Some(p) => {
+                        let _ = try p.recv_message(500u32)
+                        Peer.close(move p)
+                        true
+                    },
+                }
+            }
+            let cli_ok: bool = cli.join()?
+            cli_ok && srv_res?
+        }
+        assert ok_exec_poison
+    }
+}
