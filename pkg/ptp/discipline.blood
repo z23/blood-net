@@ -1,0 +1,533 @@
+/// Sans-I/O IEEE 1588-2008 §11.3 E2E & §11.4 P2P path-delay / offset calculations and
+/// proportional-integral (PI) clock discipline servo (`namespace net.ptp`). Pure `needs {}`, zero FFI.
+namespace net.ptp
+
+/// Computed path delay and clock offset sample (in nanoseconds, both integer and sub-ns `f64`).
+///
+/// Sign convention per IEEE 1588-2008 §11.2:
+/// `offset_from_master_ns = T_slave - T_master` (positive means local slave clock is ahead of master).
+@derive(std.Eq, std.Show, Copy)
+pub struct DelaySample {
+    pub mean_path_delay_ns: i64,
+    pub offset_from_master_ns: i64,
+    pub mean_path_delay_f64: f64,
+    pub offset_from_master_f64: f64,
+}
+
+/// Computed peer-to-peer (P2P) link propagation delay sample (IEEE 1588-2008 §11.4.3).
+@derive(std.Eq, std.Show, Copy)
+pub struct P2pDelaySample {
+    pub mean_link_delay_ns: i64,
+    pub mean_link_delay_f64: f64,
+}
+
+/// Configuration for the PI [[ClockDiscipline]] servo.
+@derive(std.Eq, std.Show, Copy)
+pub struct DisciplineConfig {
+    /// Proportional gain `Kp` (dimensionless normalized per update interval; default `0.7`).
+    pub kp: f64 = 0.7,
+    /// Integral gain `Ki` (dimensionless normalized per update interval; default `0.3`).
+    pub ki: f64 = 0.3,
+    /// Maximum absolute frequency adjustment in parts per billion (`ppb`; default `500_000.0` = 500 ppm).
+    pub max_freq_ppb: f64 = 500_000.0,
+    /// Absolute offset threshold (ns) at or above which the servo recommends stepping the clock.
+    /// Set to `0` to disable stepping. Default: `100_000_000` ns (100 ms).
+    pub step_threshold_ns: i64 = 100_000_000,
+    /// Outlier clamp (ns) capping slew offsets below `step_threshold_ns`.
+    /// Set to `0` to disable outlier clamping. Default: `10_000_000` ns (10 ms).
+    pub outlier_clamp_ns: i64 = 10_000_000,
+    /// Absolute offset threshold (ns) at or below which the clock is considered locked.
+    /// Default: `1_000` ns (1 us).
+    pub lock_threshold_ns: i64 = 1_000,
+}
+
+/// Action recommended by [[ClockDiscipline.update]] / [[ClockDiscipline.update_with_dt]].
+@derive(std.Eq, std.Show, Copy)
+pub enum DisciplineAction {
+    /// Step the local clock by `step_ns` (`-offset_ns`) and retain baseline frequency `freq_ppb`.
+    Step {
+        step_ns: i64,
+        freq_ppb: f64,
+    },
+    /// Slew the local clock smoothly with frequency adjustment `freq_ppb` (parts per billion).
+    Slew {
+        freq_ppb: f64,
+        clamped_offset_ns: i64,
+        was_clamped: bool,
+    },
+}
+
+/// Sans-I/O proportional-integral (PI) clock discipline servo with anti-windup and outlier clamping.
+@derive(std.Eq, std.Show)
+pub struct ClockDiscipline {
+    pub config: DisciplineConfig = DisciplineConfig {},
+    pub integral_ppb: f64 = 0.0,
+    pub freq_ppb: f64 = 0.0,
+    pub last_offset_ns: i64 = 0,
+    pub sample_count: u64 = 0,
+    pub locked: bool = false,
+}
+
+priv fn checked_diff(a: Timestamp, b: Timestamp) -> i64 fails { Error } {
+    match Timestamp.checked_signed_diff_ns(a, b) {
+        .Some(d) => d,
+        .None => fail .TimestampOverflow,
+    }
+}
+
+priv fn checked_sub_i64(a: i64, b: i64) -> i64 fails { Error } {
+    std.i64.checked_sub(a, b) catch {
+        std.Overflow { .. } => fail .TimestampOverflow
+    }
+}
+
+/// Computes `(a + b) / 2` exactly without overflow for all `i64` pairs.
+priv fn avg_i64(a: i64, b: i64) -> i64 {
+    if (a >= 0i64 && b <= 0i64) || (a <= 0i64 && b >= 0i64) {
+        (a + b) / 2i64
+    } else {
+        (a / 2i64) + (b / 2i64) + (((a % 2i64) + (b % 2i64)) / 2i64)
+    }
+}
+
+/// Sums two `i64` scaled-nanosecond correction fields and converts to whole nanoseconds (truncated
+/// toward zero) without overflow for all `i64` inputs.
+priv fn sum_cf_to_ns_i64(cf_a: i64, cf_b: i64) -> i64 {
+    let q_sum: i64 = (cf_a / SCALED_NS_PER_NS) + (cf_b / SCALED_NS_PER_NS)
+    let r_sum: i64 = (cf_a % SCALED_NS_PER_NS) + (cf_b % SCALED_NS_PER_NS)
+    let q: i64 = q_sum + (r_sum / SCALED_NS_PER_NS)
+    let r: i64 = r_sum % SCALED_NS_PER_NS
+    if q > 0i64 && r < 0i64 {
+        q - 1i64
+    } else if q < 0i64 && r > 0i64 {
+        q + 1i64
+    } else {
+        q
+    }
+}
+
+/// Computes IEEE 1588-2008 §11.3 End-to-End (E2E) path delay and offset for a **1-step** exchange
+/// (`Sync` + `Delay_Req` + `Delay_Resp`).
+///
+/// - `sync_t1`: `Sync.origin_timestamp` (Master TX)
+/// - `sync_rx_t2`: local RX timestamp of `Sync` (Slave RX)
+/// - `sync_cf`: `Sync.header.correction_field` (scaled nanoseconds, `2^-16` ns)
+/// - `delay_req_tx_t3`: local TX timestamp of `Delay_Req` (Slave TX)
+/// - `delay_resp_t4`: `Delay_Resp.receive_timestamp` (Master RX)
+/// - `delay_resp_cf`: `Delay_Resp.header.correction_field` (scaled nanoseconds, `2^-16` ns)
+pub fn compute_e2e_one_step(
+    sync_t1: Timestamp,
+    sync_rx_t2: Timestamp,
+    sync_cf: i64,
+    delay_req_tx_t3: Timestamp,
+    delay_resp_t4: Timestamp,
+    delay_resp_cf: i64,
+) -> DelaySample fails { Error } {
+    compute_e2e_two_step(
+        sync_t1,
+        sync_rx_t2,
+        sync_cf,
+        0i64,
+        delay_req_tx_t3,
+        delay_resp_t4,
+        delay_resp_cf,
+    )?
+}
+
+/// Computes IEEE 1588-2008 §11.3 End-to-End (E2E) path delay and offset for a **2-step** exchange
+/// (`Sync` + `Follow_Up` + `Delay_Req` + `Delay_Resp`).
+///
+/// Incorporates `cf_sync + cf_follow_up` on the master-to-slave leg and `cf_delay_resp` on the
+/// slave-to-master leg:
+/// - `t_ms = (t2 - t1) - (cf_sync + cf_follow_up)`
+/// - `t_sm = (t4 - t3) - cf_delay_resp`
+/// - `mean_path_delay = (t_ms + t_sm) / 2`
+/// - `offset_from_master = (t_ms - t_sm) / 2`
+pub fn compute_e2e_two_step(
+    follow_up_t1: Timestamp,
+    sync_rx_t2: Timestamp,
+    sync_cf: i64,
+    follow_up_cf: i64,
+    delay_req_tx_t3: Timestamp,
+    delay_resp_t4: Timestamp,
+    delay_resp_cf: i64,
+) -> DelaySample fails { Error } {
+    let raw_ms: i64 = checked_diff(sync_rx_t2, follow_up_t1)?
+    let raw_sm: i64 = checked_diff(delay_resp_t4, delay_req_tx_t3)?
+
+    let cf_ms_ns: i64 = sum_cf_to_ns_i64(sync_cf, follow_up_cf)
+    let cf_sm_ns: i64 = correction_to_ns(delay_resp_cf)
+
+    let t_ms: i64 = checked_sub_i64(raw_ms, cf_ms_ns)?
+    let t_sm: i64 = checked_sub_i64(raw_sm, cf_sm_ns)?
+
+    let mean_path_delay_ns: i64 = avg_i64(t_ms, t_sm)
+    let neg_t_sm: i64 = std.i64.checked_neg(t_sm) catch {
+        std.Overflow { .. } => fail .TimestampOverflow
+    }
+    let offset_from_master_ns: i64 = avg_i64(t_ms, neg_t_sm)
+
+    let cf_ms_f64: f64 = correction_to_ns_f64(sync_cf) + correction_to_ns_f64(follow_up_cf)
+    let cf_sm_f64: f64 = correction_to_ns_f64(delay_resp_cf)
+    let t_ms_f64: f64 = raw_ms.to_f64() - cf_ms_f64
+    let t_sm_f64: f64 = raw_sm.to_f64() - cf_sm_f64
+    let mean_path_delay_f64: f64 = 0.5 * (t_ms_f64 + t_sm_f64)
+    let offset_from_master_f64: f64 = 0.5 * (t_ms_f64 - t_sm_f64)
+
+    DelaySample {
+        mean_path_delay_ns,
+        offset_from_master_ns,
+        mean_path_delay_f64,
+        offset_from_master_f64,
+    }
+}
+
+/// Computes an E2E [[DelaySample]] directly from decoded PTP messages (`Sync`, optional `Follow_Up`,
+/// local RX/TX timestamps, and `Delay_Resp`), verifying message types, domain number, two-step flag
+/// consistency, `source_port_identity`, sequence ID match, and `requesting_port_identity`.
+pub fn compute_e2e_from_messages(
+    sync: Message,
+    follow_up: Option<Message>,
+    sync_rx_t2: Timestamp,
+    delay_req_tx_t3: Timestamp,
+    local_port: PortIdentity,
+    delay_resp: Message,
+) -> DelaySample fails { Error } {
+    let sync_origin: Timestamp = match sync.body {
+        .Sync { origin_timestamp } => origin_timestamp,
+        _ => fail .MessageTypeMismatch,
+    }
+    let (resp_rx_t4, req_port): (Timestamp, PortIdentity) = match delay_resp.body {
+        .DelayResp { receive_timestamp, requesting_port_identity } => (receive_timestamp, requesting_port_identity),
+        _ => fail .MessageTypeMismatch,
+    }
+    if req_port != local_port { fail .PortIdentityMismatch }
+    if delay_resp.header.domain_number != sync.header.domain_number {
+        fail .DomainMismatch {
+            expected: sync.header.domain_number,
+            got: delay_resp.header.domain_number,
+        }
+    }
+
+    match follow_up {
+        .None => {
+            if sync.header.is_two_step() { fail .MissingFollowUp }
+            compute_e2e_one_step(
+                sync_origin,
+                sync_rx_t2,
+                sync.header.correction_field,
+                delay_req_tx_t3,
+                resp_rx_t4,
+                delay_resp.header.correction_field,
+            )?
+        },
+        .Some(fup) => {
+            if fup.header.domain_number != sync.header.domain_number {
+                fail .DomainMismatch {
+                    expected: sync.header.domain_number,
+                    got: fup.header.domain_number,
+                }
+            }
+            if fup.header.source_port_identity != sync.header.source_port_identity {
+                fail .PortIdentityMismatch
+            }
+            if fup.header.sequence_id != sync.header.sequence_id {
+                fail .SequenceIdMismatch { expected: sync.header.sequence_id, got: fup.header.sequence_id }
+            }
+            let precise_t1: Timestamp = match fup.body {
+                .FollowUp { precise_origin_timestamp } => precise_origin_timestamp,
+                _ => fail .MessageTypeMismatch,
+            }
+            compute_e2e_two_step(
+                precise_t1,
+                sync_rx_t2,
+                sync.header.correction_field,
+                fup.header.correction_field,
+                delay_req_tx_t3,
+                resp_rx_t4,
+                delay_resp.header.correction_field,
+            )?
+        },
+    }
+}
+
+/// Computes IEEE 1588-2008 §11.4.3 Peer-to-Peer (P2P) link propagation delay from
+/// `Pdelay_Req` (`t1`), `Pdelay_Resp` (`t2`), `Pdelay_Resp_Follow_Up` (`t3`), and receipt (`t4`),
+/// incorporating `pdelay_resp_cf + pdelay_resp_follow_up_cf`:
+///
+/// `mean_link_delay = ((t4 - t1) - (t3 - t2) - (cf_pdelay_resp + cf_pdelay_resp_follow_up)) / 2`
+///
+/// For 1-step P2P, pass `t2 = Timestamp.zero()`, `t3 = Timestamp.zero()`, and
+/// `pdelay_resp_follow_up_cf = 0` (turnaround time is carried in `pdelay_resp_cf`).
+pub fn compute_p2p_link_delay(
+    pdelay_req_tx_t1: Timestamp,
+    pdelay_resp_rx_t2: Timestamp,
+    pdelay_resp_tx_t3: Timestamp,
+    pdelay_resp_rx_t4: Timestamp,
+    pdelay_resp_cf: i64,
+    pdelay_resp_follow_up_cf: i64,
+) -> P2pDelaySample fails { Error } {
+    let round_trip: i64 = checked_diff(pdelay_resp_rx_t4, pdelay_req_tx_t1)?
+    let turnaround: i64 = checked_diff(pdelay_resp_tx_t3, pdelay_resp_rx_t2)?
+    let cf_ns: i64 = sum_cf_to_ns_i64(pdelay_resp_cf, pdelay_resp_follow_up_cf)
+
+    let rt_minus_turn: i64 = checked_sub_i64(round_trip, turnaround)?
+    let neg_cf: i64 = std.i64.checked_neg(cf_ns) catch {
+        std.Overflow { .. } => fail .TimestampOverflow
+    }
+    let mean_link_delay_ns: i64 = avg_i64(rt_minus_turn, neg_cf)
+
+    let cf_f64: f64 = correction_to_ns_f64(pdelay_resp_cf) + correction_to_ns_f64(pdelay_resp_follow_up_cf)
+    let mean_link_delay_f64: f64 = 0.5 * (round_trip.to_f64() - turnaround.to_f64() - cf_f64)
+
+    P2pDelaySample { mean_link_delay_ns, mean_link_delay_f64 }
+}
+
+/// Computes a P2P [[P2pDelaySample]] directly from decoded `Pdelay_Resp` and optional
+/// `Pdelay_Resp_Follow_Up` messages, verifying message types, domain number, two-step flag
+/// consistency, `source_port_identity`, sequence ID match, and `requesting_port_identity`.
+pub fn compute_p2p_from_messages(
+    pdelay_req_tx_t1: Timestamp,
+    local_port: PortIdentity,
+    pdelay_resp: Message,
+    pdelay_resp_follow_up: Option<Message>,
+    pdelay_resp_rx_t4: Timestamp,
+) -> P2pDelaySample fails { Error } {
+    let (t2, req_port): (Timestamp, PortIdentity) = match pdelay_resp.body {
+        .PdelayResp { request_receipt_timestamp, requesting_port_identity } => {
+            (request_receipt_timestamp, requesting_port_identity)
+        },
+        _ => fail .MessageTypeMismatch,
+    }
+    if req_port != local_port { fail .PortIdentityMismatch }
+
+    match pdelay_resp_follow_up {
+        .None => {
+            if pdelay_resp.header.is_two_step() { fail .MissingFollowUp }
+            // IEEE 1588-2008 §11.4.3: 1-step P2P carries responder turnaround `(t3 - t2)` in
+            // `pdelay_resp.header.correction_field`; ignore `request_receipt_timestamp`.
+            compute_p2p_link_delay(
+                pdelay_req_tx_t1,
+                Timestamp.zero(),
+                Timestamp.zero(),
+                pdelay_resp_rx_t4,
+                pdelay_resp.header.correction_field,
+                0i64,
+            )?
+        },
+        .Some(fup) => {
+            if fup.header.domain_number != pdelay_resp.header.domain_number {
+                fail .DomainMismatch {
+                    expected: pdelay_resp.header.domain_number,
+                    got: fup.header.domain_number,
+                }
+            }
+            if fup.header.source_port_identity != pdelay_resp.header.source_port_identity {
+                fail .PortIdentityMismatch
+            }
+            if fup.header.sequence_id != pdelay_resp.header.sequence_id {
+                fail .SequenceIdMismatch { expected: pdelay_resp.header.sequence_id, got: fup.header.sequence_id }
+            }
+            let (t3, fup_req_port): (Timestamp, PortIdentity) = match fup.body {
+                .PdelayRespFollowUp { response_origin_timestamp, requesting_port_identity } => {
+                    (response_origin_timestamp, requesting_port_identity)
+                },
+                _ => fail .MessageTypeMismatch,
+            }
+            if fup_req_port != local_port { fail .PortIdentityMismatch }
+            compute_p2p_link_delay(
+                pdelay_req_tx_t1,
+                t2,
+                t3,
+                pdelay_resp_rx_t4,
+                pdelay_resp.header.correction_field,
+                fup.header.correction_field,
+            )?
+        },
+    }
+}
+
+/// Computes `offset_from_master` in Peer-to-Peer (P2P) mode from `Sync` (+ optional `Follow_Up`)
+/// and a measured `mean_link_delay_ns`:
+/// `offset = (t2 - t1) - (cf_sync + cf_follow_up) - mean_link_delay`.
+pub fn compute_p2p_offset(
+    sync_t1: Timestamp,
+    sync_rx_t2: Timestamp,
+    sync_cf: i64,
+    follow_up_cf: i64,
+    mean_link_delay_ns: i64,
+) -> DelaySample fails { Error } {
+    let raw_ms: i64 = checked_diff(sync_rx_t2, sync_t1)?
+    let cf_ns: i64 = sum_cf_to_ns_i64(sync_cf, follow_up_cf)
+    let after_cf: i64 = checked_sub_i64(raw_ms, cf_ns)?
+    let offset_from_master_ns: i64 = checked_sub_i64(after_cf, mean_link_delay_ns)?
+
+    let cf_f64: f64 = correction_to_ns_f64(sync_cf) + correction_to_ns_f64(follow_up_cf)
+    let offset_from_master_f64: f64 = raw_ms.to_f64() - cf_f64 - mean_link_delay_ns.to_f64()
+
+    DelaySample {
+        mean_path_delay_ns: mean_link_delay_ns,
+        offset_from_master_ns,
+        mean_path_delay_f64: mean_link_delay_ns.to_f64(),
+        offset_from_master_f64,
+    }
+}
+
+priv fn abs_i64_u64(x: i64) -> u64 {
+    if x >= 0i64 {
+        x.to_u64()
+    } else if x == std.i64.MIN {
+        std.i64.cast_unsigned(std.i64.MIN)
+    } else {
+        (0i64 - x).to_u64()
+    }
+}
+
+priv fn saturating_neg_i64(x: i64) -> i64 {
+    if x == std.i64.MIN { std.i64.MAX } else { 0i64 - x }
+}
+
+/// Creates a new [[ClockDiscipline]] servo with `config`.
+pub fn ClockDiscipline.new(config: DisciplineConfig) -> ClockDiscipline {
+    ClockDiscipline { config }
+}
+
+/// Creates a new [[ClockDiscipline]] servo with default parameters (`Kp=0.7`, `Ki=0.3`,
+/// `max_freq_ppb=500_000`, `step_threshold=100ms`, `outlier_clamp=10ms`).
+pub fn ClockDiscipline.default() -> ClockDiscipline {
+    ClockDiscipline { config: DisciplineConfig {} }
+}
+
+/// Resets accumulated PI integrator state, frequency offset, and lock state.
+pub fn ClockDiscipline.reset(mut d: ClockDiscipline) {
+    d.integral_ppb = 0.0
+    d.freq_ppb = 0.0
+    d.last_offset_ns = 0i64
+    d.sample_count = 0u64
+    d.locked = false
+}
+
+/// Feeds an `offset_ns` measurement (`T_slave - T_master`) assuming a 1-second update interval.
+pub fn ClockDiscipline.update(mut d: ClockDiscipline, offset_ns: i64) -> DisciplineAction {
+    d.update_with_dt(offset_ns, 1.0)
+}
+
+/// Feeds a [[DelaySample]]'s `offset_from_master_ns` assuming a 1-second update interval.
+pub fn ClockDiscipline.update_sample(mut d: ClockDiscipline, sample: DelaySample) -> DisciplineAction {
+    d.update_with_dt(sample.offset_from_master_ns, 1.0)
+}
+
+/// Feeds an `offset_ns` measurement (`T_slave - T_master`) with explicit update interval `dt_secs`
+/// (`> 0.0`; non-finite or non-positive values fall back safely to `1.0`).
+pub fn ClockDiscipline.update_with_dt(
+    mut d: ClockDiscipline,
+    offset_ns: i64,
+    dt_secs: f64,
+) -> DisciplineAction {
+    let abs_off: u64 = abs_i64_u64(offset_ns)
+    d.last_offset_ns = offset_ns
+    d.sample_count = std.u64.saturating_add(d.sample_count, 1u64)
+
+    if d.config.step_threshold_ns > 0i64 && abs_off >= d.config.step_threshold_ns.to_u64() {
+        d.locked = false
+        return .Step {
+            step_ns: saturating_neg_i64(offset_ns),
+            freq_ppb: d.freq_ppb,
+        }
+    }
+
+    let clamped_offset_ns: i64 = offset_ns
+    let was_clamped: bool = false
+    if d.config.outlier_clamp_ns > 0i64 && abs_off > d.config.outlier_clamp_ns.to_u64() {
+        clamped_offset_ns = if offset_ns > 0i64 {
+            d.config.outlier_clamp_ns
+        } else {
+            0i64 - d.config.outlier_clamp_ns
+        }
+        was_clamped = true
+    }
+
+    let dt: f64 = if std.f64.is_finite(dt_secs) && dt_secs > 0.0 {
+        if dt_secs < 1e-9 { 1e-9 } else { dt_secs }
+    } else {
+        1.0
+    }
+    let max_ppb: f64 = if std.f64.is_finite(d.config.max_freq_ppb) && d.config.max_freq_ppb >= 0.0 {
+        d.config.max_freq_ppb
+    } else {
+        500_000.0
+    }
+    let kp: f64 = if std.f64.is_finite(d.config.kp) && d.config.kp >= 0.0 { d.config.kp } else { 0.7 }
+    let ki: f64 = if std.f64.is_finite(d.config.ki) && d.config.ki >= 0.0 { d.config.ki } else { 0.3 }
+
+    // Negative offset error rate in ppb: positive offset (slave ahead) -> negative freq adjustment (slow down).
+    let raw_err_ppb: f64 = (0.0 - clamped_offset_ns.to_f64()) / dt
+    let err_ppb: f64 = if std.f64.is_finite(raw_err_ppb) {
+        raw_err_ppb
+    } else if clamped_offset_ns > 0i64 {
+        0.0 - max_ppb
+    } else if clamped_offset_ns < 0i64 {
+        max_ppb
+    } else {
+        0.0
+    }
+
+    let cur_integral: f64 = if std.f64.is_finite(d.integral_ppb) { d.integral_ppb } else { 0.0 }
+    let i_term: f64 = if ki == 0.0 {
+        0.0
+    } else {
+        let raw_i: f64 = ki * err_ppb
+        if std.f64.is_finite(raw_i) {
+            raw_i
+        } else if err_ppb < 0.0 {
+            0.0 - max_ppb
+        } else if err_ppb > 0.0 {
+            max_ppb
+        } else {
+            0.0
+        }
+    }
+    let raw_next_integral: f64 = cur_integral + i_term
+    let next_integral: f64 = if std.f64.is_finite(raw_next_integral) {
+        std.f64.clamp(raw_next_integral, 0.0 - max_ppb, max_ppb)
+    } else if raw_next_integral < 0.0 || err_ppb < 0.0 {
+        0.0 - max_ppb
+    } else {
+        max_ppb
+    }
+
+    let p_term: f64 = if kp == 0.0 {
+        0.0
+    } else {
+        let raw_p: f64 = kp * err_ppb
+        if std.f64.is_finite(raw_p) {
+            raw_p
+        } else if err_ppb < 0.0 {
+            0.0 - max_ppb
+        } else if err_ppb > 0.0 {
+            max_ppb
+        } else {
+            0.0
+        }
+    }
+    let raw_next_freq: f64 = p_term + next_integral
+    let next_freq: f64 = if std.f64.is_finite(raw_next_freq) {
+        std.f64.clamp(raw_next_freq, 0.0 - max_ppb, max_ppb)
+    } else if raw_next_freq < 0.0 || err_ppb < 0.0 {
+        0.0 - max_ppb
+    } else {
+        max_ppb
+    }
+
+    d.integral_ppb = next_integral
+    d.freq_ppb = next_freq
+    d.locked = !was_clamped
+        && d.config.lock_threshold_ns >= 0i64
+        && abs_off <= d.config.lock_threshold_ns.to_u64()
+
+    .Slew {
+        freq_ppb: next_freq,
+        clamped_offset_ns,
+        was_clamped,
+    }
+}

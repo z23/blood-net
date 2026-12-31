@@ -1,0 +1,360 @@
+/// Active SLA measurement statistics (`SlaStats`, `StatsCollector`) tracking packet loss,
+/// duplication, reordering (bounded 1024-bit sliding-window replay bitmap with RFC 1982
+/// 32-bit wraparound arithmetic), RTT, forward/reverse one-way delay (OWD, including mixed
+/// NTP/PTP formats), and RFC 3550 §6.4.1 inter-arrival jitter (`namespace net.twamp`).
+/// Pure `needs {}`, zero FFI.
+namespace net.twamp
+
+priv const REPLAY_WINDOW_WORDS: u64 = 16u64
+priv const REPLAY_WINDOW_BITS: u32 = 1024u32
+
+/// Four-timestamp active measurement sample (`T1`: sender TX, `T2`: reflector RX,
+/// `T3`: reflector TX, `T4`: sender RX) for a single probe sequence number, supporting
+/// independent sender and reflector wire timestamp formats (NTP vs PTPv2).
+@derive(std.Eq, std.Show, Copy)
+pub struct ProbeSample {
+    pub seq: u32,
+    pub t1: Timestamp,
+    pub t2: Timestamp,
+    pub t3: Timestamp,
+    pub t4: Timestamp,
+    pub sender_format: TimestampFormat = .Ntp,
+    pub reflector_format: TimestampFormat = .Ntp,
+}
+
+/// Computes forward one-way delay `T2 - T1` in nanoseconds (converting mixed NTP/PTP formats
+/// to a common 1970-epoch nanosecond scale when `sender_format != reflector_format`).
+pub fn ProbeSample.fwd_owd_ns(s: ProbeSample) -> i64 {
+    if s.sender_format == s.reflector_format {
+        Timestamp.signed_diff_ns_for(s.t2, s.t1, s.sender_format)
+    } else {
+        Timestamp.to_unix_ns_for(s.t2, s.reflector_format)
+            - Timestamp.to_unix_ns_for(s.t1, s.sender_format)
+    }
+}
+
+/// Computes reverse one-way delay `T4 - T3` in nanoseconds (converting mixed NTP/PTP formats
+/// to a common 1970-epoch nanosecond scale when `sender_format != reflector_format`).
+pub fn ProbeSample.rev_owd_ns(s: ProbeSample) -> i64 {
+    if s.sender_format == s.reflector_format {
+        Timestamp.signed_diff_ns_for(s.t4, s.t3, s.sender_format)
+    } else {
+        Timestamp.to_unix_ns_for(s.t4, s.sender_format)
+            - Timestamp.to_unix_ns_for(s.t3, s.reflector_format)
+    }
+}
+
+/// Computes reflector processing residence time `T3 - T2` in nanoseconds in `reflector_format`.
+pub fn ProbeSample.reflector_proc_ns(s: ProbeSample) -> i64 {
+    Timestamp.signed_diff_ns_for(s.t3, s.t2, s.reflector_format)
+}
+
+/// Computes round-trip network delay `(T4 - T1) - (T3 - T2)` in nanoseconds using
+/// `sender_format` for `T4 - T1` and `reflector_format` for `T3 - T2`, canceling constant
+/// clock offset and epoch differences between Session-Sender and Session-Reflector.
+pub fn ProbeSample.rtt_ns(s: ProbeSample) -> i64 {
+    let total: i64 = Timestamp.signed_diff_ns_for(s.t4, s.t1, s.sender_format)
+    let proc_ns: i64 = Timestamp.signed_diff_ns_for(s.t3, s.t2, s.reflector_format)
+    total - proc_ns
+}
+
+/// Aggregated two-way active SLA statistics produced by [[StatsCollector.snapshot]] and
+/// [[UdpSender.run_stamp_burst]].
+@derive(std.Eq, std.Show)
+pub struct SlaStats {
+    pub sent: u64 = 0u64,
+    pub received: u64 = 0u64,
+    pub lost: u64 = 0u64,
+    pub out_of_order: u64 = 0u64,
+    pub duplicated: u64 = 0u64,
+    pub loss_pct: f64 = 0.0,
+    pub min_rtt_ns: i64 = 0i64,
+    pub avg_rtt_ns: f64 = 0.0,
+    pub max_rtt_ns: i64 = 0i64,
+    pub min_fwd_owd_ns: i64 = 0i64,
+    pub avg_fwd_owd_ns: f64 = 0.0,
+    pub max_fwd_owd_ns: i64 = 0i64,
+    pub min_rev_owd_ns: i64 = 0i64,
+    pub avg_rev_owd_ns: f64 = 0.0,
+    pub max_rev_owd_ns: i64 = 0i64,
+    /// RFC 3550 §6.4.1 inter-arrival jitter on round-trip transit (`J += (|D| - J) / 16`).
+    pub jitter_ns: f64 = 0.0,
+    /// RFC 3550 §6.4.1 forward one-way inter-arrival jitter (`T2 - T1`).
+    pub fwd_jitter_ns: f64 = 0.0,
+    /// RFC 3550 §6.4.1 reverse one-way inter-arrival jitter (`T4 - T3`).
+    pub rev_jitter_ns: f64 = 0.0,
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+@overflow(wrap)
+priv fn seq_signed_diff(a: u32, b: u32) -> i32 {
+    (a - b).to_i32()
+}
+
+@overflow(wrap)
+priv fn seq_age(max_seq: u32, seq: u32) -> u32 {
+    max_seq - seq
+}
+
+/// Streaming collector for TWAMP / STAMP active SLA measurements.
+///
+/// Tracks transmitted/received/unique/lost/reordered/duplicated sequence counts using a
+/// bounded 1024-bit sliding-window replay bitmap anchored at `max_seq` with RFC 1982 modular
+/// 32-bit sequence arithmetic, plus min/avg/max RTT, forward/reverse OWDs, and RFC 3550 §6.4.1
+/// inter-arrival jitter (`J += (|D| - J) / 16`).
+pub struct StatsCollector {
+    priv sent: u64,
+    priv received: u64,
+    priv unique_received: u64,
+    priv out_of_order: u64,
+    priv duplicated: u64,
+    priv bitmap: [u64; 16],
+    priv has_seq: bool,
+    priv max_seq: u32,
+    priv has_sample: bool,
+    priv min_rtt_ns: i64,
+    priv max_rtt_ns: i64,
+    priv sum_rtt_ns: f64,
+    priv min_fwd_owd_ns: i64,
+    priv max_fwd_owd_ns: i64,
+    priv sum_fwd_owd_ns: f64,
+    priv min_rev_owd_ns: i64,
+    priv max_rev_owd_ns: i64,
+    priv sum_rev_owd_ns: f64,
+    priv prev_rtt_ns: i64,
+    priv prev_fwd_owd_ns: i64,
+    priv prev_rev_owd_ns: i64,
+    priv jitter_ns: f64,
+    priv fwd_jitter_ns: f64,
+    priv rev_jitter_ns: f64,
+}
+
+/// Creates a fresh empty [[StatsCollector]].
+pub fn StatsCollector.new() -> StatsCollector {
+    StatsCollector {
+        sent: 0u64,
+        received: 0u64,
+        unique_received: 0u64,
+        out_of_order: 0u64,
+        duplicated: 0u64,
+        bitmap: [0u64; 16],
+        has_seq: false,
+        max_seq: 0u32,
+        has_sample: false,
+        min_rtt_ns: 0i64,
+        max_rtt_ns: 0i64,
+        sum_rtt_ns: 0.0,
+        min_fwd_owd_ns: 0i64,
+        max_fwd_owd_ns: 0i64,
+        sum_fwd_owd_ns: 0.0,
+        min_rev_owd_ns: 0i64,
+        max_rev_owd_ns: 0i64,
+        sum_rev_owd_ns: 0.0,
+        prev_rtt_ns: 0i64,
+        prev_fwd_owd_ns: 0i64,
+        prev_rev_owd_ns: 0i64,
+        jitter_ns: 0.0,
+        fwd_jitter_ns: 0.0,
+        rev_jitter_ns: 0.0,
+    }
+}
+
+/// Records that one probe packet was transmitted.
+pub fn StatsCollector.record_sent(mut c: StatsCollector) {
+    c.sent += 1u64
+}
+
+/// Records that `count` probe packets were transmitted.
+pub fn StatsCollector.record_sent_n(mut c: StatsCollector, count: u64) {
+    c.sent += count
+}
+
+priv fn shift_bitmap_older(mut bitmap: [u64; 16], shift: u32) {
+    if shift >= REPLAY_WINDOW_BITS {
+        for i in 0..REPLAY_WINDOW_WORDS {
+            bitmap[i] = 0u64
+        }
+        return
+    }
+    let word_shift: u64 = (shift / 64u32).to_u64()
+    let bit_shift: u64 = (shift % 64u32).to_u64()
+    let i: u64 = REPLAY_WINDOW_WORDS
+    while i > 0u64 {
+        i -= 1u64
+        if i < word_shift {
+            bitmap[i] = 0u64
+        } else {
+            let src: u64 = i - word_shift
+            let val: u64 = bitmap[src] << bit_shift
+            if bit_shift > 0u64 && src > 0u64 {
+                val = val | (bitmap[src - 1u64] >> (64u64 - bit_shift))
+            }
+            bitmap[i] = val
+        }
+    }
+}
+
+/// Records a received probe sample from pre-computed nanosecond delays.
+///
+/// Duplicate sequence numbers (and stale sequences older than the 1024-packet sliding window)
+/// increment `duplicated` (and total `received`) without skewing unique loss or delay/jitter
+/// statistics; out-of-order non-duplicate sequence numbers within the window increment
+/// `out_of_order`. Sequence comparisons use RFC 1982 modular 32-bit wraparound arithmetic.
+pub fn StatsCollector.record_ns(
+    mut c: StatsCollector,
+    seq: u32,
+    rtt_ns: i64,
+    fwd_owd_ns: i64,
+    rev_owd_ns: i64,
+) {
+    c.received += 1u64
+    if !c.has_seq {
+        c.has_seq = true
+        c.max_seq = seq
+        c.bitmap = [0u64; 16]
+        c.bitmap[0u64] = 1u64
+    } else {
+        let diff: i32 = seq_signed_diff(seq, c.max_seq)
+        if diff == 0i32 {
+            c.duplicated += 1u64
+            return
+        } else if diff > 0i32 {
+            shift_bitmap_older(mut c.bitmap, diff.to_u32())
+            c.bitmap[0u64] = c.bitmap[0u64] | 1u64
+            c.max_seq = seq
+        } else {
+            let age: u32 = seq_age(c.max_seq, seq)
+            if age >= REPLAY_WINDOW_BITS {
+                c.duplicated += 1u64
+                return
+            }
+            let word: u64 = (age / 64u32).to_u64()
+            let mask: u64 = 1u64 << (age % 64u32).to_u64()
+            if (c.bitmap[word] & mask) != 0u64 {
+                c.duplicated += 1u64
+                return
+            }
+            c.bitmap[word] = c.bitmap[word] | mask
+            c.out_of_order += 1u64
+        }
+    }
+    c.unique_received += 1u64
+
+    if !c.has_sample {
+        c.has_sample = true
+        c.min_rtt_ns = rtt_ns
+        c.max_rtt_ns = rtt_ns
+        c.sum_rtt_ns = rtt_ns.to_f64()
+        c.min_fwd_owd_ns = fwd_owd_ns
+        c.max_fwd_owd_ns = fwd_owd_ns
+        c.sum_fwd_owd_ns = fwd_owd_ns.to_f64()
+        c.min_rev_owd_ns = rev_owd_ns
+        c.max_rev_owd_ns = rev_owd_ns
+        c.sum_rev_owd_ns = rev_owd_ns.to_f64()
+        c.prev_rtt_ns = rtt_ns
+        c.prev_fwd_owd_ns = fwd_owd_ns
+        c.prev_rev_owd_ns = rev_owd_ns
+        return
+    }
+
+    if rtt_ns < c.min_rtt_ns { c.min_rtt_ns = rtt_ns }
+    if rtt_ns > c.max_rtt_ns { c.max_rtt_ns = rtt_ns }
+    c.sum_rtt_ns = c.sum_rtt_ns + rtt_ns.to_f64()
+
+    if fwd_owd_ns < c.min_fwd_owd_ns { c.min_fwd_owd_ns = fwd_owd_ns }
+    if fwd_owd_ns > c.max_fwd_owd_ns { c.max_fwd_owd_ns = fwd_owd_ns }
+    c.sum_fwd_owd_ns = c.sum_fwd_owd_ns + fwd_owd_ns.to_f64()
+
+    if rev_owd_ns < c.min_rev_owd_ns { c.min_rev_owd_ns = rev_owd_ns }
+    if rev_owd_ns > c.max_rev_owd_ns { c.max_rev_owd_ns = rev_owd_ns }
+    c.sum_rev_owd_ns = c.sum_rev_owd_ns + rev_owd_ns.to_f64()
+
+    let d_rtt: f64 = abs_f64(rtt_ns.to_f64() - c.prev_rtt_ns.to_f64())
+    c.jitter_ns = c.jitter_ns + (d_rtt - c.jitter_ns) / 16.0
+
+    let d_fwd: f64 = abs_f64(fwd_owd_ns.to_f64() - c.prev_fwd_owd_ns.to_f64())
+    c.fwd_jitter_ns = c.fwd_jitter_ns + (d_fwd - c.fwd_jitter_ns) / 16.0
+
+    let d_rev: f64 = abs_f64(rev_owd_ns.to_f64() - c.prev_rev_owd_ns.to_f64())
+    c.rev_jitter_ns = c.rev_jitter_ns + (d_rev - c.rev_jitter_ns) / 16.0
+
+    c.prev_rtt_ns = rtt_ns
+    c.prev_fwd_owd_ns = fwd_owd_ns
+    c.prev_rev_owd_ns = rev_owd_ns
+}
+
+/// Records a four-timestamp [[ProbeSample]], deriving RTT and forward/reverse OWDs automatically.
+pub fn StatsCollector.record_sample(mut c: StatsCollector, sample: ProbeSample) {
+    c.record_ns(sample.seq, sample.rtt_ns(), sample.fwd_owd_ns(), sample.rev_owd_ns())
+}
+
+/// Computes an immutable [[SlaStats]] snapshot from all probes recorded so far.
+pub fn StatsCollector.snapshot(c: StatsCollector) -> SlaStats {
+    let lost: u64 = if c.sent > c.unique_received {
+        c.sent - c.unique_received
+    } else {
+        0u64
+    }
+    let loss_pct: f64 = if c.sent == 0u64 {
+        0.0
+    } else {
+        (lost.to_f64() * 100.0) / c.sent.to_f64()
+    }
+    let (avg_rtt, avg_fwd, avg_rev): (f64, f64, f64) = if c.unique_received == 0u64 {
+        (0.0, 0.0, 0.0)
+    } else {
+        let denom: f64 = c.unique_received.to_f64()
+        (c.sum_rtt_ns / denom, c.sum_fwd_owd_ns / denom, c.sum_rev_owd_ns / denom)
+    }
+    SlaStats {
+        sent: c.sent,
+        received: c.received,
+        lost,
+        out_of_order: c.out_of_order,
+        duplicated: c.duplicated,
+        loss_pct,
+        min_rtt_ns: c.min_rtt_ns,
+        avg_rtt_ns: avg_rtt,
+        max_rtt_ns: c.max_rtt_ns,
+        min_fwd_owd_ns: c.min_fwd_owd_ns,
+        avg_fwd_owd_ns: avg_fwd,
+        max_fwd_owd_ns: c.max_fwd_owd_ns,
+        min_rev_owd_ns: c.min_rev_owd_ns,
+        avg_rev_owd_ns: avg_rev,
+        max_rev_owd_ns: c.max_rev_owd_ns,
+        jitter_ns: c.jitter_ns,
+        fwd_jitter_ns: c.fwd_jitter_ns,
+        rev_jitter_ns: c.rev_jitter_ns,
+    }
+}
+
+/// Resets all counters, replay bitmap, and delay accumulators in `c`.
+pub fn StatsCollector.reset(mut c: StatsCollector) {
+    c.sent = 0u64
+    c.received = 0u64
+    c.unique_received = 0u64
+    c.out_of_order = 0u64
+    c.duplicated = 0u64
+    c.bitmap = [0u64; 16]
+    c.has_seq = false
+    c.max_seq = 0u32
+    c.has_sample = false
+    c.min_rtt_ns = 0i64
+    c.max_rtt_ns = 0i64
+    c.sum_rtt_ns = 0.0
+    c.min_fwd_owd_ns = 0i64
+    c.max_fwd_owd_ns = 0i64
+    c.sum_fwd_owd_ns = 0.0
+    c.min_rev_owd_ns = 0i64
+    c.max_rev_owd_ns = 0i64
+    c.sum_rev_owd_ns = 0.0
+    c.prev_rtt_ns = 0i64
+    c.prev_fwd_owd_ns = 0i64
+    c.prev_rev_owd_ns = 0i64
+    c.jitter_ns = 0.0
+    c.fwd_jitter_ns = 0.0
+    c.rev_jitter_ns = 0.0
+}

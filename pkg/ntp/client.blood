@@ -1,0 +1,593 @@
+/// Reusable linear UDP NTPv4 / SNTP client ([[Client]]) with persistent `Poller`, strict RFC 5905
+/// validation, RFC 8915 NTS authentication (`query_nts`), and mockable [[Ntp]] service
+/// (`namespace net.ntp`). Zero FFI, zero `std.Unsafe`.
+namespace net.ntp
+
+// --- Shared monotonic deadline, CSPRNG, and persistent Poller helpers ---
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
+    let eff_ms: u64 = if timeout_ms == 0u32 { 1u64 } else { timeout_ms.to_u64() }
+    std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> u64 fails { Error } {
+    let now: u64 = std.perf.now_ns()
+    if now >= deadline_ns { fail .Timeout }
+    deadline_ns - now
+}
+
+priv fn random_bytes_exact(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(n) catch { e => fail .RandomFailed(e) }
+    if raw.len() != n {
+        fail .TlsError { detail: "short CSPRNG read" }
+    }
+    raw
+}
+
+priv fn random_seed_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = random_bytes_exact(32u64)?
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = raw[i] }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    seed
+}
+
+priv fn random_nonce_16() -> [u8; 16] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = random_bytes_exact(16u64)?
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { nonce[i] = raw[i] }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    nonce
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn open_fd_poller(
+    fd: std.os.BorrowedFd,
+    initial_interest: std.sys.Interest,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        initial_interest,
+    )
+    if reg_res is .Err(e) {
+        close_poller_quiet(mut poller)
+        fail .Io(e)
+    }
+    poller
+}
+
+priv fn wait_on_poller(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) catch {
+            e => fail .Io(e)
+        }
+        if ready > 0u64 { return true }
+        if !poller.was_interrupted() { return false }
+    }
+}
+
+priv fn wait_fd_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    mut cur_interest: std.sys.Interest,
+    want_interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    if cur_interest != want_interest {
+        std.sys.Poll.modify_fd(
+            mut poller,
+            fd,
+            std.sys.Token { raw: 1u64 },
+            want_interest,
+        ) catch { e => fail .Io(e) }
+        cur_interest = want_interest
+    }
+    wait_on_poller(mut poller, deadline_ns)?
+}
+
+priv fn send_udp_deadline(
+    fd: std.os.Fd,
+    dest: std.sys.SocketAddr,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    data: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        let _rem: u64 = remaining_ns(deadline_ns)?
+        match try std.sys.Net.send_to(fd, dest, data) {
+            .Ok(_) => return,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )?
+                if !ready { fail .Timeout }
+            },
+            .Err(e) => fail .Io(e),
+        }
+    }
+}
+
+priv fn now_ntp_timestamp() -> Timestamp needs { std.sys.Clock } {
+    Timestamp.from_unix_ns(std.sys.Clock.wall().ns)
+}
+
+// --- Client Options, QueryResult, & Strict RFC 5905 Response Validation ---
+
+/// Options for querying an NTPv4 / SNTP or NTS-authenticated NTP server over UDP.
+@derive(std.Eq, std.Show, Copy)
+pub struct ClientOptions {
+    pub server: std.sys.SocketAddr,
+    /// Cumulative per-query timeout in milliseconds.
+    pub timeout_ms: u32 = 3000u32,
+    /// NTP version sent in client requests (default `4`).
+    pub version: u8 = VERSION_4,
+    /// Maximum accepted UDP datagram payload size in bytes.
+    pub max_packet_len: u64 = 1500u64,
+    /// Maximum accepted server stratum (RFC 5905 valid range `1..=15`; `0` triggers KoD).
+    pub max_stratum: u8 = MAX_STRATUM,
+    /// Reject server responses advertising `LeapIndicator.Unsynchronized` (default `true`).
+    pub reject_unsynchronized: bool = true,
+}
+
+/// Validated NTPv4 / NTS query response and computed RFC 5905 §8 clock [[Sample]].
+@derive(std.Eq, std.Show)
+pub struct QueryResult {
+    pub packet: Packet,
+    pub sample: Sample,
+    pub t1: Timestamp,
+    pub t2: Timestamp,
+    pub t3: Timestamp,
+    pub t4: Timestamp,
+    /// Number of fresh NTS cookies received and added to the session (`0` for plain NTPv4).
+    pub new_cookies_received: u64 = 0u64,
+}
+
+/// Strictly validates a server response [[Packet]] per RFC 5905 §7.4 / §8 / §11.1.
+///
+/// Checks `version` in `3..=4`, `mode == .Server`, anti-spoofing `originate_ts == expected_t1`,
+/// Kiss-o'-Death (`stratum == 0` -> `.KissOfDeath`), `stratum <= options.max_stratum`,
+/// `li != .Unsynchronized`, and non-zero `receive_ts` & `transmit_ts`.
+pub fn validate_server_reply(
+    resp: Packet,
+    expected_t1: Timestamp,
+    options: ClientOptions,
+) fails { Error } {
+    if resp.version < VERSION_3 || resp.version > VERSION_4 {
+        fail .InvalidVersion { version: resp.version }
+    }
+    if !(resp.mode is .Server) {
+        fail .UnexpectedMode { expected: .Server, got: resp.mode }
+    }
+    if resp.originate_ts != expected_t1 {
+        fail .OriginateMismatch { expected: expected_t1, got: resp.originate_ts }
+    }
+    if resp.stratum == 0u8 {
+        fail .KissOfDeath { code: KodCode.from_ref_id(resp.reference_id) }
+    }
+    if resp.stratum > options.max_stratum {
+        fail .InvalidStratum { stratum: resp.stratum }
+    }
+    if options.reject_unsynchronized && (resp.li is .Unsynchronized) {
+        fail .Unsynchronized
+    }
+    if resp.receive_ts.is_zero() || resp.transmit_ts.is_zero() {
+        fail .InvalidTimestamp
+    }
+}
+
+// --- Reusable Linear UDP NTP Client ---
+
+/// Reusable linear UDP NTPv4 / SNTP & NTS client holding a non-blocking UDP socket and a
+/// persistent [[std.sys.Poller]]. Must be explicitly released via [[Client.close]].
+pub linear struct Client {
+    pub options: ClientOptions,
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv poll_interest: std.sys.Interest,
+}
+
+/// Opens a reusable non-blocking UDP NTP [[Client]] targeting `options.server`.
+pub fn Client.open(
+    options: ClientOptions,
+) -> Client needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if options.version < VERSION_3 || options.version > VERSION_4 {
+        fail .InvalidVersion { version: options.version }
+    }
+    let bind_addr: std.sys.SocketAddr = match options.server {
+        .V4 { .. } => std.sys.SocketAddr.unspecified(0u16),
+        .V6 { .. } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr.UNSPECIFIED, 0u16),
+    }
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch { e => fail .Io(e) }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    Client {
+        options,
+        fd,
+        poller,
+        poll_interest: init_interest,
+    }
+}
+
+/// Returns the local ephemeral UDP port bound by `c`.
+pub fn Client.local_port(c: Client) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(c.fd) catch { e => fail .Io(e) }
+}
+
+/// Borrows `c`'s underlying UDP socket descriptor.
+pub fn Client.borrow_fd(c: Client) -> std.os.BorrowedFd from { c } {
+    c.fd.borrow()
+}
+
+priv fn effective_udp_cap(max_packet_len: u64) -> u64 {
+    if max_packet_len < HEADER_LEN {
+        HEADER_LEN
+    } else if max_packet_len > 65_527u64 {
+        65_527u64
+    } else {
+        max_packet_len
+    }
+}
+
+priv fn is_msg_too_large(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => code == std.os.EMSGSIZE,
+        _ => false,
+    }
+}
+
+/// Sends a plain RFC 5905 NTPv4 mode-3 client request to `c.options.server`, validates the
+/// mode-4 reply inside the cumulative-deadline receive loop (discarding malformed, oversized,
+/// stale, or spoofed datagrams until a genuine valid reply or validated KoD arrives), and
+/// returns the computed [[Sample]].
+pub fn Client.query(
+    mut c: Client,
+) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.options.timeout_ms)
+    let t1: Timestamp = now_ntp_timestamp()
+    let req: Packet = Packet {
+        li: .NoWarning,
+        version: c.options.version,
+        mode: .Client,
+        transmit_ts: t1,
+    }
+    let wire: Vec<u8> = encode_packet(req)?
+    send_udp_deadline(
+        c.fd,
+        c.options.server,
+        mut c.poller,
+        mut c.poll_interest,
+        wire.view_of(),
+        deadline_ns,
+    )?
+
+    let cap: u64 = effective_udp_cap(c.options.max_packet_len)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap + 1u64)
+    loop {
+        let ready: bool = wait_fd_interest(
+            mut c.poller,
+            c.fd.borrow(),
+            mut c.poll_interest,
+            std.sys.Interest.of(.Readable),
+            deadline_ns,
+        )?
+        if !ready { fail .Timeout }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_from(c.fd, mut rx, cap)
+        let info: std.sys.DatagramInfo = match recv_res {
+            .Ok(i) => i,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(e) => {
+                if is_msg_too_large(e) { continue }
+                fail .Io(e)
+            },
+        }
+        let t4: Timestamp = now_ntp_timestamp()
+        if info.addr != c.options.server || rx.len() > cap {
+            continue
+        }
+        let resp: Packet = match try decode_packet(rx.view_of()) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        match try validate_server_reply(resp, t1, c.options) {
+            .Ok(()) => {
+                let t2: Timestamp = resp.receive_ts
+                let t3: Timestamp = resp.transmit_ts
+                let sample: Sample = compute_sample(
+                    t1,
+                    t2,
+                    t3,
+                    t4,
+                    resp.root_delay.to_ns(),
+                    resp.root_dispersion.to_ns(),
+                )
+                return QueryResult {
+                    packet: resp,
+                    sample,
+                    t1,
+                    t2,
+                    t3,
+                    t4,
+                    new_cookies_received: 0u64,
+                }
+            },
+            .Err(.KissOfDeath { code }) => fail .KissOfDeath { code },
+            .Err(_) => continue,
+        }
+    }
+}
+
+/// Sends an RFC 8915 NTS-authenticated NTPv4 client request using `session`, verifies the
+/// server's AEAD tag and Unique Identifier inside the cumulative-deadline receive loop
+/// (silently discarding malformed, oversized, spoofed, or unauthenticated datagrams so an
+/// attacker cannot abort the query or burn the cookie), replenishes `session`'s cookie pool
+/// from the encrypted reply extensions, and validates the RFC 5905 server reply.
+pub fn Client.query_nts(
+    mut c: Client,
+    mut session: NtsSession,
+) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if session.aead_algorithm != NTSKE_AEAD_AES_SIV_CMAC_256 {
+        fail .UnsupportedAeadAlgorithm
+    }
+    let .Some(cookie) = session.take_cookie() else { fail .NoNtsCookies }
+    let deadline_ns: u64 = deadline_from_ms(c.options.timeout_ms)
+
+    let uid_res = try random_bytes_exact(32u64)
+    let unique_id: Vec<u8> = match uid_res {
+        .Ok(u) => u,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut cookie)
+            fail e
+        },
+    }
+    let nonce_res = try random_nonce_16()
+    let nonce: [u8; 16] = match nonce_res {
+        .Ok(n) => n,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut cookie)
+            std.crypto.Wipe.wipe_in_place(mut unique_id)
+            fail e
+        },
+    }
+
+    let placeholders: u8 = session.desired_placeholders()
+    let t1: Timestamp = now_ntp_timestamp()
+    let req: Packet = Packet {
+        li: .NoWarning,
+        version: VERSION_4,
+        mode: .Client,
+        transmit_ts: t1,
+    }
+    let wire_res = try protect_nts_packet(
+        req,
+        session.keys,
+        unique_id.view_of(),
+        cookie.view_of(),
+        placeholders,
+        nonce,
+    )
+    std.crypto.Wipe.wipe_in_place(mut cookie)
+    std.crypto.Wipe.wipe_in_place(mut nonce)
+    let wire: Vec<u8> = match wire_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut unique_id)
+            fail e
+        },
+    }
+
+    if (try send_udp_deadline(
+        c.fd,
+        c.options.server,
+        mut c.poller,
+        mut c.poll_interest,
+        wire.view_of(),
+        deadline_ns,
+    )) is .Err(e) {
+        std.crypto.Wipe.wipe_in_place(mut unique_id)
+        fail e
+    }
+
+    let cap: u64 = effective_udp_cap(c.options.max_packet_len)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap + 1u64)
+    loop {
+        let ready: bool = match try wait_fd_interest(
+            mut c.poller,
+            c.fd.borrow(),
+            mut c.poll_interest,
+            std.sys.Interest.of(.Readable),
+            deadline_ns,
+        ) {
+            .Ok(r) => r,
+            .Err(e) => {
+                std.crypto.Wipe.wipe_in_place(mut unique_id)
+                fail e
+            },
+        }
+        if !ready {
+            std.crypto.Wipe.wipe_in_place(mut unique_id)
+            fail .Timeout
+        }
+        rx.clear()
+        let recv_res = try std.sys.Net.recv_from(c.fd, mut rx, cap)
+        let info: std.sys.DatagramInfo = match recv_res {
+            .Ok(i) => i,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => continue,
+            .Err(e) => {
+                if is_msg_too_large(e) { continue }
+                std.crypto.Wipe.wipe_in_place(mut unique_id)
+                fail .Io(e)
+            },
+        }
+        let t4: Timestamp = now_ntp_timestamp()
+        if info.addr != c.options.server || rx.len() > cap {
+            continue
+        }
+        let rx_view: [u8] = rx.view_of()
+
+        // RFC 8915 §5.7: accept an unauthenticated `NTSN` KoD only if version==4, mode==4,
+        // stratum==0, originate_ts == t1, and the echoed 32-byte Unique Identifier matches in
+        // constant time (and is unique).
+        if (try decode_packet(rx_view)) is .Ok(raw_pkt) {
+            if !packet_has_nts_aead(raw_pkt)
+                && raw_pkt.version == VERSION_4
+                && (raw_pkt.mode is .Server)
+                && raw_pkt.stratum == 0u8
+                && raw_pkt.originate_ts == t1
+            {
+                if extract_single_nts_unique_id(raw_pkt) is .Some(echo_uid) {
+                    if std.crypto.ct_eq(echo_uid.view_of(), unique_id.view_of()) {
+                        let kod: KodCode = KodCode.from_ref_id(raw_pkt.reference_id)
+                        if kod.as_str() == "NTSN" {
+                            std.crypto.Wipe.wipe_in_place(mut unique_id)
+                            fail .KissOfDeath { code: kod }
+                        }
+                    }
+                }
+            }
+        }
+
+        let unp: NtsUnprotected = match try unprotect_nts_packet(
+            rx_view,
+            session.keys,
+            unique_id.view_of(),
+        ) {
+            .Ok(u) => u,
+            .Err(_) => continue,
+        }
+        if unp.packet.version != VERSION_4 {
+            for i in 0..unp.new_cookies.len() {
+                std.crypto.Wipe.wipe_in_place(mut unp.new_cookies[i])
+            }
+            std.crypto.Wipe.wipe_in_place(mut unique_id)
+            fail .InvalidVersion { version: unp.packet.version }
+        }
+        match try validate_server_reply(unp.packet, t1, c.options) {
+            .Ok(()) => {
+                let new_count: u64 = unp.new_cookies.len()
+                session.push_cookies(mut unp.new_cookies)
+                std.crypto.Wipe.wipe_in_place(mut unique_id)
+                let t2: Timestamp = unp.packet.receive_ts
+                let t3: Timestamp = unp.packet.transmit_ts
+                let sample: Sample = compute_sample(
+                    t1,
+                    t2,
+                    t3,
+                    t4,
+                    unp.packet.root_delay.to_ns(),
+                    unp.packet.root_dispersion.to_ns(),
+                )
+                return QueryResult {
+                    packet: unp.packet,
+                    sample,
+                    t1,
+                    t2,
+                    t3,
+                    t4,
+                    new_cookies_received: new_count,
+                }
+            },
+            .Err(.KissOfDeath { code }) => {
+                session.push_cookies(mut unp.new_cookies)
+                std.crypto.Wipe.wipe_in_place(mut unique_id)
+                fail .KissOfDeath { code }
+            },
+            .Err(e) => {
+                for i in 0..unp.new_cookies.len() {
+                    std.crypto.Wipe.wipe_in_place(mut unp.new_cookies[i])
+                }
+                std.crypto.Wipe.wipe_in_place(mut unique_id)
+                fail e
+            },
+        }
+    }
+}
+
+/// Closes `c`'s persistent poller and UDP socket.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { options: _, fd, poller, poll_interest: _ } = move c
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+// --- High-level Mockable Ntp Service (`Ntp.Live` + `Ntp.Mock`) ---
+
+priv fn query_udp_once(
+    options: ClientOptions,
+) -> QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let cli: Client = Client.open(options)?
+    let res = try cli.query()
+    Client.close(move cli)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+/// High-level, mockable NTPv4 / SNTP client service.
+pub shareable service Ntp {
+    /// Queries an NTP server and returns the validated reply and clock [[Sample]].
+    fn query(options: ClientOptions) -> QueryResult fails { Error }
+}
+
+/// Live UDP layer for [[Ntp]] over `std.sys.Net` + `std.sys.Poll` + `std.sys.Clock`.
+pub layer Ntp.Live: Ntp needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn query(options: ClientOptions) -> QueryResult fails { Error } {
+        query_udp_once(options)?
+    }
+}
+
+/// Scripted response entry for [[Ntp.Mock]].
+@derive(std.Eq, std.Show)
+pub struct MockRule {
+    /// Optional server address filter (`.None` matches any server).
+    pub server: Option<std.sys.SocketAddr> = .None,
+    /// Scripted result returned when the rule matches.
+    pub result: Result<QueryResult, Error>,
+}
+
+/// Deterministic in-memory [[Ntp]] layer for pure tests (zero sockets, zero FFI).
+pub layer Ntp.Mock(rules: Vec<MockRule>): Ntp {
+    fn query(options: ClientOptions) -> QueryResult fails { Error } {
+        for r in rules {
+            if r.server is .Some(want) && want != options.server { continue }
+            match r.result {
+                .Ok(q) => return q.clone(),
+                .Err(e) => fail e.clone(),
+            }
+        }
+        fail .Timeout
+    }
+}

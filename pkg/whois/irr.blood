@@ -1,0 +1,551 @@
+/// Classic RIPE/RADB WHOIS query builders, IRRd protocol framing (`A<len>/C/D/E/F`),
+/// [[IrrClient]] over [[Transport]], and persistent `!!` TCP [[IrrSession]] (`namespace net.whois`).
+namespace net.whois
+
+/// Controls whether classic RIPE/RADB WHOIS queries suppress recursive contact lookups (`-r`).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum IrrRecursion {
+    NoRecursion,
+    Recursive,
+}
+
+/// Controls whether IRRd `!i` AS-set expansion is direct (`!i<set>`) or recursive (`!i<set>,1`).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum ExpansionMode {
+    Direct,
+    Recursive,
+}
+
+/// Options for formatting a classic RIPE/RADB WHOIS query string.
+@derive(std.Eq, std.Show)
+pub struct IrrQueryOptions {
+    pub inverse_attr: Option<str> = .None,
+    pub object_types: Vec<str> = [],
+    pub sources: Vec<str> = [],
+    pub recursion: IrrRecursion = .NoRecursion,
+}
+
+priv fn validate_irr_token(raw: str, label: str) fails { Error } {
+    let bytes: [u8] = raw
+    if bytes.is_empty() || bytes.len() > 128u64 {
+        fail .InvalidQuery { detail: "IRR ${label} must be 1..=128 bytes" }
+    }
+    if bytes[0] == '-' || bytes[0] == '!' {
+        fail .InvalidQuery { detail: "IRR ${label} must not start with flag/command prefix" }
+    }
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b <= 0x20u8 || b >= 0x7fu8 {
+            fail .InvalidQuery { detail: "IRR ${label} contains whitespace or non-ASCII byte" }
+        }
+        let ok: bool = std.text.is_ascii_alnum(b)
+            || b == '-' || b == '_' || b == '.' || b == ':' || b == '/'
+        if !ok {
+            fail .InvalidQuery { detail: "IRR ${label} contains invalid character" }
+        }
+    }
+}
+
+priv fn validate_irr_attr(raw: str, label: str) fails { Error } {
+    let bytes: [u8] = raw
+    if bytes.is_empty() || bytes.len() > 64u64 {
+        fail .InvalidQuery { detail: "IRR ${label} must be 1..=64 bytes" }
+    }
+    if !std.text.is_ascii_alpha(bytes[0]) {
+        fail .InvalidQuery { detail: "IRR ${label} must start with an ASCII letter" }
+    }
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        let ok: bool = std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+        if !ok {
+            fail .InvalidQuery { detail: "IRR ${label} contains invalid character" }
+        }
+    }
+}
+
+/// Formats an injection-safe classic RIPE/RADB WHOIS query such as
+/// `"-r -T route,route6 -s RADB -i origin AS64512"`.
+pub fn format_irr_query(target: str, options: IrrQueryOptions) -> str fails { Error } {
+    validate_irr_token(target, "target")?
+    let parts: Vec<str> = []
+
+    if options.recursion is .NoRecursion {
+        parts.push("-r")
+    }
+    if !options.object_types.is_empty() {
+        let clean_types: Vec<str> = []
+        for i in 0..options.object_types.len() {
+            validate_irr_attr(options.object_types[i], "object type")?
+            clean_types.push(options.object_types[i].clone())
+        }
+        parts.push("-T")
+        parts.push(std.text.join(clean_types, ","))
+    }
+    if !options.sources.is_empty() {
+        let clean_srcs: Vec<str> = []
+        for i in 0..options.sources.len() {
+            validate_irr_attr(options.sources[i], "source")?
+            clean_srcs.push(options.sources[i].clone())
+        }
+        parts.push("-s")
+        parts.push(std.text.join(clean_srcs, ","))
+    }
+    if options.inverse_attr is .Some(inv) {
+        validate_irr_attr(inv, "inverse attribute")?
+        parts.push("-i")
+        parts.push(inv.clone())
+    }
+    parts.push(target.clone())
+    std.text.join(parts, " ")
+}
+
+// ---------------------------------------------------------------------------
+// IRRd `!` Command Builders & Wire Framing Parser
+// ---------------------------------------------------------------------------
+
+/// Formats an IRRd IPv4 origin-routes command (`!gAS<asn>`).
+pub fn irrd_cmd_routes_v4(asn: u32) -> str { "!gAS${asn}" }
+
+/// Formats an IRRd IPv6 origin-routes command (`!6AS<asn>`).
+pub fn irrd_cmd_routes_v6(asn: u32) -> str { "!6AS${asn}" }
+
+/// Formats an IRRd AS-set expansion command (`!i<set>` or `!i<set>,1`).
+pub fn irrd_cmd_expand_as_set(set_name: str, mode: ExpansionMode) -> str fails { Error } {
+    validate_irr_token(set_name, "AS-set name")?
+    match mode {
+        .Direct => "!i${set_name}",
+        .Recursive => "!i${set_name},1",
+    }
+}
+
+/// Formats an IRRd server version command (`!v`).
+pub fn irrd_cmd_version() -> str { "!v" }
+
+/// Formats an IRRd source-selection command (`!s<s1>,<s2>` or `!s-*` when empty).
+pub fn irrd_cmd_set_sources(sources: [str]) -> str fails { Error } {
+    if sources.is_empty() { return "!s-*" }
+    let clean: Vec<str> = []
+    for i in 0..sources.len() {
+        validate_irr_attr(sources[i], "source")?
+        clean.push(sources[i].clone())
+    }
+    let joined: str = std.text.join(clean, ",")
+    "!s${joined}"
+}
+
+/// Formats an IRRd source-list command (`!j-*`).
+pub fn irrd_cmd_list_sources() -> str { "!j-*" }
+
+/// Parsed response frame from the IRRd wire protocol (`A<len>\n<payload>\nC\n`, `C\n`, `D\n`,
+/// `E<msg>\n`, `F <msg>\n`).
+@derive(std.Eq, std.Show)
+pub enum IrrFrame {
+    /// Successful data response carrying payload text from `A<len>\n...\nC\n`.
+    Data(str),
+    /// Successful command acknowledgement with no payload (`C\n`).
+    OkEmpty,
+    /// Key not found (`D\n`).
+    NotFound,
+    /// Multiple copies / key error (`E<msg>\n`).
+    KeyError(str),
+    /// Command or server error (`F <msg>\n`).
+    Failed(str),
+}
+
+priv fn parse_u64_ascii_strict(raw: [u8]) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 20u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..raw.len() {
+        let b: u8 = raw[i]
+        if !std.text.is_ascii_digit(b) { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Parses one IRRd protocol response frame from the front of `raw`, enforcing `max_bytes`
+/// against oversized `A<len>` frames before copying. Returns `(frame, bytes_consumed)`.
+pub fn parse_irrd_frame(raw: [u8], max_bytes: u64) -> (IrrFrame, u64) fails { Error } {
+    if raw.is_empty() { fail .Truncated }
+    let nl: u64 = std.bytes.find(raw, 0, raw.len(), b"\n")
+    if nl >= raw.len() { fail .Truncated }
+    let line_end: u64 = if nl > 0u64 && raw[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+    let line: [u8] = raw[0..line_end]
+    let next_pos: u64 = nl + 1u64
+    if line.is_empty() {
+        fail .BadIrrFrame { detail: "empty IRRd frame status line" }
+    }
+
+    let code: u8 = line[0]
+    if code == 'C' {
+        if line.len() != 1u64 {
+            fail .BadIrrFrame { detail: "unexpected trailing bytes on 'C' frame" }
+        }
+        return (.OkEmpty, next_pos)
+    }
+    if code == 'D' {
+        if line.len() != 1u64 {
+            fail .BadIrrFrame { detail: "unexpected trailing bytes on 'D' frame" }
+        }
+        return (.NotFound, next_pos)
+    }
+    if code == 'E' {
+        let msg: str = std.text.from_utf8_lossy(trim_rpsl_ws(line[1..line.len()]))
+        return (.KeyError(msg), next_pos)
+    }
+    if code == 'F' {
+        let msg: str = std.text.from_utf8_lossy(trim_rpsl_ws(line[1..line.len()]))
+        return (.Failed(msg), next_pos)
+    }
+    if code != 'A' {
+        fail .BadIrrFrame { detail: "unknown IRRd frame status byte" }
+    }
+
+    let .Some(payload_len) = parse_u64_ascii_strict(line[1..line.len()]) else {
+        fail .BadIrrFrame { detail: "invalid byte length in IRRd 'A' frame header" }
+    }
+    if payload_len > max_bytes {
+        fail .ResponseTooLarge { limit: max_bytes }
+    }
+    if next_pos > raw.len() || payload_len > raw.len() - next_pos {
+        fail .Truncated
+    }
+    let payload_end: u64 = next_pos + payload_len
+    let payload_slice: [u8] = raw[next_pos..payload_end]
+
+    // Support both canonical IRRd framing (where `payload_len` includes the payload's trailing
+    // newline, followed directly by `C\n`) and framing where a separator `\n`/`\r\n` precedes `C\n`.
+    let term_pos: u64 = payload_end
+    if term_pos >= raw.len() { fail .Truncated }
+    if raw[term_pos] == '\r' {
+        if term_pos + 1u64 >= raw.len() { fail .Truncated }
+        if raw[term_pos + 1u64] != '\n' {
+            fail .BadIrrFrame { detail: "expected LF after CR before IRRd 'C' terminator" }
+        }
+        term_pos += 2u64
+    } else if raw[term_pos] == '\n' {
+        term_pos += 1u64
+    }
+
+    if term_pos >= raw.len() { fail .Truncated }
+    if raw[term_pos] != 'C' {
+        fail .BadIrrFrame { detail: "missing 'C' terminator after IRRd 'A' payload" }
+    }
+    let c_nl: u64 = std.bytes.find(raw, term_pos, raw.len(), b"\n")
+    if c_nl >= raw.len() { fail .Truncated }
+    let c_end: u64 = if c_nl > term_pos && raw[c_nl - 1u64] == '\r' { c_nl - 1u64 } else { c_nl }
+    if c_end != term_pos + 1u64 {
+        fail .BadIrrFrame { detail: "unexpected trailing bytes on IRRd 'C' terminator" }
+    }
+
+    let payload_text: str = std.text.from_utf8_lossy(payload_slice)
+    (.Data(payload_text), c_nl + 1u64)
+}
+
+/// Parses a sequence of back-to-back IRRd response frames from `raw`.
+pub fn parse_irrd_frames(raw: [u8], max_bytes: u64) -> Vec<IrrFrame> fails { Error } {
+    let out: Vec<IrrFrame> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let (frame, consumed): (IrrFrame, u64) = parse_irrd_frame(raw[pos..raw.len()], max_bytes)?
+        out.push(move frame)
+        pos += consumed
+    }
+    out
+}
+
+priv fn split_whitespace_tokens(s: str) -> Vec<str> {
+    let bytes: [u8] = s
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < bytes.len() && bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\r' && bytes[i] != '\n' {
+            i += 1u64
+        }
+        if i > start {
+            out.push(std.text.from_utf8_lossy(bytes[start..i]))
+        }
+    }
+    out
+}
+
+priv fn decode_irrd_list_frame(frame: IrrFrame) -> Vec<str> fails { Error } {
+    match frame {
+        .Data(payload) => split_whitespace_tokens(payload),
+        .OkEmpty | .NotFound => [],
+        .KeyError(msg) => fail .IrrProtocol { detail: "IRRd key error: ${msg}" },
+        .Failed(msg) => fail .IrrProtocol { detail: "IRRd error: ${msg}" },
+    }
+}
+
+priv fn decode_irrd_text_frame(frame: IrrFrame) -> str fails { Error } {
+    match frame {
+        .Data(payload) => payload.trim(),
+        .OkEmpty | .NotFound => "",
+        .KeyError(msg) => fail .IrrProtocol { detail: "IRRd key error: ${msg}" },
+        .Failed(msg) => fail .IrrProtocol { detail: "IRRd error: ${msg}" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-Level `IrrClient` over `Transport` (Live TCP or Deterministic Mock)
+// ---------------------------------------------------------------------------
+
+/// High-level IRR / IRRd query client over [[Transport]] (defaults to `whois.radb.net:43`).
+///
+/// `sources` is applied automatically as `-s <sources>` on classic WHOIS queries
+/// ([[IrrClient.query_objects_with]]). Single-shot IRRd `!` commands (`!g`, `!6`, `!i`) execute in
+/// one TCP exchange and therefore use the remote server's default sources; use a persistent `!!`
+/// [[IrrSession]] with [[IrrSession.set_sources]] when source-filtering `!` commands.
+@derive(std.Eq, std.Show)
+pub struct IrrClient {
+    pub server: Server = Server { host: RADB_WHOIS, port: DEFAULT_PORT },
+    pub sources: Vec<str> = [],
+    pub timeout_ms: u32 = DEFAULT_TIMEOUT_MS,
+    pub max_response_bytes: u64 = DEFAULT_MAX_RESPONSE_BYTES,
+}
+
+/// Creates an [[IrrClient]] targeting `server`.
+pub fn IrrClient.new(server: Server) -> IrrClient {
+    IrrClient { server: server.clone() }
+}
+
+priv fn irr_exchange_options(c: IrrClient) -> ExchangeOptions {
+    ExchangeOptions {
+        timeout_ms: c.timeout_ms,
+        max_response_bytes: c.max_response_bytes,
+    }
+}
+
+/// Queries IPv4 route prefixes originated by `asn` via IRRd `!gAS<asn>`.
+pub fn IrrClient.query_routes_v4(
+    c: IrrClient,
+    asn: u32,
+) -> Vec<str> needs { Transport } fails { Error } {
+    let raw: Vec<u8> = Transport.exchange(c.server, irrd_cmd_routes_v4(asn), irr_exchange_options(c))?
+    let (frame, _): (IrrFrame, u64) = parse_irrd_frame(raw.view_of(), c.max_response_bytes)?
+    decode_irrd_list_frame(frame)?
+}
+
+/// Queries IPv6 route prefixes originated by `asn` via IRRd `!6AS<asn>`.
+pub fn IrrClient.query_routes_v6(
+    c: IrrClient,
+    asn: u32,
+) -> Vec<str> needs { Transport } fails { Error } {
+    let raw: Vec<u8> = Transport.exchange(c.server, irrd_cmd_routes_v6(asn), irr_exchange_options(c))?
+    let (frame, _): (IrrFrame, u64) = parse_irrd_frame(raw.view_of(), c.max_response_bytes)?
+    decode_irrd_list_frame(frame)?
+}
+
+/// Expands an AS-set (`!i<set_name>` or `!i<set_name>,1` for `.Recursive`) into member ASNs/sets.
+pub fn IrrClient.expand_as_set(
+    c: IrrClient,
+    set_name: str,
+    mode: ExpansionMode,
+) -> Vec<str> needs { Transport } fails { Error } {
+    let cmd: str = irrd_cmd_expand_as_set(set_name, mode)?
+    let raw: Vec<u8> = Transport.exchange(c.server, cmd, irr_exchange_options(c))?
+    let (frame, _): (IrrFrame, u64) = parse_irrd_frame(raw.view_of(), c.max_response_bytes)?
+    decode_irrd_list_frame(frame)?
+}
+
+/// Queries the remote IRRd server version (`!v`).
+pub fn IrrClient.version(c: IrrClient) -> str needs { Transport } fails { Error } {
+    let raw: Vec<u8> = Transport.exchange(c.server, irrd_cmd_version(), irr_exchange_options(c))?
+    let (frame, _): (IrrFrame, u64) = parse_irrd_frame(raw.view_of(), c.max_response_bytes)?
+    decode_irrd_text_frame(frame)?
+}
+
+/// Lists configured IRR sources on the remote IRRd server (`!j-*`).
+pub fn IrrClient.list_sources(c: IrrClient) -> str needs { Transport } fails { Error } {
+    let raw: Vec<u8> = Transport.exchange(c.server, irrd_cmd_list_sources(), irr_exchange_options(c))?
+    let (frame, _): (IrrFrame, u64) = parse_irrd_frame(raw.view_of(), c.max_response_bytes)?
+    decode_irrd_text_frame(frame)?
+}
+
+/// Executes a classic WHOIS/IRR query string and parses the response into [[RpslObject]]s.
+pub fn IrrClient.query_objects(
+    c: IrrClient,
+    query: str,
+) -> Vec<RpslObject> needs { Transport } fails { Error } {
+    let raw: Vec<u8> = Transport.exchange(c.server, query, irr_exchange_options(c))?
+    let text: str = std.text.from_utf8_lossy(raw.view_of())
+    parse_rpsl_objects(text)?
+}
+
+/// Formats an injection-safe RIPE/RADB WHOIS query from `(target, options)` (applying `c.sources`
+/// if `options.sources` is empty) and parses the response into [[RpslObject]]s.
+pub fn IrrClient.query_objects_with(
+    c: IrrClient,
+    target: str,
+    options: IrrQueryOptions,
+) -> Vec<RpslObject> needs { Transport } fails { Error } {
+    let eff_opts: IrrQueryOptions = if options.sources.is_empty() && !c.sources.is_empty() {
+        IrrQueryOptions { sources: c.sources.clone(), ..options.clone() }
+    } else {
+        options.clone()
+    }
+    let q: str = format_irr_query(target, eff_opts)?
+    c.query_objects(q)?
+}
+
+// ---------------------------------------------------------------------------
+// Persistent IRRd `!!` TCP Session (`IrrSession`)
+// ---------------------------------------------------------------------------
+
+/// Reusable linear persistent IRRd `!!` TCP session for pipelining multiple `!` commands
+/// over a single TCP connection with cumulative monotonic deadlines and OOM caps.
+pub linear struct IrrSession {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv rx: std.bytes.Bytes,
+    priv options: ExchangeOptions,
+    priv broken: bool = false,
+}
+
+/// Opens a TCP connection to `server` and enters IRRd persistent mode (`!!\n`).
+pub fn IrrSession.connect(
+    server: Server,
+    options: ExchangeOptions,
+) -> IrrSession needs { std.sys.Net, std.sys.Poll, std.sys.Dns } fails { Error } {
+    validate_server(server)?
+    let deadline_ns: u64 = std.u64.saturating_add(
+        std.perf.now_ns(),
+        options.timeout_ms.to_u64() * 1_000_000u64,
+    )
+    let addrs: Vec<std.sys.SocketAddr> = resolve_server_addrs(server)?
+    let (fd, poller): (std.os.Fd, std.sys.Poller) = connect_tcp_deadline(addrs.view_of(), deadline_ns)?
+    let send_res = try send_all_deadline(fd, mut poller, b"!!\n", deadline_ns)
+    if send_res is .Err(e) {
+        close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    IrrSession { fd, poller, rx: std.bytes.Bytes.new(), options, broken: false }
+}
+
+/// Sends one IRRd `!` command on the persistent session and reads its framed [[IrrFrame]] reply.
+pub fn IrrSession.command(
+    mut s: IrrSession,
+    cmd: str,
+) -> IrrFrame needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if s.broken { fail .ConnectionClosed }
+    validate_query(cmd)?
+    if !cmd.starts_with("!") || cmd == "!!" {
+        fail .InvalidQuery { detail: "IRRd persistent session command must start with '!' (and not '!!')" }
+    }
+    let deadline_ns: u64 = std.u64.saturating_add(
+        std.perf.now_ns(),
+        s.options.timeout_ms.to_u64() * 1_000_000u64,
+    )
+    let res: Result<IrrFrame, Error> = try {
+        let wire: str = "${cmd}\n"
+        send_all_deadline(s.fd, mut s.poller, wire, deadline_ns)?
+
+        // Max frame overhead (`A<20 digits>\r\n` + `\r\nC\r\n`) beyond payload cap.
+        let max_buf: u64 = std.u64.saturating_add(s.options.max_response_bytes, 64u64)
+        loop {
+            if !s.rx.is_empty() {
+                let parsed = try parse_irrd_frame(s.rx.view_of(), s.options.max_response_bytes)
+                match move parsed {
+                    .Ok((frame, consumed)) => {
+                        s.rx.consume(consumed)
+                        break move frame
+                    },
+                    .Err(.Truncated) => (),
+                    .Err(e) => fail e,
+                }
+            }
+            if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+            if s.rx.len() >= max_buf {
+                fail .ResponseTooLarge { limit: s.options.max_response_bytes }
+            }
+            let avail: u64 = max_buf - s.rx.len()
+            let want: u64 = if avail < 16_384u64 { avail } else { 16_384u64 }
+            let r = try std.sys.Net.recv_upto(s.fd, mut s.rx, want)
+            match r {
+                .Ok(0u64) => fail .ConnectionClosed,
+                .Ok(_) => (),
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    if !wait_poller_deadline(mut s.poller, deadline_ns)? { fail .Timeout }
+                },
+                .Err(std.sys.IoError { kind, .. }) => fail .Io { kind },
+            }
+        }
+    }
+    match move res {
+        .Ok(frame) => move frame,
+        .Err(e) => {
+            s.broken = true
+            fail e
+        },
+    }
+}
+
+/// Sets the active IRR source filter on the persistent session (`!s<sources>`).
+pub fn IrrSession.set_sources(
+    mut s: IrrSession,
+    sources: [str],
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if s.broken { fail .ConnectionClosed }
+    let cmd: str = irrd_cmd_set_sources(sources)?
+    let frame: IrrFrame = s.command(cmd)?
+    match frame {
+        .OkEmpty | .Data(_) => (),
+        .NotFound => fail .IrrProtocol { detail: "IRRd sources not found" },
+        .KeyError(msg) => fail .IrrProtocol { detail: "IRRd sources error: ${msg}" },
+        .Failed(msg) => fail .IrrProtocol { detail: "IRRd sources error: ${msg}" },
+    }
+}
+
+/// Queries IPv4 routes for `asn` (`!gAS<asn>`) on the persistent session.
+pub fn IrrSession.query_routes_v4(
+    mut s: IrrSession,
+    asn: u32,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if s.broken { fail .ConnectionClosed }
+    let frame: IrrFrame = s.command(irrd_cmd_routes_v4(asn))?
+    decode_irrd_list_frame(frame)?
+}
+
+/// Queries IPv6 routes for `asn` (`!6AS<asn>`) on the persistent session.
+pub fn IrrSession.query_routes_v6(
+    mut s: IrrSession,
+    asn: u32,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if s.broken { fail .ConnectionClosed }
+    let frame: IrrFrame = s.command(irrd_cmd_routes_v6(asn))?
+    decode_irrd_list_frame(frame)?
+}
+
+/// Expands an AS-set (`!i<set_name>[,1]`) on the persistent session.
+pub fn IrrSession.expand_as_set(
+    mut s: IrrSession,
+    set_name: str,
+    mode: ExpansionMode,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if s.broken { fail .ConnectionClosed }
+    let cmd: str = irrd_cmd_expand_as_set(set_name, mode)?
+    let frame: IrrFrame = s.command(cmd)?
+    decode_irrd_list_frame(frame)?
+}
+
+/// Sends `q\n` best-effort (unless the session is broken) and closes the TCP socket and poller.
+pub fn IrrSession.close(move s: IrrSession) needs { std.sys.Net, std.sys.Poll } {
+    let IrrSession { fd, poller, broken, .. } = move s
+    if !broken {
+        let deadline_ns: u64 = std.u64.saturating_add(std.perf.now_ns(), 500_000_000u64)
+        match (try send_all_deadline(fd, mut poller, b"q\n", deadline_ns)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}

@@ -1,0 +1,1552 @@
+/// Unit, mock-transport, HTTP-stub, live loopback TCP, and adversarial security tests for `net.whois`.
+namespace net.whois
+
+// ---------------------------------------------------------------------------
+// 1. WHOIS Query Sanitization, Referral Parsing & Field Extraction
+// ---------------------------------------------------------------------------
+
+test "whois query and server validation reject crlf, nul, control bytes, and invalid endpoints" {
+    validate_query("example.com")?
+    validate_query("192.0.2.1")?
+    validate_query("n + 2001:db8::1")?
+    validate_query("-T route,route6 -i origin AS64512")?
+
+    assert (try validate_query("")) is .Err(.InvalidQuery { .. })
+    assert (try validate_query("   ")) is .Err(.InvalidQuery { .. })
+    assert (try validate_query("example.com\r\ninjected")) is .Err(.InvalidQuery { .. })
+    assert (try validate_query("example.com\ninjected")) is .Err(.InvalidQuery { .. })
+    assert (try validate_query("example.com\rinjected")) is .Err(.InvalidQuery { .. })
+    assert (try validate_query("example.com\x00evil")) is .Err(.InvalidQuery { .. })
+    assert (try validate_query("example.com\x1b[31m")) is .Err(.InvalidQuery { .. })
+
+    validate_server(Server.iana())?
+    validate_server(Server.with_port("127.0.0.1", 4321))?
+    validate_server(Server.with_port("::1", 43))?
+    assert (try validate_server(Server.with_port("whois.iana.org", 0))) is .Err(.InvalidServer { .. })
+    assert (try validate_server(Server.new(""))) is .Err(.InvalidServer { .. })
+    assert (try validate_server(Server.new("whois.iana.org/path"))) is .Err(.InvalidServer { .. })
+    assert (try validate_server(Server.new("whois.iana.org:43"))) is .Err(.InvalidServer { .. })
+    assert (try validate_server(Server.new("whois.iana.org\r\n"))) is .Err(.InvalidServer { .. })
+}
+
+test "whois referral parser handles standard headers, schemes, ports, ipv6, and ignores non-whois" {
+    assert parse_referral_target("whois.verisign-grs.com") == .Some(Server.new("whois.verisign-grs.com"))
+    assert parse_referral_target("WHOIS.ARIN.NET.:4321") == .Some(Server.with_port("whois.arin.net", 4321))
+    assert parse_referral_target("whois://whois.ripe.net:4321/ignored") == .Some(Server.with_port("whois.ripe.net", 4321))
+    assert parse_referral_target("WHOIS://whois.apnic.net") == .Some(Server.new("whois.apnic.net"))
+    assert parse_referral_target("whois://127.0.0.1:4343") == .Some(Server.with_port("127.0.0.1", 4343))
+    assert parse_referral_target("whois://[::1]:4343") == .Some(Server.with_port("::1", 4343))
+
+    // Non-WHOIS schemes, empty values, and malformed targets must be ignored.
+    assert parse_referral_target("") is .None
+    assert parse_referral_target("   ") is .None
+    assert parse_referral_target("rwhois://rwhois.isp.example:4321") is .None
+    assert parse_referral_target("http://whois.example.com") is .None
+    assert parse_referral_target("https://rdap.arin.net/registry/") is .None
+    assert parse_referral_target("whois://user@whois.example.com") is .None
+    assert parse_referral_target("whois://whois.example.com:99999") is .None
+    assert parse_referral_target("whois://whois.example.com:0") is .None
+
+    let mixed: str = """
+% IANA WHOIS server
+ReferralServer: rwhois://rwhois.ignored.example:4321
+Registrar WHOIS Server: http://ignored.example
+refer:        whois.nic.io.
+"""
+    assert extract_referral(mixed) == .Some(Server.new("whois.nic.io"))
+}
+
+test "whois structured field parser extracts domain, rir ip, and irr route fields" {
+    let domain_raw: str = """
+% WHOIS response
+Domain Name: EXAMPLE.COM
+Registrar: Example Registrar LLC
+Creation Date: 1995-08-14T04:00:00Z
+Updated Date: 2025-08-14T07:01:31Z
+Registry Expiry Date: 2026-08-13T04:00:00Z
+Domain Status: clientDeleteProhibited https://icann.org/epp#clientDeleteProhibited
+Domain Status: clientTransferProhibited https://icann.org/epp#clientTransferProhibited
+Name Server: A.IANA-SERVERS.NET
+Name Server: B.IANA-SERVERS.NET
+>>> Last update of whois database: 2026-01-01T00:00:00Z <<<
+"""
+    let dp: ParsedFields = parse_fields(domain_raw)
+    assert dp.registrar == .Some("Example Registrar LLC")
+    assert dp.creation_date == .Some("1995-08-14T04:00:00Z")
+    assert dp.updated_date == .Some("2025-08-14T07:01:31Z")
+    assert dp.expiry_date == .Some("2026-08-13T04:00:00Z")
+    assert dp.name_servers == ["A.IANA-SERVERS.NET", "B.IANA-SERVERS.NET"]
+    assert dp.domain_status.len() == 2
+    assert dp.first("domain name") == .Some("EXAMPLE.COM")
+    assert dp.all("name server").len() == 2
+
+    let arin_raw: str = """
+NetRange:       192.0.2.0 - 192.0.2.255
+CIDR:           192.0.2.0/24, 198.51.100.0/24
+NetName:        TEST-NET-1
+OriginAS:       AS64512, AS64513
+OrgName:        Example ISP München
+Country:        US
+route:          192.0.2.0/24
+origin:         AS64512
+"""
+    let ap: ParsedFields = parse_fields(arin_raw)
+    assert ap.net_range == .Some("192.0.2.0 - 192.0.2.255")
+    assert ap.cidrs == ["192.0.2.0/24", "198.51.100.0/24"]
+    assert ap.net_name == .Some("TEST-NET-1")
+    assert ap.origin_as == ["AS64512", "AS64513"]
+    assert ap.org_name == .Some("Example ISP München")
+    assert ap.country == .Some("US")
+    assert ap.routes == ["192.0.2.0/24"]
+    assert ap.origins == ["AS64512"]
+}
+
+// ---------------------------------------------------------------------------
+// 2. WHOIS Referral Chasing, Loops, Caps & Direct Mode via `Transport.Mock`
+// ---------------------------------------------------------------------------
+
+test "whois client chases multi-hop referrals, handles self-referral, loops, and caps" {
+    let st = std.sync.Shared.new_mutex<MockState>(MockState.new())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let verisign: Server = Server.new("whois.verisign-grs.com")
+    let registrar: Server = Server.new("whois.registrar.example")
+    let loop_a: Server = Server.new("a.whois.example")
+    let loop_b: Server = Server.new("b.whois.example")
+    let hop_c: Server = Server.new("c.whois.example")
+
+    std.sync.Shared.with_mutex(st, { mut m =>
+        m.on_server_query(Server.iana(), "example.com", "refer:        whois.verisign-grs.com\n")
+        m.on_server_query(
+            verisign,
+            "example.com",
+            "Domain Name: EXAMPLE.COM\nRegistrar WHOIS Server: whois.registrar.example\n",
+        )
+        // Authoritative registrar repeats its own server name — must stop cleanly, not loop.
+        m.on_server_query(
+            registrar,
+            "example.com",
+            "Domain Name: EXAMPLE.COM\nRegistrar: Example Registrar\nRegistrar WHOIS Server: whois.registrar.example\nCountry: US\n",
+        )
+        m.on_server(loop_a, "Whois Server: b.whois.example\n")
+        m.on_server(loop_b, "ReferralServer: whois://a.whois.example:43\n")
+        m.on_server(hop_c, "refer: whois.registrar.example\n")
+    })
+
+    provide { Transport.Mock(st) } {
+        let resp: Response = query("example.com")?
+        assert resp.hops.len() == 3
+        assert resp.server == registrar
+        assert resp.parsed.registrar == .Some("Example Registrar")
+        assert resp.parsed.country == .Some("US")
+
+        // Direct policy stops at hop 1.
+        let direct_cli: Client = Client.with_config(Config { referrals: .Direct })
+        let direct_resp: Response = direct_cli.query("example.com")?
+        assert direct_resp.hops.len() == 1
+        assert direct_resp.server == Server.iana()
+
+        // Cycle A -> B -> A fails ReferralLoop.
+        let loop_res = try query_server(loop_a, "loop.example")
+        assert loop_res is .Err(.ReferralLoop { server: Server { host: "a.whois.example", port: 43 } })
+
+        // Exceeding max_referrals fails TooManyReferrals.
+        let capped_cli: Client = Client.with_config(Config { max_referrals: 1 })
+        let cap_res = try capped_cli.query("example.com")
+        assert cap_res is .Err(.TooManyReferrals { limit: 1 })
+
+        // Oversized response fails ResponseTooLarge.
+        let tiny_cli: Client = Client.with_config(Config { max_response_bytes: 10 })
+        let big_res = try tiny_cli.query_server(registrar, "example.com")
+        assert big_res is .Err(.ResponseTooLarge { limit: 10 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Live Loopback TCP WHOIS Tests (Referral Chasing, DNS.Memory, Cap, Timeout)
+// ---------------------------------------------------------------------------
+
+priv fn serve_one_whois(listener: std.os.Fd, reply: str) -> str needs { std.sys.Net } fails { Error } {
+    let fd: std.os.Fd = std.sys.Net.accept(listener) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    defer std.sys.Net.close_quiet(move fd)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let _ = std.sys.Net.recv_upto(fd, mut rx, 256) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    let wire: Vec<u8> = std.bytes.of_str(reply)
+    std.sys.Net.send(fd, wire.view_of()) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    std.text.from_utf8_lossy(rx.view_of())
+}
+
+priv fn serve_stall_whois(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { Error } {
+    let fd: std.os.Fd = std.sys.Net.accept(listener) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    defer std.sys.Net.close_quiet(move fd)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    // Drain the query and then wait until the client times out and closes the TCP connection.
+    loop {
+        rx.clear()
+        let n: u64 = std.sys.Net.recv_upto(fd, mut rx, 64) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+        if n == 0u64 { break }
+    }
+    true
+}
+
+test "live tcp loopback executes multi-hop referral, dns resolution, response cap, and timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Dns.Memory } {
+            // 1. Two-hop live TCP referral with Dns.Memory resolution on hop 1.
+            let l1: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l1)
+            let p1: u16 = std.sys.Net.local_port(l1)?
+
+            let l2: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l2)
+            let p2: u16 = std.sys.Net.local_port(l2)?
+
+            std.sys.DnsTable.set("whois.loopback.test", ["127.0.0.1"])
+            let reply1: str = "ReferralServer: whois://127.0.0.1:${p2}\r\n"
+            let reply2: str = "NetName: LOOPBACK-NET\r\nCIDR: 203.0.113.0/24\r\nCountry: AU\r\n"
+
+            provide { Transport.Live } {
+                let loopback_cli: Client = Client.with_config(Config {
+                    referral_scope: .AllowPrivate,
+                    referral_ports: .AnyPort,
+                })
+                let ok: bool = scope {
+                    let s1 = fork { serve_one_whois(l1, reply1)? }
+                    let s2 = fork { serve_one_whois(l2, reply2)? }
+                    let cli_res = try loopback_cli.query_server(Server.with_port("whois.loopback.test", p1), "203.0.113.42")
+                    let j1 = s1.join()
+                    let j2 = s2.join()
+                    let q1: str = j1?
+                    let q2: str = j2?
+                    let resp: Response = cli_res?
+                    assert q1 == "203.0.113.42\r\n"
+                    assert q2 == "203.0.113.42\r\n"
+                    assert resp.hops.len() == 2
+                    assert resp.parsed.net_name == .Some("LOOPBACK-NET")
+                    assert resp.parsed.cidrs == ["203.0.113.0/24"]
+                    assert resp.parsed.country == .Some("AU")
+                    true
+                }
+                assert ok
+
+                // 2. Response byte cap enforced on live TCP stream (exact cap passes; cap + 1 fails).
+                let l_cap: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move l_cap)
+                let p_cap: u16 = std.sys.Net.local_port(l_cap)?
+                let payload_20: str = "01234567890123456789"
+                let cap_ok: bool = scope {
+                    let srv_exact = fork { serve_one_whois(l_cap, payload_20)? }
+                    let exact_cli: Client = Client.with_config(Config { max_response_bytes: 20, referrals: .Direct })
+                    let r_exact = try exact_cli.query_server(Server.with_port("127.0.0.1", p_cap), "cap-ok")
+                    let _ = srv_exact.join()?
+                    let exact_resp: Response = r_exact?
+                    assert exact_resp.raw == payload_20
+
+                    let srv_over = fork { serve_one_whois(l_cap, "01234567890123456789X")? }
+                    let r_over = try exact_cli.query_server(Server.with_port("127.0.0.1", p_cap), "cap-over")
+                    let _ = srv_over.join()?
+                    assert r_over is .Err(.ResponseTooLarge { limit: 20 })
+                    true
+                }
+                assert cap_ok
+
+                // 3. Cumulative timeout triggers cleanly against a stalling server.
+                let l_stall: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move l_stall)
+                let p_stall: u16 = std.sys.Net.local_port(l_stall)?
+                let timeout_ok: bool = scope {
+                    let srv = fork { serve_stall_whois(l_stall)? }
+                    let fast_cli: Client = Client.with_config(Config { timeout_ms: 80, referrals: .Direct })
+                    let res = try fast_cli.query_server(Server.with_port("127.0.0.1", p_stall), "slow.example")
+                    let _ = srv.join()?
+                    assert res is .Err(.Timeout)
+                    true
+                }
+                assert timeout_ok
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. RFC 9224 IANA Bootstrap Registry Parser & Longest-Match Resolver
+// ---------------------------------------------------------------------------
+
+test "iana bootstrap resolves ipv4, ipv6, asn ranges, dns suffixes, and enforces scheme policy" {
+    let ipv4_json: str = """
+{
+  "version": "1.0",
+  "publication": "2026-01-01T00:00:00Z",
+  "description": "RDAP bootstrap file for IPv4",
+  "services": [
+    [["192.0.0.0/8"], ["http://rdap.ripe.net/", "https://rdap.ripe.net/"]],
+    [["192.0.2.0/24"], ["https://rdap.arin.net/registry/"]],
+    [["198.51.100.0/24"], ["http://legacy.rdap.example/", "ftp://ignored.example/"]]
+  ]
+}
+"""
+    let ipv6_json: str = """
+{
+  "version": "1.0",
+  "services": [
+    [["2001:db8::/32"], ["https://rdap.apnic.net/"]],
+    [["2001:db8:abcd::/48"], ["https://rdap.lacnic.net/rdap/"]]
+  ]
+}
+"""
+    let asn_json: str = """
+{
+  "version": "1.0",
+  "services": [
+    [["1-65535"], ["https://rdap.arin.net/registry/"]],
+    [["64512-65534", "13335"], ["https://rdap.special.example/"]]
+  ]
+}
+"""
+    let dns_json: str = """
+{
+  "version": "1.0",
+  "services": [
+    [["com", "net"], ["https://rdap.verisign.com/com/v1/"]],
+    [["de"], ["https://rdap.denic.de/"]],
+    [["uk"], ["https://rdap.nominet.uk/uk/"]],
+    [["co.uk"], ["https://rdap.nominet.uk/co.uk/"]]
+  ]
+}
+"""
+
+    let table: BootstrapTable = BootstrapTable.new()
+    table.load_ipv4_json(ipv4_json)?
+    table.load_ipv6_json(ipv6_json)?
+    table.load_asn_json(asn_json)?
+    table.load_dns_json(dns_json)?
+
+    assert table.ipv4_meta is .Some(BootstrapMeta { version: "1.0", .. })
+
+    // IPv4 longest-prefix match (/24 beats /8) and HTTPS-only filtering.
+    assert table.lookup_ipv4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 42]))
+        == .Some(["https://rdap.arin.net/registry/"])
+    assert table.lookup_ipv4(std.sys.Ipv4Addr.from_octets([192, 9, 1, 1]))
+        == .Some(["https://rdap.ripe.net/"])
+    // IPv4-mapped IPv6 canonicalizes to IPv4.
+    let mapped_v6: std.sys.IpAddr = std.sys.IpAddr.parse("::ffff:192.0.2.42")?
+    assert table.lookup_ip(mapped_v6) == .Some(["https://rdap.arin.net/registry/"])
+    // HTTP-only entry blocked under default HttpsOnly, allowed under AllowHttpFallback.
+    assert table.lookup_ipv4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 7])) is .None
+    assert table.lookup_ipv4_with(std.sys.Ipv4Addr.from_octets([198, 51, 100, 7]), .AllowHttpFallback)
+        == .Some(["http://legacy.rdap.example/"])
+    // HTTPS always ordered before HTTP under AllowHttpFallback.
+    assert table.lookup_ipv4_with(std.sys.Ipv4Addr.from_octets([192, 9, 1, 1]), .AllowHttpFallback)
+        == .Some(["https://rdap.ripe.net/", "http://rdap.ripe.net/"])
+
+    // IPv6 longest-prefix match (/48 beats /32).
+    assert table.lookup_ipv6(std.sys.Ipv6Addr.parse("2001:db8:abcd::1")?)
+        == .Some(["https://rdap.lacnic.net/rdap/"])
+    assert table.lookup_ipv6(std.sys.Ipv6Addr.parse("2001:db8:1234::1")?)
+        == .Some(["https://rdap.apnic.net/"])
+
+    // ASN single & narrowest range preference.
+    assert table.lookup_asn(13335) == .Some(["https://rdap.special.example/"])
+    assert table.lookup_asn(64512) == .Some(["https://rdap.special.example/"])
+    assert table.lookup_asn(3356) == .Some(["https://rdap.arin.net/registry/"])
+    assert table.lookup_asn(400_000) is .None
+
+    // DNS case-insensitive, trailing-dot normalized, longest-label suffix match (`co.uk` beats `uk`).
+    assert table.lookup_domain("WWW.BBC.CO.UK.") == .Some(["https://rdap.nominet.uk/co.uk/"])
+    assert table.lookup_domain("example.uk") == .Some(["https://rdap.nominet.uk/uk/"])
+    assert table.lookup_domain("EXAMPLE.COM.") == .Some(["https://rdap.verisign.com/com/v1/"])
+    assert table.lookup_domain("münchen.de.") == .Some(["https://rdap.denic.de/"])
+    assert table.lookup_domain("unknown.invalid") is .None
+
+    // Reject inverted or malformed ASN ranges.
+    assert (try parse_asn_range("65534-64512")) is .Err(.BadBootstrap { .. })
+    assert (try parse_asn_range("-100")) is .Err(.BadBootstrap { .. })
+    assert (try parse_asn_range("100-")) is .Err(.BadBootstrap { .. })
+    assert (try parse_asn_range("abc")) is .Err(.BadBootstrap { .. })
+    assert (try BootstrapTable.from_asn_json("{\"version\":\"1.0\",\"services\":[[[\"200-100\"],[\"https://a/\"]]]}"))
+        is .Err(.BadBootstrap { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 5. RFC 9082 URL Builder & RFC 9083 RDAP JSON Parser (Including Depth Cap)
+// ---------------------------------------------------------------------------
+
+test "rdap url builder constructs valid paths and rejects traversal and injection" {
+    let base: str = "https://rdap.arin.net/registry/"
+    assert build_rdap_url(base, .Ip(std.sys.IpAddr.parse("192.0.2.1")?))?
+        == "https://rdap.arin.net/registry/ip/192.0.2.1"
+    assert build_rdap_url(base, .Ip(std.sys.IpAddr.parse("2001:db8::1")?))?
+        == "https://rdap.arin.net/registry/ip/2001:db8::1"
+    assert build_rdap_url(base, .Prefix(net.prefix.IpPrefix.parse("2001:db8::/32")?))?
+        == "https://rdap.arin.net/registry/ip/2001:db8::/32"
+    assert build_rdap_url(base, .Autnum(64512))?
+        == "https://rdap.arin.net/registry/autnum/64512"
+    assert build_rdap_url(base, .Domain("EXAMPLE.COM."))?
+        == "https://rdap.arin.net/registry/domain/example.com"
+    assert build_rdap_url(base, .Domain("münchen.de."))?
+        == "https://rdap.arin.net/registry/domain/xn--mnchen-3ya.de"
+    assert build_rdap_url(base, .Entity("ORG+1"))?
+        == "https://rdap.arin.net/registry/entity/ORG%2B1"
+    assert build_rdap_url(base, .Nameserver("NS1.EXAMPLE.COM."))?
+        == "https://rdap.arin.net/registry/nameserver/ns1.example.com"
+
+    // Traversal, query/fragment injection, whitespace, and control chars must be rejected.
+    assert (try build_rdap_url(base, .Entity(".."))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url(base, .Entity("../secret"))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url(base, .Domain("a..b.com"))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url(base, .Entity("a/b"))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url(base, .Entity("a?admin=1"))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url(base, .Entity("a#frag"))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url(base, .Entity("bad handle"))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url(base, .Entity("bad\r\nhandle"))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url("ftp://rdap.example/", .Autnum(1))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url("https://rdap.example/?q=1", .Autnum(1))) is .Err(.InvalidUrl { .. })
+}
+
+test "rdap json parser decodes ip network, autnum, domain, vcard, secureDNS, errors, and enforces entity depth" {
+    let ip_json: str = """
+{
+  "rdapConformance": ["rdap_level_0", "cidr0"],
+  "objectClassName": "ip network",
+  "handle": "NET-192-0-2-0-1",
+  "name": "TEST-NET-1",
+  "type": "DIRECT ALLOCATION",
+  "country": "US",
+  "startAddress": "192.0.2.0",
+  "endAddress": "192.0.2.255",
+  "ipVersion": "v4",
+  "cidr0_cidrs": [{"v4prefix": "192.0.2.0", "length": 24}],
+  "status": ["active"],
+  "port43": "whois.arin.net",
+  "events": [
+    {"eventAction": "registration", "eventDate": "2010-01-01T00:00:00Z", "eventActor": "ARIN"}
+  ],
+  "links": [
+    {"rel": "self", "href": "https://rdap.arin.net/registry/ip/192.0.2.0", "type": "application/rdap+json"}
+  ],
+  "notices": [
+    {"title": "Terms of Service", "description": ["Line 1", "Line 2"]}
+  ],
+  "entities": [
+    {
+      "objectClassName": "entity",
+      "handle": "EXAMP-ORG",
+      "roles": ["registrant"],
+      "vcardArray": [
+        "vcard",
+        [
+          ["version", {}, "text", "4.0"],
+          ["kind", {}, "text", "org"],
+          ["fn", {}, "text", "Example Networks Inc."],
+          ["org", {}, "text", "Example Networks"],
+          ["email", {}, "text", "noc@example.net"],
+          ["tel", {"type": ["work", "voice"]}, "uri", "tel:+1-555-0100"],
+          ["adr", {"label": "100 Backbone Way\\nAustin, TX 78701"}, "text", ["", "", "", "", "", "", ""]]
+        ]
+      ],
+      "entities": [
+        {
+          "objectClassName": "entity",
+          "handle": "ABUSE-1",
+          "roles": ["abuse"],
+          "vcardArray": [
+            "vcard",
+            [
+              ["fn", {}, "text", "Abuse Desk"],
+              ["email", {}, "text", "abuse@example.net"],
+              ["adr", {}, "text", ["", "", "200 Ops Blvd", "Austin", "TX", "78701", "US"]]
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}
+"""
+    let net_obj: RdapObject = parse_rdap_object(ip_json)?
+    assert net_obj.object_class_name == "ip network"
+    assert net_obj.handle == .Some("NET-192-0-2-0-1")
+    assert net_obj.country == .Some("US")
+    assert net_obj.ip_version == .Some("v4")
+    assert net_obj.cidrs.len() == 1 && net_obj.cidrs[0].to_cidr_str() == "192.0.2.0/24"
+    assert net_obj.events.len() == 1 && net_obj.events[0].event_action == "registration"
+    assert net_obj.links.len() == 1 && net_obj.links[0].rel == .Some("self")
+    assert net_obj.notices.len() == 1 && net_obj.notices[0].description.len() == 2
+    assert net_obj.port43 == .Some("whois.arin.net")
+    assert net_obj.entities.len() == 1
+    let org_ent: RdapEntity = net_obj.entities[0]
+    assert org_ent.handle == .Some("EXAMP-ORG")
+    assert org_ent.roles == ["registrant"]
+    let .Some(vc) = org_ent.vcard else { assert false; return }
+    assert vc.kind == .Some("org")
+    assert vc.fn_name == .Some("Example Networks Inc.")
+    assert vc.org == .Some("Example Networks")
+    assert vc.email == ["noc@example.net"]
+    assert vc.tel == ["tel:+1-555-0100"]
+    assert vc.adr == ["100 Backbone Way\nAustin, TX 78701"]
+    assert org_ent.entities.len() == 1
+    let .Some(sub_vc) = org_ent.entities[0].vcard else { assert false; return }
+    assert sub_vc.email == ["abuse@example.net"]
+    assert sub_vc.adr == ["200 Ops Blvd, Austin, TX, 78701, US"]
+
+    // Domain with nameservers and secureDNS.
+    let domain_json: str = """
+{
+  "objectClassName": "domain",
+  "ldhName": "example.com",
+  "unicodeName": "example.com",
+  "status": ["client transfer prohibited"],
+  "nameservers": [
+    {
+      "objectClassName": "nameserver",
+      "ldhName": "a.iana-servers.net",
+      "ipAddresses": {"v4": ["199.43.135.53"], "v6": ["2001:500:8f::53"]}
+    }
+  ],
+  "secureDNS": {
+    "zoneSigned": true,
+    "delegationSigned": true,
+    "maxSigLife": 604800,
+    "dsData": [
+      {"keyTag": 370, "algorithm": 13, "digestType": 2, "digest": "BE74359954660069D5C63D200C39F5603827D7DD"}
+    ]
+  }
+}
+"""
+    let dom_obj: RdapObject = parse_rdap_object(domain_json)?
+    assert dom_obj.object_class_name == "domain"
+    assert dom_obj.nameservers.len() == 1
+    assert dom_obj.nameservers[0].ip_v4 == ["199.43.135.53"]
+    assert dom_obj.nameservers[0].ip_v6 == ["2001:500:8f::53"]
+    let .Some(sdns) = dom_obj.secure_dns else { assert false; return }
+    assert sdns.delegation_signed == .Some(true)
+    assert sdns.ds_data.len() == 1 && sdns.ds_data[0].key_tag == 370u16
+
+    // Top-level nameserver object.
+    let ns_obj: RdapObject = parse_rdap_object(
+        "{\"objectClassName\":\"nameserver\",\"ldhName\":\"ns1.example.com\",\"ipAddresses\":{\"v4\":[\"192.0.2.53\"],\"v6\":[\"2001:db8::53\"]}}",
+    )?
+    assert ns_obj.object_class_name == "nameserver"
+    assert ns_obj.ip_addresses_v4 == ["192.0.2.53"]
+    assert ns_obj.ip_addresses_v6 == ["2001:db8::53"]
+
+    // RDAP error payload parsing.
+    let err_obj: RdapError = parse_rdap_error(
+        "{\"errorCode\":404,\"title\":\"Not Found\",\"description\":[\"No match for object\"],\"lang\":\"en\"}",
+    )?
+    assert err_obj.error_code == 404u16 && err_obj.title == .Some("Not Found")
+    assert err_obj.description == ["No match for object"]
+
+    // Bounded nested entity depth prevents stack-overflow DoS.
+    let nested_4: str = "{\"objectClassName\":\"domain\",\"entities\":[{\"entities\":[{\"entities\":[{\"entities\":[{\"handle\":\"DEEP\"}]}]}]}]}"
+    let ok_depth = try parse_rdap_object_with_depth(nested_4, 4)
+    assert ok_depth is .Ok(_)
+    let too_deep = try parse_rdap_object_with_depth(nested_4, 2)
+    assert too_deep is .Err(.EntityDepthExceeded { max_depth: 2 })
+}
+
+// ---------------------------------------------------------------------------
+// 6. RDAP Client over `http.Client.Stub` (Bootstrap, Redirects, Loops, Errors)
+// ---------------------------------------------------------------------------
+
+test "rdap client uses bootstrap, sends accept header, follows redirects, blocks loops/downgrades, handles errors" {
+    let table: BootstrapTable = BootstrapTable.new()
+    table.load_ipv4_json("{\"version\":\"1.0\",\"services\":[[[\"192.0.2.0/24\"],[\"https://rdap.arin.net/registry/\"]]]}")?
+    table.load_asn_json("{\"version\":\"1.0\",\"services\":[[[\"64512-65534\"],[\"https://rdap.arin.net/registry/\"]]]}")?
+    table.load_dns_json("{\"version\":\"1.0\",\"services\":[[[\"com\"],[\"https://rdap.verisign.com/com/v1/\"]]]}")?
+
+    let client: RdapClient = RdapClient.with_config(
+        move table,
+        RdapConfig { max_redirects: 2, default_base_url: .Some("https://rdap.arin.net/registry/") },
+    )
+
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // 1. IP lookup with 301 redirect -> relative Location -> 200 OK.
+        let redir_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        redir_hdrs.set("Location", "/registry/ip/192.0.2.0")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.arin.net/registry/ip/192.0.2.9" },
+            301,
+            move redir_hdrs,
+            [],
+        ))
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.arin.net/registry/ip/192.0.2.0" },
+            200,
+            "{\"objectClassName\":\"ip network\",\"handle\":\"NET-192-0-2-0\",\"startAddress\":\"192.0.2.0\",\"endAddress\":\"192.0.2.255\"}",
+        )
+        let ip_obj: RdapObject = client.lookup_ip(std.sys.IpAddr.parse("192.0.2.9")?)?
+        assert ip_obj.handle == .Some("NET-192-0-2-0")
+
+        // 2. ASN lookup.
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.arin.net/registry/autnum/64512" },
+            200,
+            "{\"objectClassName\":\"autnum\",\"handle\":\"AS64512\",\"startAutnum\":64512,\"endAutnum\":64512,\"name\":\"ISP-TEST\"}",
+        )
+        let asn_obj: RdapObject = client.lookup_asn(64512)?
+        assert asn_obj.start_autnum == .Some(64512u32) && asn_obj.name == .Some("ISP-TEST")
+
+        // 3. Domain lookup + Entity lookup.
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.verisign.com/com/v1/domain/example.com" },
+            200,
+            "{\"objectClassName\":\"domain\",\"ldhName\":\"EXAMPLE.COM\"}",
+        )
+        let dom_obj: RdapObject = client.lookup_domain("EXAMPLE.COM.")?
+        assert dom_obj.ldh_name == .Some("EXAMPLE.COM")
+
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.arin.net/registry/entity/ARIN-HN-1" },
+            200,
+            "{\"objectClassName\":\"entity\",\"handle\":\"ARIN-HN-1\"}",
+        )
+        let ent_obj: RdapObject = client.lookup_entity("ARIN-HN-1")?
+        assert ent_obj.handle == .Some("ARIN-HN-1")
+
+        // Verify Accept header on outbound RDAP requests.
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 5
+        assert reqs[0].headers.get("Accept") == .Some(RDAP_ACCEPT_HEADER)
+
+        // 4. Redirect loop detection (A -> B -> A).
+        http.ClientStubCtrl.clear_routes()
+        let h_a: http.ClientHeaders = http.ClientHeaders.new()
+        h_a.set("Location", "https://rdap.loop.example/b")?
+        let h_b: http.ClientHeaders = http.ClientHeaders.new()
+        h_b.set("Location", "https://rdap.loop.example/a")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.loop.example/a" }, 302, move h_a, [],
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.loop.example/b" }, 302, move h_b, [],
+        ))
+        assert (try client.fetch_url("https://rdap.loop.example/a")) is .Err(.RedirectLoop { .. })
+
+        // 5. HTTPS -> HTTP downgrade redirect rejected under HttpsOnly.
+        let h_down: http.ClientHeaders = http.ClientHeaders.new()
+        h_down.set("Location", "http://evil.example/ip/192.0.2.1")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.downgrade.example/start" }, 307, move h_down, [],
+        ))
+        assert (try client.fetch_url("https://rdap.downgrade.example/start")) is .Err(.InvalidUrl { .. })
+
+        // 6. Max redirect limit exceeded.
+        let h1: http.ClientHeaders = http.ClientHeaders.new()
+        h1.set("Location", "https://rdap.chain.example/2")?
+        let h2: http.ClientHeaders = http.ClientHeaders.new()
+        h2.set("Location", "https://rdap.chain.example/3")?
+        let h3: http.ClientHeaders = http.ClientHeaders.new()
+        h3.set("Location", "https://rdap.chain.example/4")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.chain.example/1" }, 308, move h1, [],
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.chain.example/2" }, 308, move h2, [],
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.chain.example/3" }, 308, move h3, [],
+        ))
+        assert (try client.fetch_url("https://rdap.chain.example/1")) is .Err(.TooManyRedirects { limit: 2 })
+
+        // 7. HTTP 404 (with RDAP error JSON) and HTTP 429 (with Retry-After).
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.arin.net/registry/autnum/64999" },
+            404,
+            "{\"errorCode\":404,\"title\":\"Not Found\",\"description\":[\"AS64999 not registered\"]}",
+        )
+        let r404 = try client.lookup_asn(64999)
+        match r404 {
+            .Err(e) => {
+                assert e.is_not_found()
+                assert e.http_status() == .Some(404u16)
+            },
+            .Ok(_) => assert false,
+        }
+
+        let h429: http.ClientHeaders = http.ClientHeaders.new()
+        h429.set("Retry-After", "45")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.arin.net/registry/autnum/65000" },
+            429,
+            move h429,
+            std.bytes.of_str("{\"errorCode\":429,\"title\":\"Rate Limited\"}"),
+        ))
+        let r429 = try client.lookup_asn(65000)
+        match r429 {
+            .Err(e) => {
+                assert e.is_rate_limited()
+                assert e is .RdapHttp { retry_after_secs: .Some(45), .. }
+            },
+            .Ok(_) => assert false,
+        }
+
+        // 8. HTTP 503 error and multi-candidate bootstrap transport fallback.
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.arin.net/registry/autnum/65001" },
+            503,
+            "{\"errorCode\":503,\"title\":\"Service Unavailable\"}",
+        )
+        let r503 = try client.lookup_asn(65001)
+        assert r503 is .Err(.RdapHttp { status: 503, .. })
+
+        let fb_table: BootstrapTable = BootstrapTable.from_asn_json(
+            "{\"version\":\"1.0\",\"services\":[[[\"65100\"],[\"https://primary.rdap.example/\",\"https://mirror.rdap.example/\"]]]}",
+        )?
+        let fb_client: RdapClient = RdapClient.new(move fb_table)
+        http.ClientStubCtrl.on_error(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://primary.rdap.example/autnum/65100" },
+            http.RequestError.Transport { detail: "connection refused" },
+        )
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://mirror.rdap.example/autnum/65100" },
+            200,
+            "{\"objectClassName\":\"autnum\",\"handle\":\"AS65100\",\"startAutnum\":65100,\"endAutnum\":65100}",
+        )
+        let fb_obj: RdapObject = fb_client.lookup_asn(65100)?
+        assert fb_obj.handle == .Some("AS65100")
+
+        // Nameserver lookup resolved through DNS bootstrap.
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.verisign.com/com/v1/nameserver/ns1.example.com" },
+            200,
+            "{\"objectClassName\":\"nameserver\",\"ldhName\":\"ns1.example.com\",\"ipAddresses\":{\"v4\":[\"192.0.2.53\"]}}",
+        )
+        let ns_res: RdapObject = client.lookup_nameserver("NS1.EXAMPLE.COM.")?
+        assert ns_res.ip_addresses_v4 == ["192.0.2.53"]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. RFC 2622 / RFC 4012 RPSL Parser, Typed Views & Serializer Round-Trip
+// ---------------------------------------------------------------------------
+
+test "rpsl parser handles multi-object streams, comments, continuations, utf8, typed views, and round-trip" {
+    let stream: str = """
+% This is the RIPE Database query service.
+% Information related to 'AS64512'
+
+# Full-line comment before object
+route:          192.0.2.0/24   # Customer prefix
+descr:          Core transit München
++
+                Pop 東京 edge
+origin:         AS64512
+member-of:      RS-CUST-A, RS-CUST-B
+holes:          192.0.2.128/25
+mnt-by:         MNT-EXAMPLE
+source:         RIPE
+
+route6:         2001:db8::/32
+origin:         AS64512
+source:         RIPE
+
+aut-num:        AS64512
+as-name:        EXAMPLE-AS
+import:         from AS2914 accept ANY
+export:         to AS2914 announce AS-EXAMPLE
+mp-import:      afi ipv6.unicast from AS2914 accept ANY
+mp-export:      afi ipv6.unicast to AS2914 announce AS-EXAMPLE
+org:            ORG-EX1-RIPE
+admin-c:        ADM1-RIPE
+tech-c:         TEC1-RIPE
+mnt-by:         MNT-EXAMPLE
+source:         RIPE
+
+as-set:         AS-EXAMPLE
+descr:          Example customer cone
+members:        AS64512, AS64513,
+                AS-DOWNSTREAM-1
+members:        AS64514
+mbrs-by-ref:    MNT-EXAMPLE
+source:         RADB
+
+route-set:      RS-EXAMPLE
+members:        192.0.2.0/24, 198.51.100.0/24
+mp-members:     2001:db8::/32, 2001:db8:1::/48
+source:         RADB
+
+inetnum:        192.0.2.0 - 192.0.2.255
+netname:        EXAMPLE-NET
+country:        DE
+status:         ASSIGNED PA
+source:         RIPE
+
+inet6num:       2001:db8::/32
+netname:        EXAMPLE-V6
+country:        DE
+source:         RIPE
+
+mntner:         MNT-EXAMPLE
+descr:          Example Maintainer
+auth:           SSO noc@example.net
+mnt-by:         MNT-EXAMPLE
+source:         RIPE
+
+organisation:   ORG-EX1-RIPE
+org-name:       Example Backbone GmbH
+org-type:       LIR
+e-mail:         noc@example.net
+abuse-c:        AB1-RIPE
+source:         RIPE
+
+person:         José Network
+nic-hdl:        JN1-RIPE
+phone:          +49 89 12345
+e-mail:         jose@example.net
+source:         RIPE
+
+role:           Example NOC
+nic-hdl:        NOC1-RIPE
+e-mail:         noc@example.net
+source:         RIPE
+
+peering-set:    PRNG-EXAMPLE
+peering:        AS64512 192.0.2.1
+source:         RIPE
+"""
+    let objs: Vec<RpslObject> = parse_rpsl_objects(stream)?
+    assert objs.len() == 12
+
+    match objs[0].to_typed() {
+        .Route(r) => {
+            assert r.family == .Ipv4
+            assert r.prefix == "192.0.2.0/24"
+            assert r.origin == "AS64512"
+            assert r.descr == ["Core transit München\n\nPop 東京 edge"]
+            assert r.member_of == ["RS-CUST-A", "RS-CUST-B"]
+            assert r.holes == ["192.0.2.128/25"]
+            assert r.source == .Some("RIPE")
+        },
+        _ => assert false,
+    }
+
+    match objs[1].to_typed() {
+        .Route(r6) => {
+            assert r6.family == .Ipv6 && r6.prefix == "2001:db8::/32" && r6.origin == "AS64512"
+        },
+        _ => assert false,
+    }
+
+    match objs[2].to_typed() {
+        .AutNum(a) => {
+            assert a.aut_num == "AS64512" && a.as_name == .Some("EXAMPLE-AS")
+            assert a.imports.len() == 1 && a.mp_exports.len() == 1
+        },
+        _ => assert false,
+    }
+
+    match objs[3].to_typed() {
+        .AsSet(aset) => {
+            assert aset.as_set == "AS-EXAMPLE"
+            assert aset.members == ["AS64512", "AS64513", "AS-DOWNSTREAM-1", "AS64514"]
+            assert aset.mbrs_by_ref == ["MNT-EXAMPLE"]
+        },
+        _ => assert false,
+    }
+
+    match objs[4].to_typed() {
+        .RouteSet(rset) => {
+            assert rset.members == ["192.0.2.0/24", "198.51.100.0/24"]
+            assert rset.mp_members == ["2001:db8::/32", "2001:db8:1::/48"]
+        },
+        _ => assert false,
+    }
+
+    match objs[5].to_typed() {
+        .InetNum(inet) => {
+            assert inet.family == .Ipv4 && inet.netname == .Some("EXAMPLE-NET") && inet.country == .Some("DE")
+        },
+        _ => assert false,
+    }
+
+    match objs[6].to_typed() {
+        .InetNum(inet6) => {
+            assert inet6.family == .Ipv6 && inet6.range == "2001:db8::/32"
+        },
+        _ => assert false,
+    }
+
+    match objs[7].to_typed() {
+        .Mntner(m) => {
+            assert m.mntner == "MNT-EXAMPLE" && m.auth == ["SSO noc@example.net"]
+        },
+        _ => assert false,
+    }
+
+    match objs[8].to_typed() {
+        .Organisation(org) => {
+            assert org.organisation == "ORG-EX1-RIPE" && org.org_name == .Some("Example Backbone GmbH")
+            assert org.abuse_c == .Some("AB1-RIPE")
+        },
+        _ => assert false,
+    }
+
+    match objs[9].to_typed() {
+        .Contact(p) => {
+            assert p.kind == .Person && p.name == "José Network" && p.nic_hdl == .Some("JN1-RIPE")
+        },
+        _ => assert false,
+    }
+
+    match objs[10].to_typed() {
+        .Contact(r) => {
+            assert r.kind == .Role && r.name == "Example NOC" && r.email == ["noc@example.net"]
+        },
+        _ => assert false,
+    }
+
+    match objs[11].to_typed() {
+        .Other(other) => {
+            assert other.object_class == "peering-set" && other.primary_key == "PRNG-EXAMPLE"
+        },
+        _ => assert false,
+    }
+
+    // Format and re-parse must round-trip losslessly (including `+` blank continuation and UTF-8).
+    let formatted: str = format_rpsl_objects(objs.view_of())
+    let reparsed: Vec<RpslObject> = parse_rpsl_objects(formatted)?
+    assert reparsed == objs
+
+    // Malformed RPSL inputs fail cleanly.
+    assert (try parse_rpsl_objects("+ orphan continuation\n")) is .Err(.BadRpsl { .. })
+    assert (try parse_rpsl_objects("  indented before attr\n")) is .Err(.BadRpsl { .. })
+    assert (try parse_rpsl_objects("no_colon_here\n")) is .Err(.BadRpsl { .. })
+}
+
+// ---------------------------------------------------------------------------
+// 8. IRR Query Builders, IRRd Framing Parser, `IrrClient` & Live `IrrSession`
+// ---------------------------------------------------------------------------
+
+test "irr query formatting, irrd framing parser, and adversarial frame checks" {
+    let q: str = format_irr_query(
+        "AS64512",
+        IrrQueryOptions {
+            inverse_attr: .Some("origin"),
+            object_types: ["route", "route6"],
+            sources: ["RADB", "RIPE"],
+            recursion: .NoRecursion,
+        },
+    )?
+    assert q == "-r -T route,route6 -s RADB,RIPE -i origin AS64512"
+
+    // Injection resistance on targets & flags.
+    assert (try format_irr_query("-k evil", IrrQueryOptions {})) is .Err(.InvalidQuery { .. })
+    assert (try format_irr_query("AS64512\r\n!v", IrrQueryOptions {})) is .Err(.InvalidQuery { .. })
+    assert (try irrd_cmd_expand_as_set("AS-BAD;rm", .Recursive)) is .Err(.InvalidQuery { .. })
+
+    assert irrd_cmd_routes_v4(64512) == "!gAS64512"
+    assert irrd_cmd_routes_v6(64512) == "!6AS64512"
+    assert irrd_cmd_expand_as_set("AS-DEMO", .Direct)? == "!iAS-DEMO"
+    assert irrd_cmd_expand_as_set("AS-DEMO", .Recursive)? == "!iAS-DEMO,1"
+    assert irrd_cmd_set_sources(["RADB", "RIPE"])? == "!sRADB,RIPE"
+    assert irrd_cmd_set_sources([])? == "!s-*"
+
+    // Canonical IRRd wire format (len includes trailing `\n` before `C\n`).
+    let f1_bytes: [u8] = b"A29\n192.0.2.0/24 198.51.100.0/24\nC\n"
+    let (f1, n1): (IrrFrame, u64) = parse_irrd_frame(f1_bytes, 1024)?
+    assert n1 == f1_bytes.len()
+    assert f1 == .Data("192.0.2.0/24 198.51.100.0/24\n")
+
+    // Alternate format (len excludes separator `\n` before `C\n`).
+    let f2_bytes: [u8] = b"A12\n192.0.2.0/24\nC\n"
+    let (f2, n2): (IrrFrame, u64) = parse_irrd_frame(f2_bytes, 1024)?
+    assert n2 == f2_bytes.len()
+    assert f2 == .Data("192.0.2.0/24")
+
+    // Back-to-back C, D, E, F frames.
+    let multi: [u8] = b"C\nD\nEMultiple copies\nF Unrecognized command\n"
+    let frames: Vec<IrrFrame> = parse_irrd_frames(multi, 1024)?
+    assert frames == [.OkEmpty, .NotFound, .KeyError("Multiple copies"), .Failed("Unrecognized command")]
+
+    // Adversarial IRRd frames: oversized OOM cap, truncated payload, wrong terminator, bad header.
+    assert (try parse_irrd_frame(b"A999999999\nshort\nC\n", 1024)) is .Err(.ResponseTooLarge { limit: 1024 })
+    assert (try parse_irrd_frame(b"A50\n192.0.2.0/24\nC\n", 1024)) is .Err(.Truncated)
+    assert (try parse_irrd_frame(b"A5\nhello", 1024)) is .Err(.Truncated)
+    assert (try parse_irrd_frame(b"A5\nhello\nX\n", 1024)) is .Err(.BadIrrFrame { .. })
+    assert (try parse_irrd_frame(b"A5\nhello_extra\nC\n", 1024)) is .Err(.BadIrrFrame { .. })
+    assert (try parse_irrd_frame(b"Aabc\n", 1024)) is .Err(.BadIrrFrame { .. })
+    assert (try parse_irrd_frame(b"Z\n", 1024)) is .Err(.BadIrrFrame { .. })
+}
+
+test "irr client queries routes, as-sets, and rpsl objects via mock transport" {
+    let st = std.sync.Shared.new_mutex<MockState>(MockState.new())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let radb: Server = Server.radb()
+    std.sync.Shared.with_mutex(st, { mut m =>
+        m.on_server_query(radb, "!gAS64512", "A29\n192.0.2.0/24 198.51.100.0/24\nC\n")
+        m.on_server_query(radb, "!6AS64512", "A14\n2001:db8::/32\nC\n")
+        m.on_server_query(radb, "!gAS65530", "D\n")
+        m.on_server_query(radb, "!iAS-DEMO,1", "A16\nAS64512 AS64513\nC\n")
+        m.on_server_query(radb, "!v", "A11\nIRRd 4.4.0\nC\n")
+        m.on_server_query(
+            radb,
+            "-r -T route -s RADB -i origin AS64512",
+            "route: 192.0.2.0/24\norigin: AS64512\nsource: RADB\n",
+        )
+    })
+
+    provide { Transport.Mock(st) } {
+        let irr: IrrClient = IrrClient { server: radb, sources: ["RADB"] }
+        assert irr.query_routes_v4(64512)? == ["192.0.2.0/24", "198.51.100.0/24"]
+        assert irr.query_routes_v6(64512)? == ["2001:db8::/32"]
+        assert irr.query_routes_v4(65530)?.is_empty()
+        assert irr.expand_as_set("AS-DEMO", .Recursive)? == ["AS64512", "AS64513"]
+        assert irr.version()? == "IRRd 4.4.0"
+
+        let objs: Vec<RpslObject> = irr.query_objects_with(
+            "AS64512",
+            IrrQueryOptions { inverse_attr: .Some("origin"), object_types: ["route"] },
+        )?
+        assert objs.len() == 1 && objs[0].primary_key == "192.0.2.0/24"
+    }
+}
+
+priv fn serve_persistent_irrd(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { Error } {
+    let fd: std.os.Fd = std.sys.Net.accept(listener) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    defer std.sys.Net.close_quiet(move fd)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let saw_bang_bang: bool = false
+    let handled: u32 = 0u32
+
+    loop {
+        let nl: u64 = std.bytes.find(buf.view_of(), 0, buf.len(), b"\n")
+        if nl >= buf.len() {
+            let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 1024) catch {
+                std.sys.IoError { kind, .. } => fail .Io { kind }
+            }
+            if n == 0u64 { break }
+            continue
+        }
+        let line: str = std.text.from_utf8_lossy(buf.view_of()[0..nl]).trim()
+        buf.consume(nl + 1u64)
+
+        if line == "!!" {
+            saw_bang_bang = true
+            continue
+        }
+        if line == "q" { break }
+        let reply: str = match line {
+            "!sRADB" => "C\n",
+            "!gAS64512" => "A13\n192.0.2.0/24\nC\n",
+            "!6AS64512" => "A14\n2001:db8::/32\nC\n",
+            "!iAS-DEMO,1" => "A16\nAS64512 AS64513\nC\n",
+            _ => "F unknown command\n",
+        }
+        std.sys.Net.send(fd, std.bytes.of_str(reply).view_of()) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+        handled += 1u32
+    }
+    saw_bang_bang && handled == 4u32
+}
+
+test "live tcp loopback persistent irrd session handles !!, !s, !g, !6, !i, and q" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let ok: bool = scope {
+            let srv = fork { serve_persistent_irrd(listener)? }
+            let cli_res: Result<bool, Error> = try {
+                let sess: IrrSession = IrrSession.connect(
+                    Server.with_port("127.0.0.1", port),
+                    ExchangeOptions { timeout_ms: 3_000 },
+                )?
+                let inner: Result<bool, Error> = try {
+                    sess.set_sources(["RADB"])?
+                    let v4: Vec<str> = sess.query_routes_v4(64512)?
+                    let v6: Vec<str> = sess.query_routes_v6(64512)?
+                    let aset: Vec<str> = sess.expand_as_set("AS-DEMO", .Recursive)?
+                    assert v4 == ["192.0.2.0/24"]
+                    assert v6 == ["2001:db8::/32"]
+                    assert aset == ["AS64512", "AS64513"]
+                    .Ok(true)
+                } catch { e => .Err(e) }
+                IrrSession.close(move sess)
+                inner?
+            }
+            let srv_ok: bool = srv.join()?
+            let cli_ok: bool = cli_res?
+            srv_ok && cli_ok
+        }
+        assert ok
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Adversarial Review Regression Tests (Findings 1–11)
+// ---------------------------------------------------------------------------
+
+test "regression: rdap rejects https->http downgrade even under AllowHttpFallback, userinfo, empty Location, case/fragment loops, and non-utf8/http-date errors" {
+    let table: BootstrapTable = BootstrapTable.new()
+    table.load_ipv4_json("{\"version\":\"1.0\",\"services\":[[[\"192.0.2.0/24\"],[\"https://rdap.arin.net/registry/\"]]]}")?
+
+    let fallback_cli: RdapClient = RdapClient.with_config(
+        move table,
+        RdapConfig { scheme_policy: .AllowHttpFallback, max_redirects: 4 },
+    )
+
+    // Finding 3: userinfo and `@` in authority rejected in build_rdap_url.
+    assert (try build_rdap_url("https://user:pass@rdap.arin.net/registry/", .Autnum(1))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url("https://@rdap.arin.net/registry/", .Autnum(1))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url("https://", .Autnum(1))) is .Err(.InvalidUrl { .. })
+
+    // Finding 8: IPv4-mapped IPv6 canonicalizes to IPv4 in build_rdap_url.
+    let mapped_ip: std.sys.IpAddr = std.sys.IpAddr.parse("::ffff:192.0.2.1")?
+    assert build_rdap_url("https://rdap.arin.net/registry/", .Ip(mapped_ip))?
+        == "https://rdap.arin.net/registry/ip/192.0.2.1"
+    let mapped_pfx: net.prefix.IpPrefix = .V6(net.prefix.Ipv6Prefix.parse("::ffff:192.0.2.0/120")?)
+    assert build_rdap_url("https://rdap.arin.net/registry/", .Prefix(mapped_pfx))?
+        == "https://rdap.arin.net/registry/ip/192.0.2.0/24"
+
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // Finding 1: AllowHttpFallback STILL rejects https -> 302 Location: http downgrade!
+        let h_down: http.ClientHeaders = http.ClientHeaders.new()
+        h_down.set("Location", "http://rdap.downgrade.example/ip/192.0.2.1")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.downgrade.example/start" },
+            302,
+            move h_down,
+            [],
+        ))
+        assert (try fallback_cli.fetch_url("https://rdap.downgrade.example/start")) is .Err(.InvalidUrl { .. })
+
+        // Also test http -> https upgrade followed by https -> http back-downgrade is rejected.
+        let h_up: http.ClientHeaders = http.ClientHeaders.new()
+        h_up.set("Location", "https://rdap.updown.example/secure")?
+        let h_back: http.ClientHeaders = http.ClientHeaders.new()
+        h_back.set("Location", "http://rdap.updown.example/plain")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "http://rdap.updown.example/start" }, 301, move h_up, [],
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.updown.example/secure" }, 302, move h_back, [],
+        ))
+        assert (try fallback_cli.fetch_url("http://rdap.updown.example/start")) is .Err(.InvalidUrl { .. })
+
+        // Finding 3: userinfo in fetch_url and redirect Location (including bare `@` and `//@`).
+        assert (try fallback_cli.fetch_url("https://user@rdap.example/autnum/1")) is .Err(.InvalidUrl { .. })
+        assert (try fallback_cli.fetch_url("https://@rdap.example/autnum/1")) is .Err(.InvalidUrl { .. })
+
+        let h_at: http.ClientHeaders = http.ClientHeaders.new()
+        h_at.set("Location", "//@evil.example/autnum/1")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.at.example/1" }, 302, move h_at, [],
+        ))
+        assert (try fallback_cli.fetch_url("https://rdap.at.example/1")) is .Err(.InvalidUrl { .. })
+
+        // Finding 3: Empty and whitespace Location headers fail .InvalidUrl (not .RedirectLoop).
+        let h_empty: http.ClientHeaders = http.ClientHeaders.new()
+        h_empty.set("Location", "")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.empty.example/1" }, 302, move h_empty, [],
+        ))
+        assert (try fallback_cli.fetch_url("https://rdap.empty.example/1")) is .Err(.InvalidUrl { .. })
+
+        let h_ws: http.ClientHeaders = http.ClientHeaders.new()
+        h_ws.set("Location", "   ")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.empty.example/2" }, 302, move h_ws, [],
+        ))
+        assert (try fallback_cli.fetch_url("https://rdap.empty.example/2")) is .Err(.InvalidUrl { .. })
+
+        // Finding 3: Case-different host loop detected via canonicalized initial & redirect URLs.
+        let h_c1: http.ClientHeaders = http.ClientHeaders.new()
+        h_c1.set("Location", "https://rdap.CASE.example/b")?
+        let h_c2: http.ClientHeaders = http.ClientHeaders.new()
+        h_c2.set("Location", "https://RDAP.CASE.EXAMPLE/a")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.case.example/a" }, 302, move h_c1, [],
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.case.example/b" }, 302, move h_c2, [],
+        ))
+        assert (try fallback_cli.fetch_url("https://RDAP.Case.Example/a")) is .Err(.RedirectLoop { .. })
+
+        // Finding 3: `#fragment`-bounce loop stripped on both initial URL and redirect target.
+        let h_frag: http.ClientHeaders = http.ClientHeaders.new()
+        h_frag.set("Location", "https://rdap.frag.example/a#next")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get, http.StubMatch.Url { url: "https://rdap.frag.example/a" }, 302, move h_frag, [],
+        ))
+        assert (try fallback_cli.fetch_url("https://rdap.frag.example/a#initial")) is .Err(.RedirectLoop { .. })
+
+        // Finding 8: RdapClient.lookup_ip and lookup_prefix canonicalize `::ffff:192.0.2.1`.
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.arin.net/registry/ip/192.0.2.1" },
+            200,
+            "{\"objectClassName\":\"ip network\",\"handle\":\"NET-MAPPED-V4\"}",
+        )
+        let mapped_obj: RdapObject = fallback_cli.lookup_ip(mapped_ip)?
+        assert mapped_obj.handle == .Some("NET-MAPPED-V4")
+
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.arin.net/registry/ip/192.0.2.0/24" },
+            200,
+            "{\"objectClassName\":\"ip network\",\"handle\":\"NET-MAPPED-PFX\"}",
+        )
+        let mapped_pfx_obj: RdapObject = fallback_cli.lookup_prefix(mapped_pfx)?
+        assert mapped_pfx_obj.handle == .Some("NET-MAPPED-PFX")
+
+        // Finding 9: Non-UTF-8 503 HTML error body preserves .RdapHttp status and Retry-After (not .BadJson).
+        let h_503: http.ClientHeaders = http.ClientHeaders.new()
+        h_503.set("Retry-After", "30")?
+        let raw_html: Vec<u8> = [
+            0x3cu8, 0x68u8, 0x31u8, 0x3eu8, 0x35u8, 0x30u8, 0x33u8, 0x20u8,
+            0xffu8, 0xfeu8, 0x3cu8, 0x2fu8, 0x68u8, 0x31u8, 0x3eu8,
+        ]
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.err.example/503" },
+            503,
+            move h_503,
+            move raw_html,
+        ))
+        let res_503 = try fallback_cli.fetch_url("https://rdap.err.example/503")
+        assert res_503 is .Err(.RdapHttp { status: 503, error: .None, retry_after_secs: .Some(30), .. })
+
+        // Finding 9: HTTP-date Retry-After parsed relative to std.sys.Clock.wall() (Clock.Fixed = epoch 0).
+        let h_date: http.ClientHeaders = http.ClientHeaders.new()
+        h_date.set("Retry-After", "Thu, 01 Jan 1970 00:02:00 GMT")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.err.example/429-date" },
+            429,
+            move h_date,
+            std.bytes.of_str("{\"errorCode\":429,\"title\":\"Rate Limited\"}"),
+        ))
+        let res_date = try fallback_cli.fetch_url("https://rdap.err.example/429-date")
+        assert res_date is .Err(.RdapHttp { status: 429, retry_after_secs: .Some(120), .. })
+
+        let h_past: http.ClientHeaders = http.ClientHeaders.new()
+        h_past.set("Retry-After", "Wed, 31 Dec 1969 23:59:00 GMT")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Url { url: "https://rdap.err.example/503-past" },
+            503,
+            move h_past,
+            std.bytes.of_str("Service Unavailable"),
+        ))
+        let res_past = try fallback_cli.fetch_url("https://rdap.err.example/503-past")
+        assert res_past is .Err(.RdapHttp { status: 503, retry_after_secs: .Some(0), .. })
+    }
+}
+
+test "regression: whois ipv6 canonicalization, trailing dot dedup, ssrf guard, and hostname label validation" {
+    // Finding 4: IPv6 canonicalization in parse_referral_target and Server.key().
+    assert parse_referral_target("whois://[0::1]:43") == .Some(Server.new("::1"))
+    assert parse_referral_target("whois://[0:0::1]:4343") == .Some(Server.with_port("::1", 4343))
+    assert Server.new("::1").key() == "[::1]:43"
+    assert Server.new("0::1").key() == "[::1]:43"
+    assert Server.new("0:0::1").key() == "[::1]:43"
+    assert Server.new("WHOIS.IANA.ORG.").key() == "whois.iana.org:43"
+    assert Server.new("whois.iana.org").key() == "whois.iana.org:43"
+
+    // Finding 4: Self-referral stop & loop detection across non-canonical IPv6 and trailing-dot forms.
+    let st = std.sync.Shared.new_mutex<MockState>(MockState.new())
+    defer std.sync.Shared.release_mutex(move st)
+
+    let v6_srv: Server = Server.new("::1")
+    let v6_mid: Server = Server.new("whois.v6mid.example")
+    let iana_dot: Server = Server.new("whois.iana.org.")
+    let dot_mid: Server = Server.new("whois.dotmid.example")
+    let evil_ref_srv: Server = Server.new("whois.evil-ref.example")
+
+    std.sync.Shared.with_mutex(st, { mut m =>
+        m.on_server_query(v6_srv, "self-v6", "ReferralServer: whois://[0::1]:43\nNetName: SELF-V6\n")
+        m.on_server_query(v6_srv, "loop-v6", "refer: whois.v6mid.example\n")
+        m.on_server_query(v6_mid, "loop-v6", "ReferralServer: whois://[0:0::1]:43\n")
+        m.on_server_query(iana_dot, "self-dot", "refer: whois.iana.org\nOrgName: IANA-DOT\n")
+        m.on_server_query(iana_dot, "loop-dot", "refer: whois.dotmid.example\n")
+        m.on_server_query(dot_mid, "loop-dot", "refer: whois.iana.org\n")
+        m.on_server_query(evil_ref_srv, "ssrf-redis", "ReferralServer: whois://127.0.0.1:6379\n")
+        m.on_server_query(evil_ref_srv, "ssrf-imds-80", "ReferralServer: whois://169.254.169.254:80\n")
+        m.on_server_query(evil_ref_srv, "ssrf-imds-43", "ReferralServer: whois://169.254.169.254:43\n")
+        m.on_server_query(evil_ref_srv, "ssrf-mapped", "ReferralServer: whois://[::ffff:127.0.0.1]:43\n")
+        m.on_server_query(evil_ref_srv, "ssrf-port", "ReferralServer: whois://whois.public.example:4343\n")
+    })
+
+    provide { Transport.Mock(st) } {
+        let allow_priv: Client = Client.with_config(Config { referral_scope: .AllowPrivate })
+        let r_self_v6: Response = allow_priv.query_server(v6_srv, "self-v6")?
+        assert r_self_v6.hops.len() == 1 && r_self_v6.parsed.net_name == .Some("SELF-V6")
+
+        assert (try allow_priv.query_server(v6_srv, "loop-v6"))
+            is .Err(.ReferralLoop { server: Server { host: "::1", port: 43 } })
+
+        let r_self_dot: Response = query_server(iana_dot, "self-dot")?
+        assert r_self_dot.hops.len() == 1 && r_self_dot.parsed.org_name == .Some("IANA-DOT")
+        assert (try query_server(iana_dot, "loop-dot"))
+            is .Err(.ReferralLoop { server: Server { host: "whois.iana.org", port: 43 } })
+
+        // Finding 5: Default Config blocks private IPs and non-43 ports on referrals (SSRF guard).
+        assert (try query_server(evil_ref_srv, "ssrf-redis")) is .Err(.InvalidServer { .. })
+        assert (try query_server(evil_ref_srv, "ssrf-imds-80")) is .Err(.InvalidServer { .. })
+        assert (try query_server(evil_ref_srv, "ssrf-imds-43")) is .Err(.InvalidServer { .. })
+        assert (try query_server(evil_ref_srv, "ssrf-mapped")) is .Err(.InvalidServer { .. })
+        assert (try query_server(evil_ref_srv, "ssrf-port")) is .Err(.InvalidServer { .. })
+    }
+
+    // Finding 5: `is_public_global_ip` checks all non-global IPv4, IPv6, and IPv4-mapped ranges.
+    assert !is_public_global_ip(std.sys.IpAddr.parse("0.0.0.0")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("10.1.2.3")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("100.64.0.1")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("127.0.0.1")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("169.254.169.254")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("172.16.0.1")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("192.168.1.1")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("224.0.0.1")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("240.0.0.1")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("::")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("::1")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("fc00::1")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("fe80::1")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("ff02::1")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("::ffff:127.0.0.1")?)
+    assert !is_public_global_ip(std.sys.IpAddr.parse("::ffff:169.254.169.254")?)
+    assert is_public_global_ip(std.sys.IpAddr.parse("192.0.2.1")?)
+    assert is_public_global_ip(std.sys.IpAddr.parse("8.8.8.8")?)
+    assert is_public_global_ip(std.sys.IpAddr.parse("2001:db8::1")?)
+    assert is_public_global_ip(std.sys.IpAddr.parse("::ffff:192.0.2.1")?)
+
+    // Finding 5 (live DNS rebinding check): Transport.Live blocks hostname referral resolving to private IP.
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Dns.Memory } {
+            let l1: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l1)
+            let p1: u16 = std.sys.Net.local_port(l1)?
+            std.sys.DnsTable.set("whois.internal-ssrf.test", ["169.254.169.254"])
+            provide { Transport.Live } {
+                let blocked_ok: bool = scope {
+                    let s1 = fork { serve_one_whois(l1, "refer: whois.internal-ssrf.test\r\n")? }
+                    // Initial server is caller-specified loopback (allowed), referral resolves to IMDS (blocked!).
+                    let cli_res = try query_server(Server.with_port("127.0.0.1", p1), "example.com")
+                    let _ = s1.join()?
+                    cli_res is .Err(.InvalidServer { .. })
+                }
+                assert blocked_ok
+            }
+        }
+    }
+
+    // Finding 6: Double trailing dots, leading/trailing hyphens in labels, and >63-byte labels rejected.
+    let label63: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let label64: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert parse_referral_target("${label63}.example.com") == .Some(Server.new("${label63}.example.com"))
+    assert parse_referral_target("${label64}.example.com") is .None
+    assert parse_referral_target("a..") is .None
+    assert parse_referral_target("whois.iana.org..") is .None
+    assert parse_referral_target("foo.-bar.com") is .None
+    assert parse_referral_target("foo.bar-.com") is .None
+
+    let dns_tbl: BootstrapTable = BootstrapTable.from_dns_json(
+        "{\"version\":\"1.0\",\"services\":[[[\"com\"],[\"https://rdap.verisign.com/com/v1/\"]]]}",
+    )?
+    assert dns_tbl.lookup_domain("a..") is .None
+    assert dns_tbl.lookup_domain("example.com...") is .None
+    assert dns_tbl.lookup_domain("foo.-bar.com") is .None
+    assert dns_tbl.lookup_domain("foo.bar-.com") is .None
+    assert dns_tbl.lookup_domain("${label64}.com") is .None
+    assert dns_tbl.lookup_domain("${label63}.com") == .Some(["https://rdap.verisign.com/com/v1/"])
+
+    assert (try build_rdap_url("https://rdap.verisign.com/com/v1/", .Domain("example.com..."))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url("https://rdap.verisign.com/com/v1/", .Domain("foo.-bar.com"))) is .Err(.InvalidUrl { .. })
+    assert (try build_rdap_url("https://rdap.verisign.com/com/v1/", .Domain("${label64}.com"))) is .Err(.InvalidUrl { .. })
+}
+
+test "regression: rpsl indented % continuation, whitespace-only lines, jcard empty label & nested arrays, bootstrap url filtering & asn reload" {
+    // Finding 7: Indented `%` continuation lines round-trip without being dropped as WHOIS banners,
+    // and whitespace-only continuation lines serialize as `+\n` so re-parse does not split objects.
+    let obj_pct: RpslObject = RpslObject {
+        object_class: "route",
+        primary_key: "192.0.2.0/24",
+        attrs: [
+            RpslAttr { name: "route", value: "192.0.2.0/24" },
+            RpslAttr { name: "descr", value: "line1\n%info" },
+            RpslAttr { name: "origin", value: "AS64512" },
+        ],
+    }
+    let fmt_pct: str = format_rpsl_object(obj_pct)
+    let reparsed_pct: Vec<RpslObject> = parse_rpsl_objects(fmt_pct)?
+    assert reparsed_pct == [obj_pct]
+
+    let obj_ws: RpslObject = RpslObject {
+        object_class: "route",
+        primary_key: "198.51.100.0/24",
+        attrs: [
+            RpslAttr { name: "route", value: "198.51.100.0/24" },
+            RpslAttr { name: "descr", value: "line1\n   \nline2" },
+            RpslAttr { name: "origin", value: "AS64512" },
+        ],
+    }
+    let fmt_ws: str = format_rpsl_object(obj_ws)
+    let reparsed_ws: Vec<RpslObject> = parse_rpsl_objects(fmt_ws)?
+    assert reparsed_ws.len() == 1
+    assert reparsed_ws[0].first("descr") == .Some("line1\n\nline2")
+    assert reparsed_ws[0].first("origin") == .Some("AS64512")
+
+    // Finding 10: jCard empty/whitespace `label` falls back to structured value, and nested arrays flatten 1 level.
+    let vcard_json: str = """
+{
+  "objectClassName": "entity",
+  "handle": "JCARD-TEST",
+  "vcardArray": [
+    "vcard",
+    [
+      ["version", {}, "text", "4.0"],
+      ["fn", {}, "text", "jCard Contact"],
+      ["adr", {"label": ""}, "text", ["", "", "500 Fallback Rd", "Austin", "TX", "78701", "US"]],
+      ["adr", {"label": "   "}, "text", ["", "", ["Suite 100", "123 Main St"], "Austin", "TX", "78701", "US"]]
+    ]
+  ]
+}
+"""
+    let vc_obj: RdapObject = parse_rdap_object(vcard_json)?
+    let .Some(vc) = vc_obj.vcard else { assert false; return }
+    assert vc.adr == [
+        "500 Fallback Rd, Austin, TX, 78701, US",
+        "Suite 100, 123 Main St, Austin, TX, 78701, US",
+    ]
+
+    // Finding 11: Bootstrap candidate URL filtering drops malformed/userinfo URLs so valid fallback wins.
+    let selected: Vec<str> = select_service_urls(
+        [
+            "https://user@bad.example/",
+            "https://@bad2.example/",
+            "https://",
+            "https://bad.example/?q=1",
+            "https://good.rdap.example/",
+        ],
+        .HttpsOnly,
+    )
+    assert selected == ["https://good.rdap.example/"]
+
+    // Finding 11: ASN reload precedence — newer identical ASN range overrides older entry.
+    let asn_tbl: BootstrapTable = BootstrapTable.from_asn_json(
+        "{\"version\":\"1.0\",\"services\":[[[\"64512-65534\"],[\"https://old.rdap.example/\"]]]}",
+    )?
+    assert asn_tbl.lookup_asn(64512) == .Some(["https://old.rdap.example/"])
+    asn_tbl.load_asn_json(
+        "{\"version\":\"1.0\",\"services\":[[[\"64512-65534\"],[\"https://new.rdap.example/\"]]]}",
+    )?
+    assert asn_tbl.lookup_asn(64512) == .Some(["https://new.rdap.example/"])
+}
+
+priv fn serve_irrd_poison_cases(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { Error } {
+    // Connection 1: stalls past timeout, then sends a late stale frame; client must NOT send `q\n`.
+    let fd1: std.os.Fd = std.sys.Net.accept(listener) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    defer std.sys.Net.close_quiet(move fd1)
+    let buf1: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Read `!!\n` and `!gAS64512\n`, then wait for client to disconnect (never reply in time).
+    let saw_q1: bool = false
+    loop {
+        buf1.clear()
+        let n: u64 = std.sys.Net.recv_upto(fd1, mut buf1, 256) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+        if n == 0u64 { break }
+        let chunk: str = std.text.from_utf8_lossy(buf1.view_of())
+        if chunk.contains("q\n") { saw_q1 = true }
+    }
+
+    // Connection 2: serves valid `!v` after client rejects non-`!` commands locally, then sends corrupt frame + stale reply.
+    let fd2: std.os.Fd = std.sys.Net.accept(listener) catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+    defer std.sys.Net.close_quiet(move fd2)
+    let buf2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let served_v: bool = false
+    let saw_q2: bool = false
+    loop {
+        let nl: u64 = std.bytes.find(buf2.view_of(), 0, buf2.len(), b"\n")
+        if nl >= buf2.len() {
+            let n: u64 = std.sys.Net.recv_upto(fd2, mut buf2, 256) catch {
+                std.sys.IoError { kind, .. } => fail .Io { kind }
+            }
+            if n == 0u64 { break }
+            continue
+        }
+        let line: str = std.text.from_utf8_lossy(buf2.view_of()[0..nl]).trim()
+        buf2.consume(nl + 1u64)
+        if line == "!!" { continue }
+        if line == "q" {
+            saw_q2 = true
+            break
+        }
+        if line == "!v" {
+            served_v = true
+            std.sys.Net.send(fd2, b"A10\nIRRd 4.4!\nC\n") catch { std.sys.IoError { kind, .. } => fail .Io { kind } }
+        } else {
+            // Send corrupt frame followed immediately by a valid-looking stale frame.
+            std.sys.Net.send(fd2, b"ZCORRUPT\nA13\n192.0.2.0/24\nC\n") catch {
+                std.sys.IoError { kind, .. } => fail .Io { kind }
+            }
+        }
+    }
+    !saw_q1 && served_v && !saw_q2
+}
+
+test "regression: IrrSession poisons on timeout/corrupt frame, skips q on close, and rejects non-! commands" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let ok: bool = scope {
+            let srv = fork { serve_irrd_poison_cases(listener)? }
+            let cli_res: Result<bool, Error> = try {
+                // Case 1: Timeout poisons session; subsequent commands fail .ConnectionClosed immediately.
+                let s1: IrrSession = IrrSession.connect(
+                    Server.with_port("127.0.0.1", port),
+                    ExchangeOptions { timeout_ms: 80 },
+                )?
+                let t1 = try s1.query_routes_v4(64512)
+                assert t1 is .Err(.Timeout)
+                assert (try s1.query_routes_v4(64513)) is .Err(.ConnectionClosed)
+                assert (try s1.set_sources(["RADB"])) is .Err(.ConnectionClosed)
+                IrrSession.close(move s1)
+
+                // Case 2: Non-`!` commands rejected locally without poisoning; corrupt frame poisons session.
+                let s2: IrrSession = IrrSession.connect(
+                    Server.with_port("127.0.0.1", port),
+                    ExchangeOptions { timeout_ms: 2_000 },
+                )?
+                let inner2: Result<bool, Error> = try {
+                    assert (try s2.command("q")) is .Err(.InvalidQuery { .. })
+                    assert (try s2.command("AS64512")) is .Err(.InvalidQuery { .. })
+                    assert (try s2.command("!!")) is .Err(.InvalidQuery { .. })
+                    // Session is still healthy after local command validation rejection.
+                    let v_frame: IrrFrame = s2.command("!v")?
+                    assert v_frame == .Data("IRRd 4.4!\n")
+                    // Corrupt frame poisons session so buffered stale frame is never returned.
+                    assert (try s2.query_routes_v4(64512)) is .Err(.BadIrrFrame { .. })
+                    assert (try s2.query_routes_v4(64512)) is .Err(.ConnectionClosed)
+                    .Ok(true)
+                } catch { e => .Err(e) }
+                IrrSession.close(move s2)
+                inner2?
+            }
+            let srv_ok: bool = srv.join()?
+            let cli_ok: bool = cli_res?
+            srv_ok && cli_ok
+        }
+        assert ok
+    }
+}

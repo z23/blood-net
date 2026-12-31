@@ -1,0 +1,415 @@
+/// RFC 6396 / RFC 8050 MRT wire encoder, BGP path attribute encoder, and streaming [[Writer]]
+/// (`namespace net.mrt`). Pure `needs {}`, zero FFI.
+namespace net.mrt
+
+priv fn write_ip_addr(ip: std.sys.IpAddr, mut out: std.bytes.Bytes) {
+    match ip {
+        .V4(v4) => out.push_bytes(v4.octets()),
+        .V6(v6) => out.push_bytes(v6.octets()),
+    }
+}
+
+priv fn ip_pair_afi(a: std.sys.IpAddr, b: std.sys.IpAddr) -> u16 fails { Error } {
+    match (a, b) {
+        (.V4(_), .V4(_)) => AFI_IPV4,
+        (.V6(_), .V6(_)) => AFI_IPV6,
+        _ => fail .AddressFamilyMismatch,
+    }
+}
+
+priv fn encode_ospfv2_body(m: OspfV2Message, mut body: std.bytes.Bytes) {
+    body.push_bytes(m.remote_ip.octets())
+    body.push_bytes(m.local_ip.octets())
+    body.push_bytes(m.message.view_of())
+}
+
+priv fn encode_ospfv3_body(m: OspfV3Message, mut body: std.bytes.Bytes) fails { Error } {
+    let afi: u16 = ip_pair_afi(m.remote_ip, m.local_ip)?
+    body.push_u16_be(afi)
+    write_ip_addr(m.remote_ip, mut body)
+    write_ip_addr(m.local_ip, mut body)
+    body.push_bytes(m.message.view_of())
+}
+
+priv fn encode_table_dump_body(td: TableDumpEntry, mut body: std.bytes.Bytes) fails { Error } {
+    if td.attributes_raw.len() > 65_535u64 { fail .BadLength }
+    body.push_u16_be(td.view_number)
+    body.push_u16_be(td.sequence_number)
+    match (td.prefix, td.peer_ip) {
+        (.V4 { addr, len }, .V4(peer_v4)) => {
+            if len > 32u8 { fail .BadPrefixLen { got: len, max: 32u8 } }
+            let norm: net.bgp.Prefix = net.bgp.Prefix.V4 { addr, len }.normalize()
+            let norm_addr: std.sys.Ipv4Addr = match norm {
+                .V4 { addr: a, .. } => a,
+                .V6 { .. } => addr,
+            }
+            body.push_bytes(norm_addr.octets())
+            body.push_byte(len)
+            body.push_byte(td.status)
+            body.push_u32_be(td.originated_time)
+            body.push_bytes(peer_v4.octets())
+        },
+        (.V6 { addr, len }, .V6(peer_v6)) => {
+            if len > 128u8 { fail .BadPrefixLen { got: len, max: 128u8 } }
+            let norm: net.bgp.Prefix = net.bgp.Prefix.V6 { addr, len }.normalize()
+            let norm_addr: std.sys.Ipv6Addr = match norm {
+                .V6 { addr: a, .. } => a,
+                .V4 { .. } => addr,
+            }
+            body.push_bytes(norm_addr.octets())
+            body.push_byte(len)
+            body.push_byte(td.status)
+            body.push_u32_be(td.originated_time)
+            body.push_bytes(peer_v6.octets())
+        },
+        _ => fail .AddressFamilyMismatch,
+    }
+    body.push_u16_be(td.peer_as)
+    body.push_u16_be(td.attributes_raw.len().to_u16())
+    body.push_bytes(td.attributes_raw.view_of())
+}
+
+priv fn encode_peer_index_table_body(table: PeerIndexTable, mut body: std.bytes.Bytes) fails { Error } {
+    if table.view_name.len() > 65_535u64 { fail .BadLength }
+    if table.peers.len() > 65_535u64 { fail .BadLength }
+    body.push_bytes(table.collector_bgp_id.octets())
+    body.push_u16_be(table.view_name.len().to_u16())
+    body.push_str(table.view_name)
+    body.push_u16_be(table.peers.len().to_u16())
+    for i in 0..table.peers.len() {
+        let p: PeerEntry = table.peers[i]
+        if !p.is_four_byte_asn && p.peer_as > 65_535u32 {
+            fail .AsnOutOfRange { got: p.peer_as }
+        }
+        body.push_byte(p.peer_type_byte())
+        body.push_bytes(p.peer_bgp_id.octets())
+        write_ip_addr(p.peer_ip, mut body)
+        if p.is_four_byte_asn {
+            body.push_u32_be(p.peer_as)
+        } else {
+            body.push_u16_be(p.peer_as.to_u16())
+        }
+    }
+}
+
+@derive(Copy)
+priv enum RibEntryEncodeMode {
+    Standard,
+    WithPathId,
+}
+
+priv fn encode_rib_entries(
+    entries: [RibEntry],
+    mode: RibEntryEncodeMode,
+    mut body: std.bytes.Bytes,
+) fails { Error } {
+    if entries.len() > 65_535u64 { fail .BadLength }
+    body.push_u16_be(entries.len().to_u16())
+    for i in 0..entries.len() {
+        let e: RibEntry = entries[i]
+        if e.attributes_raw.len() > 65_535u64 { fail .BadLength }
+        body.push_u16_be(e.peer_index)
+        body.push_u32_be(e.originated_time)
+        match mode {
+            .Standard => {
+                if e.path_id.is_some() { fail .UnexpectedPathId }
+            },
+            .WithPathId => {
+                let .Some(pid) = e.path_id else { fail .MissingPathId }
+                body.push_u32_be(pid)
+            },
+        }
+        body.push_u16_be(e.attributes_raw.len().to_u16())
+        body.push_bytes(e.attributes_raw.view_of())
+    }
+}
+
+priv fn encode_rib_table_body(t: RibTable, mut body: std.bytes.Bytes) fails { Error } {
+    body.push_u32_be(t.sequence_number)
+    match t.prefix {
+        .V4 { addr, len } => {
+            if len > 32u8 { fail .BadPrefixLen { got: len, max: 32u8 } }
+            let norm: net.bgp.Prefix = net.bgp.Prefix.V4 { addr, len }.normalize()
+            let octs: [u8; 4] = match norm {
+                .V4 { addr: a, .. } => a.octets(),
+                .V6 { .. } => addr.octets(),
+            }
+            let nbytes: u64 = (len.to_u64() + 7u64) / 8u64
+            body.push_byte(len)
+            for i in 0..nbytes { body.push_byte(octs[i]) }
+        },
+        .V6 { addr, len } => {
+            if len > 128u8 { fail .BadPrefixLen { got: len, max: 128u8 } }
+            let norm: net.bgp.Prefix = net.bgp.Prefix.V6 { addr, len }.normalize()
+            let octs: [u8; 16] = match norm {
+                .V6 { addr: a, .. } => a.octets(),
+                .V4 { .. } => addr.octets(),
+            }
+            let nbytes: u64 = (len.to_u64() + 7u64) / 8u64
+            body.push_byte(len)
+            for i in 0..nbytes { body.push_byte(octs[i]) }
+        },
+    }
+    let mode: RibEntryEncodeMode = if t.is_add_path { .WithPathId } else { .Standard }
+    encode_rib_entries(t.entries.view_of(), mode, mut body)?
+}
+
+priv fn encode_rib_generic_body(t: RibGenericTable, mut body: std.bytes.Bytes) fails { Error } {
+    let nlri_view: [u8] = t.nlri.view_of()
+    let expected_len: u64 = generic_nlri_wire_len(t.afi, t.safi, nlri_view, 0u64, nlri_view.len())?
+    if expected_len != nlri_view.len() {
+        fail .TrailingBytes { remaining: nlri_view.len() - expected_len }
+    }
+    body.push_u32_be(t.sequence_number)
+    body.push_u16_be(t.afi.to_u16())
+    body.push_byte(t.safi.to_u8())
+    if t.path_id is .Some(pid) {
+        body.push_u32_be(pid)
+    }
+    body.push_bytes(nlri_view)
+    // RFC 8050 §4.2: RIB Entries in `RIB_GENERIC_ADDPATH` remain in standard RFC 6396 §4.3.4 format.
+    encode_rib_entries(t.entries.view_of(), .Standard, mut body)?
+}
+
+priv fn encode_bgp4mp_state_change_body(sc: Bgp4MpStateChange, mut body: std.bytes.Bytes) fails { Error } {
+    if !sc.is_as4 {
+        if sc.peer_as > 65_535u32 { fail .AsnOutOfRange { got: sc.peer_as } }
+        if sc.local_as > 65_535u32 { fail .AsnOutOfRange { got: sc.local_as } }
+    }
+    let afi: u16 = ip_pair_afi(sc.peer_ip, sc.local_ip)?
+    if sc.is_as4 {
+        body.push_u32_be(sc.peer_as)
+        body.push_u32_be(sc.local_as)
+    } else {
+        body.push_u16_be(sc.peer_as.to_u16())
+        body.push_u16_be(sc.local_as.to_u16())
+    }
+    body.push_u16_be(sc.interface_index)
+    body.push_u16_be(afi)
+    write_ip_addr(sc.peer_ip, mut body)
+    write_ip_addr(sc.local_ip, mut body)
+    body.push_u16_be(sc.old_state.to_u16())
+    body.push_u16_be(sc.new_state.to_u16())
+}
+
+priv fn encode_bgp4mp_message_body(m: Bgp4MpMessage, mut body: std.bytes.Bytes) fails { Error } {
+    if !m.is_as4 {
+        if m.peer_as > 65_535u32 { fail .AsnOutOfRange { got: m.peer_as } }
+        if m.local_as > 65_535u32 { fail .AsnOutOfRange { got: m.local_as } }
+    }
+    let afi: u16 = ip_pair_afi(m.peer_ip, m.local_ip)?
+    if m.is_as4 {
+        body.push_u32_be(m.peer_as)
+        body.push_u32_be(m.local_as)
+    } else {
+        body.push_u16_be(m.peer_as.to_u16())
+        body.push_u16_be(m.local_as.to_u16())
+    }
+    body.push_u16_be(m.interface_index)
+    body.push_u16_be(afi)
+    write_ip_addr(m.peer_ip, mut body)
+    write_ip_addr(m.local_ip, mut body)
+    body.push_bytes(m.bgp_message.view_of())
+}
+
+/// Appends one complete RFC 6396 / RFC 8050 MRT record into `out`.
+pub fn encode_record_into(record: Record, mut out: std.bytes.Bytes) fails { Error } {
+    if record.timestamp.microseconds is .Some(us) {
+        if us >= MICROS_PER_SECOND { fail .BadMicroseconds { got: us } }
+    }
+    let rtype: u16 = record.record_type()
+    let subtype: u16 = record.subtype()
+    let wants_et: bool = is_extended_timestamp_type(rtype)
+    if wants_et && record.timestamp.microseconds.is_none() {
+        fail .MissingMicroseconds
+    }
+    if !wants_et && record.timestamp.microseconds.is_some() {
+        fail .UnexpectedMicroseconds
+    }
+
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    match record.payload {
+        .OspfV2(m) => encode_ospfv2_body(m, mut body),
+        .TableDump(td) => encode_table_dump_body(td, mut body)?,
+        .PeerIndexTable(tbl) => encode_peer_index_table_body(tbl, mut body)?,
+        .Rib(rib) => encode_rib_table_body(rib, mut body)?,
+        .RibGeneric(gen) => encode_rib_generic_body(gen, mut body)?,
+        .Bgp4MpStateChange(sc) => encode_bgp4mp_state_change_body(sc, mut body)?,
+        .Bgp4MpMessage(m) => encode_bgp4mp_message_body(m, mut body)?,
+        .OspfV3(m) => encode_ospfv3_body(m, mut body)?,
+        .Unknown { data, .. } => body.push_bytes(data.view_of()),
+    }
+
+    let wire_len: u64 = body.len() + (if wants_et { 4u64 } else { 0u64 })
+    if wire_len > std.u32.MAX.to_u64() {
+        fail .RecordTooLarge { length: wire_len, max: std.u32.MAX.to_u64() }
+    }
+
+    out.push_u32_be(record.timestamp.seconds)
+    out.push_u16_be(rtype)
+    out.push_u16_be(subtype)
+    out.push_u32_be(wire_len.to_u32())
+    if record.timestamp.microseconds is .Some(us) {
+        out.push_u32_be(us)
+    }
+    out.push_bytes(body.view_of())
+}
+
+/// Encodes one MRT [[Record]] into a freshly allocated `Vec<u8>`.
+pub fn encode_record(record: Record) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    encode_record_into(record, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a slice of MRT [[Record]]s into a single concatenated byte stream.
+pub fn encode_all(records: [Record]) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(records.len() * 64u64)
+    for i in 0..records.len() {
+        encode_record_into(records[i], mut out)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn append_encoded_update_attrs(
+    move attrs: Vec<net.bgp.PathAttr>,
+    asn_width: AsnWidth,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let wire: Vec<u8> = net.bgp.encode_message(
+        .Update { withdrawn: [], attrs: move attrs, nlri: [] },
+        asn_width is .As4,
+    ) catch { e => fail .Bgp(e) }
+    // Strip the 23-byte BGP UPDATE framing (16B marker + 2B total + 1B type + 2B wlen + 2B alen).
+    if wire.len() < 23u64 { fail .BadLength }
+    out.push_bytes(wire.view_of()[23u64..wire.len()])
+    if out.len() > 65_535u64 { fail .BadLength }
+}
+
+priv fn flush_encode_attr_batch(
+    mut batch: Vec<net.bgp.PathAttr>,
+    asn_width: AsnWidth,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if batch.is_empty() { return }
+    let res = try append_encoded_update_attrs(move batch.clone(), asn_width, mut out)
+    match res {
+        .Ok(_) => {
+            batch.clear()
+        },
+        .Err(.Bgp(.MessageTooLarge)) => {
+            // An MRT attribute block may be `65513..=65535` bytes even though a single synthetic
+            // BGP UPDATE can carry at most 65512 bytes of attributes. Encode each attribute
+            // individually when a multi-attribute batch overflows the BGP UPDATE framing ceiling.
+            if batch.len() <= 1u64 {
+                batch.clear()
+                fail .Bgp(.MessageTooLarge)
+            }
+            for i in 0..batch.len() {
+                let single: Vec<net.bgp.PathAttr> = [batch[i].clone()]
+                append_encoded_update_attrs(move single, asn_width, mut out)?
+            }
+            batch.clear()
+        },
+        .Err(e) => {
+            batch.clear()
+            fail e
+        },
+    }
+}
+
+/// Encodes BGP path attributes into raw MRT attribute bytes via `net.bgp`.
+///
+/// When `options.mp_reach` is `.Abbreviated`, encodes any `MP_REACH_NLRI` attribute in
+/// RFC 6396 §4.3.4 abbreviated Next-Hop-only format (`[nh_len, next_hop...]`) suitable for
+/// `TABLE_DUMP_V2` RIB records.
+pub fn encode_path_attrs(attrs: [net.bgp.PathAttr], options: AttrOptions) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let batch: Vec<net.bgp.PathAttr> = []
+    for i in 0..attrs.len() {
+        let attr: net.bgp.PathAttr = attrs[i]
+        let abbr_nh: Option<Vec<u8>> = if options.mp_reach is .Abbreviated {
+            match attr {
+                .MpReachNlri { next_hop, .. } => .Some(next_hop.clone()),
+                .MpReachRaw { next_hop, .. } => .Some(next_hop.clone()),
+                _ => .None,
+            }
+        } else {
+            .None
+        }
+        if abbr_nh is .Some(nh) {
+            flush_encode_attr_batch(mut batch, options.asn_width, mut out)?
+            if nh.len() > 255u64 { fail .Bgp(.BadAttribute { code: ATTR_MP_REACH_NLRI }) }
+            let val_len: u64 = 1u64 + nh.len()
+            if val_len > 255u64 {
+                out.push_byte(ATTR_FLAG_OPTIONAL | ATTR_FLAG_EXTLEN)
+                out.push_byte(ATTR_MP_REACH_NLRI)
+                out.push_u16_be(val_len.to_u16())
+            } else {
+                out.push_byte(ATTR_FLAG_OPTIONAL)
+                out.push_byte(ATTR_MP_REACH_NLRI)
+                out.push_byte(val_len.to_u8())
+            }
+            out.push_byte(nh.len().to_u8())
+            out.push_bytes(nh.view_of())
+            if out.len() > 65_535u64 { fail .BadLength }
+        } else {
+            batch.push(attr.clone())
+        }
+    }
+    flush_encode_attr_batch(mut batch, options.asn_width, mut out)?
+    if out.len() > 65_535u64 { fail .BadLength }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Incremental MRT binary stream writer accumulating encoded records into a `Bytes` buffer.
+pub struct Writer {
+    priv buf: std.bytes.Bytes,
+}
+
+/// Creates a new empty MRT [[Writer]].
+pub fn Writer.new() -> Writer {
+    Writer { buf: std.bytes.Bytes.new() }
+}
+
+/// Creates a new MRT [[Writer]] pre-sized for `capacity` bytes.
+pub fn Writer.with_capacity(capacity: u64) -> Writer {
+    Writer { buf: std.bytes.Bytes.with_capacity(capacity) }
+}
+
+/// Appends one encoded MRT [[Record]] to `w`.
+pub fn Writer.write_record(mut w: Writer, record: Record) fails { Error } {
+    encode_record_into(record, mut w.buf)?
+}
+
+/// Appends all MRT [[Record]]s in `records` to `w`.
+pub fn Writer.write_all(mut w: Writer, records: [Record]) fails { Error } {
+    for i in 0..records.len() {
+        encode_record_into(records[i], mut w.buf)?
+    }
+}
+
+/// Returns the number of encoded bytes currently buffered in `w`.
+pub fn Writer.len(w: Writer) -> u64 {
+    w.buf.len()
+}
+
+/// Returns `true` when `w` contains zero encoded bytes.
+pub fn Writer.is_empty(w: Writer) -> bool {
+    w.buf.is_empty()
+}
+
+/// Borrows the accumulated wire bytes in `w`.
+pub fn Writer.view_of(w: Writer) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Clears all buffered bytes from `w`, retaining capacity for reuse.
+pub fn Writer.clear(mut w: Writer) {
+    w.buf.clear()
+}
+
+/// Consumes `w` and returns the accumulated MRT wire stream as a `Vec<u8>`.
+pub fn Writer.finish(move w: Writer) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}

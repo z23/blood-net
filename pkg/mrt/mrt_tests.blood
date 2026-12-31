@@ -1,0 +1,1621 @@
+/// Comprehensive RFC 6396 / RFC 8050 codec, streaming, `net.bgp` integration,
+/// RouteViews/RIPE RIS RIB extraction, and adversarial hardening tests for `net.mrt`.
+namespace net.mrt
+
+priv fn v4(a: u8, b: u8, c: u8, d: u8) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([a, b, c, d])
+}
+
+priv fn ip4(a: u8, b: u8, c: u8, d: u8) -> std.sys.IpAddr {
+    .V4(v4(a, b, c, d))
+}
+
+priv fn ip6(s: str) -> std.sys.IpAddr fails { std.Malformed } {
+    .V6(std.sys.Ipv6Addr.parse(s)?)
+}
+
+priv fn v6(s: str) -> std.sys.Ipv6Addr fails { std.Malformed } {
+    std.sys.Ipv6Addr.parse(s)?
+}
+
+priv fn vec_of_octets_16(ip: std.sys.Ipv6Addr) -> Vec<u8> {
+    let o: [u8; 16] = ip.octets()
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0..16u64 { out.push(o[i]) }
+    out
+}
+
+priv fn vec_of_octets_32(global: std.sys.Ipv6Addr, link_local: std.sys.Ipv6Addr) -> Vec<u8> {
+    let g: [u8; 16] = global.octets()
+    let ll: [u8; 16] = link_local.octets()
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..16u64 { out.push(g[i]) }
+    for i in 0..16u64 { out.push(ll[i]) }
+    out
+}
+
+priv fn raw_mrt_frame(
+    seconds: u32,
+    record_type: u16,
+    subtype: u16,
+    length: u32,
+    payload: [u8],
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(COMMON_HEADER_LEN + payload.len())
+    b.push_u32_be(seconds)
+    b.push_u16_be(record_type)
+    b.push_u16_be(subtype)
+    b.push_u32_be(length)
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "timestamp helpers and RFC 6396 common vs extended header wire layout" {
+    let ts_sec: Timestamp = Timestamp.from_seconds(1_700_000_000u32)
+    assert !ts_sec.is_extended()
+    assert ts_sec.to_unix_us() == 1_700_000_000_000_000u64
+
+    let ts_et: Timestamp = Timestamp.from_micros(1_700_000_000u32, 654_321u32)?
+    assert ts_et.is_extended()
+    assert ts_et.to_unix_us() == 1_700_000_000_654_321u64
+
+    assert is_extended_timestamp_type(TYPE_BGP4MP_ET)
+    assert is_extended_timestamp_type(TYPE_ISIS_ET)
+    assert is_extended_timestamp_type(TYPE_OSPFV3_ET)
+    assert !is_extended_timestamp_type(TYPE_BGP4MP)
+    assert !is_extended_timestamp_type(TYPE_TABLE_DUMP_V2)
+    assert !is_extended_timestamp_type(TYPE_OSPFV2)
+
+    let sc: Bgp4MpStateChange = Bgp4MpStateChange {
+        is_as4: true,
+        peer_as: 65001u32,
+        local_as: 65002u32,
+        interface_index: 3u16,
+        peer_ip: ip4(192, 0, 2, 1),
+        local_ip: ip4(192, 0, 2, 2),
+        old_state: .OpenConfirm,
+        new_state: .Established,
+    }
+    let rec_std: Record = Record { timestamp: ts_sec, payload: .Bgp4MpStateChange(sc) }
+    let wire_std: Vec<u8> = encode_record(rec_std)?
+    assert wire_std.len() == 12u64 + 24u64
+    let (h_std, hlen_std): (Header, u64) = decode_header(wire_std.view_of())?
+    assert hlen_std == COMMON_HEADER_LEN
+    assert h_std.record_type == TYPE_BGP4MP
+    assert h_std.subtype == SUBTYPE_BGP4MP_STATE_CHANGE_AS4
+    assert h_std.length == 24u32
+    assert h_std.body_len() == 24u64
+    assert h_std.total_wire_len() == 36u64
+
+    let rec_et: Record = Record { timestamp: ts_et, payload: .Bgp4MpStateChange(sc) }
+    let wire_et: Vec<u8> = encode_record(rec_et)?
+    // RFC 6396 §3: Length includes the 4-byte Microsecond Timestamp field (`4 + 24 = 28`).
+    assert wire_et.len() == 12u64 + 28u64
+    let (h_et, hlen_et): (Header, u64) = decode_header(wire_et.view_of())?
+    assert hlen_et == EXTENDED_HEADER_LEN
+    assert h_et.record_type == TYPE_BGP4MP_ET
+    assert h_et.subtype == SUBTYPE_BGP4MP_STATE_CHANGE_AS4
+    assert h_et.length == 28u32
+    assert h_et.body_len() == 24u64
+    assert h_et.total_wire_len() == 40u64
+    assert h_et.timestamp == ts_et
+}
+
+test "TABLE_DUMP (type 12) IPv4 and IPv6 round-trip with 2-byte ASN attributes and AS4_PATH merge" {
+    let attrs2: Vec<net.bgp.PathAttr> = [
+        .Origin(.Igp),
+        .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [64512u32, net.bgp.AS_TRANS.to_u32(), 64513u32] }]),
+        .NextHop(v4(198, 51, 100, 1)),
+        .Med(42u32),
+        .Aggregator { asn: net.bgp.AS_TRANS.to_u32(), addr: v4(198, 51, 100, 9) },
+        .As4Path([net.bgp.AsSegment { kind: .AsSequence, asns: [4200000001u32, 64513u32] }]),
+        .As4Aggregator { asn: 4200000001u32, addr: v4(198, 51, 100, 9) },
+    ]
+    let raw_attrs2: Vec<u8> = encode_path_attrs(
+        attrs2.view_of(),
+        AttrOptions { asn_width: .As2, mp_reach: .Standard, afi: .Ipv4, safi: .Unicast },
+    )?
+
+    let td_v4: TableDumpEntry = TableDumpEntry {
+        view_number: 1u16,
+        sequence_number: 77u16,
+        prefix: net.bgp.Prefix.v4(203, 0, 113, 0, 24u8),
+        status: 1u8,
+        originated_time: 1_700_000_100u32,
+        peer_ip: ip4(198, 51, 100, 1),
+        peer_as: 64512u16,
+        attributes_raw: raw_attrs2,
+    }
+    let rec_v4: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_000_200u32),
+        payload: .TableDump(td_v4),
+    }
+    let wire_v4: Vec<u8> = encode_record(rec_v4)?
+    let (dec_v4, n_v4): (Record, u64) = decode_record(wire_v4.view_of())?
+    assert n_v4 == wire_v4.len()
+    assert dec_v4 == rec_v4
+    match dec_v4.payload {
+        .TableDump(td) => {
+            let parsed_attrs: Vec<net.bgp.PathAttr> = td.decode_attributes()?
+            assert parsed_attrs.len() == 7u64
+            let route: RibRoute = td.to_rib_route()?
+            assert route.origin == .Some(.Igp)
+            assert route.med == .Some(42u32)
+            assert route.next_hop == .Some(ip4(198, 51, 100, 1))
+            assert route.aggregator == .Some((4200000001u32, v4(198, 51, 100, 9)))
+            assert route.as_path == [
+                net.bgp.AsSegment { kind: .AsSequence, asns: [64512u32] },
+                net.bgp.AsSegment { kind: .AsSequence, asns: [4200000001u32, 64513u32] },
+            ]
+            assert route.origin_asn() == .Some(64513u32)
+        },
+        _ => assert false,
+    }
+
+    let nh6: Vec<u8> = vec_of_octets_16(v6("2001:db8::fe")?)
+    let attrs_v6: Vec<net.bgp.PathAttr> = [
+        .Origin(.Egp),
+        .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [2914u32, 3356u32] }]),
+        .MpReachNlri { afi: .Ipv6, safi: .Unicast, next_hop: nh6, nlri: [] },
+    ]
+    let raw_attrs_v6: Vec<u8> = encode_path_attrs(
+        attrs_v6.view_of(),
+        AttrOptions { asn_width: .As2, mp_reach: .Standard, afi: .Ipv6, safi: .Unicast },
+    )?
+    let td_v6: TableDumpEntry = TableDumpEntry {
+        view_number: 2u16,
+        sequence_number: 88u16,
+        prefix: .V6 { addr: v6("2001:db8:abcd::")?, len: 48u8 },
+        status: 1u8,
+        originated_time: 1_700_000_300u32,
+        peer_ip: ip6("2001:db8::fe")?,
+        peer_as: 2914u16,
+        attributes_raw: raw_attrs_v6,
+    }
+    let rec_v6: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_000_301u32),
+        payload: .TableDump(td_v6),
+    }
+    let wire_v6: Vec<u8> = encode_record(rec_v6)?
+    let (dec_v6, n_v6): (Record, u64) = decode_record(wire_v6.view_of())?
+    assert n_v6 == wire_v6.len()
+    assert dec_v6 == rec_v6
+    match dec_v6.payload {
+        .TableDump(td) => {
+            let route: RibRoute = td.to_rib_route()?
+            assert route.next_hop == .Some(ip6("2001:db8::fe")?)
+            assert route.origin == .Some(.Egp)
+            assert route.origin_asn() == .Some(3356u32)
+        },
+        _ => assert false,
+    }
+}
+
+test "TABLE_DUMP_V2 PEER_INDEX_TABLE with mixed IPv4/IPv6 and 2B/4B AS peers round-trips" {
+    let p0: PeerEntry = PeerEntry {
+        peer_bgp_id: v4(10, 0, 0, 1),
+        peer_ip: ip4(192, 0, 2, 10),
+        peer_as: 65001u32,
+        is_four_byte_asn: false,
+    }
+    let p1: PeerEntry = PeerEntry {
+        peer_bgp_id: v4(10, 0, 0, 2),
+        peer_ip: ip4(192, 0, 2, 20),
+        peer_as: 4200000001u32,
+        is_four_byte_asn: true,
+    }
+    let p2: PeerEntry = PeerEntry {
+        peer_bgp_id: v4(10, 0, 0, 3),
+        peer_ip: ip6("2001:db8::10")?,
+        peer_as: 2914u32,
+        is_four_byte_asn: false,
+    }
+    let p3: PeerEntry = PeerEntry {
+        peer_bgp_id: v4(10, 0, 0, 4),
+        peer_ip: ip6("2001:db8::20")?,
+        peer_as: 133_350u32,
+        is_four_byte_asn: true,
+    }
+    assert p0.peer_type_byte() == 0x00u8
+    assert p1.peer_type_byte() == 0x02u8
+    assert p2.peer_type_byte() == 0x01u8
+    assert p3.peer_type_byte() == 0x03u8
+
+    let tbl: PeerIndexTable = PeerIndexTable {
+        collector_bgp_id: v4(128, 223, 51, 102),
+        view_name: "route-views2-λ",
+        peers: [p0, p1, p2, p3],
+    }
+    let rec: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_001_000u32),
+        payload: .PeerIndexTable(tbl),
+    }
+    let wire: Vec<u8> = encode_record(rec)?
+    let (dec, consumed): (Record, u64) = decode_record(wire.view_of())?
+    assert consumed == wire.len()
+    assert dec == rec
+    match dec.payload {
+        .PeerIndexTable(t) => {
+            assert t.resolve_peer(0u16) == .Some(p0)
+            assert t.resolve_peer(1u16) == .Some(p1)
+            assert t.resolve_peer(2u16) == .Some(p2)
+            assert t.resolve_peer(3u16) == .Some(p3)
+            assert t.resolve_peer(4u16).is_none()
+        },
+        _ => assert false,
+    }
+}
+
+test "TABLE_DUMP_V2 all AFI/SAFI RIB subtypes (2..5) and RFC 8050 ADD-PATH subtypes (8..11) round-trip" {
+    let ts: Timestamp = Timestamp.from_seconds(1_700_002_000u32)
+    let raw_attr: Vec<u8> = encode_path_attrs(
+        [.Origin(.Igp), .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [133_350u32] }])],
+        AttrOptions { asn_width: .As4, mp_reach: .Abbreviated, afi: .Ipv4, safi: .Unicast },
+    )?
+
+    let cases: Vec<(u16, RibTable)> = [
+        (SUBTYPE_RIB_IPV4_UNICAST, RibTable {
+            safi: .Unicast,
+            is_add_path: false,
+            sequence_number: 0u32,
+            prefix: net.bgp.Prefix.v4(0, 0, 0, 0, 0u8),
+            entries: [RibEntry { peer_index: 0u16, originated_time: 100u32, path_id: .None, attributes_raw: raw_attr.clone() }],
+        }),
+        (SUBTYPE_RIB_IPV4_MULTICAST, RibTable {
+            safi: .Multicast,
+            is_add_path: false,
+            sequence_number: 1u32,
+            prefix: net.bgp.Prefix.v4(224, 0, 0, 0, 20u8),
+            entries: [RibEntry { peer_index: 1u16, originated_time: 101u32, path_id: .None, attributes_raw: raw_attr.clone() }],
+        }),
+        (SUBTYPE_RIB_IPV6_UNICAST, RibTable {
+            safi: .Unicast,
+            is_add_path: false,
+            sequence_number: 2u32,
+            prefix: .V6 { addr: v6("2001:db8:1234::")?, len: 48u8 },
+            entries: [RibEntry { peer_index: 2u16, originated_time: 102u32, path_id: .None, attributes_raw: raw_attr.clone() }],
+        }),
+        (SUBTYPE_RIB_IPV6_MULTICAST, RibTable {
+            safi: .Multicast,
+            is_add_path: false,
+            sequence_number: 3u32,
+            prefix: .V6 { addr: v6("ff00::")?, len: 8u8 },
+            entries: [],
+        }),
+        (SUBTYPE_RIB_IPV4_UNICAST_ADDPATH, RibTable {
+            safi: .Unicast,
+            is_add_path: true,
+            sequence_number: 4u32,
+            prefix: net.bgp.Prefix.v4(198, 51, 100, 128, 25u8),
+            entries: [
+                RibEntry { peer_index: 0u16, originated_time: 200u32, path_id: .Some(10u32), attributes_raw: raw_attr.clone() },
+                RibEntry { peer_index: 1u16, originated_time: 201u32, path_id: .Some(20u32), attributes_raw: raw_attr.clone() },
+            ],
+        }),
+        (SUBTYPE_RIB_IPV4_MULTICAST_ADDPATH, RibTable {
+            safi: .Multicast,
+            is_add_path: true,
+            sequence_number: 5u32,
+            prefix: net.bgp.Prefix.v4(232, 1, 2, 3, 32u8),
+            entries: [RibEntry { peer_index: 0u16, originated_time: 202u32, path_id: .Some(30u32), attributes_raw: raw_attr.clone() }],
+        }),
+        (SUBTYPE_RIB_IPV6_UNICAST_ADDPATH, RibTable {
+            safi: .Unicast,
+            is_add_path: true,
+            sequence_number: 6u32,
+            prefix: .V6 { addr: v6("2001:db8::")?, len: 32u8 },
+            entries: [RibEntry { peer_index: 3u16, originated_time: 203u32, path_id: .Some(40u32), attributes_raw: raw_attr.clone() }],
+        }),
+        (SUBTYPE_RIB_IPV6_MULTICAST_ADDPATH, RibTable {
+            safi: .Multicast,
+            is_add_path: true,
+            sequence_number: 7u32,
+            prefix: .V6 { addr: v6("ff3e::1")?, len: 128u8 },
+            entries: [RibEntry { peer_index: 3u16, originated_time: 204u32, path_id: .Some(50u32), attributes_raw: raw_attr.clone() }],
+        }),
+    ]
+
+    for i in 0..cases.len() {
+        let expected_sub: u16 = cases[i].0
+        let rec: Record = Record { timestamp: ts, payload: .Rib(cases[i].1.clone()) }
+        assert rec.record_type() == TYPE_TABLE_DUMP_V2
+        assert rec.subtype() == expected_sub
+        let wire: Vec<u8> = encode_record(rec)?
+        let (hdr, _): (Header, u64) = decode_header(wire.view_of())?
+        assert hdr.record_type == TYPE_TABLE_DUMP_V2 && hdr.subtype == expected_sub
+        let (dec, consumed): (Record, u64) = decode_record(wire.view_of())?
+        assert consumed == wire.len()
+        assert dec == rec
+    }
+
+    // Verify RFC 6396 §4.3.2 non-zero trailing host bits are normalized cleanly on decode.
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_be(9u32)
+    b.push_byte(20u8)
+    b.push_bytes([198u8, 51u8, 0x6fu8])
+    b.push_u16_be(0u16)
+    let raw_noncanon: Vec<u8> = raw_mrt_frame(100u32, TYPE_TABLE_DUMP_V2, SUBTYPE_RIB_IPV4_UNICAST, b.len().to_u32(), b.view_of())
+    let (dec_norm, _): (Record, u64) = decode_record(raw_noncanon.view_of())?
+    match dec_norm.payload {
+        .Rib(t) => assert t.prefix == net.bgp.Prefix.v4(198, 51, 0x60, 0, 20u8),
+        _ => assert false,
+    }
+}
+
+test "TABLE_DUMP_V2 RIB_GENERIC (subtype 6) and RFC 8050 §4.2 RIB_GENERIC_ADDPATH (subtype 12)" {
+    let ts: Timestamp = Timestamp.from_seconds(1_700_003_000u32)
+    let raw_attr: Vec<u8> = encode_path_attrs(
+        [.Origin(.Incomplete), .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [65100u32] }])],
+        AttrOptions { asn_width: .As4, mp_reach: .Abbreviated, afi: .Ipv4, safi: .MplsVpn },
+    )?
+
+    // VPNv4 NLRI: 1B bitlen (24 label + 64 RD + 24 prefix = 112 bits -> 14 bytes).
+    let vpn_nlri: Vec<u8> = [
+        112u8,
+        0x00u8, 0x10u8, 0x01u8,
+        0x00u8, 0x00u8, 0xfdu8, 0xe8u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        10u8, 20u8, 30u8,
+    ]
+    let gen_vpn: Record = Record {
+        timestamp: ts,
+        payload: .RibGeneric(RibGenericTable {
+            sequence_number: 11u32,
+            afi: .Ipv4,
+            safi: .MplsVpn,
+            path_id: .None,
+            nlri: vpn_nlri.clone(),
+            entries: [RibEntry { peer_index: 0u16, originated_time: 500u32, path_id: .None, attributes_raw: raw_attr.clone() }],
+        }),
+    }
+    let w_vpn: Vec<u8> = encode_record(gen_vpn)?
+    let (d_vpn, n_vpn): (Record, u64) = decode_record(w_vpn.view_of())?
+    assert n_vpn == w_vpn.len() && d_vpn == gen_vpn
+
+    // RFC 8050 §4.2 RIB_GENERIC_ADDPATH (subtype 12): 4-byte Path ID precedes NLRI, RibEntries unmodified.
+    let gen_vpn_ap: Record = Record {
+        timestamp: ts,
+        payload: .RibGeneric(RibGenericTable {
+            sequence_number: 12u32,
+            afi: .Ipv4,
+            safi: .MplsVpn,
+            path_id: .Some(0x0102_0304u32),
+            nlri: vpn_nlri,
+            entries: [RibEntry { peer_index: 1u16, originated_time: 501u32, path_id: .None, attributes_raw: raw_attr.clone() }],
+        }),
+    }
+    assert gen_vpn_ap.subtype() == SUBTYPE_RIB_GENERIC_ADDPATH
+    let w_ap: Vec<u8> = encode_record(gen_vpn_ap)?
+    assert w_ap.len() == w_vpn.len() + 4u64
+    let (d_ap, n_ap): (Record, u64) = decode_record(w_ap.view_of())?
+    assert n_ap == w_ap.len() && d_ap == gen_vpn_ap
+
+    // EVPN NLRI (AFI 25, SAFI 70): route_type=2, len=3, 3 payload bytes.
+    let evpn_rec: Record = Record {
+        timestamp: ts,
+        payload: .RibGeneric(RibGenericTable {
+            sequence_number: 13u32,
+            afi: .L2vpn,
+            safi: .Evpn,
+            path_id: .None,
+            nlri: [2u8, 3u8, 0xaau8, 0xbbu8, 0xccu8],
+            entries: [RibEntry { peer_index: 0u16, originated_time: 502u32, path_id: .None, attributes_raw: raw_attr.clone() }],
+        }),
+    }
+    let w_evpn: Vec<u8> = encode_record(evpn_rec)?
+    let (d_evpn, _): (Record, u64) = decode_record(w_evpn.view_of())?
+    assert d_evpn == evpn_rec
+
+    // FlowSpec NLRI (AFI 1, SAFI 133): 1B len=4 + 4 bytes.
+    let fs_rec: Record = Record {
+        timestamp: ts,
+        payload: .RibGeneric(RibGenericTable {
+            sequence_number: 14u32,
+            afi: .Ipv4,
+            safi: .FlowSpec,
+            path_id: .None,
+            nlri: [4u8, 1u8, 24u8, 192u8, 0u8],
+            entries: [],
+        }),
+    }
+    let w_fs: Vec<u8> = encode_record(fs_rec)?
+    let (d_fs, _): (Record, u64) = decode_record(w_fs.view_of())?
+    assert d_fs == fs_rec
+
+    // BGP-LS NLRI (AFI 16388, SAFI 71): 2B type=1, 2B len=2, 2 payload bytes.
+    let ls_rec: Record = Record {
+        timestamp: ts,
+        payload: .RibGeneric(RibGenericTable {
+            sequence_number: 15u32,
+            afi: .BgpLs,
+            safi: .BgpLs,
+            path_id: .Some(99u32),
+            nlri: [0u8, 1u8, 0u8, 2u8, 0x11u8, 0x22u8],
+            entries: [],
+        }),
+    }
+    let w_ls: Vec<u8> = encode_record(ls_rec)?
+    let (d_ls, _): (Record, u64) = decode_record(w_ls.view_of())?
+    assert d_ls == ls_rec
+}
+
+test "BGP4MP and BGP4MP_ET state changes and all 8 message subtypes round-trip" {
+    let states: Vec<BgpFsmState> = [.Idle, .Connect, .Active, .OpenSent, .OpenConfirm, .Established]
+    for i in 0..states.len() {
+        let code: u16 = states[i].to_u16()
+        assert BgpFsmState.from_u16(code)? == states[i]
+        assert BgpFsmState.from_session_state(states[i].to_session_state()) == states[i]
+    }
+
+    let sc2_v4: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_004_000u32),
+        payload: .Bgp4MpStateChange(Bgp4MpStateChange {
+            is_as4: false,
+            peer_as: 65001u32,
+            local_as: 65002u32,
+            interface_index: 1u16,
+            peer_ip: ip4(192, 0, 2, 1),
+            local_ip: ip4(192, 0, 2, 2),
+            old_state: .Idle,
+            new_state: .Connect,
+        }),
+    }
+    let sc4_v6_et: Record = Record {
+        timestamp: Timestamp.from_micros(1_700_004_001u32, 999_999u32)?,
+        payload: .Bgp4MpStateChange(Bgp4MpStateChange {
+            is_as4: true,
+            peer_as: 4200000001u32,
+            local_as: 4200000002u32,
+            interface_index: 2u16,
+            peer_ip: ip6("2001:db8::1")?,
+            local_ip: ip6("2001:db8::2")?,
+            old_state: .OpenSent,
+            new_state: .Established,
+        }),
+    }
+    let w_sc: Vec<u8> = encode_all([sc2_v4.clone(), sc4_v6_et.clone()])?
+    let dec_sc: Vec<Record> = decode_all(w_sc.view_of())?
+    assert dec_sc == [sc2_v4, sc4_v6_et]
+
+    let ka: Vec<u8> = net.bgp.encode_message(.Keepalive, true)?
+    let flags_matrix: Vec<(bool, bool, bool, u16)> = [
+        (false, false, false, SUBTYPE_BGP4MP_MESSAGE),
+        (true, false, false, SUBTYPE_BGP4MP_MESSAGE_AS4),
+        (false, true, false, SUBTYPE_BGP4MP_MESSAGE_LOCAL),
+        (true, true, false, SUBTYPE_BGP4MP_MESSAGE_AS4_LOCAL),
+        (false, false, true, SUBTYPE_BGP4MP_MESSAGE_ADDPATH),
+        (true, false, true, SUBTYPE_BGP4MP_MESSAGE_AS4_ADDPATH),
+        (false, true, true, SUBTYPE_BGP4MP_MESSAGE_LOCAL_ADDPATH),
+        (true, true, true, SUBTYPE_BGP4MP_MESSAGE_AS4_LOCAL_ADDPATH),
+    ]
+    for i in 0..flags_matrix.len() {
+        let (is_as4, is_local, is_add_path, expected_sub): (bool, bool, bool, u16) = flags_matrix[i]
+        let peer_as: u32 = if is_as4 { 133_350u32 } else { 64512u32 }
+        let local_as: u32 = if is_as4 { 4200000001u32 } else { 64513u32 }
+        let use_v6: bool = (i % 2u64) == 1u64
+        let ts: Timestamp = if use_v6 {
+            Timestamp.from_micros(1_700_004_100u32 + i.to_u32(), 123_456u32)?
+        } else {
+            Timestamp.from_seconds(1_700_004_100u32 + i.to_u32())
+        }
+        let msg: Bgp4MpMessage = Bgp4MpMessage {
+            is_as4,
+            is_local,
+            is_add_path,
+            peer_as,
+            local_as,
+            interface_index: i.to_u16(),
+            peer_ip: if use_v6 { ip6("2001:db8:1::1")? } else { ip4(198, 51, 100, 1) },
+            local_ip: if use_v6 { ip6("2001:db8:1::2")? } else { ip4(198, 51, 100, 2) },
+            bgp_message: ka.clone(),
+        }
+        assert msg.subtype_code() == expected_sub
+        let rec: Record = Record { timestamp: ts, payload: .Bgp4MpMessage(msg) }
+        let wire: Vec<u8> = encode_record(rec)?
+        let (dec, n): (Record, u64) = decode_record(wire.view_of())?
+        assert n == wire.len() && dec == rec
+    }
+}
+
+test "OSPFv2, OSPFv3, OSPFv3_ET, and Unknown (ISIS, ISIS_ET, BGP4MP_ENTRY, GEO_PEER_TABLE) round-trip" {
+    let ospf2: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_005_000u32),
+        payload: .OspfV2(OspfV2Message {
+            subtype: 0u16,
+            remote_ip: v4(10, 0, 1, 1),
+            local_ip: v4(10, 0, 1, 2),
+            message: [2u8, 1u8, 0u8, 44u8, 10u8, 0u8, 1u8, 1u8],
+        }),
+    }
+    let ospf3_v4: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_005_001u32),
+        payload: .OspfV3(OspfV3Message {
+            subtype: 0u16,
+            remote_ip: ip4(10, 0, 2, 1),
+            local_ip: ip4(10, 0, 2, 2),
+            message: [3u8, 1u8, 0u8, 36u8],
+        }),
+    }
+    let ospf3_v6_et: Record = Record {
+        timestamp: Timestamp.from_micros(1_700_005_002u32, 420_000u32)?,
+        payload: .OspfV3(OspfV3Message {
+            subtype: 0u16,
+            remote_ip: ip6("fe80::1")?,
+            local_ip: ip6("fe80::2")?,
+            message: [3u8, 4u8, 0u8, 64u8, 0xdeu8, 0xadu8],
+        }),
+    }
+    let isis_raw: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_005_003u32),
+        payload: .Unknown { record_type: TYPE_ISIS, subtype: 0u16, data: [0x83u8, 0x1bu8, 0x01u8] },
+    }
+    let isis_et_raw: Record = Record {
+        timestamp: Timestamp.from_micros(1_700_005_004u32, 77_777u32)?,
+        payload: .Unknown { record_type: TYPE_ISIS_ET, subtype: 0u16, data: [0x83u8, 0x1bu8, 0x02u8] },
+    }
+    let bgp4mp_entry: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_005_005u32),
+        payload: .Unknown { record_type: TYPE_BGP4MP, subtype: SUBTYPE_BGP4MP_ENTRY, data: [1u8, 2u8, 3u8, 4u8] },
+    }
+    let geo_peer_table: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_005_006u32),
+        payload: .Unknown { record_type: TYPE_TABLE_DUMP_V2, subtype: 7u16, data: [0xaau8, 0xbbu8] },
+    }
+
+    let records: Vec<Record> = [ospf2, ospf3_v4, ospf3_v6_et, isis_raw, isis_et_raw, bgp4mp_entry, geo_peer_table]
+    let wire: Vec<u8> = encode_all(records.view_of())?
+    let decoded: Vec<Record> = decode_all(wire.view_of())?
+    assert decoded == records
+}
+
+test "net.bgp integration: Open, 2-byte AS Update, 4-byte AS Update, Keepalive, and ADD-PATH inside BGP4MP_ET" {
+    let open_msg: net.bgp.Message = .Open {
+        version: 4u8,
+        my_asn: net.bgp.AS_TRANS,
+        hold_time: 90u16,
+        bgp_id: v4(198, 51, 100, 1),
+        capabilities: [
+            .MultiProtocol { afi: .Ipv4, safi: .Unicast },
+            .MultiProtocol { afi: .Ipv6, safi: .Unicast },
+            .FourOctetAsn(133_350u32),
+            .AddPath([net.bgp.AddPathFamily { afi: .Ipv4, safi: .Unicast, mode: .Both }]),
+        ],
+    }
+    let open_wire: Vec<u8> = net.bgp.encode_message(open_msg, true)?
+
+    let upd2_msg: net.bgp.Message = .Update {
+        withdrawn: [net.bgp.Prefix.v4(192, 0, 2, 0, 24u8)],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [64512u32, 64513u32] }]),
+            .NextHop(v4(198, 51, 100, 1)),
+        ],
+        nlri: [net.bgp.Prefix.v4(203, 0, 113, 0, 24u8)],
+    }
+    let upd2_wire: Vec<u8> = net.bgp.encode_message(upd2_msg, false)?
+
+    let upd4_msg: net.bgp.Message = .Update {
+        withdrawn: [],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [133_350u32, 4200000001u32] }]),
+            .NextHop(v4(198, 51, 100, 1)),
+            .Communities([net.bgp.COMM_NO_EXPORT]),
+            .LargeCommunities([net.bgp.LargeCommunity { global_admin: 133_350u32, local_data1: 1u32, local_data2: 2u32 }]),
+        ],
+        nlri: [net.bgp.Prefix.v4(198, 18, 0, 0, 15u8)],
+    }
+    let upd4_wire: Vec<u8> = net.bgp.encode_message(upd4_msg, true)?
+
+    let v6_ap_nlri: Vec<u8> = net.bgp.encode_add_path_prefixes([
+        net.bgp.AddPathPrefix { path_id: 700u32, prefix: .V6 { addr: v6("2001:db8:cafe::")?, len: 48u8 } },
+    ])?
+    let ap_upd: net.bgp.AddPathUpdate = net.bgp.AddPathUpdate {
+        withdrawn: [net.bgp.AddPathPrefix { path_id: 11u32, prefix: net.bgp.Prefix.v4(192, 0, 2, 0, 24u8) }],
+        attrs: [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [133_350u32, 2914u32] }]),
+            .NextHop(v4(198, 51, 100, 1)),
+            .MpReachRaw {
+                afi: .Ipv6,
+                safi: .Unicast,
+                next_hop: vec_of_octets_16(v6("2001:db8::1")?),
+                raw_nlri: v6_ap_nlri.clone(),
+            },
+        ],
+        nlri: [
+            net.bgp.AddPathPrefix { path_id: 101u32, prefix: net.bgp.Prefix.v4(203, 0, 113, 0, 24u8) },
+            net.bgp.AddPathPrefix { path_id: 102u32, prefix: net.bgp.Prefix.v4(203, 0, 113, 0, 24u8) },
+        ],
+    }
+    let ap_wire: Vec<u8> = net.bgp.encode_add_path_update(ap_upd, true)?
+    let ka_wire: Vec<u8> = net.bgp.encode_message(.Keepalive, true)?
+
+    let w: Writer = Writer.new()
+    w.write_record(Record {
+        timestamp: Timestamp.from_micros(1_700_010_000u32, 100u32)?,
+        payload: .Bgp4MpMessage(Bgp4MpMessage {
+            is_as4: true,
+            is_local: false,
+            is_add_path: true,
+            peer_as: 133_350u32,
+            local_as: 65500u32,
+            interface_index: 0u16,
+            peer_ip: ip4(198, 51, 100, 1),
+            local_ip: ip4(198, 51, 100, 2),
+            bgp_message: open_wire,
+        }),
+    })?
+    w.write_record(Record {
+        timestamp: Timestamp.from_seconds(1_700_010_001u32),
+        payload: .Bgp4MpMessage(Bgp4MpMessage {
+            is_as4: false,
+            is_local: false,
+            is_add_path: false,
+            peer_as: 64512u32,
+            local_as: 65500u32,
+            interface_index: 0u16,
+            peer_ip: ip4(198, 51, 100, 1),
+            local_ip: ip4(198, 51, 100, 2),
+            bgp_message: upd2_wire,
+        }),
+    })?
+    w.write_record(Record {
+        timestamp: Timestamp.from_micros(1_700_010_002u32, 200u32)?,
+        payload: .Bgp4MpMessage(Bgp4MpMessage {
+            is_as4: true,
+            is_local: true,
+            is_add_path: false,
+            peer_as: 133_350u32,
+            local_as: 65500u32,
+            interface_index: 0u16,
+            peer_ip: ip4(198, 51, 100, 1),
+            local_ip: ip4(198, 51, 100, 2),
+            bgp_message: upd4_wire,
+        }),
+    })?
+    w.write_record(Record {
+        timestamp: Timestamp.from_micros(1_700_010_003u32, 300u32)?,
+        payload: .Bgp4MpMessage(Bgp4MpMessage {
+            is_as4: true,
+            is_local: false,
+            is_add_path: true,
+            peer_as: 133_350u32,
+            local_as: 65500u32,
+            interface_index: 0u16,
+            peer_ip: ip4(198, 51, 100, 1),
+            local_ip: ip4(198, 51, 100, 2),
+            bgp_message: ap_wire,
+        }),
+    })?
+    w.write_record(Record {
+        timestamp: Timestamp.from_micros(1_700_010_004u32, 400u32)?,
+        payload: .Bgp4MpMessage(Bgp4MpMessage {
+            is_as4: true,
+            is_local: false,
+            is_add_path: true,
+            peer_as: 133_350u32,
+            local_as: 65500u32,
+            interface_index: 0u16,
+            peer_ip: ip4(198, 51, 100, 1),
+            local_ip: ip4(198, 51, 100, 2),
+            bgp_message: ka_wire,
+        }),
+    })?
+
+    let recs: Vec<Record> = decode_all(w.finish().view_of())?
+    assert recs.len() == 5u64
+    match recs[0].payload {
+        .Bgp4MpMessage(m) => assert m.decode_bgp_message()? == .Standard(open_msg),
+        _ => assert false,
+    }
+    match recs[1].payload {
+        .Bgp4MpMessage(m) => assert m.decode_bgp_message()? == .Standard(upd2_msg),
+        _ => assert false,
+    }
+    match recs[2].payload {
+        .Bgp4MpMessage(m) => assert m.decode_bgp_message()? == .Standard(upd4_msg),
+        _ => assert false,
+    }
+    match recs[3].payload {
+        .Bgp4MpMessage(m) => {
+            let dec_ap: DecodedBgpMessage = m.decode_bgp_message()?
+            assert dec_ap == .AddPathUpdate(ap_upd)
+            match dec_ap {
+                .AddPathUpdate(u) => {
+                    assert u.nlri.len() == 2u64
+                    assert u.nlri[0].path_id == 101u32 && u.nlri[1].path_id == 102u32
+                    match u.attrs[3] {
+                        .MpReachRaw { raw_nlri, .. } => {
+                            let decoded_v6: Vec<net.bgp.AddPathPrefix> =
+                                net.bgp.decode_add_path_prefixes(raw_nlri.view_of(), true)?
+                            assert decoded_v6.len() == 1u64 && decoded_v6[0].path_id == 700u32
+                        },
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    match recs[4].payload {
+        .Bgp4MpMessage(m) => assert m.decode_bgp_message()? == .Standard(.Keepalive),
+        _ => assert false,
+    }
+}
+
+test "RouteViews / RIPE RIS TABLE_DUMP_V2 stream with abbreviated MP_REACH_NLRI and net.bgp.Rib integration" {
+    let ts: Timestamp = Timestamp.from_seconds(1_700_020_000u32)
+    let peer_tbl: PeerIndexTable = PeerIndexTable {
+        collector_bgp_id: v4(128, 223, 51, 102),
+        view_name: "rrc00",
+        peers: [
+            PeerEntry { peer_bgp_id: v4(198, 51, 100, 1), peer_ip: ip4(198, 51, 100, 1), peer_as: 3356u32, is_four_byte_asn: true },
+            PeerEntry { peer_bgp_id: v4(198, 51, 100, 2), peer_ip: ip6("2001:db8::2")?, peer_as: 133_350u32, is_four_byte_asn: true },
+        ],
+    }
+
+    // IPv4 RIB entry with full BGP attributes.
+    let v4_attrs_raw: Vec<u8> = encode_path_attrs(
+        [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [3356u32, 15169u32] }]),
+            .NextHop(v4(198, 51, 100, 1)),
+            .LocalPref(150u32),
+            .Med(10u32),
+            .AtomicAggregate,
+            .Aggregator { asn: 15169u32, addr: v4(8, 8, 8, 8) },
+            .Communities([net.bgp.COMM_NO_EXPORT, net.bgp.Community { asn: 3356u16, value: 100u16 }]),
+            .ExtendedCommunities([net.bgp.ExtCommunity.RouteTarget2As { asn: 3356u16, local: 42u32 }]),
+            .LargeCommunities([net.bgp.LargeCommunity { global_admin: 15169u32, local_data1: 1u32, local_data2: 2u32 }]),
+            .OriginatorId(v4(10, 1, 2, 3)),
+            .ClusterList([v4(10, 0, 0, 1), v4(10, 0, 0, 2)]),
+        ],
+        AttrOptions { asn_width: .As4, mp_reach: .Abbreviated, afi: .Ipv4, safi: .Unicast },
+    )?
+
+    // IPv6 RIB entry #1: RFC 6396 §4.3.4 abbreviated MP_REACH_NLRI with 32B (global + link-local) next hop!
+    let v6_nh_32: Vec<u8> = vec_of_octets_32(v6("2001:db8::2")?, v6("fe80::2")?)
+    let v6_attrs_abbr_raw: Vec<u8> = encode_path_attrs(
+        [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [133_350u32, 2914u32] }]),
+            .MpReachNlri { afi: .Ipv6, safi: .Unicast, next_hop: v6_nh_32, nlri: [] },
+            .Med(25u32),
+        ],
+        AttrOptions { asn_width: .As4, mp_reach: .Abbreviated, afi: .Ipv6, safi: .Unicast },
+    )?
+    // Verify the wire encoding really used RFC 6396 §4.3.4 abbreviated MP_REACH_NLRI (len=33, [32, ...]).
+    let found_abbr: bool = for i in 0..(v6_attrs_abbr_raw.len() - 3u64) {
+        if v6_attrs_abbr_raw[i] == 0x80u8
+            && v6_attrs_abbr_raw[i + 1u64] == 14u8
+            && v6_attrs_abbr_raw[i + 2u64] == 33u8
+            && v6_attrs_abbr_raw[i + 3u64] == 32u8
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_abbr
+
+    // IPv6 RIB entry #2: full RFC 4760 MP_REACH_NLRI (also accepted by decode_rib_entry_attributes!).
+    let v6_attrs_full_raw: Vec<u8> = encode_path_attrs(
+        [
+            .Origin(.Egp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [3356u32, 2914u32] }]),
+            .MpReachNlri { afi: .Ipv6, safi: .Unicast, next_hop: vec_of_octets_16(v6("2001:db8::99")?), nlri: [] },
+        ],
+        AttrOptions { asn_width: .As4, mp_reach: .Standard, afi: .Ipv6, safi: .Unicast },
+    )?
+
+    let w: Writer = Writer.with_capacity(512u64)
+    w.write_all([
+        Record { timestamp: ts, payload: .PeerIndexTable(peer_tbl.clone()) },
+        Record {
+            timestamp: ts,
+            payload: .Rib(RibTable {
+                safi: .Unicast,
+                is_add_path: false,
+                sequence_number: 1u32,
+                prefix: net.bgp.Prefix.v4(8, 8, 8, 0, 24u8),
+                entries: [RibEntry { peer_index: 0u16, originated_time: 1_700_019_900u32, path_id: .None, attributes_raw: v4_attrs_raw.clone() }],
+            }),
+        },
+        Record {
+            timestamp: ts,
+            payload: .Rib(RibTable {
+                safi: .Unicast,
+                is_add_path: false,
+                sequence_number: 2u32,
+                prefix: .V6 { addr: v6("2606:4700::")?, len: 32u8 },
+                entries: [
+                    RibEntry { peer_index: 1u16, originated_time: 1_700_019_910u32, path_id: .None, attributes_raw: v6_attrs_abbr_raw },
+                    RibEntry { peer_index: 0u16, originated_time: 1_700_019_920u32, path_id: .None, attributes_raw: v6_attrs_full_raw },
+                ],
+            }),
+        },
+        Record {
+            timestamp: ts,
+            payload: .Rib(RibTable {
+                safi: .Unicast,
+                is_add_path: true,
+                sequence_number: 3u32,
+                prefix: net.bgp.Prefix.v4(1, 1, 1, 0, 24u8),
+                entries: [
+                    RibEntry { peer_index: 0u16, originated_time: 1_700_019_930u32, path_id: .Some(1u32), attributes_raw: v4_attrs_raw.clone() },
+                    RibEntry { peer_index: 1u16, originated_time: 1_700_019_931u32, path_id: .Some(2u32), attributes_raw: v4_attrs_raw },
+                ],
+            }),
+        },
+    ])?
+
+    let stream: Vec<u8> = w.finish()
+    let reader: Reader = Reader.new()
+    reader.push(stream.view_of())
+
+    let .Some(r0) = reader.next_record()? else { assert false; return }
+    assert r0.payload is .PeerIndexTable(_)
+    let .Some(active_tbl) = reader.peer_table() else { assert false; return }
+    assert active_tbl == peer_tbl
+    assert reader.resolve_peer(1u16) == .Some(peer_tbl.peers[1])
+
+    let .Some(r1) = reader.next_record()? else { assert false; return }
+    let v4_routes: Vec<RibRoute> = extract_rib_routes(active_tbl, r1)?
+    assert v4_routes.len() == 1u64
+    assert v4_routes[0].prefix == net.bgp.Prefix.v4(8, 8, 8, 0, 24u8)
+    assert v4_routes[0].peer_as == 3356u32
+    assert v4_routes[0].origin == .Some(.Igp)
+    assert v4_routes[0].next_hop == .Some(ip4(198, 51, 100, 1))
+    assert v4_routes[0].local_pref == .Some(150u32)
+    assert v4_routes[0].med == .Some(10u32)
+    assert v4_routes[0].atomic_aggregate
+    assert v4_routes[0].aggregator == .Some((15169u32, v4(8, 8, 8, 8)))
+    assert v4_routes[0].communities.len() == 2u64
+    assert v4_routes[0].ext_communities.len() == 1u64
+    assert v4_routes[0].large_communities.len() == 1u64
+    assert v4_routes[0].originator_id == .Some(v4(10, 1, 2, 3))
+    assert v4_routes[0].cluster_list.len() == 2u64
+    assert v4_routes[0].origin_asn() == .Some(15169u32)
+
+    let .Some(r2) = reader.next_record()? else { assert false; return }
+    let v6_routes: Vec<RibRoute> = extract_rib_routes(active_tbl, r2)?
+    assert v6_routes.len() == 2u64
+    assert v6_routes[0].next_hop == .Some(ip6("2001:db8::2")?)
+    assert v6_routes[0].next_hop_link_local == .Some(v6("fe80::2")?)
+    assert v6_routes[0].med == .Some(25u32)
+    assert v6_routes[0].peer_as == 133_350u32
+    assert v6_routes[1].next_hop == .Some(ip6("2001:db8::99")?)
+    assert v6_routes[1].next_hop_link_local.is_none()
+    assert v6_routes[1].origin == .Some(.Egp)
+
+    let .Some(r3) = reader.next_record()? else { assert false; return }
+    let ap_routes: Vec<RibRoute> = extract_rib_routes(active_tbl, r3)?
+    assert ap_routes.len() == 2u64
+    assert ap_routes[0].path_id == .Some(1u32) && ap_routes[1].path_id == .Some(2u32)
+    assert reader.next_record()?.is_none()
+    assert reader.is_empty()
+
+    // Feed extracted MRT routes directly into a real `net.bgp.Rib` and run LPM lookup!
+    let bgp_rib: net.bgp.Rib = net.bgp.Rib.new(false)
+    bgp_rib.insert(v4_routes[0].to_bgp_rib_route())
+    bgp_rib.insert(v6_routes[0].to_bgp_rib_route())
+    let .Some(best4) = bgp_rib.lookup_lpm(ip4(8, 8, 8, 42)) else { assert false; return }
+    assert best4.origin_asn() == .Some(15169u32)
+    let .Some(best6) = bgp_rib.lookup_lpm(ip6("2606:4700:4700::1111")?) else { assert false; return }
+    assert best6.origin_asn() == .Some(2914u32)
+}
+
+test "incremental Reader handles 1-byte-at-a-time and odd-sized chunks across coalesced records" {
+    let ts: Timestamp = Timestamp.from_seconds(1_700_030_000u32)
+    let tbl: PeerIndexTable = PeerIndexTable {
+        collector_bgp_id: v4(1, 2, 3, 4),
+        view_name: "stream-view",
+        peers: [PeerEntry { peer_bgp_id: v4(5, 6, 7, 8), peer_ip: ip4(5, 6, 7, 8), peer_as: 65123u32, is_four_byte_asn: true }],
+    }
+    let expected: Vec<Record> = [
+        Record { timestamp: ts, payload: .PeerIndexTable(tbl.clone()) },
+        Record {
+            timestamp: Timestamp.from_micros(1_700_030_001u32, 500_000u32)?,
+            payload: .Bgp4MpStateChange(Bgp4MpStateChange {
+                is_as4: true,
+                peer_as: 65123u32,
+                local_as: 65000u32,
+                interface_index: 0u16,
+                peer_ip: ip4(5, 6, 7, 8),
+                local_ip: ip4(1, 2, 3, 4),
+                old_state: .Active,
+                new_state: .OpenSent,
+            }),
+        },
+        Record {
+            timestamp: ts,
+            payload: .OspfV2(OspfV2Message { subtype: 0u16, remote_ip: v4(10, 0, 0, 1), local_ip: v4(10, 0, 0, 2), message: [1u8, 2u8, 3u8] }),
+        },
+        Record {
+            timestamp: ts,
+            payload: .Unknown { record_type: TYPE_ISIS, subtype: 0u16, data: [9u8, 8u8] },
+        },
+    ]
+    let wire: Vec<u8> = encode_all(expected.view_of())?
+
+    // 1-byte-at-a-time streaming.
+    let r1: Reader = Reader.new()
+    let got1: Vec<Record> = []
+    for i in 0..wire.len() {
+        r1.push(wire.view_of()[i..i + 1u64])
+        loop {
+            let .Some(rec) = r1.next_record()? else { break }
+            got1.push(move rec)
+        }
+    }
+    assert got1 == expected
+    assert r1.buffered_len() == 0u64
+    assert r1.peer_table() == .Some(tbl)
+
+    // 7-byte chunk streaming with push_checked.
+    let r2: Reader = Reader.with_limits(1024u64, 2048u64)
+    let got2: Vec<Record> = []
+    let pos: u64 = 0u64
+    while pos < wire.len() {
+        let step: u64 = if wire.len() - pos < 7u64 { wire.len() - pos } else { 7u64 }
+        r2.push_checked(wire.view_of()[pos..pos + step])?
+        pos += step
+        loop {
+            let .Some(rec) = r2.next_record()? else { break }
+            got2.push(move rec)
+        }
+    }
+    assert got2 == expected
+    assert r2.is_empty()
+
+    // push_checked rejects overflow (with max_record_len=4, min buffer is 12+4=16).
+    let r_small: Reader = Reader.with_limits(4u64, 16u64)
+    let ovf_res = try r_small.push_checked([0u8; 17])
+    assert ovf_res == .Err(.BufferOverflow)
+}
+
+test "adversarial: truncated headers, bad ET lengths/micros, and oversized DoS lengths rejected" {
+    // Truncated common headers (0, 5, 11 bytes).
+    assert (try decode_record([])) == .Err(.Truncated)
+    assert (try decode_record([0u8; 5])) == .Err(.Truncated)
+    assert (try decode_record([0u8; 11])) == .Err(.Truncated)
+
+    // Truncated _ET header (12 and 15 bytes when length >= 4).
+    let et_12: Vec<u8> = raw_mrt_frame(100u32, TYPE_BGP4MP_ET, SUBTYPE_BGP4MP_STATE_CHANGE_AS4, 28u32, [])
+    assert (try decode_record(et_12.view_of())) == .Err(.Truncated)
+    let et_15: Vec<u8> = raw_mrt_frame(100u32, TYPE_BGP4MP_ET, SUBTYPE_BGP4MP_STATE_CHANGE_AS4, 28u32, [0u8, 0u8, 0u8])
+    assert (try decode_record(et_15.view_of())) == .Err(.Truncated)
+
+    // _ET records with length < 4 (`0` and `3`) -> BadLength.
+    let et_len0: Vec<u8> = raw_mrt_frame(100u32, TYPE_BGP4MP_ET, SUBTYPE_BGP4MP_MESSAGE_AS4, 0u32, [])
+    assert (try decode_record(et_len0.view_of())) == .Err(.BadLength)
+    let et_len3: Vec<u8> = raw_mrt_frame(100u32, TYPE_OSPFV3_ET, 0u16, 3u32, [1u8, 2u8, 3u8])
+    assert (try decode_record(et_len3.view_of())) == .Err(.BadLength)
+    let isis_et_len2: Vec<u8> = raw_mrt_frame(100u32, TYPE_ISIS_ET, 0u16, 2u32, [1u8, 2u8])
+    assert (try decode_record(isis_et_len2.view_of())) == .Err(.BadLength)
+
+    // _ET with microseconds >= 1_000_000 -> BadMicroseconds (both decode_record and Reader).
+    let bad_us_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_us_body.push_u32_be(1_000_000u32)
+    let bad_us: Vec<u8> = raw_mrt_frame(100u32, TYPE_BGP4MP_ET, SUBTYPE_BGP4MP_MESSAGE_AS4, 4u32, bad_us_body.view_of())
+    assert (try decode_record(bad_us.view_of())) == .Err(.BadMicroseconds { got: 1_000_000u32 })
+
+    let r_us: Reader = Reader.new()
+    r_us.push(bad_us.view_of())
+    assert (try r_us.next_record()) == .Err(.BadMicroseconds { got: 1_000_000u32 })
+
+    // 4 GiB length header OOM DoS attempt -> RecordTooLarge immediately.
+    let huge: Vec<u8> = raw_mrt_frame(100u32, TYPE_BGP4MP, SUBTYPE_BGP4MP_MESSAGE_AS4, 0xffff_ffffu32, [])
+    assert (try decode_record(huge.view_of())) == .Err(.RecordTooLarge { length: 4_294_967_295u64, max: DEFAULT_MAX_RECORD_LEN })
+
+    let r_cap: Reader = Reader.with_max_record_len(64u64)
+    let over_64: Vec<u8> = raw_mrt_frame(100u32, TYPE_OSPFV2, 0u16, 65u32, [])
+    r_cap.push(over_64.view_of())
+    assert (try r_cap.next_record()) == .Err(.RecordTooLarge { length: 65u64, max: 64u64 })
+
+    // Truncated body when length <= max_record_len.
+    let trunc_body: Vec<u8> = raw_mrt_frame(100u32, TYPE_OSPFV2, 0u16, 16u32, [0u8; 8])
+    assert (try decode_record(trunc_body.view_of())) == .Err(.Truncated)
+}
+
+test "adversarial: OOM count amplification, bad prefix_len, bad UTF-8, bad AFI/FSM, trailing bytes, OOB peer_index" {
+    // PEER_INDEX_TABLE claiming peer_count = 65535 on an 8-byte payload -> Truncated (no OOM!).
+    let bad_peers_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_peers_body.push_bytes([1u8, 2u8, 3u8, 4u8])
+    bad_peers_body.push_u16_be(0u16)
+    bad_peers_body.push_u16_be(65_535u16)
+    let bad_peers: Vec<u8> = raw_mrt_frame(1u32, TYPE_TABLE_DUMP_V2, SUBTYPE_PEER_INDEX_TABLE, bad_peers_body.len().to_u32(), bad_peers_body.view_of())
+    assert (try decode_record(bad_peers.view_of())) == .Err(.Truncated)
+
+    // RIB_IPV4_UNICAST and RIB_IPV4_UNICAST_ADDPATH claiming entry_count = 65535 on a 10-byte payload -> Truncated.
+    let bad_rib_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_rib_body.push_u32_be(1u32)
+    bad_rib_body.push_byte(24u8)
+    bad_rib_body.push_bytes([192u8, 0u8, 2u8])
+    bad_rib_body.push_u16_be(65_535u16)
+    let bad_rib: Vec<u8> = raw_mrt_frame(1u32, TYPE_TABLE_DUMP_V2, SUBTYPE_RIB_IPV4_UNICAST, bad_rib_body.len().to_u32(), bad_rib_body.view_of())
+    assert (try decode_record(bad_rib.view_of())) == .Err(.Truncated)
+    let bad_rib_ap: Vec<u8> = raw_mrt_frame(1u32, TYPE_TABLE_DUMP_V2, SUBTYPE_RIB_IPV4_UNICAST_ADDPATH, bad_rib_body.len().to_u32(), bad_rib_body.view_of())
+    assert (try decode_record(bad_rib_ap.view_of())) == .Err(.Truncated)
+
+    // Invalid prefix_len: 33 for IPv4, 129 for IPv6.
+    let bad_p4_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_p4_body.push_u32_be(1u32)
+    bad_p4_body.push_byte(33u8)
+    let bad_p4: Vec<u8> = raw_mrt_frame(1u32, TYPE_TABLE_DUMP_V2, SUBTYPE_RIB_IPV4_UNICAST, bad_p4_body.len().to_u32(), bad_p4_body.view_of())
+    assert (try decode_record(bad_p4.view_of())) == .Err(.BadPrefixLen { got: 33u8, max: 32u8 })
+
+    let bad_p6_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_p6_body.push_u32_be(1u32)
+    bad_p6_body.push_byte(129u8)
+    let bad_p6: Vec<u8> = raw_mrt_frame(1u32, TYPE_TABLE_DUMP_V2, SUBTYPE_RIB_IPV6_UNICAST, bad_p6_body.len().to_u32(), bad_p6_body.view_of())
+    assert (try decode_record(bad_p6.view_of())) == .Err(.BadPrefixLen { got: 129u8, max: 128u8 })
+
+    // Invalid UTF-8 in PEER_INDEX_TABLE view_name -> BadUtf8.
+    let bad_utf8_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_utf8_body.push_bytes([1u8, 2u8, 3u8, 4u8])
+    bad_utf8_body.push_u16_be(3u16)
+    bad_utf8_body.push_bytes([0xffu8, 0xfeu8, 0x80u8])
+    bad_utf8_body.push_u16_be(0u16)
+    let bad_utf8: Vec<u8> = raw_mrt_frame(1u32, TYPE_TABLE_DUMP_V2, SUBTYPE_PEER_INDEX_TABLE, bad_utf8_body.len().to_u32(), bad_utf8_body.view_of())
+    assert (try decode_record(bad_utf8.view_of())) == .Err(.BadUtf8)
+
+    // Invalid AFI (99) in BGP4MP_MESSAGE and OSPFv3 -> BadAfi.
+    let bad_afi_bgp: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_afi_bgp.push_u32_be(65001u32)
+    bad_afi_bgp.push_u32_be(65002u32)
+    bad_afi_bgp.push_u16_be(0u16)
+    bad_afi_bgp.push_u16_be(99u16)
+    let bad_afi_rec: Vec<u8> = raw_mrt_frame(1u32, TYPE_BGP4MP, SUBTYPE_BGP4MP_MESSAGE_AS4, bad_afi_bgp.len().to_u32(), bad_afi_bgp.view_of())
+    assert (try decode_record(bad_afi_rec.view_of())) == .Err(.BadAfi { got: 99u16 })
+
+    let bad_afi_ospf3: Vec<u8> = raw_mrt_frame(1u32, TYPE_OSPFV3, 0u16, 2u32, [0u8, 3u8])
+    assert (try decode_record(bad_afi_ospf3.view_of())) == .Err(.BadAfi { got: 3u16 })
+
+    // Invalid FSM state (0 and 7) in BGP4MP_STATE_CHANGE -> BadFsmState.
+    let bad_fsm_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_fsm_body.push_u32_be(65001u32)
+    bad_fsm_body.push_u32_be(65002u32)
+    bad_fsm_body.push_u16_be(0u16)
+    bad_fsm_body.push_u16_be(AFI_IPV4)
+    bad_fsm_body.push_bytes([192u8, 0u8, 2u8, 1u8])
+    bad_fsm_body.push_bytes([192u8, 0u8, 2u8, 2u8])
+    bad_fsm_body.push_u16_be(1u16)
+    bad_fsm_body.push_u16_be(7u16)
+    let bad_fsm_rec: Vec<u8> = raw_mrt_frame(1u32, TYPE_BGP4MP, SUBTYPE_BGP4MP_STATE_CHANGE_AS4, bad_fsm_body.len().to_u32(), bad_fsm_body.view_of())
+    assert (try decode_record(bad_fsm_rec.view_of())) == .Err(.BadFsmState { got: 7u16 })
+
+    // Trailing garbage byte inside BGP4MP_STATE_CHANGE and PEER_INDEX_TABLE -> TrailingBytes.
+    let trail_sc: std.bytes.Bytes = std.bytes.Bytes.new()
+    trail_sc.push_u32_be(65001u32)
+    trail_sc.push_u32_be(65002u32)
+    trail_sc.push_u16_be(0u16)
+    trail_sc.push_u16_be(AFI_IPV4)
+    trail_sc.push_bytes([192u8, 0u8, 2u8, 1u8, 192u8, 0u8, 2u8, 2u8])
+    trail_sc.push_u16_be(1u16)
+    trail_sc.push_u16_be(6u16)
+    trail_sc.push_byte(0xffu8)
+    let trail_sc_rec: Vec<u8> = raw_mrt_frame(1u32, TYPE_BGP4MP, SUBTYPE_BGP4MP_STATE_CHANGE_AS4, trail_sc.len().to_u32(), trail_sc.view_of())
+    assert (try decode_record(trail_sc_rec.view_of())) == .Err(.TrailingBytes { remaining: 1u64 })
+
+    let trail_pit: std.bytes.Bytes = std.bytes.Bytes.new()
+    trail_pit.push_bytes([1u8, 2u8, 3u8, 4u8])
+    trail_pit.push_u16_be(0u16)
+    trail_pit.push_u16_be(0u16)
+    trail_pit.push_bytes([0xdeu8, 0xadu8])
+    let trail_pit_rec: Vec<u8> = raw_mrt_frame(1u32, TYPE_TABLE_DUMP_V2, SUBTYPE_PEER_INDEX_TABLE, trail_pit.len().to_u32(), trail_pit.view_of())
+    assert (try decode_record(trail_pit_rec.view_of())) == .Err(.TrailingBytes { remaining: 2u64 })
+
+    // Out-of-bounds peer_index in extract_rib_routes -> PeerIndexOutOfRange.
+    let empty_tbl: PeerIndexTable = PeerIndexTable { collector_bgp_id: v4(1, 1, 1, 1), view_name: "", peers: [] }
+    let oob_rib: Record = Record {
+        timestamp: Timestamp.from_seconds(1u32),
+        payload: .Rib(RibTable {
+            safi: .Unicast,
+            is_add_path: false,
+            sequence_number: 0u32,
+            prefix: net.bgp.Prefix.v4(10, 0, 0, 0, 8u8),
+            entries: [RibEntry { peer_index: 5u16, originated_time: 1u32, path_id: .None, attributes_raw: [] }],
+        }),
+    }
+    assert (try extract_rib_routes(empty_tbl, oob_rib)) == .Err(.PeerIndexOutOfRange { index: 5u16, peer_count: 0u64 })
+
+    // Non-RIB record passed to extract_rib_routes -> NotRibRecord.
+    let not_rib: Record = Record { timestamp: Timestamp.from_seconds(1u32), payload: .PeerIndexTable(empty_tbl.clone()) }
+    assert (try extract_rib_routes(empty_tbl, not_rib)) == .Err(.NotRibRecord)
+
+    // Encoder validation guards.
+    let bad_ts_on_td2: Record = Record {
+        timestamp: Timestamp.from_micros(1u32, 500u32)?,
+        payload: .PeerIndexTable(PeerIndexTable { collector_bgp_id: v4(1, 1, 1, 1), view_name: "", peers: [] }),
+    }
+    assert (try encode_record(bad_ts_on_td2)) == .Err(.UnexpectedMicroseconds)
+
+    let missing_us_isis_et: Record = Record {
+        timestamp: Timestamp.from_seconds(1u32),
+        payload: .Unknown { record_type: TYPE_ISIS_ET, subtype: 0u16, data: [1u8] },
+    }
+    assert (try encode_record(missing_us_isis_et)) == .Err(.MissingMicroseconds)
+
+    let asn_overflow: Record = Record {
+        timestamp: Timestamp.from_seconds(1u32),
+        payload: .Bgp4MpStateChange(Bgp4MpStateChange {
+            is_as4: false,
+            peer_as: 70_000u32,
+            local_as: 1u32,
+            interface_index: 0u16,
+            peer_ip: ip4(1, 1, 1, 1),
+            local_ip: ip4(1, 1, 1, 2),
+            old_state: .Idle,
+            new_state: .Active,
+        }),
+    }
+    assert (try encode_record(asn_overflow)) == .Err(.AsnOutOfRange { got: 70_000u32 })
+
+    let af_mismatch: Record = Record {
+        timestamp: Timestamp.from_seconds(1u32),
+        payload: .OspfV3(OspfV3Message {
+            subtype: 0u16,
+            remote_ip: ip4(1, 1, 1, 1),
+            local_ip: ip6("::1")?,
+            message: [],
+        }),
+    }
+    assert (try encode_record(af_mismatch)) == .Err(.AddressFamilyMismatch)
+
+    let missing_pid: Record = Record {
+        timestamp: Timestamp.from_seconds(1u32),
+        payload: .Rib(RibTable {
+            safi: .Unicast,
+            is_add_path: true,
+            sequence_number: 0u32,
+            prefix: net.bgp.Prefix.v4(10, 0, 0, 0, 8u8),
+            entries: [RibEntry { peer_index: 0u16, originated_time: 1u32, path_id: .None, attributes_raw: [] }],
+        }),
+    }
+    assert (try encode_record(missing_pid)) == .Err(.MissingPathId)
+
+    let unexpected_pid: Record = Record {
+        timestamp: Timestamp.from_seconds(1u32),
+        payload: .Rib(RibTable {
+            safi: .Unicast,
+            is_add_path: false,
+            sequence_number: 0u32,
+            prefix: net.bgp.Prefix.v4(10, 0, 0, 0, 8u8),
+            entries: [RibEntry { peer_index: 0u16, originated_time: 1u32, path_id: .Some(42u32), attributes_raw: [] }],
+        }),
+    }
+    assert (try encode_record(unexpected_pid)) == .Err(.UnexpectedPathId)
+
+    // RFC 8050 §4.2: RIB_GENERIC_ADDPATH rejects path_id inside RibEntry (path_id lives on RibGenericTable).
+    let bad_gen_ap: Record = Record {
+        timestamp: Timestamp.from_seconds(1u32),
+        payload: .RibGeneric(RibGenericTable {
+            sequence_number: 1u32,
+            afi: .Ipv4,
+            safi: .MplsVpn,
+            path_id: .Some(1u32),
+            nlri: [24u8, 10u8, 0u8, 0u8],
+            entries: [RibEntry { peer_index: 0u16, originated_time: 1u32, path_id: .Some(2u32), attributes_raw: [] }],
+        }),
+    }
+    assert (try encode_record(bad_gen_ap)) == .Err(.UnexpectedPathId)
+
+    // Unsupported generic NLRI (AFI=99, SAFI=99) -> UnsupportedGenericNlri.
+    let bad_gen_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_gen_body.push_u32_be(1u32)
+    bad_gen_body.push_u16_be(99u16)
+    bad_gen_body.push_byte(99u8)
+    let bad_gen_wire: Vec<u8> = raw_mrt_frame(1u32, TYPE_TABLE_DUMP_V2, SUBTYPE_RIB_GENERIC, bad_gen_body.len().to_u32(), bad_gen_body.view_of())
+    assert (try decode_record(bad_gen_wire.view_of())) == .Err(.UnsupportedGenericNlri { afi: 99u16, safi: 99u8 })
+
+    // Legacy TABLE_DUMP IPv4 prefix_len = 33 and trailing garbage.
+    let bad_td4: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_td4.push_u16_be(0u16)
+    bad_td4.push_u16_be(0u16)
+    bad_td4.push_bytes([10u8, 0u8, 0u8, 0u8])
+    bad_td4.push_byte(33u8)
+    bad_td4.push_byte(1u8)
+    bad_td4.push_u32_be(0u32)
+    bad_td4.push_bytes([10u8, 0u8, 0u8, 1u8])
+    bad_td4.push_u16_be(65001u16)
+    bad_td4.push_u16_be(0u16)
+    let bad_td4_wire: Vec<u8> = raw_mrt_frame(1u32, TYPE_TABLE_DUMP, SUBTYPE_TABLE_DUMP_IPV4, bad_td4.len().to_u32(), bad_td4.view_of())
+    assert (try decode_record(bad_td4_wire.view_of())) == .Err(.BadPrefixLen { got: 33u8, max: 32u8 })
+
+    let trail_td4: std.bytes.Bytes = std.bytes.Bytes.new()
+    trail_td4.push_u16_be(0u16)
+    trail_td4.push_u16_be(0u16)
+    trail_td4.push_bytes([10u8, 0u8, 0u8, 0u8])
+    trail_td4.push_byte(8u8)
+    trail_td4.push_byte(1u8)
+    trail_td4.push_u32_be(0u32)
+    trail_td4.push_bytes([10u8, 0u8, 0u8, 1u8])
+    trail_td4.push_u16_be(65001u16)
+    trail_td4.push_u16_be(0u16)
+    trail_td4.push_byte(0xeeu8)
+    let trail_td4_wire: Vec<u8> = raw_mrt_frame(1u32, TYPE_TABLE_DUMP, SUBTYPE_TABLE_DUMP_IPV4, trail_td4.len().to_u32(), trail_td4.view_of())
+    assert (try decode_record(trail_td4_wire.view_of())) == .Err(.TrailingBytes { remaining: 1u64 })
+}
+
+test "hand-crafted RFC 6396 and RFC 8050 wire vectors decode independently of encoder" {
+    // 1. Hand-crafted RFC 6396 §3 BGP4MP_ET (type=17) + BGP4MP_MESSAGE_AS4 (subtype=4) with 19B KEEPALIVE.
+    // Total payload length = 4B micros + 4B peer_as + 4B local_as + 2B ifidx + 2B afi + 4B peer_ip + 4B local_ip + 19B KA = 43.
+    let et_vec: Vec<u8> = [
+        // Common header: ts=0x6553_f100 (1700000000), type=17, subtype=4, len=43
+        0x65u8, 0x53u8, 0xf1u8, 0x00u8,
+        0x00u8, 0x11u8, 0x00u8, 0x04u8,
+        0x00u8, 0x00u8, 0x00u8, 0x2bu8,
+        // Extended microseconds = 500_000 (0x0007_a120)
+        0x00u8, 0x07u8, 0xa1u8, 0x20u8,
+        // peer_as=133350 (0x0002_08e6), local_as=65000 (0x0000_fde8), ifidx=5, afi=1 (IPv4)
+        0x00u8, 0x02u8, 0x08u8, 0xe6u8,
+        0x00u8, 0x00u8, 0xfdu8, 0xe8u8,
+        0x00u8, 0x05u8, 0x00u8, 0x01u8,
+        // peer_ip=198.51.100.1, local_ip=198.51.100.2
+        198u8, 51u8, 100u8, 1u8,
+        198u8, 51u8, 100u8, 2u8,
+        // 19-byte BGP KEEPALIVE
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0x00u8, 0x13u8, 0x04u8,
+    ]
+    let (rec_et, n_et): (Record, u64) = decode_record(et_vec.view_of())?
+    assert n_et == et_vec.len()
+    assert rec_et.timestamp == Timestamp { seconds: 1_700_000_000u32, microseconds: .Some(500_000u32) }
+    match rec_et.payload {
+        .Bgp4MpMessage(m) => {
+            assert m.is_as4 && !m.is_local && !m.is_add_path
+            assert m.peer_as == 133_350u32 && m.local_as == 65_000u32 && m.interface_index == 5u16
+            assert m.peer_ip == ip4(198, 51, 100, 1) && m.local_ip == ip4(198, 51, 100, 2)
+            assert m.decode_bgp_message()? == .Standard(.Keepalive)
+        },
+        _ => assert false,
+    }
+    assert encode_record(rec_et)? == et_vec
+
+    // 2. Hand-crafted RFC 6396 §4.3.1 PEER_INDEX_TABLE + §4.3.4 RIB_IPV6_UNICAST with abbreviated MP_REACH_NLRI.
+    // Peer 0: type=0x03 (IPv6 + 4B AS), bgp_id=192.0.2.9, ip=2001:db8::9, as=64496.
+    // Payload len = 4(collector) + 2(vlen=2) + 2("v6") + 2(pcount=1) + 1(type) + 4(id) + 16(ip) + 4(as) = 35.
+    let pit_vec: Vec<u8> = [
+        0x65u8, 0x53u8, 0xf1u8, 0x00u8, 0x00u8, 0x0du8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x23u8,
+        128u8, 223u8, 51u8, 102u8,
+        0x00u8, 0x02u8, 0x76u8, 0x36u8,
+        0x00u8, 0x01u8,
+        0x03u8,
+        192u8, 0u8, 2u8, 9u8,
+        0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x09u8,
+        0x00u8, 0x00u8, 0xfbu8, 0xf0u8,
+    ]
+    // RIB_IPV6_UNICAST (subtype=4): seq=7, plen=32, pfx=2001:db8:: (4B), entries=1,
+    // entry0: peer_idx=0, orig_time=1700000000, attr_len=36:
+    //   - ORIGIN IGP: [0x40, 1, 1, 0] (4B)
+    //   - AS_PATH (4B AS): [0x40, 2, 10, 2, 2, 0,0,0xfb,0xf0, 0,2,8,0xe6] (13B)
+    //   - Abbreviated MP_REACH_NLRI (16B IPv6 NH): [0x80, 14, 17, 16, 2001:db8::9] (20B) -> total 37B!
+    // Payload len = 4 + 1 + 4 + 2 + (2 + 4 + 2 + 37) = 56 (0x38).
+    let rib6_vec: Vec<u8> = [
+        0x65u8, 0x53u8, 0xf1u8, 0x00u8, 0x00u8, 0x0du8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x38u8,
+        0x00u8, 0x00u8, 0x00u8, 0x07u8,
+        32u8, 0x20u8, 0x01u8, 0x0du8, 0xb8u8,
+        0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x65u8, 0x53u8, 0xf1u8, 0x00u8, 0x00u8, 0x25u8,
+        0x40u8, 0x01u8, 0x01u8, 0x00u8,
+        0x40u8, 0x02u8, 0x0au8, 0x02u8, 0x02u8, 0x00u8, 0x00u8, 0xfbu8, 0xf0u8, 0x00u8, 0x02u8, 0x08u8, 0xe6u8,
+        0x80u8, 0x0eu8, 0x11u8, 0x10u8,
+        0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x09u8,
+    ]
+    let r: Reader = Reader.new()
+    r.push(pit_vec.view_of())
+    r.push(rib6_vec.view_of())
+    let .Some(pit_rec) = r.next_record()? else { assert false; return }
+    assert encode_record(pit_rec)? == pit_vec
+    let .Some(tbl) = r.peer_table() else { assert false; return }
+    assert tbl.view_name == "v6" && tbl.peers.len() == 1u64
+    let .Some(rib6_rec) = r.next_record()? else { assert false; return }
+    assert encode_record(rib6_rec)? == rib6_vec
+    let routes: Vec<RibRoute> = extract_rib_routes(tbl, rib6_rec)?
+    assert routes.len() == 1u64
+    assert routes[0].prefix == .V6 { addr: v6("2001:db8::")?, len: 32u8 }
+    assert routes[0].peer_as == 64_496u32
+    assert routes[0].next_hop == .Some(ip6("2001:db8::9")?)
+    assert routes[0].next_hop_link_local.is_none()
+    assert routes[0].origin == .Some(.Igp)
+    assert routes[0].origin_asn() == .Some(133_350u32)
+
+    // Verify Reader updates its active peer_table when a subsequent PEER_INDEX_TABLE arrives.
+    let pit2: PeerIndexTable = PeerIndexTable {
+        collector_bgp_id: v4(9, 9, 9, 9),
+        view_name: "rotated",
+        peers: [PeerEntry { peer_bgp_id: v4(2, 2, 2, 2), peer_ip: ip4(2, 2, 2, 2), peer_as: 65099u32, is_four_byte_asn: true }],
+    }
+    let pit2_wire: Vec<u8> = encode_record(Record { timestamp: Timestamp.from_seconds(2u32), payload: .PeerIndexTable(pit2.clone()) })?
+    r.push(pit2_wire.view_of())
+    let .Some(_) = r.next_record()? else { assert false; return }
+    assert r.peer_table() == .Some(pit2.clone())
+    assert r.resolve_peer(0u16) == .Some(pit2.peers[0])
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial Review Regression Tests (Findings 12–16)
+// ---------------------------------------------------------------------------
+
+test "regression: RFC 6396 §4.3.4 / RFC 6793 AS4_PATH and AS4_AGGREGATOR rules in TABLE_DUMP_V2 vs TABLE_DUMP" {
+    let ts: Timestamp = Timestamp.from_seconds(1_700_100_000u32)
+    let tbl: PeerIndexTable = PeerIndexTable {
+        collector_bgp_id: v4(192, 0, 2, 1),
+        view_name: "as4-test",
+        peers: [
+            PeerEntry {
+                peer_bgp_id: v4(198, 51, 100, 1),
+                peer_ip: ip4(198, 51, 100, 1),
+                peer_as: 3356u32,
+                is_four_byte_asn: true,
+            },
+        ],
+    }
+
+    // (a) TABLE_DUMP_V2 (4-byte ASN): MUST ignore spoofed AS4_PATH and AS4_AGGREGATOR completely!
+    let spoofed_v2_attrs: Vec<u8> = encode_path_attrs(
+        [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [3356u32, 15169u32] }]),
+            .NextHop(v4(198, 51, 100, 1)),
+            .Aggregator { asn: net.bgp.AS_TRANS.to_u32(), addr: v4(198, 51, 100, 5) },
+            .As4Path([net.bgp.AsSegment { kind: .AsSequence, asns: [666_666u32] }]),
+            .As4Aggregator { asn: 666_666u32, addr: v4(203, 0, 113, 9) },
+        ],
+        AttrOptions { asn_width: .As4, mp_reach: .Abbreviated, afi: .Ipv4, safi: .Unicast },
+    )?
+    let spoofed_v2_rec: Record = Record {
+        timestamp: ts,
+        payload: .Rib(RibTable {
+            safi: .Unicast,
+            is_add_path: false,
+            sequence_number: 1u32,
+            prefix: net.bgp.Prefix.v4(192, 0, 2, 0, 24u8),
+            entries: [RibEntry { peer_index: 0u16, originated_time: 100u32, path_id: .None, attributes_raw: spoofed_v2_attrs }],
+        }),
+    }
+    let v2_routes: Vec<RibRoute> = extract_rib_routes(tbl, spoofed_v2_rec)?
+    assert v2_routes.len() == 1u64
+    assert v2_routes[0].as_path == [net.bgp.AsSegment { kind: .AsSequence, asns: [3356u32, 15169u32] }]
+    assert v2_routes[0].origin_asn() == .Some(15169u32)
+    assert v2_routes[0].aggregator == .Some((net.bgp.AS_TRANS.to_u32(), v4(198, 51, 100, 5)))
+
+    // Also verify TABLE_DUMP_V2 ignores orphan AS4_AGGREGATOR when AGGREGATOR is absent.
+    let v2_orphan_attrs: Vec<u8> = encode_path_attrs(
+        [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [3356u32] }]),
+            .As4Aggregator { asn: 666_666u32, addr: v4(203, 0, 113, 9) },
+        ],
+        AttrOptions { asn_width: .As4, mp_reach: .Abbreviated, afi: .Ipv4, safi: .Unicast },
+    )?
+    let v2_orphan_rec: Record = Record {
+        timestamp: ts,
+        payload: .Rib(RibTable {
+            safi: .Unicast,
+            is_add_path: false,
+            sequence_number: 2u32,
+            prefix: net.bgp.Prefix.v4(192, 0, 2, 0, 24u8),
+            entries: [RibEntry { peer_index: 0u16, originated_time: 100u32, path_id: .None, attributes_raw: v2_orphan_attrs }],
+        }),
+    }
+    let v2_orphan_routes: Vec<RibRoute> = extract_rib_routes(tbl, v2_orphan_rec)?
+    assert v2_orphan_routes[0].aggregator.is_none()
+
+    // (b) Legacy 2-byte TABLE_DUMP with non-AS_TRANS AGGREGATOR suppresses BOTH AS4_AGGREGATOR and AS4_PATH.
+    let td_non_trans_attrs: Vec<u8> = encode_path_attrs(
+        [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [64512u32, net.bgp.AS_TRANS.to_u32()] }]),
+            .NextHop(v4(198, 51, 100, 1)),
+            .Aggregator { asn: 64512u32, addr: v4(198, 51, 100, 7) },
+            .As4Path([net.bgp.AsSegment { kind: .AsSequence, asns: [4200000001u32] }]),
+            .As4Aggregator { asn: 4200000001u32, addr: v4(198, 51, 100, 7) },
+        ],
+        AttrOptions { asn_width: .As2, mp_reach: .Standard, afi: .Ipv4, safi: .Unicast },
+    )?
+    let td_non_trans: TableDumpEntry = TableDumpEntry {
+        prefix: net.bgp.Prefix.v4(203, 0, 113, 0, 24u8),
+        peer_ip: ip4(198, 51, 100, 1),
+        peer_as: 64512u16,
+        attributes_raw: td_non_trans_attrs,
+    }
+    let r_non_trans: RibRoute = td_non_trans.to_rib_route()?
+    assert r_non_trans.aggregator == .Some((64512u32, v4(198, 51, 100, 7)))
+    assert r_non_trans.as_path == [net.bgp.AsSegment { kind: .AsSequence, asns: [64512u32, net.bgp.AS_TRANS.to_u32()] }]
+
+    // (c) Legacy 2-byte TABLE_DUMP with NO AGGREGATOR ignores orphan AS4_AGGREGATOR (while merging valid AS4_PATH).
+    let td_orphan_attrs: Vec<u8> = encode_path_attrs(
+        [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [64512u32, net.bgp.AS_TRANS.to_u32()] }]),
+            .NextHop(v4(198, 51, 100, 1)),
+            .As4Path([net.bgp.AsSegment { kind: .AsSequence, asns: [4200000002u32] }]),
+            .As4Aggregator { asn: 4200000002u32, addr: v4(198, 51, 100, 8) },
+        ],
+        AttrOptions { asn_width: .As2, mp_reach: .Standard, afi: .Ipv4, safi: .Unicast },
+    )?
+    let td_orphan: TableDumpEntry = TableDumpEntry {
+        prefix: net.bgp.Prefix.v4(203, 0, 113, 0, 24u8),
+        peer_ip: ip4(198, 51, 100, 1),
+        peer_as: 64512u16,
+        attributes_raw: td_orphan_attrs,
+    }
+    let r_orphan: RibRoute = td_orphan.to_rib_route()?
+    assert r_orphan.aggregator.is_none()
+    assert r_orphan.origin_asn() == .Some(4200000002u32)
+
+    // (d) Legacy 2-byte TABLE_DUMP with AS_TRANS AGGREGATOR merges BOTH AS4_PATH and AS4_AGGREGATOR.
+    let td_valid_attrs: Vec<u8> = encode_path_attrs(
+        [
+            .Origin(.Igp),
+            .AsPath([net.bgp.AsSegment { kind: .AsSequence, asns: [64512u32, net.bgp.AS_TRANS.to_u32()] }]),
+            .NextHop(v4(198, 51, 100, 1)),
+            .Aggregator { asn: net.bgp.AS_TRANS.to_u32(), addr: v4(198, 51, 100, 9) },
+            .As4Path([net.bgp.AsSegment { kind: .AsSequence, asns: [4200000003u32] }]),
+            .As4Aggregator { asn: 4200000003u32, addr: v4(198, 51, 100, 9) },
+        ],
+        AttrOptions { asn_width: .As2, mp_reach: .Standard, afi: .Ipv4, safi: .Unicast },
+    )?
+    let td_valid: TableDumpEntry = TableDumpEntry {
+        prefix: net.bgp.Prefix.v4(203, 0, 113, 0, 24u8),
+        peer_ip: ip4(198, 51, 100, 1),
+        peer_as: 64512u16,
+        attributes_raw: td_valid_attrs,
+    }
+    let r_valid: RibRoute = td_valid.to_rib_route()?
+    assert r_valid.aggregator == .Some((4200000003u32, v4(198, 51, 100, 9)))
+    assert r_valid.origin_asn() == .Some(4200000003u32)
+}
+
+test "regression: generic_nlri_wire_len bounds check and full 65-byte BGP-LS MP_REACH_NLRI heuristic" {
+    // Finding 13: invalid caller bounds in generic_nlri_wire_len fail .Truncated without panicking.
+    let sample: Vec<u8> = [24u8, 192u8, 0u8, 2u8]
+    assert (try generic_nlri_wire_len(.Ipv4, .Unicast, sample.view_of(), 5u64, 2u64)) == .Err(.Truncated)
+    assert (try generic_nlri_wire_len(.Ipv4, .Unicast, sample.view_of(), 0u64, 99u64)) == .Err(.Truncated)
+    assert (try generic_nlri_wire_len(.Ipv4, .Unicast, [], 1u64, 1u64)) == .Err(.Truncated)
+    assert generic_nlri_wire_len(.Ipv4, .Unicast, sample.view_of(), 0u64, 4u64)? == 4u64
+
+    // Finding 14: 65-byte full RFC 4760 BGP-LS (AFI=16388=0x4004, SAFI=71) MP_REACH_NLRI has
+    // val[0] == 0x40 == 64 so `1 + val[0] == 65 == val.len()`. Must decode cleanly without double-wrapping!
+    let ls_nlri_56: Vec<u8> = Vec.with_capacity(56u64)
+    for i in 0..56u64 { ls_nlri_56.push((i & 0xffu64).to_u8()) }
+    let full_bgpls: Vec<net.bgp.PathAttr> = [
+        .Origin(.Igp),
+        .MpReachRaw {
+            afi: .BgpLs,
+            safi: .BgpLs,
+            next_hop: [192u8, 0u8, 2u8, 1u8],
+            raw_nlri: ls_nlri_56.clone(),
+        },
+    ]
+    let full_wire: Vec<u8> = encode_path_attrs(
+        full_bgpls.view_of(),
+        AttrOptions { asn_width: .As4, mp_reach: .Standard, afi: .BgpLs, safi: .BgpLs },
+    )?
+    let decoded_full: Vec<net.bgp.PathAttr> = decode_path_attrs(
+        full_wire.view_of(),
+        AttrOptions { asn_width: .As4, mp_reach: .Abbreviated, afi: .BgpLs, safi: .BgpLs },
+    )?
+    assert decoded_full == full_bgpls
+
+    // Verify genuine abbreviated BGP-LS MP_REACH_NLRI still expands cleanly.
+    let abbr_wire: Vec<u8> = encode_path_attrs(
+        [
+            .Origin(.Igp),
+            .MpReachRaw { afi: .BgpLs, safi: .BgpLs, next_hop: [192u8, 0u8, 2u8, 1u8], raw_nlri: [] },
+        ],
+        AttrOptions { asn_width: .As4, mp_reach: .Abbreviated, afi: .BgpLs, safi: .BgpLs },
+    )?
+    let decoded_abbr: Vec<net.bgp.PathAttr> = decode_path_attrs(
+        abbr_wire.view_of(),
+        AttrOptions { asn_width: .As4, mp_reach: .Abbreviated, afi: .BgpLs, safi: .BgpLs },
+    )?
+    assert decoded_abbr == [
+        .Origin(.Igp),
+        .MpReachRaw { afi: .BgpLs, safi: .BgpLs, next_hop: [192u8, 0u8, 2u8, 1u8], raw_nlri: [] },
+    ]
+}
+
+test "regression: Reader consumes corrupt body frames to continue streaming and clamps with_limits" {
+    // Finding 15a: Corrupt record followed by valid record in the same chunk.
+    let bad_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_body.push_u32_be(1u32)
+    bad_body.push_byte(33u8)
+    let corrupt_wire: Vec<u8> = raw_mrt_frame(
+        1_700_200_000u32,
+        TYPE_TABLE_DUMP_V2,
+        SUBTYPE_RIB_IPV4_UNICAST,
+        bad_body.len().to_u32(),
+        bad_body.view_of(),
+    )
+    let valid_rec: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_200_001u32),
+        payload: .OspfV2(OspfV2Message {
+            subtype: 0u16,
+            remote_ip: v4(10, 0, 0, 1),
+            local_ip: v4(10, 0, 0, 2),
+            message: [2u8, 1u8, 0u8, 24u8],
+        }),
+    }
+    let valid_wire: Vec<u8> = encode_record(valid_rec)?
+
+    let r: Reader = Reader.new()
+    r.push(corrupt_wire.view_of())
+    r.push(valid_wire.view_of())
+    assert (try r.next_record()) == .Err(.BadPrefixLen { got: 33u8, max: 32u8 })
+    assert r.next_record()? == .Some(valid_rec)
+    assert r.next_record()?.is_none()
+    assert r.is_empty()
+
+    // Finding 15b: Reader.with_limits(1000, 10) clamps max_buffer_len >= 12 + 1000 so a 500B record fits.
+    let msg_492: Vec<u8> = Vec.with_capacity(492u64)
+    for i in 0..492u64 { msg_492.push((i & 0xffu64).to_u8()) }
+    let rec_500: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_200_002u32),
+        payload: .OspfV2(OspfV2Message {
+            subtype: 0u16,
+            remote_ip: v4(10, 1, 0, 1),
+            local_ip: v4(10, 1, 0, 2),
+            message: move msg_492,
+        }),
+    }
+    let wire_500: Vec<u8> = encode_record(rec_500)?
+    assert wire_500.len() == COMMON_HEADER_LEN + 500u64
+
+    let r_clamped: Reader = Reader.with_limits(1000u64, 10u64)
+    r_clamped.push_checked(wire_500.view_of())?
+    assert r_clamped.next_record()? == .Some(rec_500)
+    assert r_clamped.is_empty()
+}
+
+test "regression: encode_path_attrs round-trips 65520-byte MRT attribute block and rejects >65535" {
+    // Finding 16: 4B Origin + (4B hdr + 32754B) Unknown(200) + (4B hdr + 32754B) Unknown(201) = 65520 bytes!
+    let data_a: Vec<u8> = Vec.with_capacity(32_754u64)
+    let data_b: Vec<u8> = Vec.with_capacity(32_754u64)
+    for i in 0..32_754u64 {
+        data_a.push(((i * 3u64) & 0xffu64).to_u8())
+        data_b.push(((i * 7u64 + 1u64) & 0xffu64).to_u8())
+    }
+    let big_attrs: Vec<net.bgp.PathAttr> = [
+        .Origin(.Igp),
+        .Unknown { flags: 0xd0u8, code: 200u8, data: move data_a },
+        .Unknown { flags: 0xd0u8, code: 201u8, data: move data_b },
+    ]
+    let opts: AttrOptions = AttrOptions { asn_width: .As4, mp_reach: .Abbreviated, afi: .Ipv4, safi: .Unicast }
+    let encoded: Vec<u8> = encode_path_attrs(big_attrs.view_of(), opts)?
+    assert encoded.len() == 65_520u64
+
+    // Also round-trip inside a full MRT TABLE_DUMP_V2 RibEntry!
+    let rib_rec: Record = Record {
+        timestamp: Timestamp.from_seconds(1_700_300_000u32),
+        payload: .Rib(RibTable {
+            safi: .Unicast,
+            is_add_path: false,
+            sequence_number: 1u32,
+            prefix: net.bgp.Prefix.v4(192, 0, 2, 0, 24u8),
+            entries: [RibEntry { peer_index: 0u16, originated_time: 100u32, path_id: .None, attributes_raw: encoded }],
+        }),
+    }
+    let wire: Vec<u8> = encode_record(rib_rec)?
+    let (dec_rec, _): (Record, u64) = decode_record(wire.view_of())?
+    match dec_rec.payload {
+        .Rib(t) => {
+            assert t.entries[0].attributes_raw.len() == 65_520u64
+            let roundtripped: Vec<net.bgp.PathAttr> = decode_rib_entry_attributes(t.entries[0], .Ipv4, .Unicast)?
+            assert roundtripped == big_attrs
+        },
+        _ => assert false,
+    }
+
+    // Exceeding MRT's u16 65535-byte ceiling (65520 + 20 = 65540 bytes) must fail .BadLength.
+    let over_attrs: Vec<net.bgp.PathAttr> = big_attrs.clone()
+    let extra_17: Vec<u8> = Vec.with_capacity(17u64)
+    for _ in 0..17u64 { extra_17.push(0xabu8) }
+    over_attrs.push(.Unknown { flags: 0xc0u8, code: 202u8, data: move extra_17 })
+    assert (try encode_path_attrs(over_attrs.view_of(), opts)) == .Err(.BadLength)
+}
+

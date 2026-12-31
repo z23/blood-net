@@ -1,0 +1,817 @@
+/// Shared RFC 5357 TWAMP and RFC 8762/8972 STAMP primitives, timestamps, error estimates,
+/// key wrappers (with redacted `Show`, constant-time `Eq`, and explicit `Wipe`), and persistent
+/// non-blocking `Poller` I/O helpers (`namespace net.twamp`). Zero FFI, zero `std.Unsafe`.
+namespace net.twamp
+
+/// Standard IANA TCP port for RFC 5357 TWAMP-Control.
+pub const PORT_TWAMP_CONTROL: u16 = 862
+/// Standard IANA UDP port for RFC 8762 STAMP Session-Reflector.
+pub const PORT_STAMP_DEFAULT: u16 = 862
+
+/// Seconds between the NTP epoch (1900-01-01T00:00:00Z) and Unix epoch (1970-01-01T00:00:00Z).
+pub const NTP_UNIX_EPOCH_DELTA: u64 = 2_208_988_800u64
+
+/// Nanoseconds per second.
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// TWAMP-Control capability & security mode bitmask flags (RFC 5357 / 5618 / 5938 / 6038 / 7717).
+pub const MODE_UNAUTHENTICATED: u32 = 1u32
+pub const MODE_AUTHENTICATED: u32 = 2u32
+pub const MODE_ENCRYPTED: u32 = 4u32
+pub const MODE_MIXED: u32 = 8u32
+pub const MODE_INDIVIDUAL_SESSION_CONTROL: u32 = 16u32
+pub const MODE_REFLECT_OCTETS: u32 = 32u32
+pub const MODE_SYMMETRICAL_SIZE: u32 = 64u32
+pub const MODE_IKEV2: u32 = 128u32
+
+/// TWAMP-Control command opcodes (RFC 4656 / RFC 5357 / RFC 5938).
+pub const CMD_START_SESSIONS: u8 = 2u8
+pub const CMD_STOP_SESSIONS: u8 = 3u8
+pub const CMD_REQUEST_TW_SESSION: u8 = 5u8
+pub const CMD_STOP_N_SESSIONS: u8 = 9u8
+
+/// RFC 8972 §4 STAMP TLV flags byte masks (`U | M | I`).
+pub const TLV_FLAG_U: u8 = 0x80u8
+pub const TLV_FLAG_M: u8 = 0x40u8
+pub const TLV_FLAG_I: u8 = 0x20u8
+
+/// RFC 8972 §4 STAMP TLV type identifiers.
+pub const TLV_EXTRA_PADDING: u8 = 1u8
+pub const TLV_LOCATION: u8 = 2u8
+pub const TLV_TIMESTAMP_INFO: u8 = 3u8
+pub const TLV_CLASS_OF_SERVICE: u8 = 4u8
+pub const TLV_DIRECT_MEASUREMENT: u8 = 5u8
+pub const TLV_ACCESS_REPORT: u8 = 6u8
+pub const TLV_FOLLOW_UP_TELEMETRY: u8 = 7u8
+pub const TLV_HMAC: u8 = 8u8
+
+/// RFC 8972 §4.2.1 Location Sub-TLV type identifiers.
+pub const SUBTLV_SOURCE_MAC: u8 = 1u8
+pub const SUBTLV_SOURCE_EUI48: u8 = 2u8
+pub const SUBTLV_SOURCE_EUI64: u8 = 3u8
+pub const SUBTLV_DEST_IP: u8 = 4u8
+pub const SUBTLV_DEST_IPV4: u8 = 5u8
+pub const SUBTLV_DEST_IPV6: u8 = 6u8
+pub const SUBTLV_SOURCE_IP: u8 = 7u8
+pub const SUBTLV_SOURCE_IPV4: u8 = 8u8
+pub const SUBTLV_SOURCE_IPV6: u8 = 9u8
+
+/// IANA STAMP Timestamp Information TLV clock synchronization sources (RFC 8972 §4.3).
+pub const SYNC_SRC_UNKNOWN: u8 = 0u8
+pub const SYNC_SRC_NTP: u8 = 1u8
+pub const SYNC_SRC_PTP: u8 = 2u8
+pub const SYNC_SRC_SSU: u8 = 3u8
+pub const SYNC_SRC_GPS: u8 = 4u8
+pub const SYNC_SRC_LOCAL: u8 = 5u8
+
+/// IANA STAMP Timestamp Information TLV timestamping methods (RFC 8972 §4.3).
+pub const TS_METHOD_UNKNOWN: u8 = 0u8
+pub const TS_METHOD_HW_ASSIST: u8 = 1u8
+pub const TS_METHOD_SW_LOCAL: u8 = 2u8
+pub const TS_METHOD_CONTROL_PLANE: u8 = 3u8
+
+/// RFC 8972 §4.6 & §5.6 IANA STAMP Access Report TLV identifiers and return codes.
+pub const ACCESS_ID_3GPP: u8 = 1u8
+pub const ACCESS_ID_NON_3GPP: u8 = 2u8
+pub const ACCESS_RC_AVAILABLE: u8 = 1u8
+pub const ACCESS_RC_UNAVAILABLE: u8 = 2u8
+
+/// Error raised by `net.twamp` codecs, cryptography, control sessions, and UDP transport.
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    Truncated,
+    BadCommand { expected: u8, got: u8 },
+    BadMode { got: u32 },
+    BadLength { expected: u64, got: u64 },
+    BadKeyId,
+    BadAuth,
+    MalformedTlv,
+    HmacTlvNotLast,
+    BadFieldValue,
+    Rejected { accept: AcceptCode },
+    KeyDerivationFailed,
+    Timeout,
+    ConnectionClosed,
+    InvalidAddress,
+    RandomFailed { errno: i32 },
+    Io { kind: std.sys.IoKind },
+}
+
+/// Wire timestamp representation selected by the `Z` bit of [[ErrorEstimate]] (RFC 8186 / RFC 8762).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum TimestampFormat {
+    /// RFC 5905 64-bit NTP timestamp (seconds since 1900 + binary `2^-32`s fraction).
+    Ntp,
+    /// IEEE 1588 PTPv2 64-bit timestamp (seconds since 1970 + nanoseconds `0..999_999_999`).
+    Ptp,
+}
+
+/// 64-bit TWAMP / STAMP wire timestamp (`seconds: u32`, `fraction: u32`).
+///
+/// Interpreted as NTP 64-bit format when `ErrorEstimate.z_ptp == false`, or PTPv2 64-bit
+/// seconds + nanoseconds format when `ErrorEstimate.z_ptp == true` (RFC 8186 / RFC 8762 §4.2.1).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct Timestamp {
+    pub seconds: u32 = 0u32,
+    pub fraction: u32 = 0u32,
+}
+
+/// Zero timestamp (`0.0`).
+pub fn Timestamp.zero() -> Timestamp {
+    Timestamp { seconds: 0u32, fraction: 0u32 }
+}
+
+/// Converts a Unix timestamp in nanoseconds since 1970-01-01T00:00:00Z into an NTP 64-bit [[Timestamp]].
+@overflow(wrap)
+pub fn Timestamp.from_unix_ns(unix_ns: i64) -> Timestamp {
+    let ns_per_sec: i64 = 1_000_000_000i64
+    let raw_sec: i64 = unix_ns / ns_per_sec
+    let raw_rem: i64 = unix_ns % ns_per_sec
+    let (sec_adj, sub_ns_i64): (i64, i64) = if raw_rem < 0i64 {
+        (raw_sec - 1i64, raw_rem + ns_per_sec)
+    } else {
+        (raw_sec, raw_rem)
+    }
+    let ntp_sec: u32 = (sec_adj + NTP_UNIX_EPOCH_DELTA.to_i64()).to_u32()
+    let sub_ns: u64 = sub_ns_i64.to_u64()
+    // `(sub_ns * 2^32 + 5e8) / 1e9`: max numerator is ~4.29e18 < u64.MAX (1.84e19).
+    let frac: u32 = (((sub_ns << 32u64) + 500_000_000u64) / NS_PER_SEC).to_u32()
+    Timestamp { seconds: ntp_sec, fraction: frac }
+}
+
+/// Converts an NTP 64-bit [[Timestamp]] into Unix nanoseconds since 1970-01-01T00:00:00Z.
+pub fn Timestamp.to_unix_ns(ts: Timestamp) -> i64 {
+    let unix_sec: i64 = ts.seconds.to_u64().to_i64() - NTP_UNIX_EPOCH_DELTA.to_i64()
+    // `(fraction * 1e9 + 2^31) >> 32`: max numerator is ~4.29e18 < u64.MAX.
+    let sub_ns: u64 = (ts.fraction.to_u64() * NS_PER_SEC + 0x8000_0000u64) >> 32u64
+    unix_sec * 1_000_000_000i64 + sub_ns.to_i64()
+}
+
+/// Converts nanoseconds since the PTP epoch (1970-01-01T00:00:00 TAI) into a PTPv2 64-bit [[Timestamp]].
+@overflow(wrap)
+pub fn Timestamp.from_ptp_ns(ptp_ns: i64) -> Timestamp {
+    let ns_per_sec: i64 = 1_000_000_000i64
+    let raw_sec: i64 = ptp_ns / ns_per_sec
+    let raw_rem: i64 = ptp_ns % ns_per_sec
+    let (sec_adj, sub_ns_i64): (i64, i64) = if raw_rem < 0i64 {
+        (raw_sec - 1i64, raw_rem + ns_per_sec)
+    } else {
+        (raw_sec, raw_rem)
+    }
+    Timestamp { seconds: sec_adj.to_u32(), fraction: sub_ns_i64.to_u32() }
+}
+
+/// Converts a PTPv2 64-bit [[Timestamp]] (32-bit seconds + 32-bit nanoseconds) into nanoseconds.
+pub fn Timestamp.to_ptp_ns(ts: Timestamp) -> i64 {
+    ts.seconds.to_u64().to_i64() * 1_000_000_000i64 + ts.fraction.to_u64().to_i64()
+}
+
+/// Converts `unix_ns` into a [[Timestamp]] encoded according to `format` (`Ntp` or `Ptp`).
+pub fn Timestamp.from_unix_ns_for(unix_ns: i64, format: TimestampFormat) -> Timestamp {
+    match format {
+        .Ntp => Timestamp.from_unix_ns(unix_ns),
+        .Ptp => Timestamp.from_ptp_ns(unix_ns),
+    }
+}
+
+/// Converts `ts` into nanoseconds according to `format` (`Ntp` or `Ptp`).
+pub fn Timestamp.to_unix_ns_for(ts: Timestamp, format: TimestampFormat) -> i64 {
+    match format {
+        .Ntp => ts.to_unix_ns(),
+        .Ptp => ts.to_ptp_ns(),
+    }
+}
+
+/// Computes the signed difference `later - earlier` in nanoseconds for NTP 64-bit timestamps,
+/// handling 32-bit NTP era wraparound cleanly over ±68 years.
+@overflow(wrap)
+pub fn Timestamp.signed_diff_ns(later: Timestamp, earlier: Timestamp) -> i64 {
+    let a: u64 = (later.seconds.to_u64() << 32u64) | later.fraction.to_u64()
+    let b: u64 = (earlier.seconds.to_u64() << 32u64) | earlier.fraction.to_u64()
+    let diff_raw: u64 = a - b
+    let diff_signed: i64 = diff_raw.to_i64()
+    let neg: bool = diff_signed < 0i64
+    let mag: u64 = if neg { 0u64 - diff_raw } else { diff_raw }
+    let secs: u64 = mag >> 32u64
+    let frac: u64 = mag & 0xffff_ffffu64
+    let sub_ns: u64 = (frac * NS_PER_SEC + 0x8000_0000u64) >> 32u64
+    let total_ns: u64 = secs * NS_PER_SEC + sub_ns
+    if neg { 0i64 - total_ns.to_i64() } else { total_ns.to_i64() }
+}
+
+/// Computes the signed difference `later - earlier` in nanoseconds according to `format`.
+@overflow(wrap)
+pub fn Timestamp.signed_diff_ns_for(
+    later: Timestamp,
+    earlier: Timestamp,
+    format: TimestampFormat,
+) -> i64 {
+    match format {
+        .Ntp => Timestamp.signed_diff_ns(later, earlier),
+        .Ptp => {
+            let sec_diff: i32 = (later.seconds - earlier.seconds).to_i32()
+            let ns_diff: i64 = later.fraction.to_i64() - earlier.fraction.to_i64()
+            sec_diff.to_i64() * 1_000_000_000i64 + ns_diff
+        },
+    }
+}
+
+/// Captures the current wall-clock time as an NTP 64-bit [[Timestamp]].
+pub fn Timestamp.now() -> Timestamp needs { std.sys.Clock } {
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    Timestamp.from_unix_ns(wall.ns)
+}
+
+/// Captures the current wall-clock time as a [[Timestamp]] in `format`.
+pub fn Timestamp.now_for(format: TimestampFormat) -> Timestamp needs { std.sys.Clock } {
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    Timestamp.from_unix_ns_for(wall.ns, format)
+}
+
+/// Appends `ts` in 8-byte big-endian wire form into `out`.
+pub fn Timestamp.encode_into(ts: Timestamp, mut out: std.bytes.Bytes) {
+    out.push_u32_be(ts.seconds)
+    out.push_u32_be(ts.fraction)
+}
+
+/// Decodes an 8-byte big-endian [[Timestamp]] at `offset` in `buf`.
+pub fn Timestamp.decode_at(buf: [u8], offset: u64) -> Timestamp fails { Error } {
+    if offset > buf.len() || buf.len() - offset < 8u64 { fail .Truncated }
+    Timestamp {
+        seconds: std.bytes.load_u32_be(buf, offset),
+        fraction: std.bytes.load_u32_be(buf, offset + 4u64),
+    }
+}
+
+/// Validates that `ts` conforms to `format` (PTPv2 `fraction` MUST be `< 1_000_000_000`).
+pub fn Timestamp.validate_for(ts: Timestamp, format: TimestampFormat) fails { Error } {
+    if format is .Ptp && ts.fraction >= 1_000_000_000u32 {
+        fail .BadFieldValue
+    }
+}
+
+/// 16-bit TWAMP / STAMP Error Estimate (RFC 4656 §4.1.2, RFC 8186, RFC 8762 §4.2.1).
+///
+/// Wire layout: `| S (1b) | Z (1b) | Scale (6b) | Multiplier (8b) |`.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct ErrorEstimate {
+    /// `S` bit: `true` if synchronized to an external time source (e.g. GPS/NTP/PTP).
+    pub s_sync: bool = false,
+    /// `Z` bit (RFC 8186 / RFC 8762): `false` = NTP 64-bit format, `true` = PTPv2 64-bit format.
+    pub z_ptp: bool = false,
+    /// 6-bit exponent (`0..=63`).
+    pub scale: u8 = 0u8,
+    /// 8-bit mantissa (`0..=255`; non-zero per RFC 4656 §4.1.2).
+    pub multiplier: u8 = 1u8,
+}
+
+/// Default unsynchronized NTP error estimate (`S=0, Z=0, Scale=0, Multiplier=1`, wire `0x0001`).
+pub fn ErrorEstimate.unsynced() -> ErrorEstimate {
+    ErrorEstimate { s_sync: false, z_ptp: false, scale: 0u8, multiplier: 1u8 }
+}
+
+/// Synchronized NTP-format error estimate (`S=1, Z=0`).
+pub fn ErrorEstimate.synced_ntp(scale: u8, multiplier: u8) -> ErrorEstimate {
+    ErrorEstimate { s_sync: true, z_ptp: false, scale: scale & 0x3fu8, multiplier }
+}
+
+/// Synchronized PTPv2-format error estimate (`S=1, Z=1`, RFC 8186 / RFC 8762).
+pub fn ErrorEstimate.synced_ptp(scale: u8, multiplier: u8) -> ErrorEstimate {
+    ErrorEstimate { s_sync: true, z_ptp: true, scale: scale & 0x3fu8, multiplier }
+}
+
+/// Encodes `e` into its 16-bit big-endian wire representation.
+pub fn ErrorEstimate.to_u16(e: ErrorEstimate) -> u16 {
+    let s_bit: u16 = if e.s_sync { 0x8000u16 } else { 0u16 }
+    let z_bit: u16 = if e.z_ptp { 0x4000u16 } else { 0u16 }
+    let sc: u16 = (e.scale & 0x3fu8).to_u16() << 8u16
+    s_bit | z_bit | sc | e.multiplier.to_u16()
+}
+
+/// Decodes a 16-bit wire Error Estimate value.
+pub fn ErrorEstimate.from_u16(raw: u16) -> ErrorEstimate {
+    ErrorEstimate {
+        s_sync: (raw & 0x8000u16) != 0u16,
+        z_ptp: (raw & 0x4000u16) != 0u16,
+        scale: ((raw >> 8u16) & 0x3fu16).to_u8(),
+        multiplier: (raw & 0x00ffu16).to_u8(),
+    }
+}
+
+/// Returns the [[TimestampFormat]] indicated by `e.z_ptp`.
+pub fn ErrorEstimate.timestamp_format(e: ErrorEstimate) -> TimestampFormat {
+    if e.z_ptp { .Ptp } else { .Ntp }
+}
+
+/// Validates `e` per RFC 4656 §4.1.2 (`multiplier` MUST be non-zero).
+pub fn ErrorEstimate.validate(e: ErrorEstimate) fails { Error } {
+    if e.multiplier == 0u8 { fail .BadFieldValue }
+}
+
+/// Computes the estimated error bound in seconds: `Multiplier * 2^(-32) * 2^Scale` (RFC 4656 §4.1.2).
+pub fn ErrorEstimate.estimate_seconds(e: ErrorEstimate) -> f64 {
+    let exp: f64 = (e.scale & 0x3fu8).to_f64() - 32.0
+    e.multiplier.to_f64() * std.f64.exp2(exp)
+}
+
+/// 32-bit TWAMP-Control capability / security mode bitmask (RFC 5357 §3.1).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct Mode {
+    pub bits: u32 = MODE_UNAUTHENTICATED,
+}
+
+pub fn Mode.from_u32(bits: u32) -> Mode {
+    Mode { bits }
+}
+
+pub fn Mode.to_u32(m: Mode) -> u32 {
+    m.bits
+}
+
+pub fn Mode.unauthenticated() -> Mode {
+    Mode { bits: MODE_UNAUTHENTICATED }
+}
+
+pub fn Mode.authenticated() -> Mode {
+    Mode { bits: MODE_AUTHENTICATED }
+}
+
+pub fn Mode.encrypted() -> Mode {
+    Mode { bits: MODE_ENCRYPTED }
+}
+
+pub fn Mode.has(m: Mode, flag: u32) -> bool {
+    (m.bits & flag) != 0u32
+}
+
+pub fn Mode.with(m: Mode, flag: u32) -> Mode {
+    Mode { bits: m.bits | flag }
+}
+
+pub fn Mode.is_unauthenticated(m: Mode) -> bool {
+    (m.bits & MODE_UNAUTHENTICATED) != 0u32
+}
+
+pub fn Mode.is_authenticated(m: Mode) -> bool {
+    (m.bits & MODE_AUTHENTICATED) != 0u32
+}
+
+pub fn Mode.is_encrypted(m: Mode) -> bool {
+    (m.bits & MODE_ENCRYPTED) != 0u32
+}
+
+/// TWAMP-Control Accept field codes (RFC 4656 §3.3 / RFC 5357).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum AcceptCode {
+    Ok,
+    Failure,
+    InternalError,
+    NotSupported,
+    PermanentResourceLimit,
+    TempResourceLimit,
+    Other(u8),
+}
+
+pub fn AcceptCode.to_u8(a: AcceptCode) -> u8 {
+    match a {
+        .Ok => 0u8,
+        .Failure => 1u8,
+        .InternalError => 2u8,
+        .NotSupported => 3u8,
+        .PermanentResourceLimit => 4u8,
+        .TempResourceLimit => 5u8,
+        .Other(v) => v,
+    }
+}
+
+pub fn AcceptCode.from_u8(raw: u8) -> AcceptCode {
+    match raw {
+        0u8 => .Ok,
+        1u8 => .Failure,
+        2u8 => .InternalError,
+        3u8 => .NotSupported,
+        4u8 => .PermanentResourceLimit,
+        5u8 => .TempResourceLimit,
+        v => .Other(v),
+    }
+}
+
+/// Secret HMAC key wrapper for authenticated TWAMP-Test and STAMP packets.
+///
+/// Implements redacted `std.Show`, constant-time `std.Eq` (`std.crypto.ct_eq`), and explicit
+/// volatile zeroization via [[HmacKey.wipe]].
+pub struct HmacKey {
+    priv bytes: Vec<u8>,
+}
+
+/// Wraps raw secret bytes in an [[HmacKey]], rejecting empty keys.
+pub fn HmacKey.new(secret: [u8]) -> HmacKey fails { Error } {
+    if secret.len() == 0u64 { fail .BadAuth }
+    HmacKey { bytes: copy_slice(secret, 0u64, secret.len()) }
+}
+
+/// Wraps a UTF-8 passphrase string in an [[HmacKey]], rejecting empty keys.
+pub fn HmacKey.from_str(secret: str) -> HmacKey fails { Error } {
+    let raw: Vec<u8> = std.bytes.of_str(secret)
+    if raw.is_empty() { fail .BadAuth }
+    HmacKey { bytes: move raw }
+}
+
+/// Returns a read-only byte view of the underlying HMAC key material.
+pub fn HmacKey.bytes(k: HmacKey) -> [u8] from { k } {
+    k.bytes.view_of()
+}
+
+/// Length of the key in bytes.
+pub fn HmacKey.len(k: HmacKey) -> u64 {
+    k.bytes.len()
+}
+
+/// Returns `true` if `k` has been wiped or is empty.
+pub fn HmacKey.is_empty(k: HmacKey) -> bool {
+    k.bytes.is_empty()
+}
+
+/// Clones `k` explicitly.
+pub fn HmacKey.clone_key(k: HmacKey) -> HmacKey {
+    HmacKey { bytes: k.bytes.clone() }
+}
+
+/// Securely zeroizes and clears the secret buffer in place.
+pub fn HmacKey.wipe(mut k: HmacKey) {
+    std.crypto.Wipe.wipe_in_place(mut k.bytes)
+    k.bytes.clear()
+}
+
+pub impl std.Show for HmacKey {
+    fn show(k: HmacKey, mut out: str) {
+        out.push("HmacKey { len: ")
+        std.Show.show(k.bytes.len(), mut out)
+        out.push(", secret: <redacted> }")
+    }
+}
+
+pub impl std.Eq for HmacKey {
+    fn eq(a: HmacKey, b: HmacKey) -> bool {
+        std.crypto.ct_eq(a.bytes.view_of(), b.bytes.view_of())
+    }
+}
+
+/// Derived TWAMP-Control / TWAMP-Test session keys (`AES-128` 16B key + `HMAC-SHA1` 32B key).
+///
+/// Stored in non-`Copy` heap buffers with redacted `std.Show`, constant-time `std.Eq`
+/// (`std.crypto.ct_eq`), explicit [[SessionKeys.clone_keys]], and explicit volatile zeroization
+/// via [[SessionKeys.wipe]].
+pub struct SessionKeys {
+    priv aes_bytes: Vec<u8>,
+    priv hmac_bytes: Vec<u8>,
+}
+
+pub fn SessionKeys.new(aes_key: [u8; 16], hmac_key: [u8; 32]) -> SessionKeys {
+    SessionKeys {
+        aes_bytes: copy_slice(aes_key, 0u64, 16u64),
+        hmac_bytes: copy_slice(hmac_key, 0u64, 32u64),
+    }
+}
+
+pub fn SessionKeys.aes_key(k: SessionKeys) -> [u8; 16] {
+    if k.aes_bytes.len() < 16u64 { return [0u8; 16] }
+    copy_16(k.aes_bytes.view_of(), 0u64)
+}
+
+pub fn SessionKeys.hmac_key(k: SessionKeys) -> [u8; 32] {
+    if k.hmac_bytes.len() < 32u64 { return [0u8; 32] }
+    copy_32(k.hmac_bytes.view_of(), 0u64)
+}
+
+/// Returns `true` if `k` has been wiped or does not hold complete AES-128 + HMAC-SHA1 keys.
+pub fn SessionKeys.is_empty(k: SessionKeys) -> bool {
+    k.aes_bytes.len() < 16u64 || k.hmac_bytes.len() < 32u64
+}
+
+/// Explicitly clones `k`.
+pub fn SessionKeys.clone_keys(k: SessionKeys) -> SessionKeys {
+    SessionKeys {
+        aes_bytes: k.aes_bytes.clone(),
+        hmac_bytes: k.hmac_bytes.clone(),
+    }
+}
+
+/// Builds an [[HmacKey]] copy from `k`'s 32-byte HMAC session key.
+pub fn SessionKeys.to_hmac_key(k: SessionKeys) -> HmacKey {
+    HmacKey { bytes: k.hmac_bytes.clone() }
+}
+
+/// Securely zeroizes both the AES and HMAC session keys in place.
+pub fn SessionKeys.wipe(mut k: SessionKeys) {
+    std.crypto.Wipe.wipe_in_place(mut k.aes_bytes)
+    std.crypto.Wipe.wipe_in_place(mut k.hmac_bytes)
+    k.aes_bytes.clear()
+    k.hmac_bytes.clear()
+}
+
+pub impl std.Show for SessionKeys {
+    fn show(_k: SessionKeys, mut out: str) {
+        out.push("SessionKeys { aes_key: <redacted>, hmac_key: <redacted> }")
+    }
+}
+
+pub impl std.Eq for SessionKeys {
+    fn eq(a: SessionKeys, b: SessionKeys) -> bool {
+        std.crypto.ct_eq(a.aes_bytes.view_of(), b.aes_bytes.view_of())
+            && std.crypto.ct_eq(a.hmac_bytes.view_of(), b.hmac_bytes.view_of())
+    }
+}
+
+// --- Shared internal byte, crypto, and persistent Poller helpers ---
+
+priv fn copy_slice(src: [u8], start: u64, end: u64) -> Vec<u8> {
+    let len: u64 = end - start
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(src[start + i])
+    }
+    out
+}
+
+priv fn copy_16(src: [u8], offset: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        out[i] = src[offset + i]
+    }
+    out
+}
+
+priv fn copy_32(src: [u8], offset: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = src[offset + i]
+    }
+    out
+}
+
+priv fn copy_64(src: [u8], offset: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        out[i] = src[offset + i]
+    }
+    out
+}
+
+priv fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn hmac_sha1_trunc16(key: [u8], data: [u8]) -> [u8; 16] {
+    let full: [u8; 20] = std.crypto.hmac_sha1(key, data)
+    let out: [u8; 16] = copy_16(full, 0u64)
+    std.mem.volatile_zero(mut full)
+    out
+}
+
+priv fn verify_hmac_sha1_trunc16(key: [u8], data: [u8], tag: [u8]) -> bool {
+    if tag.len() != 16u64 { return false }
+    let expected: [u8; 16] = hmac_sha1_trunc16(key, data)
+    let ok: bool = std.crypto.ct_eq(expected, tag)
+    std.crypto.Wipe.wipe_in_place(mut expected)
+    ok
+}
+
+priv fn hmac_sha256_trunc16(key: [u8], data: [u8]) -> [u8; 16] {
+    let full: [u8; 32] = std.crypto.hmac_sha256(key, data)
+    let out: [u8; 16] = copy_16(full, 0u64)
+    std.crypto.Wipe.wipe_in_place(mut full)
+    out
+}
+
+priv fn verify_hmac_sha256_trunc16(key: [u8], data: [u8], tag: [u8]) -> bool {
+    if tag.len() != 16u64 { return false }
+    let expected: [u8; 16] = hmac_sha256_trunc16(key, data)
+    let ok: bool = std.crypto.ct_eq(expected, tag)
+    std.crypto.Wipe.wipe_in_place(mut expected)
+    ok
+}
+
+priv fn random_bytes_exact(count: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(count) catch {
+        std.os.Errno { code } => fail .RandomFailed { errno: code }
+    }
+    if raw.len() != count { fail .RandomFailed { errno: 0i32 } }
+    raw
+}
+
+priv fn random_16() -> [u8; 16] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = random_bytes_exact(16u64)?
+    let out: [u8; 16] = copy_16(raw.view_of(), 0u64)
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    out
+}
+
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = random_bytes_exact(32u64)?
+    let out: [u8; 32] = copy_32(raw.view_of(), 0u64)
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    out
+}
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
+    std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> u64 fails { Error } {
+    let now: u64 = std.perf.now_ns()
+    if now >= deadline_ns { fail .Timeout }
+    deadline_ns - now
+}
+
+priv fn open_fd_poller(
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        interest,
+    )
+    if reg_res is .Err(std.sys.IoError { kind, .. }) {
+        close_poller_quiet(mut poller)
+        fail .Io { kind }
+    }
+    poller
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn is_eintr(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn is_emsgsize(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.EMSGSIZE,
+        _ => false,
+    }
+}
+
+priv fn wait_on_poller(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) {
+            .Ok(ready) => {
+                if ready > 0u64 { return true }
+                if poller.was_interrupted() { continue }
+                return false
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+priv fn wait_fd_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    mut cur_interest: std.sys.Interest,
+    want_interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    if cur_interest != want_interest {
+        std.sys.Poll.modify_fd(
+            mut poller,
+            fd,
+            std.sys.Token { raw: 1u64 },
+            want_interest,
+        ) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+        cur_interest = want_interest
+    }
+    wait_on_poller(mut poller, deadline_ns)?
+}
+
+priv fn send_all_nb(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    data: [u8],
+    deadline_ns: u64,
+    mut wrote_any: bool,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let _rem: u64 = remaining_ns(deadline_ns)?
+        match try std.sys.Net.send_vectored2(fd, data[off..data.len()], b"") {
+            .Ok(0u64) => fail .ConnectionClosed,
+            .Ok(n) => {
+                wrote_any = true
+                off += n
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )?
+                if !ready { fail .Timeout }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+priv fn read_exact_nb(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    want: u64,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    while buf.len() < want {
+        let _rem: u64 = remaining_ns(deadline_ns)?
+        let need: u64 = want - buf.len()
+        match try std.sys.Net.recv_upto(fd, mut buf, need) {
+            .Ok(0u64) => fail .ConnectionClosed,
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Readable),
+                    deadline_ns,
+                )?
+                if !ready { fail .Timeout }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+    buf.into_vec()
+}
+
+priv fn read_exact_or_eof_nb(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    want: u64,
+    deadline_ns: u64,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    while buf.len() < want {
+        let _rem: u64 = remaining_ns(deadline_ns)?
+        let need: u64 = want - buf.len()
+        match try std.sys.Net.recv_upto(fd, mut buf, need) {
+            .Ok(0u64) => {
+                if buf.len() == 0u64 { return .None }
+                fail .Truncated
+            },
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Readable),
+                    deadline_ns,
+                )?
+                if !ready { fail .Timeout }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+    .Some(buf.into_vec())
+}
