@@ -1,0 +1,1841 @@
+/// Unit, RFC wire-vector, end-to-end BNG/CPE simulation, adversarial/OOM, and property-based
+/// tests for `net.pppoe` (RFC 2516, RFC 4638, RFC 1661, RFC 1334, RFC 1994, RFC 1332, RFC 5072).
+namespace net.pppoe
+
+priv fn show_str<T: std.Show>(v: T) -> str {
+    let out: str = ""
+    std.Show.show(v, mut out)
+    out
+}
+
+priv fn random_bytes(mut random: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = random.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0..n {
+        out.push(random.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn random_ascii(mut random: std.Tape, max_len: u64) -> str fails { Error } {
+    let alphabet: [u8] = "abcdefghijklmnopqrstuvwxyz0123456789-_."
+    let n: u64 = random.pick(max_len + 1u64)
+    let raw: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0..n {
+        let idx: u64 = random.pick(alphabet.len())
+        raw.push(alphabet[idx])
+    }
+    std.text.from_utf8(raw) catch { _ => fail .BadUtf8 }
+}
+
+priv fn pad_ethernet_min_frame(wire: [u8]) -> Vec<u8> {
+    let target: u64 = if wire.len() < 46u64 { 46u64 } else { wire.len() }
+    let out: Vec<u8> = Vec.with_capacity(target)
+    for i in 0..wire.len() { out.push(wire[i]) }
+    while out.len() < target { out.push(0u8) }
+    out
+}
+
+// ============================================================================
+// 1. PPPoE Discovery & Session Codecs (RFC 2516, RFC 4638)
+// ============================================================================
+
+test "pppoe constants and discovery tag round-trip across all tag variants" {
+    assert ETHERTYPE_DISCOVERY == 0x8863u16
+    assert ETHERTYPE_SESSION == 0x8864u16
+    assert VERSION_TYPE_V1 == 0x11u8
+    assert CODE_SESSION_DATA == 0x00u8
+    assert CODE_PADO == 0x07u8
+    assert CODE_PADI == 0x09u8
+    assert CODE_PADR == 0x19u8
+    assert CODE_PADS == 0x65u8
+    assert CODE_PADT == 0xa7u8
+    assert PROTO_IPV4 == 0x0021u16
+    assert PROTO_IPV6 == 0x0057u16
+    assert PROTO_IPCP == 0x8021u16
+    assert PROTO_IPV6CP == 0x8057u16
+    assert PROTO_LCP == 0xc021u16
+    assert PROTO_PAP == 0xc023u16
+    assert PROTO_CHAP == 0xc223u16
+
+    let pado: DiscoveryPacket = DiscoveryPacket {
+        code: .Pado,
+        session_id: 0u16,
+        tags: [
+            .AcName("bng-fra-01"),
+            .ServiceName("fiber-1g"),
+            .ServiceName(""),
+            .HostUniq([0xdeu8, 0xadu8, 0xbeu8, 0xefu8]),
+            .AcCookie([0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8]),
+            .VendorSpecific { vendor_id: 0x0000_0de9u32, data: [0x10u8, 0x20u8] },
+            .RelaySessionId([0xaau8, 0xbbu8, 0xccu8]),
+            .PppMaxPayload(1500u16),
+            .Unknown { tag_type: 0x9999u16, data: [0x42u8, 0x43u8] },
+            .EndOfList,
+        ],
+    }
+
+    let wire: Vec<u8> = encode_discovery(pado)?
+    assert wire[0] == 0x11u8
+    assert wire[1] == CODE_PADO
+    assert wire[2] == 0u8 && wire[3] == 0u8
+    let dec: DiscoveryPacket = decode_discovery(wire.view_of())?
+    assert dec == pado
+
+    let via_pkt: Packet = decode_packet(wire.view_of())?
+    assert via_pkt == .Discovery(pado)
+    assert encode_packet(via_pkt)? == wire
+}
+
+test "rfc 2516 appendix A End-Of-List stops tag parsing and ignores trailing bytes inside length" {
+    // Build a PADI with ServiceName("isp"), EndOfList, followed by 5 corrupt bytes inside payload length.
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_byte(0x11u8)
+    raw.push_byte(CODE_PADI)
+    raw.push_u16_be(0u16)
+    // payload: ServiceName("isp") = 4+3=7B, EndOfList = 4B, garbage = 5B -> 16B total
+    raw.push_u16_be(16u16)
+    raw.push_u16_be(TAG_SERVICE_NAME)
+    raw.push_u16_be(3u16)
+    raw.push_bytes("isp")
+    raw.push_u16_be(TAG_END_OF_LIST)
+    raw.push_u16_be(0u16)
+    // Corrupt/truncated pseudo-tag after EndOfList MUST be ignored
+    raw.push_bytes([0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x77u8])
+
+    let pkt: DiscoveryPacket = decode_discovery(raw.view_of())?
+    assert pkt.code == .Padi
+    assert pkt.tags == [.ServiceName("isp"), .EndOfList]
+}
+
+test "ethernet 60-byte minimum frame padding decodes cleanly via framed decoders and rejects exact decoder" {
+    let padi: DiscoveryPacket = DiscoveryPacket {
+        code: .Padi,
+        session_id: 0u16,
+        tags: [.ServiceName(""), .HostUniq([1u8, 2u8, 3u8, 4u8])],
+    }
+    let exact: Vec<u8> = encode_discovery(padi)?
+    assert exact.len() == 18u64 // 6B hdr + 4B empty ServiceName + 8B HostUniq
+    let padded: Vec<u8> = pad_ethernet_min_frame(exact.view_of())
+    assert padded.len() == 46u64 // 60B Ethernet frame minus 14B Ethernet header
+
+    // Strict exact decoder rejects trailing Ethernet zero padding
+    assert (try decode_packet(padded.view_of())) == .Err(.TrailingBytes { extra: 28u64 })
+    assert (try decode_discovery(padded.view_of())) == .Err(.TrailingBytes { extra: 28u64 })
+
+    // Framed decoders consume exact 18 bytes and tolerate the 28-byte Ethernet zero padding
+    let (dec_pkt, consumed): (Packet, u64) = decode_packet_framed(padded.view_of())?
+    assert consumed == 18u64
+    assert dec_pkt == .Discovery(padi)
+
+    // Same check for a minimal 6-byte PADT padded to 46 bytes
+    let padt: DiscoveryPacket = DiscoveryPacket { code: .Padt, session_id: 0x1234u16, tags: [] }
+    let padt_padded: Vec<u8> = pad_ethernet_min_frame(encode_discovery(padt)?.view_of())
+    assert padt_padded.len() == 46u64
+    let (dec_padt, padt_consumed): (DiscoveryPacket, u64) = decode_discovery_framed(padt_padded.view_of())?
+    assert padt_consumed == 6u64
+    assert dec_padt == padt
+
+    // Same check for a short SessionFrame padded to 46 bytes
+    let sf: SessionFrame = SessionFrame {
+        session_id: 7u16,
+        ppp_protocol: PROTO_IPV4,
+        information: [0x45u8, 0x00u8, 0x00u8, 0x14u8],
+    }
+    let sf_padded: Vec<u8> = pad_ethernet_min_frame(encode_session(sf)?.view_of())
+    assert (try decode_session(sf_padded.view_of())) == .Err(.TrailingBytes { extra: 34u64 })
+    let (dec_sf, sf_consumed): (SessionFrame, u64) = decode_session_framed(sf_padded.view_of())?
+    assert sf_consumed == 12u64
+    assert dec_sf == sf
+}
+
+test "pppoe session_id invariants enforced for PADI, PADO, PADR, PADS, PADT, and SessionData" {
+    // PADI / PADO / PADR MUST have session_id == 0
+    assert (try encode_discovery(DiscoveryPacket { code: .Padi, session_id: 1u16, tags: [] }))
+        == .Err(.BadSessionId { code: CODE_PADI, session_id: 1u16 })
+    assert (try encode_discovery(DiscoveryPacket { code: .Pado, session_id: 2u16, tags: [] }))
+        == .Err(.BadSessionId { code: CODE_PADO, session_id: 2u16 })
+    assert (try encode_discovery(DiscoveryPacket { code: .Padr, session_id: 3u16, tags: [] }))
+        == .Err(.BadSessionId { code: CODE_PADR, session_id: 3u16 })
+
+    // PADT and SessionFrame MUST have non-zero session_id
+    assert (try encode_discovery(DiscoveryPacket { code: .Padt, session_id: 0u16, tags: [] }))
+        == .Err(.BadSessionId { code: CODE_PADT, session_id: 0u16 })
+    assert (try encode_session(SessionFrame { session_id: 0u16, ppp_protocol: PROTO_LCP, information: [] }))
+        == .Err(.BadSessionId { code: CODE_SESSION_DATA, session_id: 0u16 })
+
+    // PADS with session_id == 0 is REJECTED without an error tag...
+    let bad_pads: DiscoveryPacket = DiscoveryPacket {
+        code: .Pads,
+        session_id: 0u16,
+        tags: [.ServiceName("isp")],
+    }
+    assert (try encode_discovery(bad_pads)) == .Err(.BadSessionId { code: CODE_PADS, session_id: 0u16 })
+    let raw_bad_pads: [u8; 10] = [0x11u8, CODE_PADS, 0u8, 0u8, 0u8, 4u8, 0x01u8, 0x01u8, 0u8, 0u8]
+    assert (try decode_discovery(raw_bad_pads)) == .Err(.BadSessionId { code: CODE_PADS, session_id: 0u16 })
+
+    // ...and ACCEPTED when carrying ServiceNameError, AcSystemError, or GenericError
+    let err_pads_1: DiscoveryPacket = DiscoveryPacket {
+        code: .Pads,
+        session_id: 0u16,
+        tags: [.ServiceNameError("unknown service"), .HostUniq([9u8])],
+    }
+    assert decode_discovery(encode_discovery(err_pads_1)?.view_of())? == err_pads_1
+
+    let err_pads_2: DiscoveryPacket = DiscoveryPacket {
+        code: .Pads,
+        session_id: 0u16,
+        tags: [.AcSystemError("pool exhausted")],
+    }
+    assert decode_discovery(encode_discovery(err_pads_2)?.view_of())? == err_pads_2
+
+    let err_pads_3: DiscoveryPacket = DiscoveryPacket {
+        code: .Pads,
+        session_id: 0u16,
+        tags: [.GenericError("")],
+    }
+    assert decode_discovery(encode_discovery(err_pads_3)?.view_of())? == err_pads_3
+}
+
+// ============================================================================
+// 2. PPP Control & Authentication Codecs (LCP, PAP, CHAP-MD5, IPCP, IPv6CP)
+// ============================================================================
+
+test "lcp codec round-trips all 11 codes and all option types with exact RFC 1661 wire bytes" {
+    let conf_req: LcpPacket = .ConfigureRequest {
+        identifier: 1u8,
+        options: [
+            .Mru(1500u16),
+            LcpOption.auth_pap(),
+            LcpOption.auth_chap_md5(),
+            .QualityProtocol { protocol: 0xc025u16, data: [0x00u8, 0x00u8, 0x03u8, 0xe8u8] },
+            .MagicNumber(0x1234_5678u32),
+            .ProtocolFieldCompression,
+            .AddressControlFieldCompression,
+            .Unknown { opt_type: 19u8, data: [0x01u8, 0x02u8] },
+        ],
+    }
+    let wire: Vec<u8> = encode_lcp(conf_req)?
+    // Header (4) + MRU(4) + PAP(4) + CHAP-MD5(5) + LQR(8) + Magic(6) + PFC(2) + ACFC(2) + Unknown(4) = 39
+    assert wire.len() == 39u64
+    // Verify PAP option bytes at offset 8..12: [3, 4, 0xC0, 0x23]
+    assert std.bytes.eq(wire.view_of()[8..12], [3u8, 4u8, 0xc0u8, 0x23u8])
+    // Verify CHAP-MD5 option bytes at offset 12..17: [3, 5, 0xC2, 0x23, 0x05]
+    assert std.bytes.eq(wire.view_of()[12..17], [3u8, 5u8, 0xc2u8, 0x23u8, 0x05u8])
+    assert decode_lcp(wire.view_of())? == conf_req
+
+    let all_pkts: Vec<LcpPacket> = [
+        .ConfigureAck { identifier: 2u8, options: [.Mru(1492u16)] },
+        .ConfigureNak { identifier: 3u8, options: [.MagicNumber(0xdead_beefu32)] },
+        .ConfigureReject { identifier: 4u8, options: [.ProtocolFieldCompression] },
+        .TerminateRequest { identifier: 5u8, data: [0x41u8, 0x42u8] },
+        .TerminateAck { identifier: 6u8, data: [] },
+        .CodeReject { identifier: 7u8, rejected_packet: [99u8, 1u8, 0u8, 4u8] },
+        .ProtocolReject { identifier: 8u8, rejected_protocol: 0x8057u16, rejected_info: [1u8, 2u8, 3u8] },
+        .EchoRequest { identifier: 9u8, magic_number: 0xaabb_ccddu32, data: [0x55u8, 0x66u8] },
+        .EchoReply { identifier: 9u8, magic_number: 0x1122_3344u32, data: [0x55u8, 0x66u8] },
+        .DiscardRequest { identifier: 10u8, magic_number: 0x1122_3344u32, data: [0x00u8] },
+    ]
+    for i in 0..all_pkts.len() {
+        let w: Vec<u8> = encode_lcp(all_pkts[i])?
+        assert decode_lcp(w.view_of())? == all_pkts[i]
+    }
+}
+
+test "pap codec round-trips, redacts password in Show, compares in constant time, and wipes cleanly" {
+    let pw: Secret = Secret.from_str("s3cr3t-isp-pass!")
+    let req: PapPacket = .AuthenticateRequest {
+        identifier: 7u8,
+        peer_id: "alice@isp.example",
+        password: pw.clone_secret(),
+    }
+
+    // Show MUST redact password on both Secret and PapPacket
+    let shown_secret: str = show_str(pw)
+    assert shown_secret == "<redacted>"
+    let shown_req: str = show_str(req)
+    assert (try shown_req.find("<redacted>")) is .Ok(_)
+    assert (try shown_req.find("s3cr3t")) is .Err(_)
+    assert (try shown_req.find("alice@isp.example")) is .Ok(_)
+
+    // Wire encoding matches RFC 1334 §2.1 exact layout
+    let wire: Vec<u8> = encode_pap(req)?
+    assert wire[0] == PAP_CODE_AUTH_REQUEST
+    assert wire[1] == 7u8
+    assert wire[4] == 17u8 // "alice@isp.example".len()
+    assert wire[22] == 16u8 // "s3cr3t-isp-pass!".len()
+    let dec: PapPacket = decode_pap(wire.view_of())?
+    assert dec == req
+
+    // Ack & Nak round-trip
+    let ack: PapPacket = .AuthenticateAck { identifier: 7u8, message: "Welcome" }
+    let nak: PapPacket = .AuthenticateNak { identifier: 7u8, message: "Bad credentials" }
+    assert decode_pap(encode_pap(ack)?.view_of())? == ack
+    assert decode_pap(encode_pap(nak)?.view_of())? == nak
+
+    // Wipe zeroizes password bytes via both PapPacket.wipe and std.crypto.Wipe
+    let wiped_req: PapPacket = dec
+    std.crypto.Wipe.wipe_in_place(mut wiped_req)
+    match wiped_req {
+        .AuthenticateRequest { password, .. } => assert password.is_empty(),
+        _ => assert false,
+    }
+    std.crypto.Wipe.wipe_in_place(mut wire)
+
+    // Wipe transfer moves secret and empties source
+    let moved_pw: Secret = std.crypto.Wipe.wipe_blank()
+    std.crypto.Wipe.wipe_transfer(mut pw, mut moved_pw)
+    assert pw.is_empty()
+    assert moved_pw == Secret.from_str("s3cr3t-isp-pass!")
+    moved_pw.wipe()
+    assert moved_pw.is_empty()
+}
+
+test "chap-md5 codec and RFC 1994 / RFC 1321 MD5 known-answer tests with tamper rejection" {
+    // KAT 1: MD5(0x61 || "b" || "c") == MD5("abc") == 900150983cd24fb0d6963f7d28e17f72
+    let kat1: [u8; 16] = compute_chap_md5_response(0x61u8, "b", "c")
+    let exp1: [u8; 16] = [
+        0x90u8, 0x01u8, 0x50u8, 0x98u8, 0x3cu8, 0xd2u8, 0x4fu8, 0xb0u8,
+        0xd6u8, 0x96u8, 0x3fu8, 0x7du8, 0x28u8, 0xe1u8, 0x7fu8, 0x72u8,
+    ]
+    assert std.bytes.eq(kat1, exp1)
+    assert verify_chap_md5_response(0x61u8, "b", "c", kat1)
+
+    // KAT 2: MD5(0x6d || "essage " || "digest") == MD5("message digest") == f96b697d7cb7938d525a2f31aaf161d0
+    let kat2: [u8; 16] = compute_chap_md5_response(0x6du8, "essage ", "digest")
+    let exp2: [u8; 16] = [
+        0xf9u8, 0x6bu8, 0x69u8, 0x7du8, 0x7cu8, 0xb7u8, 0x93u8, 0x8du8,
+        0x52u8, 0x5au8, 0x2fu8, 0x31u8, 0xaau8, 0xf1u8, 0x61u8, 0xd0u8,
+    ]
+    assert std.bytes.eq(kat2, exp2)
+    assert verify_chap_md5_response(0x6du8, "essage ", "digest", kat2)
+
+    // KAT 3: MD5(0x61 || "bcdefghij" || "klmnopqrstuvwxyz") == c3fcd3d76192e4007dfb496cca67e13b
+    let kat3: [u8; 16] = compute_chap_md5_response(0x61u8, "bcdefghij", "klmnopqrstuvwxyz")
+    let exp3: [u8; 16] = [
+        0xc3u8, 0xfcu8, 0xd3u8, 0xd7u8, 0x61u8, 0x92u8, 0xe4u8, 0x00u8,
+        0x7du8, 0xfbu8, 0x49u8, 0x6cu8, 0xcau8, 0x67u8, 0xe1u8, 0x3bu8,
+    ]
+    assert std.bytes.eq(kat3, exp3)
+
+    // Tamper rejection: single-bit flip, wrong ID, wrong secret, wrong challenge, wrong length
+    let tampered: [u8; 16] = kat2
+    tampered[7] = tampered[7] ^ 0x01u8
+    assert !verify_chap_md5_response(0x6du8, "essage ", "digest", tampered)
+    assert !verify_chap_md5_response(0x6eu8, "essage ", "digest", kat2)
+    assert !verify_chap_md5_response(0x6du8, "essage!", "digest", kat2)
+    assert !verify_chap_md5_response(0x6du8, "essage ", "digesT", kat2)
+    assert !verify_chap_md5_response(0x6du8, "essage ", "digest", kat2[0..15])
+
+    // CHAP wire codec round-trip for all 4 packet types
+    let chal: ChapPacket = .Challenge {
+        identifier: 42u8,
+        value: [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8],
+        name: "bng-core-01",
+    }
+    let resp_digest: [u8; 16] = compute_chap_md5_response(
+        42u8,
+        "subscriber-secret",
+        [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8],
+    )
+    let resp: ChapPacket = .Response {
+        identifier: 42u8,
+        value: [
+            resp_digest[0], resp_digest[1], resp_digest[2], resp_digest[3],
+            resp_digest[4], resp_digest[5], resp_digest[6], resp_digest[7],
+            resp_digest[8], resp_digest[9], resp_digest[10], resp_digest[11],
+            resp_digest[12], resp_digest[13], resp_digest[14], resp_digest[15],
+        ],
+        name: "cpe-user@isp",
+    }
+    let succ: ChapPacket = .Success { identifier: 42u8, message: "CHAP authenticated" }
+    let fail_pkt: ChapPacket = .Failure { identifier: 42u8, message: "Auth denied" }
+
+    assert decode_chap(encode_chap(chal)?.view_of())? == chal
+    assert decode_chap(encode_chap(resp)?.view_of())? == resp
+    let succ_wire: Vec<u8> = encode_chap(succ)?
+    // RFC 1994 §4.2: Success carries raw message immediately after 4B header (no length byte)
+    assert succ_wire.len() == 4u64 + 18u64
+    assert decode_chap(succ_wire.view_of())? == succ
+    assert decode_chap(encode_chap(fail_pkt)?.view_of())? == fail_pkt
+}
+
+test "ipcp and ipv6cp codecs round-trip all codes and options" {
+    let ipcp_req: IpcpPacket = .ConfigureRequest {
+        identifier: 11u8,
+        options: [
+            .IpAddress([100u8, 64u8, 0u8, 42u8]),
+            .PrimaryDns([1u8, 1u8, 1u8, 1u8]),
+            .PrimaryNbns([10u8, 0u8, 0u8, 10u8]),
+            .SecondaryDns([8u8, 8u8, 8u8, 8u8]),
+            .SecondaryNbns([10u8, 0u8, 0u8, 11u8]),
+            .Unknown { opt_type: 2u8, data: [0x00u8, 0x2du8, 0x0fu8, 0x01u8] },
+        ],
+    }
+    assert decode_ipcp(encode_ipcp(ipcp_req)?.view_of())? == ipcp_req
+    assert decode_ipcp(encode_ipcp(.ConfigureAck { identifier: 11u8, options: [.IpAddress([10u8, 0u8, 0u8, 1u8])] })?.view_of())?
+        == .ConfigureAck { identifier: 11u8, options: [.IpAddress([10u8, 0u8, 0u8, 1u8])] }
+    assert decode_ipcp(encode_ipcp(.TerminateRequest { identifier: 12u8, data: [1u8] })?.view_of())?
+        == .TerminateRequest { identifier: 12u8, data: [1u8] }
+    assert decode_ipcp(encode_ipcp(.TerminateAck { identifier: 12u8, data: [] })?.view_of())?
+        == .TerminateAck { identifier: 12u8, data: [] }
+    assert decode_ipcp(encode_ipcp(.CodeReject { identifier: 13u8, rejected_packet: [9u8, 1u8, 0u8, 4u8] })?.view_of())?
+        == .CodeReject { identifier: 13u8, rejected_packet: [9u8, 1u8, 0u8, 4u8] }
+
+    let v6_iid: [u8; 8] = [0x02u8, 0x11u8, 0x22u8, 0xffu8, 0xfeu8, 0x33u8, 0x44u8, 0x55u8]
+    let v6_req: Ipv6cpPacket = .ConfigureRequest {
+        identifier: 21u8,
+        options: [
+            .InterfaceIdentifier(v6_iid),
+            .Unknown { opt_type: 2u8, data: [0x00u8, 0x61u8] },
+        ],
+    }
+    let v6_wire: Vec<u8> = encode_ipv6cp(v6_req)?
+    assert v6_wire[4] == OPT_IPV6CP_INTERFACE_IDENTIFIER
+    assert v6_wire[5] == 10u8
+    assert decode_ipv6cp(v6_wire.view_of())? == v6_req
+    assert decode_ipv6cp(encode_ipv6cp(.ConfigureNak { identifier: 21u8, options: [.InterfaceIdentifier(v6_iid)] })?.view_of())?
+        == .ConfigureNak { identifier: 21u8, options: [.InterfaceIdentifier(v6_iid)] }
+    assert decode_ipv6cp(encode_ipv6cp(.TerminateAck { identifier: 22u8, data: [] })?.view_of())?
+        == .TerminateAck { identifier: 22u8, data: [] }
+}
+
+// ============================================================================
+// 3. End-to-End BNG / CPE Simulation (Discovery + RFC 4638 + LCP + Auth + IPCP/IPv6CP + PADT)
+// ============================================================================
+
+priv fn drive_lcp_to_opened(mut cpe: LcpFsm, mut bng: LcpFsm, session_id: u16) fails { Error } {
+    let q_to_bng: Vec<Vec<u8>> = []
+    let q_to_cpe: Vec<Vec<u8>> = []
+
+    let _ = cpe.open()
+    let cpe_up: Vec<LcpAction> = cpe.up()
+    for i in 0..cpe_up.len() {
+        if cpe_up[i] is .SendPacket(p) {
+            let sf: SessionFrame = SessionFrame { session_id, ppp_protocol: PROTO_LCP, information: encode_lcp(p)? }
+            q_to_bng.push(encode_session(sf)?)
+        }
+    }
+
+    let _ = bng.open()
+    let bng_up: Vec<LcpAction> = bng.up()
+    for i in 0..bng_up.len() {
+        if bng_up[i] is .SendPacket(p) {
+            let sf: SessionFrame = SessionFrame { session_id, ppp_protocol: PROTO_LCP, information: encode_lcp(p)? }
+            q_to_cpe.push(encode_session(sf)?)
+        }
+    }
+
+    let rounds: u64 = 0u64
+    while (!q_to_bng.is_empty() || !q_to_cpe.is_empty()) && rounds < 32u64 {
+        rounds += 1u64
+        let next_cpe: Vec<Vec<u8>> = []
+        let next_bng: Vec<Vec<u8>> = []
+
+        for i in 0..q_to_bng.len() {
+            let sf: SessionFrame = decode_session(q_to_bng[i].view_of())?
+            assert sf.session_id == session_id && sf.ppp_protocol == PROTO_LCP
+            let lcp: LcpPacket = decode_lcp(sf.information.view_of())?
+            let acts: Vec<LcpAction> = bng.on_packet(lcp)
+            for j in 0..acts.len() {
+                if acts[j] is .SendPacket(out_p) {
+                    let out_sf: SessionFrame = SessionFrame { session_id, ppp_protocol: PROTO_LCP, information: encode_lcp(out_p)? }
+                    next_cpe.push(encode_session(out_sf)?)
+                }
+            }
+        }
+        for i in 0..q_to_cpe.len() {
+            let sf: SessionFrame = decode_session(q_to_cpe[i].view_of())?
+            assert sf.session_id == session_id && sf.ppp_protocol == PROTO_LCP
+            let lcp: LcpPacket = decode_lcp(sf.information.view_of())?
+            let acts: Vec<LcpAction> = cpe.on_packet(lcp)
+            for j in 0..acts.len() {
+                if acts[j] is .SendPacket(out_p) {
+                    let out_sf: SessionFrame = SessionFrame { session_id, ppp_protocol: PROTO_LCP, information: encode_lcp(out_p)? }
+                    next_bng.push(encode_session(out_sf)?)
+                }
+            }
+        }
+        q_to_bng = next_bng
+        q_to_cpe = next_cpe
+    }
+}
+
+priv fn drive_ncp_to_opened(mut cpe: NcpFsm, mut bng: NcpFsm, session_id: u16, proto: u16) fails { Error } {
+    let q_to_bng: Vec<Vec<u8>> = []
+    let q_to_cpe: Vec<Vec<u8>> = []
+
+    let _ = cpe.open()
+    let cpe_up: Vec<NcpAction> = cpe.up()
+    for i in 0..cpe_up.len() {
+        if cpe_up[i] is .SendPacket(p) {
+            let info: Vec<u8> = match p {
+                .Ipcp(ip) => encode_ipcp(ip)?,
+                .Ipv6cp(v6) => encode_ipv6cp(v6)?,
+            }
+            q_to_bng.push(encode_session(SessionFrame { session_id, ppp_protocol: proto, information: info })?)
+        }
+    }
+
+    let _ = bng.open()
+    let bng_up: Vec<NcpAction> = bng.up()
+    for i in 0..bng_up.len() {
+        if bng_up[i] is .SendPacket(p) {
+            let info: Vec<u8> = match p {
+                .Ipcp(ip) => encode_ipcp(ip)?,
+                .Ipv6cp(v6) => encode_ipv6cp(v6)?,
+            }
+            q_to_cpe.push(encode_session(SessionFrame { session_id, ppp_protocol: proto, information: info })?)
+        }
+    }
+
+    let rounds: u64 = 0u64
+    while (!q_to_bng.is_empty() || !q_to_cpe.is_empty()) && rounds < 32u64 {
+        rounds += 1u64
+        let next_cpe: Vec<Vec<u8>> = []
+        let next_bng: Vec<Vec<u8>> = []
+
+        for i in 0..q_to_bng.len() {
+            let sf: SessionFrame = decode_session(q_to_bng[i].view_of())?
+            assert sf.session_id == session_id && sf.ppp_protocol == proto
+            let pkt: NcpPacket = if proto == PROTO_IPCP {
+                .Ipcp(decode_ipcp(sf.information.view_of())?)
+            } else {
+                .Ipv6cp(decode_ipv6cp(sf.information.view_of())?)
+            }
+            let acts: Vec<NcpAction> = bng.on_packet(pkt)?
+            for j in 0..acts.len() {
+                if acts[j] is .SendPacket(out_p) {
+                    let info: Vec<u8> = match out_p {
+                        .Ipcp(ip) => encode_ipcp(ip)?,
+                        .Ipv6cp(v6) => encode_ipv6cp(v6)?,
+                    }
+                    next_cpe.push(encode_session(SessionFrame { session_id, ppp_protocol: proto, information: info })?)
+                }
+            }
+        }
+        for i in 0..q_to_cpe.len() {
+            let sf: SessionFrame = decode_session(q_to_cpe[i].view_of())?
+            assert sf.session_id == session_id && sf.ppp_protocol == proto
+            let pkt: NcpPacket = if proto == PROTO_IPCP {
+                .Ipcp(decode_ipcp(sf.information.view_of())?)
+            } else {
+                .Ipv6cp(decode_ipv6cp(sf.information.view_of())?)
+            }
+            let acts: Vec<NcpAction> = cpe.on_packet(pkt)?
+            for j in 0..acts.len() {
+                if acts[j] is .SendPacket(out_p) {
+                    let info: Vec<u8> = match out_p {
+                        .Ipcp(ip) => encode_ipcp(ip)?,
+                        .Ipv6cp(v6) => encode_ipv6cp(v6)?,
+                    }
+                    next_bng.push(encode_session(SessionFrame { session_id, ppp_protocol: proto, information: info })?)
+                }
+            }
+        }
+        q_to_bng = next_bng
+        q_to_cpe = next_cpe
+    }
+}
+
+test "end-to-end PADI->PADO->PADR->PADS->LCP->CHAP-MD5->IPCP+IPv6CP->Session->PADT with RFC 4638 1500B MTU and anti-DoS AC-Cookie" {
+    let client_mac: [u8; 6] = [0x00u8, 0x1au8, 0x2bu8, 0x3cu8, 0x4du8, 0x5eu8]
+    let ac_mac: [u8; 6] = [0x00u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8]
+    let attacker_mac: [u8; 6] = [0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xaau8, 0xbbu8]
+    let ac_cfg: ConcentratorConfig = ConcentratorConfig {
+        ac_name: "bng-nyc-01",
+        cookie_secret: Secret.from_str("bng-master-hmac-key-2026"),
+        services: ["fiber-1g", "enterprise-10g"],
+        max_payload: BABY_JUMBO_PPP_MTU,
+    }
+    // Redacted Show check on ConcentratorConfig and AccessConcentrator
+    assert (try show_str(ac_cfg).find("bng-master-hmac-key")) is .Err(_)
+    assert (try show_str(ac_cfg).find("<redacted>")) is .Ok(_)
+
+    let ac: AccessConcentrator = AccessConcentrator.new(ac_cfg)?
+    assert (try show_str(ac).find("bng-master-hmac-key")) is .Err(_)
+    assert (try show_str(ac).find("<redacted>")) is .Ok(_)
+
+    let client: DiscoveryClient = DiscoveryClient.new(DiscoveryClientConfig {
+        service_name: "fiber-1g",
+        host_uniq: [0x11u8, 0x22u8, 0x33u8, 0x44u8],
+        desired_max_payload: .Some(BABY_JUMBO_PPP_MTU),
+    })
+    assert client.state == .Idle
+
+    // Step 1: Client sends PADI (over Ethernet-padded wire!)
+    let padi: DiscoveryPacket = client.start()?
+    assert client.state == .PadiSent
+    let padi_wire: Vec<u8> = pad_ethernet_min_frame(encode_discovery(padi)?.view_of())
+    let (padi_rx, _): (DiscoveryPacket, u64) = decode_discovery_framed(padi_wire.view_of())?
+
+    // Step 2: Simulate 30 PADI flood packets from spoofed MACs — AC stays 100% stateless!
+    for flood_i in 0..30u64 {
+        let spoof_mac: [u8; 6] = [0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, flood_i.to_u8()]
+        let _flood_pado: DiscoveryPacket = ac.on_padi(spoof_mac, padi_rx)?
+    }
+    assert ac.active_session_count() == 0u64
+
+    // Legitimate PADI -> PADO
+    let pado: DiscoveryPacket = ac.on_padi(client_mac, padi_rx)?
+    assert ac.active_session_count() == 0u64
+    assert pado.find_ac_name() == .Some("bng-nyc-01")
+    assert pado.find_ppp_max_payload() == .Some(1500u16)
+    let pado_wire: Vec<u8> = encode_discovery(pado)?
+    let pado_rx: DiscoveryPacket = decode_discovery(pado_wire.view_of())?
+
+    // Step 3: Client receives PADO -> emits PADR and binds AC MAC
+    let padr: DiscoveryPacket = client.on_pado(ac_mac, pado_rx)?
+    assert client.state == .PadrSent
+    assert client.ac_mac() == .Some(ac_mac)
+    let padr_wire: Vec<u8> = encode_discovery(padr)?
+    let padr_rx: DiscoveryPacket = decode_discovery(padr_wire.view_of())?
+
+    // Step 4: AC-Cookie forgery / replay attacks MUST be rejected with ZERO session allocation!
+    // 4a. Valid cookie replayed from a different MAC
+    assert (try ac.on_padr(attacker_mac, padr_rx)) == .Err(.InvalidCookie)
+    assert ac.active_session_count() == 0u64
+    // 4b. Bit-flipped cookie from legitimate MAC
+    let .Some(orig_cookie) = padr_rx.find_ac_cookie() else { assert false }
+    let forged_cookie: Vec<u8> = orig_cookie.clone()
+    forged_cookie[0] = forged_cookie[0] ^ 0x80u8
+    let forged_padr: DiscoveryPacket = DiscoveryPacket {
+        code: .Padr,
+        session_id: 0u16,
+        tags: [
+            .ServiceName("fiber-1g"),
+            .HostUniq([0x11u8, 0x22u8, 0x33u8, 0x44u8]),
+            .AcCookie(forged_cookie),
+        ],
+    }
+    assert (try ac.on_padr(client_mac, forged_padr)) == .Err(.InvalidCookie)
+    assert ac.active_session_count() == 0u64
+    // 4c. Valid cookie with mismatched Host-Uniq
+    let bad_hu_padr: DiscoveryPacket = DiscoveryPacket {
+        code: .Padr,
+        session_id: 0u16,
+        tags: [
+            .ServiceName("fiber-1g"),
+            .HostUniq([0x99u8, 0x99u8, 0x99u8, 0x99u8]),
+            .AcCookie(orig_cookie),
+        ],
+    }
+    assert (try ac.on_padr(client_mac, bad_hu_padr)) == .Err(.InvalidCookie)
+    assert ac.active_session_count() == 0u64
+    // 4d. Missing AC-Cookie
+    let no_cookie_padr: DiscoveryPacket = DiscoveryPacket {
+        code: .Padr,
+        session_id: 0u16,
+        tags: [.ServiceName("fiber-1g"), .HostUniq([0x11u8, 0x22u8, 0x33u8, 0x44u8])],
+    }
+    assert (try ac.on_padr(client_mac, no_cookie_padr)) == .Err(.InvalidCookie)
+    assert ac.active_session_count() == 0u64
+
+    // Step 5: Legitimate PADR -> PADS (session_id = 1, baby-jumbo 1500B MTU confirmed!)
+    let ev: ConcentratorEvent = ac.on_padr(client_mac, padr_rx)?
+    assert ac.active_session_count() == 1u64
+    let pads: DiscoveryPacket = match ev {
+        .SessionOpened { session, pads } => {
+            assert session.session_id == 1u16
+            assert session.service_name == "fiber-1g"
+            assert session.max_payload == 1500u16
+            pads
+        }
+        _ => {
+            assert false
+            DiscoveryPacket { code: .Pads, session_id: 1u16, tags: [] }
+        }
+    }
+    let pads_rx: DiscoveryPacket = decode_discovery(encode_discovery(pads)?.view_of())?
+    let sid: u16 = client.on_pads(ac_mac, pads_rx)?
+    assert sid == 1u16
+    assert client.state == .SessionEstablished
+    assert client.negotiated_max_payload == 1500u16
+
+    // Step 6: LCP negotiation (1500B MRU, Magic-Number, CHAP-MD5 required by BNG) -> Opened
+    let cpe_lcp: LcpFsm = LcpFsm.new(LcpConfig {
+        mru: client.negotiated_max_payload,
+        magic_number: 0x1122_3344u32,
+        local_auth: .None,
+        accepted_peer_auth: [.ChapMd5, .Pap],
+    })
+    let bng_lcp: LcpFsm = LcpFsm.new(LcpConfig {
+        mru: 1500u16,
+        magic_number: 0xaabb_ccddu32,
+        local_auth: .Some(.ChapMd5),
+        accepted_peer_auth: [],
+    })
+    drive_lcp_to_opened(mut cpe_lcp, mut bng_lcp, sid)?
+    assert cpe_lcp.state == .Opened
+    assert bng_lcp.state == .Opened
+    assert cpe_lcp.peer_mru == 1500u16
+    assert bng_lcp.peer_mru == 1500u16
+    assert cpe_lcp.peer_auth == .Some(.ChapMd5)
+    assert cpe_lcp.peer_magic == 0xaabb_ccddu32
+    assert bng_lcp.peer_magic == 0x1122_3344u32
+
+    // Step 7: LCP Echo-Request / Echo-Reply keepalive exchange
+    let echo_req: LcpPacket = cpe_lcp.send_echo_request([0xdeu8, 0xadu8, 0xbeu8, 0xefu8])?
+    let bng_echo_acts: Vec<LcpAction> = bng_lcp.on_packet(echo_req)
+    assert bng_echo_acts.len() == 1u64
+    let echo_reply: LcpPacket = match bng_echo_acts[0] {
+        .SendPacket(p) => p,
+        _ => {
+            assert false
+            .EchoReply { identifier: 0u8, magic_number: 0u32, data: [] }
+        }
+    }
+    match echo_reply {
+        .EchoReply { magic_number, data, .. } => {
+            assert magic_number == 0xaabb_ccddu32 // BNG's own magic number per RFC 1661 §5.8
+            assert std.bytes.eq(data.view_of(), [0xdeu8, 0xadu8, 0xbeu8, 0xefu8])
+        }
+        _ => assert false,
+    }
+    let cpe_echo_acts: Vec<LcpAction> = cpe_lcp.on_packet(echo_reply)
+    assert cpe_echo_acts.len() == 1u64
+    assert cpe_echo_acts[0] is .EchoReplyReceived { magic_number: 0xaabb_ccddu32, .. }
+
+    // Step 8: CHAP-MD5 Authentication over PPPoE SessionFrame (0xC223)
+    let chap_secret: [u8] = "fiber-subscriber-key"
+    let challenge_bytes: Vec<u8> = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8]
+    let chal_frame: Vec<u8> = encode_session(SessionFrame {
+        session_id: sid,
+        ppp_protocol: PROTO_CHAP,
+        information: encode_chap(.Challenge { identifier: 1u8, value: challenge_bytes.clone(), name: "bng-nyc-01" })?,
+    })?
+    let rx_chal: ChapPacket = decode_chap(decode_session(chal_frame.view_of())?.information.view_of())?
+    let resp_frame: Vec<u8> = match rx_chal {
+        .Challenge { identifier, value, .. } => {
+            let dig: [u8; 16] = compute_chap_md5_response(identifier, chap_secret, value.view_of())
+            let dig_vec: Vec<u8> = [
+                dig[0], dig[1], dig[2], dig[3], dig[4], dig[5], dig[6], dig[7],
+                dig[8], dig[9], dig[10], dig[11], dig[12], dig[13], dig[14], dig[15],
+            ]
+            encode_session(SessionFrame {
+                session_id: sid,
+                ppp_protocol: PROTO_CHAP,
+                information: encode_chap(.Response { identifier, value: dig_vec, name: "sub42@isp" })?,
+            })?
+        }
+        _ => {
+            assert false
+            []
+        }
+    }
+    let rx_resp: ChapPacket = decode_chap(decode_session(resp_frame.view_of())?.information.view_of())?
+    match rx_resp {
+        .Response { identifier, value, name } => {
+            assert name == "sub42@isp"
+            assert verify_chap_md5_response(identifier, chap_secret, challenge_bytes.view_of(), value.view_of())
+        }
+        _ => assert false,
+    }
+
+    // Step 9: Dual-Stack IPCP (IPv4 + DNS dynamic assignment) & IPv6CP (EUI-64 IID) -> Opened
+    let cpe_ipcp: NcpFsm = NcpFsm.new(.Ipcp {
+        local_ip: [0u8, 0u8, 0u8, 0u8],
+        request_primary_dns: .Some([0u8, 0u8, 0u8, 0u8]),
+        request_secondary_dns: .Some([0u8, 0u8, 0u8, 0u8]),
+    })
+    let bng_ipcp: NcpFsm = NcpFsm.new(.Ipcp {
+        local_ip: [10u8, 255u8, 0u8, 1u8],
+        assign_peer_ip: .Some([100u8, 64u8, 0u8, 42u8]),
+        assign_primary_dns: .Some([1u8, 1u8, 1u8, 1u8]),
+        assign_secondary_dns: .Some([8u8, 8u8, 8u8, 8u8]),
+    })
+    drive_ncp_to_opened(mut cpe_ipcp, mut bng_ipcp, sid, PROTO_IPCP)?
+    assert cpe_ipcp.state == .Opened
+    assert bng_ipcp.state == .Opened
+    assert cpe_ipcp.negotiated_ipv4() == .Some(NegotiatedIpv4 {
+        local_ip: [100u8, 64u8, 0u8, 42u8],
+        peer_ip: [10u8, 255u8, 0u8, 1u8],
+        primary_dns: .Some([1u8, 1u8, 1u8, 1u8]),
+        secondary_dns: .Some([8u8, 8u8, 8u8, 8u8]),
+    })
+    assert bng_ipcp.negotiated_ipv4() == .Some(NegotiatedIpv4 {
+        local_ip: [10u8, 255u8, 0u8, 1u8],
+        peer_ip: [100u8, 64u8, 0u8, 42u8],
+        primary_dns: .None,
+        secondary_dns: .None,
+    })
+
+    // IPv6CP with zero client IID requesting BNG assignment
+    let bng_iid: [u8; 8] = [0x02u8, 0x00u8, 0x00u8, 0xffu8, 0xfeu8, 0x00u8, 0x00u8, 0x01u8]
+    let cpe_assigned_iid: [u8; 8] = [0x02u8, 0x1au8, 0x2bu8, 0xffu8, 0xfeu8, 0x3cu8, 0x4du8, 0x5eu8]
+    let cpe_v6cp: NcpFsm = NcpFsm.new(.Ipv6cp { local_iid: [0u8; 8] })
+    let bng_v6cp: NcpFsm = NcpFsm.new(.Ipv6cp { local_iid: bng_iid, assign_peer_iid: .Some(cpe_assigned_iid) })
+    drive_ncp_to_opened(mut cpe_v6cp, mut bng_v6cp, sid, PROTO_IPV6CP)?
+    assert cpe_v6cp.state == .Opened
+    assert bng_v6cp.state == .Opened
+    assert cpe_v6cp.negotiated_ipv6() == .Some(NegotiatedIpv6 { local_iid: cpe_assigned_iid, peer_iid: bng_iid })
+    assert bng_v6cp.negotiated_ipv6() == .Some(NegotiatedIpv6 { local_iid: bng_iid, peer_iid: cpe_assigned_iid })
+
+    // Step 10: Data-plane IPv4 & IPv6 session frames
+    let ipv4_data: SessionFrame = SessionFrame {
+        session_id: sid,
+        ppp_protocol: PROTO_IPV4,
+        information: [0x45u8, 0x00u8, 0x00u8, 0x1cu8, 0x00u8, 0x01u8, 0x00u8, 0x00u8],
+    }
+    assert decode_session(encode_session(ipv4_data)?.view_of())? == ipv4_data
+
+    // Step 11: Off-path PADT spoofing rejected; legitimate PADT closes session cleanly
+    let spoof_padt: DiscoveryPacket = DiscoveryPacket { code: .Padt, session_id: sid, tags: [] }
+    assert (try ac.on_padt(attacker_mac, spoof_padt)) == .Err(.PeerMacMismatch)
+    assert ac.active_session_count() == 1u64
+
+    let client_padt: DiscoveryPacket = client.terminate()?
+    assert client.state == .Terminated
+    let closed: ActiveSession = ac.on_padt(client_mac, decode_discovery(encode_discovery(client_padt)?.view_of())?)?
+    assert closed.session_id == sid
+    assert ac.active_session_count() == 0u64
+
+    ac.wipe()
+}
+
+test "discovery unsupported service rejection, relay session echo, host-uniq mismatch, and AC-initiated PADT" {
+    let ac: AccessConcentrator = AccessConcentrator.new(ConcentratorConfig {
+        ac_name: "bng-lon-02",
+        cookie_secret: Secret.from_str("lon-secret"),
+        services: ["residential"],
+    })?
+    let mac: [u8; 6] = [0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8]
+    let ac_mac: [u8; 6] = [0x02u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8]
+
+    // Client asks for any service ("") with Relay-Session-Id injected by intermediary relay
+    let c: DiscoveryClient = DiscoveryClient.new(DiscoveryClientConfig {
+        service_name: "",
+        host_uniq: [0x0au8, 0x0bu8],
+    })
+    let padi_with_relay: DiscoveryPacket = c.start()?
+    padi_with_relay.tags.push(.RelaySessionId([0x77u8, 0x88u8]))
+    let pado: DiscoveryPacket = ac.on_padi(mac, padi_with_relay)?
+    assert pado.find_relay_session_id() == .Some([0x77u8, 0x88u8])
+
+    // Mismatched Host-Uniq on PADO is rejected by client
+    let wrong_hu_pado: DiscoveryPacket = DiscoveryPacket {
+        code: .Pado,
+        session_id: 0u16,
+        tags: [.AcName("bng-lon-02"), .ServiceName("residential"), .HostUniq([0xffu8])],
+    }
+    assert (try c.on_pado(ac_mac, wrong_hu_pado)) == .Err(.HostUniqMismatch)
+    assert c.state == .PadiSent
+
+    // Valid PADO -> PADR carrying RelaySessionId and valid AC-Cookie
+    let padr: DiscoveryPacket = c.on_pado(ac_mac, pado)?
+    assert padr.find_relay_session_id() == .Some([0x77u8, 0x88u8])
+
+    // If PADR switches to an unsupported service name, AC emits ServiceRejected PADS (session_id=0)
+    let bad_svc_padr: DiscoveryPacket = DiscoveryPacket {
+        code: .Padr,
+        session_id: 0u16,
+        tags: [
+            .ServiceName("nonexistent"),
+            .HostUniq([0x0au8, 0x0bu8]),
+            .AcCookie(padr.find_ac_cookie() ?? []),
+            .RelaySessionId([0x77u8, 0x88u8]),
+        ],
+    }
+    let rej_ev: ConcentratorEvent = ac.on_padr(mac, bad_svc_padr)?
+    assert ac.active_session_count() == 0u64
+    let rej_pads: DiscoveryPacket = match rej_ev {
+        .ServiceRejected { pads } => {
+            assert pads.session_id == 0u16
+            assert pads.has_error_tag()
+            pads
+        }
+        _ => {
+            assert false
+            DiscoveryPacket { code: .Pads, session_id: 0u16, tags: [.ServiceNameError("")] }
+        }
+    }
+    // Client refuses error PADS and stays in PadrSent
+    assert (try c.on_pads(ac_mac, rej_pads)) == .Err(.RemoteError { tag_type: TAG_SERVICE_NAME_ERROR })
+    assert c.state == .PadrSent
+
+    // Now deliver valid PADR -> PADS -> AC-initiated PADT
+    let ok_ev: ConcentratorEvent = ac.on_padr(mac, padr)?
+    let ok_pads: DiscoveryPacket = match ok_ev {
+        .SessionOpened { pads, .. } => pads,
+        _ => {
+            assert false
+            DiscoveryPacket { code: .Pads, session_id: 1u16, tags: [] }
+        }
+    }
+    let sid: u16 = c.on_pads(ac_mac, ok_pads)?
+    assert c.state == .SessionEstablished
+    let ac_padt: DiscoveryPacket = ac.terminate_session(sid)?
+    assert ac.active_session_count() == 0u64
+    c.on_padt(ac_mac, ac_padt)?
+    assert c.state == .Terminated
+}
+
+test "rfc 1661 lcp/ncp fsm transitions: loopback nak, option reject, max-failure, timeout, code/protocol reject, close" {
+    // 1a. True physical loopback: feeding A's own ConfigureRequest back into A emits LoopbackDetected + ConfigureNak
+    let lb: LcpFsm = LcpFsm.new(LcpConfig { mru: 1492u16, magic_number: 0x4242_4242u32 })
+    let _ = lb.open()
+    let lb_up: Vec<LcpAction> = lb.up()
+    let lb_req: LcpPacket = match lb_up[0] {
+        .SendPacket(p) => p,
+        _ => {
+            assert false
+            .ConfigureRequest { identifier: 0u8, options: [] }
+        }
+    }
+    let lb_rx: Vec<LcpAction> = lb.on_packet(lb_req)
+    assert lb_rx.len() == 2u64
+    assert lb_rx[0] == .LoopbackDetected { magic_number: 0x4242_4242u32 }
+    assert lb_rx[1] is .SendPacket(.ConfigureNak { .. })
+
+    // 1b. Independent peer Magic-Number collision resolves cleanly to distinct non-zero Magic-Numbers
+    let a: LcpFsm = LcpFsm.new(LcpConfig { mru: 1492u16, magic_number: 0x4242_4242u32 })
+    let b: LcpFsm = LcpFsm.new(LcpConfig { mru: 1492u16, magic_number: 0x4242_4242u32 })
+    let _ = a.open()
+    let a_first: Vec<LcpAction> = a.up()
+    let _ = b.open()
+    let b_first: Vec<LcpAction> = b.up()
+    // Deliver A's ConfReq to B first -> B detects collision and sends ConfNak(alt) to A
+    let a_req_1: LcpPacket = match a_first[0] {
+        .SendPacket(p) => p,
+        _ => { assert false; .ConfigureRequest { identifier: 0u8, options: [] } }
+    }
+    let b_nak_acts: Vec<LcpAction> = b.on_packet(a_req_1)
+    assert b_nak_acts[0] == .LoopbackDetected { magic_number: 0x4242_4242u32 }
+    let b_nak: LcpPacket = match b_nak_acts[1] {
+        .SendPacket(p) => p,
+        _ => { assert false; .ConfigureNak { identifier: 0u8, options: [] } }
+    }
+    // A receives B's ConfNak -> A switches to alt and sends ConfReq(alt)
+    let a_retry_acts: Vec<LcpAction> = a.on_packet(b_nak)
+    let a_req_2: LcpPacket = match a_retry_acts[0] {
+        .SendPacket(p) => p,
+        _ => { assert false; .ConfigureRequest { identifier: 0u8, options: [] } }
+    }
+    // Now B's ConfReq(0x4242_4242) arrives at A (which already switched to alt) -> A Acks B!
+    let b_req_1: LcpPacket = match b_first[0] {
+        .SendPacket(p) => p,
+        _ => { assert false; .ConfigureRequest { identifier: 0u8, options: [] } }
+    }
+    let a_ack_b_acts: Vec<LcpAction> = a.on_packet(b_req_1)
+    let a_ack_b: LcpPacket = match a_ack_b_acts[0] {
+        .SendPacket(p) => p,
+        _ => { assert false; .ConfigureAck { identifier: 0u8, options: [] } }
+    }
+    // B receives A's ConfReq(alt) -> B Acks A!
+    let b_ack_a_acts: Vec<LcpAction> = b.on_packet(a_req_2)
+    let b_ack_a: LcpPacket = match b_ack_a_acts[0] {
+        .SendPacket(p) => p,
+        _ => { assert false; .ConfigureAck { identifier: 0u8, options: [] } }
+    }
+    // Deliver both ConfigureAcks -> both reach Opened with distinct non-zero Magic-Numbers!
+    let _ = b.on_packet(a_ack_b)
+    let _ = a.on_packet(b_ack_a)
+    assert a.state == .Opened && b.state == .Opened
+    assert a.local_magic != 0u32 && b.local_magic != 0u32
+    assert a.local_magic != b.local_magic
+    assert a.peer_magic == b.local_magic
+    assert b.peer_magic == a.local_magic
+
+    // 2. Unsupported peer options (PFC + Unknown) receive ConfigureReject; stale Ack ID is ignored
+    let f: LcpFsm = LcpFsm.new(LcpConfig {
+        mru: 1492u16,
+        magic_number: 0x0102_0304u32,
+        max_configure: 2u8,
+        max_terminate: 2u8,
+        max_failure: 2u8,
+    })
+    assert f.state == .Initial
+    let a_open: Vec<LcpAction> = f.open()
+    assert f.state == .Starting && a_open == [.LayerStarted]
+    let a_up: Vec<LcpAction> = f.up()
+    assert f.state == .ReqSent && a_up.len() == 1u64
+
+    // Stale ConfigureAck with wrong identifier (99 != 1) is silently ignored
+    let stale_acts: Vec<LcpAction> = f.on_packet(.ConfigureAck { identifier: 99u8, options: [] })
+    assert stale_acts.is_empty() && f.state == .ReqSent
+
+    // Peer sends unsupported PFC option -> ConfigureReject
+    let rej_acts: Vec<LcpAction> = f.on_packet(.ConfigureRequest {
+        identifier: 7u8,
+        options: [.Mru(1492u16), .ProtocolFieldCompression],
+    })
+    assert rej_acts == [.SendPacket(.ConfigureReject { identifier: 7u8, options: [.ProtocolFieldCompression] })]
+
+    // Max-Failure bound: after 2 consecutive Naks for MRU < 64, 3rd escalates to ConfigureReject
+    // carrying the peer's ORIGINAL unmodified option value per RFC 1661 §5.4!
+    let nak1: Vec<LcpAction> = f.on_packet(.ConfigureRequest { identifier: 8u8, options: [.Mru(32u16)] })
+    assert nak1 == [.SendPacket(.ConfigureNak { identifier: 8u8, options: [.Mru(MIN_PPP_MRU)] })]
+    let nak2: Vec<LcpAction> = f.on_packet(.ConfigureRequest { identifier: 9u8, options: [.Mru(32u16)] })
+    assert nak2 == [.SendPacket(.ConfigureNak { identifier: 9u8, options: [.Mru(MIN_PPP_MRU)] })]
+    let nak3: Vec<LcpAction> = f.on_packet(.ConfigureRequest { identifier: 10u8, options: [.Mru(32u16)] })
+    assert nak3 == [.SendPacket(.ConfigureReject { identifier: 10u8, options: [.Mru(32u16)] })]
+
+    // Unrecognized code emits CodeReject (RUC -> SCJ)
+    let ruc_acts: Vec<LcpAction> = f.on_unknown_code([0xfeu8, 0x01u8, 0x00u8, 0x04u8])
+    assert ruc_acts.len() == 1u64
+    assert ruc_acts[0] is .SendPacket(.CodeReject { .. })
+
+    // Timeout retries (TO+) then expires (TO-) -> Stopped + LayerFinished
+    let to1: Vec<LcpAction> = f.timeout()
+    assert f.state == .ReqSent && to1.len() == 1u64
+    let to2: Vec<LcpAction> = f.timeout()
+    assert f.state == .Stopped && to2 == [.LayerFinished]
+
+    // Open from Closed -> Opened -> ProtocolReject (non-LCP permitted) -> Close -> Closing -> Closed
+    let g: LcpFsm = LcpFsm.new(LcpConfig { mru: 1492u16, magic_number: 0x0000_1111u32 })
+    let _ = g.up()
+    assert g.state == .Closed
+    let _ = g.open()
+    assert g.state == .ReqSent
+    let _ = g.on_packet(.ConfigureAck { identifier: 1u8, options: [.Mru(1492u16), .MagicNumber(0x0000_1111u32)] })
+    assert g.state == .AckRcvd
+    let open_acts: Vec<LcpAction> = g.on_packet(.ConfigureRequest { identifier: 1u8, options: [.Mru(1492u16)] })
+    assert g.state == .Opened && open_acts.len() == 2u64
+    assert open_acts[1] == .LayerUp
+
+    // Non-LCP ProtocolReject (e.g. IPv6CP unsupported) keeps LCP Opened
+    let pr_acts: Vec<LcpAction> = g.on_packet(.ProtocolReject {
+        identifier: 5u8,
+        rejected_protocol: PROTO_IPV6CP,
+        rejected_info: [1u8, 1u8, 0u8, 4u8],
+    })
+    assert g.state == .Opened && pr_acts == [.ProtocolRejected { protocol: PROTO_IPV6CP }]
+
+    // Administrative close -> Closing (emits LayerDown + TerminateRequest), TerminateAck -> Closed (LayerFinished)
+    let close_acts: Vec<LcpAction> = g.close()
+    assert g.state == .Closing && close_acts.len() == 2u64
+    assert close_acts[0] == .LayerDown
+    assert close_acts[1] is .SendPacket(.TerminateRequest { .. })
+    let closed_acts: Vec<LcpAction> = g.on_packet(.TerminateAck { identifier: 2u8, data: [] })
+    assert g.state == .Closed && closed_acts == [.LayerFinished]
+
+    // IPv6CP IID collision resolution (both peers initially propose identical non-zero IID, B resolves via Nak)
+    let dup_iid: [u8; 8] = [0x02u8, 0xaau8, 0xbbu8, 0xffu8, 0xfeu8, 0xccu8, 0xddu8, 0x10u8]
+    let v6_a: NcpFsm = NcpFsm.new(.Ipv6cp { local_iid: dup_iid })
+    let v6_b: NcpFsm = NcpFsm.new(.Ipv6cp {
+        local_iid: dup_iid,
+        assign_peer_iid: .Some([0x02u8, 0xaau8, 0xbbu8, 0xffu8, 0xfeu8, 0xccu8, 0xddu8, 0x99u8]),
+    })
+    drive_ncp_to_opened(mut v6_a, mut v6_b, 9u16, PROTO_IPV6CP)?
+    assert v6_a.state == .Opened && v6_b.state == .Opened
+    let .Some(na) = v6_a.negotiated_ipv6() else { assert false }
+    let .Some(nb) = v6_b.negotiated_ipv6() else { assert false }
+    assert na.local_iid == nb.peer_iid
+    assert nb.local_iid == na.peer_iid
+    assert !std.bytes.eq(na.local_iid, nb.local_iid)
+}
+
+test "pap authentication flow encapsulated in PPPoE SessionFrame with redaction and wiping" {
+    let sid: u16 = 42u16
+    let expected_pw: Secret = Secret.from_str("isp-pap-password-99")
+    let req: PapPacket = .AuthenticateRequest {
+        identifier: 3u8,
+        peer_id: "bob@fiber.isp",
+        password: Secret.from_str("isp-pap-password-99"),
+    }
+    let req_wire: Vec<u8> = encode_session(SessionFrame {
+        session_id: sid,
+        ppp_protocol: PROTO_PAP,
+        information: encode_pap(req)?,
+    })?
+
+    let rx_sf: SessionFrame = decode_session(req_wire.view_of())?
+    assert rx_sf.session_id == sid && rx_sf.ppp_protocol == PROTO_PAP
+    let rx_pap: PapPacket = decode_pap(rx_sf.information.view_of())?
+    let auth_ok: bool = match rx_pap {
+        .AuthenticateRequest { peer_id, password, .. } => {
+            peer_id == "bob@fiber.isp" && password == expected_pw
+        }
+        _ => false,
+    }
+    assert auth_ok
+    rx_pap.wipe()
+    std.crypto.Wipe.wipe_in_place(mut req_wire)
+
+    let ack_wire: Vec<u8> = encode_session(SessionFrame {
+        session_id: sid,
+        ppp_protocol: PROTO_PAP,
+        information: encode_pap(.AuthenticateAck { identifier: 3u8, message: "PAP OK" })?,
+    })?
+    let rx_ack: PapPacket = decode_pap(decode_session(ack_wire.view_of())?.information.view_of())?
+    assert rx_ack == .AuthenticateAck { identifier: 3u8, message: "PAP OK" }
+    expected_pw.wipe()
+}
+
+// ============================================================================
+// 4. Adversarial, Hostile-Input, Zero-Len Option, and OOM Tests
+// ============================================================================
+
+test "adversarial truncated, malformed, zero-length-option, bad-utf8, and OOM amplification inputs fail cleanly" {
+    // Truncated PPPoE headers (0..5 bytes)
+    assert (try decode_packet([])) == .Err(.Truncated)
+    assert (try decode_packet([0x11u8, CODE_PADI, 0u8, 0u8, 0u8])) == .Err(.Truncated)
+    // Bad ver|type
+    assert (try decode_packet([0x21u8, CODE_PADI, 0u8, 0u8, 0u8, 0u8])) == .Err(.BadVersionType { got: 0x21u8 })
+    // Unknown discovery code
+    assert (try decode_packet([0x11u8, 0x55u8, 0u8, 0u8, 0u8, 0u8])) == .Err(.UnknownCode { got: 0x55u8 })
+    // OOM trap: PPPoE length = 0xFFFF on 6-byte buffer
+    assert (try decode_packet([0x11u8, CODE_PADI, 0u8, 0u8, 0xffu8, 0xffu8])) == .Err(.Truncated)
+    // OOM trap: Tag length = 0xFFFF on 10-byte buffer
+    assert (try decode_discovery([0x11u8, CODE_PADI, 0u8, 0u8, 0u8, 4u8, 0x01u8, 0x03u8, 0xffu8, 0xffu8])) == .Err(.Truncated)
+    // SessionFrame payload length < 2 (no PPP protocol bytes)
+    assert (try decode_session([0x11u8, CODE_SESSION_DATA, 0u8, 1u8, 0u8, 1u8, 0xc0u8])) == .Err(.Truncated)
+
+    // Bad tag lengths: EndOfList len=1, PppMaxPayload len=1, VendorSpecific len=3
+    assert (try decode_discovery([0x11u8, CODE_PADI, 0u8, 0u8, 0u8, 5u8, 0x00u8, 0x00u8, 0u8, 1u8, 0u8]))
+        == .Err(.BadTagLength { tag_type: TAG_END_OF_LIST, length: 1u16 })
+    assert (try decode_discovery([0x11u8, CODE_PADI, 0u8, 0u8, 0u8, 5u8, 0x01u8, 0x20u8, 0u8, 1u8, 0u8]))
+        == .Err(.BadTagLength { tag_type: TAG_PPP_MAX_PAYLOAD, length: 1u16 })
+    assert (try decode_discovery([0x11u8, CODE_PADI, 0u8, 0u8, 0u8, 7u8, 0x01u8, 0x05u8, 0u8, 3u8, 0u8, 0u8, 1u8]))
+        == .Err(.BadTagLength { tag_type: TAG_VENDOR_SPECIFIC, length: 3u16 })
+    // Invalid UTF-8 in ServiceName
+    assert (try decode_discovery([0x11u8, CODE_PADI, 0u8, 0u8, 0u8, 6u8, 0x01u8, 0x01u8, 0u8, 2u8, 0xffu8, 0xfeu8]))
+        == .Err(.BadUtf8)
+
+    // TooManyTags (> MAX_TAGS)
+    let many_tags: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tag_count: u64 = MAX_TAGS + 1u64
+    many_tags.push_byte(0x11u8)
+    many_tags.push_byte(CODE_PADI)
+    many_tags.push_u16_be(0u16)
+    many_tags.push_u16_be((tag_count * 4u64).to_u16())
+    for _i in 0..tag_count {
+        many_tags.push_u16_be(TAG_SERVICE_NAME)
+        many_tags.push_u16_be(0u16)
+    }
+    assert (try decode_discovery(many_tags.view_of())) == .Err(.TooManyTags { max: MAX_TAGS })
+
+    // LCP / IPCP / IPv6CP zero-length and length-1 options MUST NEVER infinite-loop!
+    assert (try decode_lcp([1u8, 1u8, 0u8, 6u8, 1u8, 0u8])) == .Err(.BadOptionLength { opt_type: 1u8, length: 0u8 })
+    assert (try decode_lcp([1u8, 1u8, 0u8, 6u8, 1u8, 1u8])) == .Err(.BadOptionLength { opt_type: 1u8, length: 1u8 })
+    assert (try decode_lcp([1u8, 1u8, 0u8, 7u8, 1u8, 3u8, 0u8])) == .Err(.BadOptionLength { opt_type: 1u8, length: 3u8 })
+    assert (try decode_ipcp([1u8, 1u8, 0u8, 6u8, 3u8, 0u8])) == .Err(.BadOptionLength { opt_type: 3u8, length: 0u8 })
+    assert (try decode_ipcp([1u8, 1u8, 0u8, 8u8, 3u8, 4u8, 1u8, 2u8])) == .Err(.BadOptionLength { opt_type: 3u8, length: 4u8 })
+    assert (try decode_ipv6cp([1u8, 1u8, 0u8, 6u8, 1u8, 0u8])) == .Err(.BadOptionLength { opt_type: 1u8, length: 0u8 })
+    assert (try decode_ipv6cp([1u8, 1u8, 0u8, 10u8, 1u8, 6u8, 0u8, 0u8, 0u8, 0u8])) == .Err(.BadOptionLength { opt_type: 1u8, length: 6u8 })
+
+    // PPP control header OOM/truncation & bad lengths
+    assert (try decode_lcp([1u8, 1u8, 0xffu8, 0xffu8])) == .Err(.Truncated)
+    assert (try decode_lcp([1u8, 1u8, 0u8, 3u8])) == .Err(.BadLength { expected: 4u16, got: 3u16 })
+    assert (try decode_lcp([8u8, 1u8, 0u8, 5u8, 0u8])) == .Err(.BadLength { expected: 6u16, got: 5u16 })
+    assert (try decode_lcp([9u8, 1u8, 0u8, 7u8, 0u8, 0u8, 0u8])) == .Err(.BadLength { expected: 8u16, got: 7u16 })
+
+    // PAP & CHAP malformed packets
+    assert (try decode_pap([1u8, 1u8, 0u8, 5u8, 0u8])) == .Err(.BadLength { expected: 6u16, got: 5u16 })
+    assert (try decode_pap([1u8, 1u8, 0u8, 6u8, 5u8, 0u8])) == .Err(.Truncated)
+    assert (try decode_chap([1u8, 1u8, 0u8, 6u8, 0u8, 0x41u8])) == .Err(.EmptyChapValue)
+    assert (try decode_chap([1u8, 1u8, 0u8, 6u8, 9u8, 0x41u8])) == .Err(.Truncated)
+
+    // TooManyOptions (> MAX_OPTIONS)
+    let many_opts: std.bytes.Bytes = std.bytes.Bytes.new()
+    let opt_count: u64 = MAX_OPTIONS + 1u64
+    many_opts.push_byte(1u8)
+    many_opts.push_byte(1u8)
+    many_opts.push_u16_be((4u64 + opt_count * 2u64).to_u16())
+    for _i in 0..opt_count {
+        many_opts.push_byte(OPT_LCP_PFC)
+        many_opts.push_byte(2u8)
+    }
+    assert (try decode_lcp(many_opts.view_of())) == .Err(.TooManyOptions { max: MAX_OPTIONS })
+
+    // Empty cookie secret rejected on AccessConcentrator
+    assert (try AccessConcentrator.new(ConcentratorConfig {
+        ac_name: "bng",
+        cookie_secret: Secret.new([]),
+    })) is .Err(.EmptySecret)
+}
+
+// ============================================================================
+// 5. Property-Based Round-Trip & Crypto Tests
+// ============================================================================
+
+test "property: random PPPoE discovery, session, LCP, PAP, CHAP-MD5, IPCP, IPv6CP, and AC-Cookie round-trip cleanly" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    // 1. Random Discovery packet + Ethernet-padded framed round-trip
+    let sid_nonzero: u16 = (random.pick(65535u64) + 1u64).to_u16()
+    let tags: Vec<Tag> = [
+        .AcName(random_ascii(mut random, 16u64)?),
+        .ServiceName(random_ascii(mut random, 16u64)?),
+        .HostUniq(random_bytes(mut random, 12u64)),
+        .AcCookie(random_bytes(mut random, 32u64)),
+        .VendorSpecific {
+            vendor_id: random.pick(0x0100_0000u64).to_u32(),
+            data: random_bytes(mut random, 8u64),
+        },
+        .RelaySessionId(random_bytes(mut random, 12u64)),
+        .PppMaxPayload((1492u64 + random.pick(100u64)).to_u16()),
+        .Unknown { tag_type: 0x7777u16, data: random_bytes(mut random, 8u64) },
+    ]
+    if (seed & 1u64) == 1u64 {
+        tags.push(.EndOfList)
+    }
+    let disc: DiscoveryPacket = DiscoveryPacket { code: .Pado, session_id: 0u16, tags }
+    let disc_wire: Vec<u8> = encode_discovery(disc)?
+    assert decode_discovery(disc_wire.view_of())? == disc
+    let disc_padded: Vec<u8> = pad_ethernet_min_frame(disc_wire.view_of())
+    let (disc_framed, disc_consumed): (Packet, u64) = decode_packet_framed(disc_padded.view_of())?
+    assert disc_consumed == disc_wire.len()
+    assert disc_framed == .Discovery(disc)
+
+    // 2. Random SessionFrame carrying LCP + IPCP + IPv6CP
+    let lcp: LcpPacket = .ConfigureRequest {
+        identifier: (seed & 0xffu64).to_u8(),
+        options: [
+            .Mru((64u64 + random.pick(1500u64)).to_u16()),
+            LcpOption.auth_chap_md5(),
+            .MagicNumber(random.pick(0xffff_ffffu64).to_u32()),
+        ],
+    }
+    let lcp_wire: Vec<u8> = encode_lcp(lcp)?
+    assert decode_lcp(lcp_wire.view_of())? == lcp
+
+    let sf: SessionFrame = SessionFrame {
+        session_id: sid_nonzero,
+        ppp_protocol: PROTO_LCP,
+        information: lcp_wire,
+    }
+    assert decode_session(encode_session(sf)?.view_of())? == sf
+
+    // 3. Random PAP round-trip & Show redaction
+    let pap_pw_str: str = random_ascii(mut random, 24u64)?
+    let pap: PapPacket = .AuthenticateRequest {
+        identifier: random.pick(256u64).to_u8(),
+        peer_id: random_ascii(mut random, 24u64)?,
+        password: Secret.from_str(pap_pw_str),
+    }
+    assert decode_pap(encode_pap(pap)?.view_of())? == pap
+    assert (try show_str(pap).find("<redacted>")) is .Ok(_)
+
+    // 4. Random CHAP-MD5 response verifies and rejects bit flip
+    let chap_id: u8 = random.pick(256u64).to_u8()
+    let chap_sec: Vec<u8> = random_bytes(mut random, 24u64)
+    let chap_ch: Vec<u8> = random_bytes(mut random, 24u64)
+    let chap_resp: [u8; 16] = compute_chap_md5_response(chap_id, chap_sec.view_of(), chap_ch.view_of())
+    assert verify_chap_md5_response(chap_id, chap_sec.view_of(), chap_ch.view_of(), chap_resp)
+    let bad_resp: [u8; 16] = chap_resp
+    let flip_idx: u64 = random.pick(16u64)
+    bad_resp[flip_idx] = bad_resp[flip_idx] ^ 0x01u8
+    assert !verify_chap_md5_response(chap_id, chap_sec.view_of(), chap_ch.view_of(), bad_resp)
+
+    // 5. Random IPCP & IPv6CP round-trip
+    let ip: [u8; 4] = [
+        random.pick(256u64).to_u8(),
+        random.pick(256u64).to_u8(),
+        random.pick(256u64).to_u8(),
+        random.pick(256u64).to_u8(),
+    ]
+    let dns: [u8; 4] = [
+        random.pick(256u64).to_u8(),
+        random.pick(256u64).to_u8(),
+        random.pick(256u64).to_u8(),
+        random.pick(256u64).to_u8(),
+    ]
+    let ipcp: IpcpPacket = .ConfigureRequest {
+        identifier: chap_id,
+        options: [.IpAddress(ip), .PrimaryDns(dns)],
+    }
+    assert decode_ipcp(encode_ipcp(ipcp)?.view_of())? == ipcp
+
+    let iid: [u8; 8] = [
+        random.pick(256u64).to_u8(), random.pick(256u64).to_u8(),
+        random.pick(256u64).to_u8(), random.pick(256u64).to_u8(),
+        random.pick(256u64).to_u8(), random.pick(256u64).to_u8(),
+        random.pick(256u64).to_u8(), random.pick(256u64).to_u8(),
+    ]
+    let v6cp: Ipv6cpPacket = .ConfigureAck {
+        identifier: chap_id,
+        options: [.InterfaceIdentifier(iid)],
+    }
+    assert decode_ipv6cp(encode_ipv6cp(v6cp)?.view_of())? == v6cp
+
+    // 6. Random stateless HMAC-SHA-256 AC-Cookie verifies and rejects MAC flip
+    let mac: [u8; 6] = [
+        random.pick(256u64).to_u8(), random.pick(256u64).to_u8(),
+        random.pick(256u64).to_u8(), random.pick(256u64).to_u8(),
+        random.pick(256u64).to_u8(), random.pick(256u64).to_u8(),
+    ]
+    let hu: Vec<u8> = random_bytes(mut random, 16u64)
+    let cookie: [u8; 32] = compute_ac_cookie(chap_sec.view_of(), mac, hu.view_of())
+    assert verify_ac_cookie(chap_sec.view_of(), mac, hu.view_of(), cookie)
+    let flipped_mac: [u8; 6] = mac
+    flipped_mac[5] = flipped_mac[5] ^ 0x01u8
+    assert !verify_ac_cookie(chap_sec.view_of(), flipped_mac, hu.view_of(), cookie)
+}
+
+// ============================================================================
+// 6. Adversarial Security & RFC Compliance Regression Tests
+// ============================================================================
+
+test "regression: AccessConcentrator PADR idempotent retransmit dedup and per-MAC session cap" {
+    let ac: AccessConcentrator = AccessConcentrator.new(ConcentratorConfig {
+        ac_name: "bng-sec-01",
+        cookie_secret: Secret.from_str("sec-cookie-key"),
+        services: ["fiber"],
+        max_payload: BABY_JUMBO_PPP_MTU,
+        max_sessions: 100u64,
+        max_sessions_per_mac: 2u64,
+    })?
+    let mac_a: [u8; 6] = [0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x01u8]
+    let mac_b: [u8; 6] = [0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x02u8]
+
+    // 1. Idempotent PADR retransmit for exact (mac_a, host_uniq=[1,2]) returns same session_id
+    let padi1: DiscoveryPacket = DiscoveryPacket {
+        code: .Padi,
+        session_id: 0u16,
+        tags: [.ServiceName("fiber"), .HostUniq([1u8, 2u8]), .PppMaxPayload(1500u16)],
+    }
+    let pado1: DiscoveryPacket = ac.on_padi(mac_a, padi1)?
+    let padr1: DiscoveryPacket = DiscoveryPacket {
+        code: .Padr,
+        session_id: 0u16,
+        tags: [
+            .ServiceName("fiber"),
+            .HostUniq([1u8, 2u8]),
+            .AcCookie(pado1.find_ac_cookie() ?? []),
+            .PppMaxPayload(1500u16),
+        ],
+    }
+    let ev1: ConcentratorEvent = ac.on_padr(mac_a, padr1)?
+    let sid1: u16 = match ev1 {
+        .SessionOpened { session, pads } => {
+            assert pads.session_id == session.session_id
+            assert session.host_uniq == .Some([1u8, 2u8])
+            session.session_id
+        }
+        _ => { assert false; 0u16 }
+    }
+    assert ac.active_session_count() == 1u64
+
+    // Retransmit the exact same PADR twice -> MUST re-emit PADS for sid1, NO duplicate session!
+    let ev1_dup: ConcentratorEvent = ac.on_padr(mac_a, padr1)?
+    match ev1_dup {
+        .SessionOpened { session, pads } => {
+            assert session.session_id == sid1
+            assert pads.session_id == sid1
+            assert pads.find_ppp_max_payload() == .Some(1500u16)
+        }
+        _ => assert false,
+    }
+    assert ac.active_session_count() == 1u64
+
+    // 2. Second distinct session on mac_a succeeds (reaches max_sessions_per_mac == 2)
+    let padi2: DiscoveryPacket = DiscoveryPacket {
+        code: .Padi,
+        session_id: 0u16,
+        tags: [.ServiceName("fiber"), .HostUniq([3u8, 4u8])],
+    }
+    let pado2: DiscoveryPacket = ac.on_padi(mac_a, padi2)?
+    let padr2: DiscoveryPacket = DiscoveryPacket {
+        code: .Padr,
+        session_id: 0u16,
+        tags: [.ServiceName("fiber"), .HostUniq([3u8, 4u8]), .AcCookie(pado2.find_ac_cookie() ?? [])],
+    }
+    let ev2: ConcentratorEvent = ac.on_padr(mac_a, padr2)?
+    let sid2: u16 = match ev2 {
+        .SessionOpened { session, .. } => session.session_id,
+        _ => { assert false; 0u16 }
+    }
+    assert sid2 != sid1
+    assert ac.active_session_count() == 2u64
+
+    // Retransmitting padr1 STILL succeeds idempotently even while mac_a is at max_sessions_per_mac!
+    let ev1_dup2: ConcentratorEvent = ac.on_padr(mac_a, padr1)?
+    assert ev1_dup2 is .SessionOpened { .. }
+    assert ac.active_session_count() == 2u64
+
+    // 3. Replay flood from mac_a (both with fresh Host-Uniq and without Host-Uniq) is rejected cleanly
+    let padi3: DiscoveryPacket = DiscoveryPacket {
+        code: .Padi,
+        session_id: 0u16,
+        tags: [.ServiceName("fiber"), .HostUniq([5u8, 6u8])],
+    }
+    let pado3: DiscoveryPacket = ac.on_padi(mac_a, padi3)?
+    let padr3: DiscoveryPacket = DiscoveryPacket {
+        code: .Padr,
+        session_id: 0u16,
+        tags: [.ServiceName("fiber"), .HostUniq([5u8, 6u8]), .AcCookie(pado3.find_ac_cookie() ?? [])],
+    }
+    assert (try ac.on_padr(mac_a, padr3)) == .Err(.SessionTableFull)
+    assert ac.active_session_count() == 2u64
+
+    let padi_no_hu: DiscoveryPacket = DiscoveryPacket {
+        code: .Padi,
+        session_id: 0u16,
+        tags: [.ServiceName("fiber")],
+    }
+    let pado_no_hu: DiscoveryPacket = ac.on_padi(mac_a, padi_no_hu)?
+    let padr_no_hu: DiscoveryPacket = DiscoveryPacket {
+        code: .Padr,
+        session_id: 0u16,
+        tags: [.ServiceName("fiber"), .AcCookie(pado_no_hu.find_ac_cookie() ?? [])],
+    }
+    assert (try ac.on_padr(mac_a, padr_no_hu)) == .Err(.SessionTableFull)
+    assert ac.active_session_count() == 2u64
+
+    // 4. Different subscriber MAC (mac_b) is unaffected by mac_a hitting per-MAC cap
+    let pado_b: DiscoveryPacket = ac.on_padi(mac_b, padi_no_hu)?
+    let padr_b: DiscoveryPacket = DiscoveryPacket {
+        code: .Padr,
+        session_id: 0u16,
+        tags: [.ServiceName("fiber"), .AcCookie(pado_b.find_ac_cookie() ?? [])],
+    }
+    assert (try ac.on_padr(mac_b, padr_b)) is .Ok(.SessionOpened { .. })
+    assert ac.active_session_count() == 3u64
+
+    // 5. Closing sid1 via PADT frees mac_a's slot and host_uniq entry so padr3 now succeeds
+    let _ = ac.on_padt(mac_a, DiscoveryPacket { code: .Padt, session_id: sid1, tags: [] })?
+    assert ac.active_session_count() == 2u64
+    assert (try ac.on_padr(mac_a, padr3)) is .Ok(.SessionOpened { .. })
+    assert ac.active_session_count() == 3u64
+    ac.wipe()
+}
+
+test "regression: physically looped-back LcpFsm never opens, never strips MagicNumber, and EchoReply detects loopback" {
+    let lb: LcpFsm = LcpFsm.new(LcpConfig {
+        mru: 1492u16,
+        magic_number: 0x4242_4242u32,
+        max_configure: 10u8,
+        max_failure: 2u8,
+        max_loopback: 5u32,
+    })
+    let _ = lb.open()
+    let init_acts: Vec<LcpAction> = lb.up()
+    let queue: Vec<LcpPacket> = []
+    for i in 0..init_acts.len() {
+        if init_acts[i] is .SendPacket(p) { queue.push(p.clone()) }
+    }
+
+    let seen_magics: Vec<u32> = [0x4242_4242u32]
+    let saw_loopback: bool = false
+    let saw_layer_finished: bool = false
+    let saw_magic_reject: bool = false
+    let ever_opened: bool = false
+    let steps: u64 = 0u64
+
+    while !queue.is_empty() && steps < 64u64 {
+        steps += 1u64
+        let next_q: Vec<LcpPacket> = []
+        for i in 0..queue.len() {
+            let acts: Vec<LcpAction> = lb.on_packet(queue[i])
+            if lb.state == .Opened { ever_opened = true }
+            for j in 0..acts.len() {
+                match acts[j] {
+                    .LoopbackDetected { .. } => saw_loopback = true,
+                    .LayerFinished => saw_layer_finished = true,
+                    .SendPacket(p) => {
+                        match p {
+                            .ConfigureReject { options, .. } => {
+                                for k in 0..options.len() {
+                                    if options[k] is .MagicNumber(_) { saw_magic_reject = true }
+                                }
+                            }
+                            .ConfigureRequest { options, .. } => {
+                                let has_magic: bool = false
+                                for k in 0..options.len() {
+                                    if options[k] is .MagicNumber(m) {
+                                        assert m != 0u32
+                                        // Non-involutive step must not cycle back to prior magics
+                                        for prev in 0..seen_magics.len() {
+                                            assert seen_magics[prev] != m
+                                        }
+                                        seen_magics.push(m)
+                                        has_magic = true
+                                    }
+                                }
+                                assert has_magic
+                            }
+                            _ => {}
+                        }
+                        next_q.push(p.clone())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        queue = next_q
+    }
+
+    assert !ever_opened
+    assert !saw_magic_reject
+    assert saw_loopback
+    assert saw_layer_finished
+    assert lb.state == .Stopped
+    assert lb.loopback_count == 5u32
+    // restart_count must NOT have been reset on loopback Naks (started at 10, 5 lcp_scr calls -> 5)
+    assert lb.restart_count == 5u8
+    assert seen_magics.len() == 5u64
+
+    // EchoReply in Opened with magic_number == local_magic MUST emit LoopbackDetected
+    let opened: LcpFsm = LcpFsm.new(LcpConfig { mru: 1492u16, magic_number: 0x1122_3344u32 })
+    let _ = opened.open()
+    let _ = opened.up()
+    let _ = opened.on_packet(.ConfigureAck { identifier: 1u8, options: [.Mru(1492u16), .MagicNumber(0x1122_3344u32)] })
+    let _ = opened.on_packet(.ConfigureRequest { identifier: 1u8, options: [.Mru(1492u16), .MagicNumber(0x5566_7788u32)] })
+    assert opened.state == .Opened
+
+    let echo_lb_acts: Vec<LcpAction> = opened.on_packet(.EchoReply {
+        identifier: 7u8,
+        magic_number: 0x1122_3344u32,
+        data: [1u8, 2u8],
+    })
+    assert echo_lb_acts.len() == 2u64
+    assert echo_lb_acts[0] == .LoopbackDetected { magic_number: 0x1122_3344u32 }
+    assert echo_lb_acts[1] is .EchoReplyReceived { identifier: 7u8, magic_number: 0x1122_3344u32, .. }
+}
+
+test "regression: LcpFsm prevents CHAP->PAP downgrade, auth injection, and fails closed on ConfigureReject(AuthProtocol)" {
+    // 1. CHAP->PAP downgrade attempt rejected when allowed_local_auth is default (strict CHAP-MD5 only)
+    let bng: LcpFsm = LcpFsm.new(LcpConfig {
+        mru: 1492u16,
+        magic_number: 0xaabb_0001u32,
+        local_auth: .Some(.ChapMd5),
+        max_configure: 4u8,
+    })
+    let _ = bng.open()
+    let _ = bng.up()
+    assert bng.restart_count == 3u8
+    let dg_acts: Vec<LcpAction> = bng.on_packet(.ConfigureNak {
+        identifier: 1u8,
+        options: [LcpOption.auth_pap()],
+    })
+    assert bng.local_auth == .Some(.ChapMd5)
+    // restart_count must not reset on rejected downgrade Nak (3 -> 2)
+    assert bng.restart_count == 2u8
+    assert dg_acts.len() == 1u64
+    match dg_acts[0] {
+        .SendPacket(.ConfigureRequest { options, .. }) => {
+            assert options == [.Mru(1492u16), LcpOption.auth_chap_md5(), .MagicNumber(0xaabb_0001u32)]
+        }
+        _ => assert false,
+    }
+
+    // 2. Explicit fallback policy (allowed_local_auth: [.ChapMd5, .Pap]) permits CHAP->PAP fallback
+    let bng_fb: LcpFsm = LcpFsm.new(LcpConfig {
+        mru: 1492u16,
+        local_auth: .Some(.ChapMd5),
+        allowed_local_auth: [.ChapMd5, .Pap],
+    })
+    let _ = bng_fb.open()
+    let _ = bng_fb.up()
+    let fb_acts: Vec<LcpAction> = bng_fb.on_packet(.ConfigureNak {
+        identifier: 1u8,
+        options: [LcpOption.auth_pap()],
+    })
+    assert bng_fb.local_auth == .Some(.Pap)
+    match fb_acts[0] {
+        .SendPacket(.ConfigureRequest { options, .. }) => {
+            assert options == [.Mru(1492u16), LcpOption.auth_pap()]
+        }
+        _ => assert false,
+    }
+
+    // 3. Auth injection via ConfigureNak rejected when local_auth is .None
+    let cpe: LcpFsm = LcpFsm.new(LcpConfig { mru: 1492u16, local_auth: .None })
+    let _ = cpe.open()
+    let _ = cpe.up()
+    let inj_acts: Vec<LcpAction> = cpe.on_packet(.ConfigureNak {
+        identifier: 1u8,
+        options: [LcpOption.auth_pap()],
+    })
+    assert cpe.local_auth == .None
+    match inj_acts[0] {
+        .SendPacket(.ConfigureRequest { options, .. }) => {
+            assert options == [.Mru(1492u16)]
+        }
+        _ => assert false,
+    }
+
+    // 4. ConfigureReject(AuthProtocol) while local auth is required FAILS CLOSED -> Closing + AuthFailed + TerminateRequest
+    let bng_rej: LcpFsm = LcpFsm.new(LcpConfig {
+        mru: 1492u16,
+        local_auth: .Some(.ChapMd5),
+    })
+    let _ = bng_rej.open()
+    let _ = bng_rej.up()
+    let fail_acts: Vec<LcpAction> = bng_rej.on_packet(.ConfigureReject {
+        identifier: 1u8,
+        options: [LcpOption.auth_chap_md5()],
+    })
+    assert bng_rej.state == .Closing
+    assert bng_rej.local_auth == .Some(.ChapMd5)
+    assert fail_acts.len() == 2u64
+    assert fail_acts[0] == .AuthFailed
+    assert fail_acts[1] is .SendPacket(.TerminateRequest { .. })
+    // Peer cannot sneak ConfigureRequest in while Closing
+    assert bng_rej.on_packet(.ConfigureRequest { identifier: 1u8, options: [.Mru(1492u16)] }).is_empty()
+    assert bng_rej.state == .Closing
+}
+
+test "regression: LcpFsm and NcpFsm discard mismatched ConfigureAck options and zero IP/IID Acks" {
+    // 1. LCP discards empty or mismatched ConfigureAck options even with matching identifier
+    let lcp: LcpFsm = LcpFsm.new(LcpConfig { mru: 1492u16, magic_number: 0x0102_0304u32 })
+    let _ = lcp.open()
+    let _ = lcp.up()
+    assert lcp.on_packet(.ConfigureAck { identifier: 1u8, options: [] }).is_empty()
+    assert lcp.state == .ReqSent
+    assert lcp.on_packet(.ConfigureAck { identifier: 1u8, options: [.Mru(1492u16)] }).is_empty()
+    assert lcp.state == .ReqSent
+    assert lcp.on_packet(.ConfigureAck { identifier: 1u8, options: [.Mru(1500u16), .MagicNumber(0x0102_0304u32)] }).is_empty()
+    assert lcp.state == .ReqSent
+    // Exact options accepted
+    assert lcp.on_packet(.ConfigureAck { identifier: 1u8, options: [.Mru(1492u16), .MagicNumber(0x0102_0304u32)] }).is_empty()
+    assert lcp.state == .AckRcvd
+
+    // 2. IPCP discards mismatched options AND discards Ack of 0.0.0.0 local IP
+    let ipcp: NcpFsm = NcpFsm.new(.Ipcp { local_ip: [0u8, 0u8, 0u8, 0u8] })
+    let _ = ipcp.open()
+    let _ = ipcp.up()
+    // Empty Ack discarded
+    assert ipcp.on_ipcp(.ConfigureAck { identifier: 1u8, options: [] })?.is_empty()
+    assert ipcp.state == .ReqSent
+    // Mismatched IP Ack discarded
+    assert ipcp.on_ipcp(.ConfigureAck { identifier: 1u8, options: [.IpAddress([10u8, 0u8, 0u8, 1u8])] })?.is_empty()
+    assert ipcp.state == .ReqSent
+    // Exact Ack of 0.0.0.0 MUST STILL BE DISCARDED per RFC 1332 §3.3!
+    assert ipcp.on_ipcp(.ConfigureAck { identifier: 1u8, options: [.IpAddress([0u8, 0u8, 0u8, 0u8])] })?.is_empty()
+    assert ipcp.state == .ReqSent
+
+    // 3. IPv6CP discards mismatched options AND discards Ack of [0; 8] local IID
+    let v6: NcpFsm = NcpFsm.new(.Ipv6cp { local_iid: [0u8; 8] })
+    let _ = v6.open()
+    let _ = v6.up()
+    assert v6.on_ipv6cp(.ConfigureAck { identifier: 1u8, options: [] })?.is_empty()
+    assert v6.state == .ReqSent
+    assert v6.on_ipv6cp(.ConfigureAck { identifier: 1u8, options: [.InterfaceIdentifier([0u8; 8])] })?.is_empty()
+    assert v6.state == .ReqSent
+}
+
+test "regression: DiscoveryClient ac_mac binding rejects spoofed PADS/PADT and validates PADS Service-Name" {
+    let real_ac: [u8; 6] = [0x00u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0x01u8]
+    let spoof_ac: [u8; 6] = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x00u8, 0x02u8]
+    let c: DiscoveryClient = DiscoveryClient.new(DiscoveryClientConfig {
+        service_name: "fiber-1g",
+        host_uniq: [0x12u8, 0x34u8],
+    })
+    assert c.ac_mac() == .None
+    let _ = c.start()?
+    let pado: DiscoveryPacket = DiscoveryPacket {
+        code: .Pado,
+        session_id: 0u16,
+        tags: [.AcName("ac1"), .ServiceName("fiber-1g"), .HostUniq([0x12u8, 0x34u8])],
+    }
+    let _ = c.on_pado(real_ac, pado)?
+    assert c.ac_mac() == .Some(real_ac)
+
+    // Spoofed-MAC PADS rejected with PeerMacMismatch
+    let valid_pads: DiscoveryPacket = DiscoveryPacket {
+        code: .Pads,
+        session_id: 77u16,
+        tags: [.ServiceName("fiber-1g"), .HostUniq([0x12u8, 0x34u8])],
+    }
+    assert (try c.on_pads(spoof_ac, valid_pads)) == .Err(.PeerMacMismatch)
+    assert c.state == .PadrSent
+
+    // Missing Service-Name on PADS rejected
+    let no_svc_pads: DiscoveryPacket = DiscoveryPacket {
+        code: .Pads,
+        session_id: 77u16,
+        tags: [.HostUniq([0x12u8, 0x34u8])],
+    }
+    assert (try c.on_pads(real_ac, no_svc_pads)) == .Err(.MissingTag { tag_type: TAG_SERVICE_NAME })
+    assert c.state == .PadrSent
+
+    // Mismatched Service-Name on PADS rejected
+    let bad_svc_pads: DiscoveryPacket = DiscoveryPacket {
+        code: .Pads,
+        session_id: 77u16,
+        tags: [.ServiceName("other-svc"), .HostUniq([0x12u8, 0x34u8])],
+    }
+    assert (try c.on_pads(real_ac, bad_svc_pads)) == .Err(.ServiceNameMismatch)
+    assert c.state == .PadrSent
+
+    // Legitimate PADS from real_ac succeeds
+    assert c.on_pads(real_ac, valid_pads)? == 77u16
+    assert c.state == .SessionEstablished
+
+    // Spoofed-MAC PADT rejected with PeerMacMismatch
+    let padt: DiscoveryPacket = DiscoveryPacket { code: .Padt, session_id: 77u16, tags: [] }
+    assert (try c.on_padt(spoof_ac, padt)) == .Err(.PeerMacMismatch)
+    assert c.state == .SessionEstablished
+
+    // Legitimate PADT from real_ac succeeds
+    c.on_padt(real_ac, padt)?
+    assert c.state == .Terminated
+}
+
+test "regression: PPP control layer ignores trailing DLL padding and enforces PAP(4)/CHAP(5) AuthProtocol lengths" {
+    // 1. Trailing DLL padding ignored across LCP, PAP, CHAP, IPCP, IPv6CP per RFC 1661 §5
+    let lcp: LcpPacket = .ConfigureRequest { identifier: 1u8, options: [.Mru(1492u16)] }
+    let lcp_padded: Vec<u8> = encode_lcp(lcp)?
+    lcp_padded.push(0u8)
+    lcp_padded.push(0u8)
+    lcp_padded.push(0x55u8)
+    assert decode_lcp(lcp_padded.view_of())? == lcp
+
+    let pap: PapPacket = .AuthenticateAck { identifier: 2u8, message: "ok" }
+    let pap_padded: Vec<u8> = encode_pap(pap)?
+    pap_padded.push(0u8)
+    pap_padded.push(0u8)
+    assert decode_pap(pap_padded.view_of())? == pap
+
+    let chap: ChapPacket = .Success { identifier: 3u8, message: "ok" }
+    let chap_padded: Vec<u8> = encode_chap(chap)?
+    chap_padded.push(0u8)
+    chap_padded.push(0xaau8)
+    assert decode_chap(chap_padded.view_of())? == chap
+
+    let ipcp: IpcpPacket = .ConfigureAck { identifier: 4u8, options: [.IpAddress([10u8, 0u8, 0u8, 1u8])] }
+    let ipcp_padded: Vec<u8> = encode_ipcp(ipcp)?
+    ipcp_padded.push(0u8)
+    assert decode_ipcp(ipcp_padded.view_of())? == ipcp
+
+    let v6cp: Ipv6cpPacket = .ConfigureAck { identifier: 5u8, options: [.InterfaceIdentifier([0, 0, 0, 0, 0, 0, 0, 1])] }
+    let v6cp_padded: Vec<u8> = encode_ipv6cp(v6cp)?
+    v6cp_padded.push(0u8)
+    v6cp_padded.push(0u8)
+    assert decode_ipv6cp(v6cp_padded.view_of())? == v6cp
+
+    // 2. LCP AuthProtocol exact option lengths: PAP == 4, CHAP == 5, EAP (0xC227) >= 4
+    let bad_pap_opt: LcpPacket = .ConfigureRequest {
+        identifier: 1u8,
+        options: [.AuthProtocol { protocol: PROTO_PAP, data: [0x00u8] }],
+    }
+    assert (try encode_lcp(bad_pap_opt)) == .Err(.BadOptionLength { opt_type: OPT_LCP_AUTH_PROTOCOL, length: 5u8 })
+    assert (try decode_lcp([1u8, 1u8, 0u8, 9u8, 3u8, 5u8, 0xc0u8, 0x23u8, 0x00u8]))
+        == .Err(.BadOptionLength { opt_type: OPT_LCP_AUTH_PROTOCOL, length: 5u8 })
+
+    let short_chap_opt: LcpPacket = .ConfigureRequest {
+        identifier: 1u8,
+        options: [.AuthProtocol { protocol: PROTO_CHAP, data: [] }],
+    }
+    assert (try encode_lcp(short_chap_opt)) == .Err(.BadOptionLength { opt_type: OPT_LCP_AUTH_PROTOCOL, length: 4u8 })
+    assert (try decode_lcp([1u8, 1u8, 0u8, 8u8, 3u8, 4u8, 0xc2u8, 0x23u8]))
+        == .Err(.BadOptionLength { opt_type: OPT_LCP_AUTH_PROTOCOL, length: 4u8 })
+
+    let long_chap_opt: LcpPacket = .ConfigureRequest {
+        identifier: 1u8,
+        options: [.AuthProtocol { protocol: PROTO_CHAP, data: [CHAP_ALG_MD5, 0x01u8] }],
+    }
+    assert (try encode_lcp(long_chap_opt)) == .Err(.BadOptionLength { opt_type: OPT_LCP_AUTH_PROTOCOL, length: 6u8 })
+    assert (try decode_lcp([1u8, 1u8, 0u8, 10u8, 3u8, 6u8, 0xc2u8, 0x23u8, 0x05u8, 0x01u8]))
+        == .Err(.BadOptionLength { opt_type: OPT_LCP_AUTH_PROTOCOL, length: 6u8 })
+
+    // EAP (0xC227) continues to accept >= 4 bytes
+    let eap_pkt: LcpPacket = .ConfigureRequest {
+        identifier: 1u8,
+        options: [.AuthProtocol { protocol: 0xc227u16, data: [0x01u8, 0x02u8] }],
+    }
+    assert decode_lcp(encode_lcp(eap_pkt)?.view_of())? == eap_pkt
+}
+
+test "regression: NcpFsm state guards, Max-Failure original options, IPv6CP ::1 collision guard, ProtocolReject outside Opened, and counter resets" {
+    // 1. NcpFsm state guards: ConfigureNak/Reject in Closing/Starting MUST NOT mutate local state
+    let ncp: NcpFsm = NcpFsm.new(.Ipcp { local_ip: [10u8, 0u8, 0u8, 1u8] })
+    let _ = ncp.open()
+    let _ = ncp.up()
+    let _ = ncp.close()
+    assert ncp.state == .Closing
+    assert ncp.on_ipcp(.ConfigureNak { identifier: 1u8, options: [.IpAddress([99u8, 99u8, 99u8, 99u8])] })?.is_empty()
+    assert ncp.on_ipcp(.ConfigureReject { identifier: 1u8, options: [.IpAddress([10u8, 0u8, 0u8, 1u8])] })?.is_empty()
+    assert ncp.negotiated_ipv4() == .Some(NegotiatedIpv4 {
+        local_ip: [10u8, 0u8, 0u8, 1u8],
+        peer_ip: [0u8; 4],
+        primary_dns: .None,
+        secondary_dns: .None,
+    })
+
+    let v6_guard: NcpFsm = NcpFsm.new(.Ipv6cp { local_iid: [0, 0, 0, 0, 0, 0, 0, 9u8] })
+    let _ = v6_guard.open()
+    let _ = v6_guard.up()
+    let _ = v6_guard.close()
+    assert v6_guard.state == .Closing
+    assert v6_guard.on_ipv6cp(.ConfigureNak { identifier: 1u8, options: [.InterfaceIdentifier([1, 1, 1, 1, 1, 1, 1, 1])] })?.is_empty()
+    assert v6_guard.negotiated_ipv6() == .Some(NegotiatedIpv6 {
+        local_iid: [0, 0, 0, 0, 0, 0, 0, 9u8],
+        peer_iid: [0u8; 8],
+    })
+
+    // 2. IPCP Max-Failure escalates to ConfigureReject carrying PEER's original options (not suggested)
+    let bng_ipcp: NcpFsm = NcpFsm.new(.Ipcp {
+        local_ip: [10u8, 0u8, 0u8, 1u8],
+        assign_peer_ip: .Some([100u8, 64u8, 0u8, 10u8]),
+        assign_primary_dns: .Some([1u8, 1u8, 1u8, 1u8]),
+        max_failure: 1u8,
+    })
+    let _ = bng_ipcp.open()
+    let _ = bng_ipcp.up()
+    let bad_ip_opts: Vec<IpcpOption> = [.IpAddress([192u8, 168u8, 1u8, 99u8]), .PrimaryDns([9u8, 9u8, 9u8, 9u8])]
+    let ip_nak: Vec<NcpAction> = bng_ipcp.on_ipcp(.ConfigureRequest { identifier: 1u8, options: bad_ip_opts.clone() })?
+    assert ip_nak == [.SendPacket(.Ipcp(.ConfigureNak {
+        identifier: 1u8,
+        options: [.IpAddress([100u8, 64u8, 0u8, 10u8]), .PrimaryDns([1u8, 1u8, 1u8, 1u8])],
+    }))]
+    let ip_rej: Vec<NcpAction> = bng_ipcp.on_ipcp(.ConfigureRequest { identifier: 2u8, options: bad_ip_opts.clone() })?
+    assert ip_rej == [.SendPacket(.Ipcp(.ConfigureReject { identifier: 2u8, options: bad_ip_opts }))]
+    // down() resets failure_count to 0
+    assert bng_ipcp.failure_count == 1u8
+    let _ = bng_ipcp.down()
+    assert bng_ipcp.failure_count == 0u8
+
+    // 3. IPv6CP ::1 collision zero-IID guard (both .None and colliding .Some branches) + Max-Failure original IID
+    let iid_one: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    let iid_two: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8]
+
+    let v6_none: NcpFsm = NcpFsm.new(.Ipv6cp { local_iid: iid_one, assign_peer_iid: .None, max_failure: 1u8 })
+    let _ = v6_none.open()
+    let _ = v6_none.up()
+    let v6_nak1: Vec<NcpAction> = v6_none.on_ipv6cp(.ConfigureRequest {
+        identifier: 1u8,
+        options: [.InterfaceIdentifier(iid_one)],
+    })?
+    assert v6_nak1 == [.SendPacket(.Ipv6cp(.ConfigureNak {
+        identifier: 1u8,
+        options: [.InterfaceIdentifier(iid_two)],
+    }))]
+    // 2nd failure escalates to ConfigureReject carrying peer's original ::1 (not ::2!)
+    let v6_rej1: Vec<NcpAction> = v6_none.on_ipv6cp(.ConfigureRequest {
+        identifier: 2u8,
+        options: [.InterfaceIdentifier(iid_one)],
+    })?
+    assert v6_rej1 == [.SendPacket(.Ipv6cp(.ConfigureReject {
+        identifier: 2u8,
+        options: [.InterfaceIdentifier(iid_one)],
+    }))]
+
+    let v6_some: NcpFsm = NcpFsm.new(.Ipv6cp { local_iid: iid_one, assign_peer_iid: .Some(iid_one) })
+    let _ = v6_some.open()
+    let _ = v6_some.up()
+    let v6_nak2: Vec<NcpAction> = v6_some.on_ipv6cp(.ConfigureRequest {
+        identifier: 1u8,
+        options: [.InterfaceIdentifier(iid_one)],
+    })?
+    assert v6_nak2 == [.SendPacket(.Ipv6cp(.ConfigureNak {
+        identifier: 1u8,
+        options: [.InterfaceIdentifier(iid_two)],
+    }))]
+
+    // 4. LcpFsm ignores ProtocolReject outside Opened and resets failure_count/loopback_count on down/close/up
+    let lcp: LcpFsm = LcpFsm.new(LcpConfig { mru: 1492u16, magic_number: 0x1234_5678u32, max_failure: 5u8 })
+    let _ = lcp.open()
+    let _ = lcp.up()
+    assert lcp.state == .ReqSent
+    assert lcp.on_packet(.ProtocolReject { identifier: 1u8, rejected_protocol: PROTO_LCP, rejected_info: [] }).is_empty()
+    assert lcp.state == .ReqSent
+    assert lcp.on_packet(.ProtocolReject { identifier: 2u8, rejected_protocol: PROTO_IPCP, rejected_info: [] }).is_empty()
+    assert lcp.state == .ReqSent
+
+    // Bump failure_count & loopback_count, then verify down() / close() / up() reset both
+    let _ = lcp.on_packet(.ConfigureRequest { identifier: 1u8, options: [.Mru(32u16)] })
+    let _ = lcp.on_packet(.ConfigureNak { identifier: 1u8, options: [.MagicNumber(0x9999_8888u32)] })
+    assert lcp.failure_count == 1u8 && lcp.loopback_count == 1u32
+    let _ = lcp.down()
+    assert lcp.failure_count == 0u8 && lcp.loopback_count == 0u32
+    let _ = lcp.up()
+    assert lcp.state == .ReqSent
+    let _ = lcp.on_packet(.ConfigureRequest { identifier: 2u8, options: [.Mru(32u16)] })
+    assert lcp.failure_count == 1u8
+    let _ = lcp.close()
+    assert lcp.failure_count == 0u8 && lcp.loopback_count == 0u32
+}

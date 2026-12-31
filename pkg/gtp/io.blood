@@ -1,0 +1,379 @@
+/// Live linear non-blocking UDP [[Endpoint]] for 3GPP GTPv1-U, GTPv1-C, and GTPv2-C
+/// with persistent `std.sys.Poller`, cumulative monotonic deadlines, `EINTR` / interrupt retries,
+/// anti-oversize RX protection, source-address & sequence-number correlation, and `borrow_fd()`
+/// (`namespace net.gtp`). Zero FFI, zero `std.Unsafe`.
+namespace net.gtp
+
+priv fn udp_send_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    dst: std.sys.SocketAddr,
+    wire: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if wire.len() > MAX_UDP_DATAGRAM {
+        fail .BadLength { expected: MAX_UDP_DATAGRAM, got: wire.len() }
+    }
+    loop {
+        let _rem: u64 = remaining_ns(deadline_ns)?
+        match try std.sys.Net.send_to(fd, dst, wire) {
+            .Ok(_) => return,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )?
+                if !ready { fail .Timeout }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+priv fn udp_recv_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    mut rx_buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Option<std.sys.DatagramInfo> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return .None }
+        rx_buf.clear()
+        match try std.sys.Net.recv_from(fd, mut rx_buf, MAX_UDP_DATAGRAM + 1u64) {
+            .Ok(info) => {
+                // Reject datagrams exceeding MAX_UDP_DATAGRAM to prevent silent truncation.
+                if rx_buf.len() > MAX_UDP_DATAGRAM { continue }
+                return .Some(info)
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Readable),
+                    deadline_ns,
+                )?
+                if !ready { return .None }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) || is_emsgsize(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+/// Reusable linear non-blocking UDP GTP endpoint holding a persistent `std.sys.Poller`,
+/// GTPv1 16-bit and GTPv2-C 24-bit wrapping sequence counters, and local Recovery restart counter.
+pub linear struct Endpoint {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv poll_interest: std.sys.Interest,
+    priv next_v1_seq: u16,
+    priv next_v2_seq: u32,
+    priv restart_counter: u8,
+}
+
+/// Binds a non-blocking UDP GTP [[Endpoint]] on `bind_addr` (`port == 0` picks an ephemeral port).
+pub fn Endpoint.bind(
+    bind_addr: std.sys.SocketAddr,
+) -> Endpoint needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { kind }
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    Endpoint {
+        fd,
+        poller,
+        poll_interest: init_interest,
+        next_v1_seq: 1u16,
+        next_v2_seq: 1u32,
+        restart_counter: 1u8,
+    }
+}
+
+/// Returns the local bound UDP port of `e`.
+pub fn Endpoint.local_port(e: Endpoint) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(e.fd) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+}
+
+/// Borrows the underlying UDP socket descriptor so callers can configure DSCP/TOS, VRF,
+/// or socket buffers without adding FFI to `net.gtp`.
+pub fn Endpoint.borrow_fd(e: Endpoint) -> std.os.BorrowedFd from { e } {
+    e.fd.borrow()
+}
+
+/// Returns the local Recovery restart counter advertised in GTPv1/GTPv2 Echo messages.
+pub fn Endpoint.restart_counter(e: Endpoint) -> u8 {
+    e.restart_counter
+}
+
+/// Updates the local Recovery restart counter advertised in GTPv1/GTPv2 Echo messages.
+pub fn Endpoint.set_restart_counter(mut e: Endpoint, counter: u8) {
+    e.restart_counter = counter
+}
+
+@overflow(wrap)
+priv fn alloc_v1_seq(mut e: Endpoint) -> u16 {
+    let seq: u16 = e.next_v1_seq
+    e.next_v1_seq = e.next_v1_seq + 1u16
+    seq
+}
+
+priv fn alloc_v2_seq(mut e: Endpoint) -> u32 {
+    let seq: u32 = e.next_v2_seq
+    e.next_v2_seq = if e.next_v2_seq >= MAX_V2_SEQ_NUM { 0u32 } else { e.next_v2_seq + 1u32 }
+    seq
+}
+
+/// Encodes and sends a GTPv1 packet `pkt` to `dst` within `timeout_ms`.
+pub fn Endpoint.send_v1_packet(
+    mut e: Endpoint,
+    dst: std.sys.SocketAddr,
+    pkt: V1Packet,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let wire: Vec<u8> = encode_v1_packet(pkt)?
+    udp_send_deadline(e.fd, mut e.poller, mut e.poll_interest, dst, wire.view_of(), deadline_ns)?
+}
+
+/// Waits up to `timeout_ms` for one non-oversize UDP datagram and decodes it as a GTPv1 packet.
+pub fn Endpoint.recv_v1_packet(
+    mut e: Endpoint,
+    timeout_ms: u32,
+) -> (std.sys.SocketAddr, V1Packet) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+        e.fd,
+        mut e.poller,
+        mut e.poll_interest,
+        mut rx_buf,
+        deadline_ns,
+    )?
+    let .Some(info) = info_opt else { fail .Timeout }
+    let pkt: V1Packet = decode_v1_packet(rx_buf.view_of())?
+    (info.addr, pkt)
+}
+
+/// Encodes and sends a GTPv2-C packet `pkt` to `dst` within `timeout_ms`.
+pub fn Endpoint.send_v2_packet(
+    mut e: Endpoint,
+    dst: std.sys.SocketAddr,
+    pkt: V2Packet,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let wire: Vec<u8> = encode_v2_packet(pkt)?
+    udp_send_deadline(e.fd, mut e.poller, mut e.poll_interest, dst, wire.view_of(), deadline_ns)?
+}
+
+/// Waits up to `timeout_ms` for one non-oversize UDP datagram and decodes it as a GTPv2-C packet.
+pub fn Endpoint.recv_v2_packet(
+    mut e: Endpoint,
+    timeout_ms: u32,
+) -> (std.sys.SocketAddr, V2Packet) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+        e.fd,
+        mut e.poller,
+        mut e.poll_interest,
+        mut rx_buf,
+        deadline_ns,
+    )?
+    let .Some(info) = info_opt else { fail .Timeout }
+    let pkt: V2Packet = decode_v2_packet(rx_buf.view_of())?
+    (info.addr, pkt)
+}
+
+/// Sends a GTPv1 Echo Request to `dst` and awaits the matching GTPv1 Echo Response within a
+/// single cumulative `timeout_ms` deadline, silently discarding spoofed-source, malformed,
+/// oversized, or mismatched-sequence datagrams.
+pub fn Endpoint.v1_echo(
+    mut e: Endpoint,
+    dst: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> V1Packet needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let seq: u16 = alloc_v1_seq(mut e)
+    let req: V1Packet = build_v1_echo_request(seq)
+    let wire: Vec<u8> = encode_v1_packet(req)?
+    udp_send_deadline(e.fd, mut e.poller, mut e.poll_interest, dst, wire.view_of(), deadline_ns)?
+
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    loop {
+        let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+            e.fd,
+            mut e.poller,
+            mut e.poll_interest,
+            mut rx_buf,
+            deadline_ns,
+        )?
+        let .Some(info) = info_opt else { fail .Timeout }
+        if info.addr != dst { continue }
+        let .Ok(reply) = try decode_v1_packet(rx_buf.view_of()) else { continue }
+        if reply.header.msg_type != V1_MSG_ECHO_RESPONSE { continue }
+        if !reply.header.pt || !reply.header.s_flag || reply.header.teid != 0u32 { continue }
+        if reply.header.seq_num != seq { continue }
+        return reply
+    }
+}
+
+/// Sends a GTPv2-C Echo Request to `dst` and awaits the matching GTPv2-C Echo Response within a
+/// single cumulative `timeout_ms` deadline, silently discarding spoofed-source, malformed,
+/// oversized, or mismatched-sequence datagrams.
+pub fn Endpoint.v2_echo(
+    mut e: Endpoint,
+    dst: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> V2Packet needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let seq: u32 = alloc_v2_seq(mut e)
+    let req: V2Packet = build_v2_echo_request(seq, e.restart_counter)
+    let wire: Vec<u8> = encode_v2_packet(req)?
+    udp_send_deadline(e.fd, mut e.poller, mut e.poll_interest, dst, wire.view_of(), deadline_ns)?
+
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    loop {
+        let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+            e.fd,
+            mut e.poller,
+            mut e.poll_interest,
+            mut rx_buf,
+            deadline_ns,
+        )?
+        let .Some(info) = info_opt else { fail .Timeout }
+        if info.addr != dst { continue }
+        let .Ok(reply) = try decode_v2_packet(rx_buf.view_of()) else { continue }
+        if reply.header.msg_type != V2_MSG_ECHO_RESPONSE { continue }
+        if reply.header.teid is .Some(_) { continue }
+        if reply.header.seq_num != seq { continue }
+        return reply
+    }
+}
+
+/// Sends a GTPv2-C request `req` to `dst` and awaits a response with `expected_reply_type` and
+/// matching 24-bit `seq_num` within a single cumulative `timeout_ms` deadline, discarding spoofed,
+/// malformed, oversized, or stale datagrams.
+pub fn Endpoint.v2_request(
+    mut e: Endpoint,
+    dst: std.sys.SocketAddr,
+    req: V2Packet,
+    expected_reply_type: u8,
+    timeout_ms: u32,
+) -> V2Packet needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let want_seq: u32 = req.header.seq_num
+    let wire: Vec<u8> = encode_v2_packet(req)?
+    udp_send_deadline(e.fd, mut e.poller, mut e.poll_interest, dst, wire.view_of(), deadline_ns)?
+
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    loop {
+        let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+            e.fd,
+            mut e.poller,
+            mut e.poll_interest,
+            mut rx_buf,
+            deadline_ns,
+        )?
+        let .Some(info) = info_opt else { fail .Timeout }
+        if info.addr != dst { continue }
+        let .Ok(reply) = try decode_v2_packet(rx_buf.view_of()) else { continue }
+        if reply.header.msg_type != expected_reply_type { continue }
+        if reply.header.seq_num != want_seq { continue }
+        return reply
+    }
+}
+
+/// Waits up to `timeout_ms` (cumulative deadline) for one valid GTPv1 Echo Request, replies with
+/// a GTPv1 Echo Response carrying `e.restart_counter`, and returns `true` (`false` on timeout).
+/// Malformed, oversized, or non-Echo-Request datagrams are discarded without aborting the wait.
+pub fn Endpoint.serve_v1_echo_once(
+    mut e: Endpoint,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    loop {
+        let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+            e.fd,
+            mut e.poller,
+            mut e.poll_interest,
+            mut rx_buf,
+            deadline_ns,
+        )?
+        let .Some(info) = info_opt else { return false }
+        let .Ok(req) = try decode_v1_packet(rx_buf.view_of()) else { continue }
+        if req.header.msg_type != V1_MSG_ECHO_REQUEST { continue }
+        if !req.header.pt || !req.header.s_flag || req.header.teid != 0u32 { continue }
+        let resp: V1Packet = build_v1_echo_response(req.header.seq_num, e.restart_counter)
+        let .Ok(wire) = try encode_v1_packet(resp) else { continue }
+        match try udp_send_deadline(e.fd, mut e.poller, mut e.poll_interest, info.addr, wire.view_of(), deadline_ns) {
+            .Ok(_) => return true,
+            .Err(.Timeout) => return false,
+            .Err(_) => continue,
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` (cumulative deadline) for one valid GTPv2-C Echo Request, replies with
+/// a GTPv2-C Echo Response carrying `e.restart_counter`, and returns `true` (`false` on timeout).
+/// Malformed, oversized, or non-Echo-Request datagrams are discarded without aborting the wait.
+pub fn Endpoint.serve_v2_echo_once(
+    mut e: Endpoint,
+    timeout_ms: u32,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    loop {
+        let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+            e.fd,
+            mut e.poller,
+            mut e.poll_interest,
+            mut rx_buf,
+            deadline_ns,
+        )?
+        let .Some(info) = info_opt else { return false }
+        let .Ok(req) = try decode_v2_packet(rx_buf.view_of()) else { continue }
+        if req.header.msg_type != V2_MSG_ECHO_REQUEST { continue }
+        if req.header.teid is .Some(_) { continue }
+        let resp: V2Packet = build_v2_echo_response(req.header.seq_num, e.restart_counter)
+        let .Ok(wire) = try encode_v2_packet(resp) else { continue }
+        match try udp_send_deadline(e.fd, mut e.poller, mut e.poll_interest, info.addr, wire.view_of(), deadline_ns) {
+            .Ok(_) => return true,
+            .Err(.Timeout) => return false,
+            .Err(_) => continue,
+        }
+    }
+}
+
+/// Closes `e`'s persistent poller and underlying UDP socket.
+pub fn Endpoint.close(move e: Endpoint) needs { std.sys.Net, std.sys.Poll } {
+    let Endpoint { fd, poller, poll_interest: _, next_v1_seq: _, next_v2_seq: _, restart_counter: _ } = move e
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}

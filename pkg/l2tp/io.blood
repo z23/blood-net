@@ -1,0 +1,1096 @@
+/// Live linear non-blocking UDP transport (`Endpoint`, `TunnelClient`, and `TunnelServer`) for
+/// L2TPv2 with persistent `std.sys.Poller`, cumulative monotonic deadlines, EINTR retry, RX
+/// oversize guard, and `borrow_fd()` (`namespace net.l2tp`). Zero FFI, zero `std.Unsafe`.
+namespace net.l2tp
+
+/// Maximum supported UDP L2TP datagram payload size in octets.
+pub const MAX_UDP_DATAGRAM: u64 = 4096u64
+
+/// A received UDP datagram together with its remote peer socket address.
+@derive(std.Eq, std.Show)
+pub struct ReceivedDatagram {
+    pub addr: std.sys.SocketAddr,
+    pub data: Vec<u8>,
+}
+
+// --- Shared Monotonic Deadline, CSPRNG, and Persistent Poller Helpers ---
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
+    let eff_ms: u64 = if timeout_ms == 0u32 { 1u64 } else { timeout_ms.to_u64() }
+    std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> u64 fails { Error } {
+    let now: u64 = std.perf.now_ns()
+    if now >= deadline_ns { fail .Timeout }
+    deadline_ns - now
+}
+
+priv fn random_bytes_exact(count: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(count) catch {
+        std.os.Errno { code } => fail .RandomFailed { errno: code }
+    }
+    if raw.len() != count { fail .RandomFailed { errno: 0i32 } }
+    raw
+}
+
+priv fn open_fd_poller(
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        interest,
+    )
+    if reg_res is .Err(std.sys.IoError { kind, .. }) {
+        close_poller_quiet(mut poller)
+        fail .Io { kind }
+    }
+    poller
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn is_eintr(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn is_emsgsize(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.EMSGSIZE,
+        _ => false,
+    }
+}
+
+priv fn wait_on_poller(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) {
+            .Ok(ready) => {
+                if ready > 0u64 { return true }
+                if poller.was_interrupted() { continue }
+                return false
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+priv fn wait_fd_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    mut cur_interest: std.sys.Interest,
+    want_interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    if cur_interest != want_interest {
+        std.sys.Poll.modify_fd(
+            mut poller,
+            fd,
+            std.sys.Token { raw: 1u64 },
+            want_interest,
+        ) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+        cur_interest = want_interest
+    }
+    wait_on_poller(mut poller, deadline_ns)?
+}
+
+priv fn udp_send_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    dst: std.sys.SocketAddr,
+    wire: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if wire.len() > MAX_UDP_DATAGRAM {
+        fail .BadLength { expected: MAX_UDP_DATAGRAM, got: wire.len() }
+    }
+    loop {
+        let _rem: u64 = remaining_ns(deadline_ns)?
+        match try std.sys.Net.send_to(fd, dst, wire) {
+            .Ok(_) => return,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )?
+                if !ready { fail .Timeout }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+priv fn udp_recv_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    mut rx_buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Option<std.sys.DatagramInfo> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        if std.perf.now_ns() >= deadline_ns { return .None }
+        rx_buf.clear()
+        match try std.sys.Net.recv_from(fd, mut rx_buf, MAX_UDP_DATAGRAM + 1u64) {
+            .Ok(info) => {
+                // Discard datagrams exceeding MAX_UDP_DATAGRAM to prevent silent truncation.
+                if rx_buf.len() > MAX_UDP_DATAGRAM { continue }
+                return .Some(info)
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Readable),
+                    deadline_ns,
+                )?
+                if !ready { return .None }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) || is_emsgsize(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+// --- Linear Non-Blocking UDP Endpoint ---
+
+/// Reusable linear non-blocking UDP L2TP endpoint holding a persistent `std.sys.Poller`.
+/// Must be explicitly closed via [[Endpoint.close]].
+pub linear struct Endpoint {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv poll_interest: std.sys.Interest,
+}
+
+/// Binds a non-blocking UDP [[Endpoint]] on `bind_addr` (`port == 0` picks an ephemeral port).
+pub fn Endpoint.bind(
+    bind_addr: std.sys.SocketAddr,
+) -> Endpoint needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { kind }
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    Endpoint { fd, poller, poll_interest: init_interest }
+}
+
+/// Borrows the underlying UDP socket descriptor so callers can configure socket options without FFI.
+pub fn Endpoint.borrow_fd(e: Endpoint) -> std.os.BorrowedFd from { e } {
+    e.fd.borrow()
+}
+
+/// Returns the local bound UDP port of `e`.
+pub fn Endpoint.local_port(e: Endpoint) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(e.fd) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+}
+
+/// Sends `wire` to `dst` within a cumulative `timeout_ms` deadline.
+pub fn Endpoint.send_to(
+    mut e: Endpoint,
+    dst: std.sys.SocketAddr,
+    wire: [u8],
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    udp_send_deadline(e.fd, mut e.poller, mut e.poll_interest, dst, wire, deadline_ns)?
+}
+
+priv fn endpoint_send_deadline(
+    mut e: Endpoint,
+    dst: std.sys.SocketAddr,
+    wire: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    udp_send_deadline(e.fd, mut e.poller, mut e.poll_interest, dst, wire, deadline_ns)?
+}
+
+/// Receives one UDP datagram up to `MAX_UDP_DATAGRAM` octets within `timeout_ms`, discarding
+/// oversized datagrams (`> MAX_UDP_DATAGRAM`) and returning `.None` on timeout.
+pub fn Endpoint.recv_from(
+    mut e: Endpoint,
+    timeout_ms: u32,
+) -> Option<ReceivedDatagram> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    endpoint_recv_deadline(mut e, deadline_ns)?
+}
+
+priv fn endpoint_recv_deadline(
+    mut e: Endpoint,
+    deadline_ns: u64,
+) -> Option<ReceivedDatagram> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_DATAGRAM + 1u64)
+    let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+        e.fd,
+        mut e.poller,
+        mut e.poll_interest,
+        mut rx_buf,
+        deadline_ns,
+    )?
+    match info_opt {
+        .Some(info) => .Some(ReceivedDatagram { addr: info.addr, data: rx_buf.into_vec() }),
+        .None => .None,
+    }
+}
+
+/// Closes `e`'s persistent poller and UDP socket.
+pub fn Endpoint.close(move e: Endpoint) needs { std.sys.Net, std.sys.Poll } {
+    let Endpoint { fd, poller, poll_interest: _ } = move e
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+// --- Shared Control Wire Encode/Decode Helpers for Live Client/Server ---
+
+priv fn encode_control_for_wire(
+    pkt: V2ControlPacket,
+    secret: Option<SharedSecret>,
+    hide_avps: bool,
+) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    if hide_avps && !pkt.is_zlb() {
+        if secret is .Some(sec) {
+            let rv: Vec<u8> = random_bytes_exact(16u64)?
+            let pad: Vec<u8> = random_bytes_exact(4u64)?
+            let hide_list: [u16; 6] = [
+                AVP_VENDOR_NAME,
+                AVP_PRIVATE_GROUP_ID,
+                AVP_PROXY_AUTHEN_NAME,
+                AVP_PROXY_AUTHEN_RESPONSE,
+                AVP_CALLING_NUMBER,
+                AVP_CALLED_NUMBER,
+            ]
+            let res = try encode_v2_control_with_hidden(
+                pkt,
+                sec.bytes(),
+                rv.view_of(),
+                hide_list,
+                pad.view_of(),
+            )
+            std.crypto.Wipe.wipe_in_place(mut rv)
+            std.crypto.Wipe.wipe_in_place(mut pad)
+            return res?
+        }
+    }
+    encode_v2_control(pkt)?
+}
+
+priv fn decode_v2_for_wire(
+    raw: [u8],
+    secret: Option<SharedSecret>,
+) -> V2Packet fails { Error } {
+    match secret {
+        .Some(sec) => decode_v2_packet_with_secret(raw, sec.bytes())?,
+        .None => decode_v2_packet(raw)?,
+    }
+}
+
+priv fn send_control_batch(
+    mut ep: Endpoint,
+    dst: std.sys.SocketAddr,
+    pkts: [V2ControlPacket],
+    secret: Option<SharedSecret>,
+    hide_avps: bool,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    for i in 0..pkts.len() {
+        let wire: Vec<u8> = encode_control_for_wire(pkts[i], secret, hide_avps)?
+        endpoint_send_deadline(mut ep, dst, wire.view_of(), deadline_ns)?
+    }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn next_wait_deadline(overall_deadline_ns: u64, slice_ms: u64) -> u64 {
+    let slice_dl: u64 = std.u64.saturating_add(std.perf.now_ns(), slice_ms * 1_000_000u64)
+    min_u64(overall_deadline_ns, slice_dl)
+}
+
+priv fn wipe_opt_secret(mut sec: Option<SharedSecret>) {
+    match move sec {
+        .Some(s) => {
+            s.wipe()
+            sec = .None
+        },
+        .None => {
+            sec = .None
+        },
+    }
+}
+
+priv fn drive_tunnel_tick(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    mut tunnel: TunnelMachine,
+    secret: Option<SharedSecret>,
+    hide_avps: bool,
+    now_ns: u64,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let tstep: TunnelStep = tunnel.tick(now_ns)
+    if tstep.event is .TimedOut { fail .RetransmitExhausted }
+    if !tstep.outbound.is_empty() {
+        send_control_batch(
+            mut ep,
+            peer,
+            tstep.outbound.view_of(),
+            secret,
+            hide_avps,
+            deadline_ns,
+        )?
+    }
+}
+
+// --- Live Linear UDP L2TPv2 TunnelClient (LAC) ---
+
+/// Live linear UDP L2TPv2 LAC client driving full `SCCRQ/SCCRP/SCCCN/ZLB`, session control
+/// (`ICRQ/ICRP/ICCN`, `CDN`), PPP data exchange, and `StopCCN` teardown over UDP.
+pub linear struct TunnelClient {
+    priv endpoint: Endpoint,
+    pub peer: std.sys.SocketAddr,
+    pub tunnel: TunnelMachine,
+    priv secret: Option<SharedSecret>,
+    priv hide_avps: bool,
+}
+
+/// Binds a non-blocking UDP LAC client targeting `peer`.
+pub fn TunnelClient.bind(
+    bind_addr: std.sys.SocketAddr,
+    peer: std.sys.SocketAddr,
+    config: TunnelConfig,
+) -> TunnelClient needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if !(config.role is .Lac) {
+        fail .InvalidState { detail: "TunnelClient requires TunnelRole.Lac" }
+    }
+    let sec_copy: Option<SharedSecret> = match config.secret {
+        .Some(s) => .Some(s.clone_secret()),
+        .None => .None,
+    }
+    let hide_avps: bool = config.hide_avps
+    let tunnel: TunnelMachine = match try TunnelMachine.new(config) {
+        .Ok(t) => t,
+        .Err(e) => {
+            wipe_opt_secret(mut sec_copy)
+            fail e
+        },
+    }
+    let endpoint: Endpoint = match try Endpoint.bind(bind_addr) {
+        .Ok(ep) => ep,
+        .Err(e) => {
+            tunnel.wipe()
+            wipe_opt_secret(mut sec_copy)
+            fail e
+        },
+    }
+    TunnelClient { endpoint, peer, tunnel, secret: move sec_copy, hide_avps }
+}
+
+/// Borrows the underlying UDP socket descriptor.
+pub fn TunnelClient.borrow_fd(c: TunnelClient) -> std.os.BorrowedFd from { c } {
+    c.endpoint.borrow_fd()
+}
+
+/// Returns the local bound UDP port.
+pub fn TunnelClient.local_port(c: TunnelClient) -> u16 needs { std.sys.Net } fails { Error } {
+    c.endpoint.local_port()?
+}
+
+/// Performs the full live L2TPv2 tunnel handshake (`SCCRQ -> SCCRP -> SCCCN -> ZLB`) within a
+/// cumulative `timeout_ms` deadline.
+pub fn TunnelClient.connect(
+    mut c: TunnelClient,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let init_step: TunnelStep = c.tunnel.initiate(std.perf.now_ns())?
+    send_control_batch(
+        mut c.endpoint,
+        c.peer,
+        init_step.outbound.view_of(),
+        c.secret,
+        c.hide_avps,
+        deadline_ns,
+    )?
+
+    loop {
+        if (c.tunnel.state is .Established) && c.tunnel.in_flight_count() == 0u64 {
+            return
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        drive_tunnel_tick(
+            mut c.endpoint,
+            c.peer,
+            mut c.tunnel,
+            c.secret,
+            c.hide_avps,
+            now,
+            deadline_ns,
+        )?
+        let wait_dl: u64 = next_wait_deadline(deadline_ns, 50u64)
+        let dg_opt: Option<ReceivedDatagram> = endpoint_recv_deadline(mut c.endpoint, wait_dl)?
+        match dg_opt {
+            .None => (),
+            .Some(dg) => {
+                if dg.addr != c.peer { continue }
+                let pkt_res = try decode_v2_for_wire(dg.data.view_of(), c.secret)
+                let .Ok(.Control(ctrl)) = pkt_res else { continue }
+                let step_res = try c.tunnel.on_control(ctrl, std.perf.now_ns())
+                let .Ok(step) = step_res else { continue }
+                if !step.outbound.is_empty() {
+                    send_control_batch(
+                        mut c.endpoint,
+                        c.peer,
+                        step.outbound.view_of(),
+                        c.secret,
+                        c.hide_avps,
+                        deadline_ns,
+                    )?
+                }
+                match step.event {
+                    .AuthFailed => fail .AuthenticationFailed,
+                    .UnsupportedMandatoryAvp { vendor_id, attr_type } => {
+                        fail .UnsupportedMandatoryAvp { vendor_id, attr_type }
+                    },
+                    .Closed { result_code, .. } => {
+                        if result_code == STOP_RESULT_NOT_AUTHORIZED {
+                            fail .AuthenticationFailed
+                        }
+                        fail .InvalidState { detail: "peer closed tunnel during connect" }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+}
+
+/// Opens an incoming L2TPv2 session (`ICRQ -> ICRP -> ICCN -> ZLB`) on an established tunnel.
+pub fn TunnelClient.open_incoming_session(
+    mut c: TunnelClient,
+    mut session: SessionMachine,
+    call_serial_number: u32,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let icrq: SessionControlMessage = session.initiate_incoming(call_serial_number)?
+    let step0: TunnelStep = c.tunnel.send_session_control(
+        icrq.remote_session_id,
+        icrq.avps.view_of(),
+        std.perf.now_ns(),
+    )?
+    send_control_batch(
+        mut c.endpoint,
+        c.peer,
+        step0.outbound.view_of(),
+        c.secret,
+        c.hide_avps,
+        deadline_ns,
+    )?
+
+    loop {
+        if (session.state is .Established) && c.tunnel.in_flight_count() == 0u64 {
+            return
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        drive_tunnel_tick(
+            mut c.endpoint,
+            c.peer,
+            mut c.tunnel,
+            c.secret,
+            c.hide_avps,
+            now,
+            deadline_ns,
+        )?
+        let wait_dl: u64 = next_wait_deadline(deadline_ns, 50u64)
+        let dg_opt: Option<ReceivedDatagram> = endpoint_recv_deadline(mut c.endpoint, wait_dl)?
+        match dg_opt {
+            .None => (),
+            .Some(dg) => {
+                if dg.addr != c.peer { continue }
+                let pkt_res = try decode_v2_for_wire(dg.data.view_of(), c.secret)
+                let .Ok(.Control(ctrl)) = pkt_res else { continue }
+                let step_res = try c.tunnel.on_control(ctrl, std.perf.now_ns())
+                let .Ok(step) = step_res else { continue }
+                if !step.outbound.is_empty() {
+                    send_control_batch(
+                        mut c.endpoint,
+                        c.peer,
+                        step.outbound.view_of(),
+                        c.secret,
+                        c.hide_avps,
+                        deadline_ns,
+                    )?
+                }
+                match step.event {
+                    .SessionControl { session_id, msg_type: .Icrp, avps } => {
+                        if session_id != session.local_session_id { continue }
+                        let iccn: SessionControlMessage = session.on_icrp(avps.view_of())?
+                        let step1: TunnelStep = c.tunnel.send_session_control(
+                            iccn.remote_session_id,
+                            iccn.avps.view_of(),
+                            std.perf.now_ns(),
+                        )?
+                        send_control_batch(
+                            mut c.endpoint,
+                            c.peer,
+                            step1.outbound.view_of(),
+                            c.secret,
+                            c.hide_avps,
+                            deadline_ns,
+                        )?
+                    },
+                    .SessionControl { session_id, msg_type: .Cdn, avps } => {
+                        if session_id == session.local_session_id {
+                            session.on_cdn(avps.view_of())?
+                            fail .InvalidState { detail: "peer disconnected session during setup" }
+                        }
+                    },
+                    .Closed { .. } => fail .InvalidState { detail: "peer closed tunnel" },
+                    _ => (),
+                }
+            },
+        }
+    }
+}
+
+/// Sends an encapsulated PPP data frame on `session`.
+pub fn TunnelClient.send_ppp_data(
+    mut c: TunnelClient,
+    mut session: SessionMachine,
+    ppp_frame: [u8],
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let pkt: V2DataPacket = session.encapsulate_data(c.tunnel.remote_tunnel_id, ppp_frame)?
+    let wire: Vec<u8> = encode_v2_data(pkt)?
+    endpoint_send_deadline(mut c.endpoint, c.peer, wire.view_of(), deadline_ns)?
+}
+
+/// Receives one encapsulated PPP data frame for `session`, transparently acknowledging any
+/// interleaved `Hello` or ZLB control messages within the cumulative `timeout_ms` deadline.
+pub fn TunnelClient.recv_ppp_data(
+    mut c: TunnelClient,
+    mut session: SessionMachine,
+    timeout_ms: u32,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+        let dg_opt: Option<ReceivedDatagram> = endpoint_recv_deadline(mut c.endpoint, deadline_ns)?
+        let .Some(dg) = dg_opt else { fail .Timeout }
+        if dg.addr != c.peer { continue }
+        let pkt_res = try decode_v2_for_wire(dg.data.view_of(), c.secret)
+        let .Ok(pkt) = pkt_res else { continue }
+        match pkt {
+            .Data(dpkt) => {
+                if dpkt.tunnel_id != c.tunnel.local_tunnel_id
+                    || dpkt.session_id != session.local_session_id
+                {
+                    continue
+                }
+                return session.decapsulate_data(dpkt)?
+            },
+            .Control(ctrl) => {
+                let step_res = try c.tunnel.on_control(ctrl, std.perf.now_ns())
+                let .Ok(step) = step_res else { continue }
+                if !step.outbound.is_empty() {
+                    send_control_batch(
+                        mut c.endpoint,
+                        c.peer,
+                        step.outbound.view_of(),
+                        c.secret,
+                        c.hide_avps,
+                        deadline_ns,
+                    )?
+                }
+            },
+        }
+    }
+}
+
+/// Sends `CDN` to tear down `session` and awaits the peer's ZLB ACK.
+pub fn TunnelClient.disconnect_session(
+    mut c: TunnelClient,
+    mut session: SessionMachine,
+    result_code: u16,
+    error_code: u16,
+    error_msg: str,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let cdn: SessionControlMessage = session.disconnect(result_code, error_code, error_msg)?
+    let step0: TunnelStep = c.tunnel.send_session_control(
+        cdn.remote_session_id,
+        cdn.avps.view_of(),
+        std.perf.now_ns(),
+    )?
+    send_control_batch(
+        mut c.endpoint,
+        c.peer,
+        step0.outbound.view_of(),
+        c.secret,
+        c.hide_avps,
+        deadline_ns,
+    )?
+    loop {
+        if c.tunnel.in_flight_count() == 0u64 { return }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        drive_tunnel_tick(
+            mut c.endpoint,
+            c.peer,
+            mut c.tunnel,
+            c.secret,
+            c.hide_avps,
+            now,
+            deadline_ns,
+        )?
+        let wait_dl: u64 = next_wait_deadline(deadline_ns, 50u64)
+        let dg_opt: Option<ReceivedDatagram> = endpoint_recv_deadline(mut c.endpoint, wait_dl)?
+        match dg_opt {
+            .None => (),
+            .Some(dg) => {
+                if dg.addr != c.peer { continue }
+                let pkt_res = try decode_v2_for_wire(dg.data.view_of(), c.secret)
+                let .Ok(.Control(ctrl)) = pkt_res else { continue }
+                let step_res = try c.tunnel.on_control(ctrl, std.perf.now_ns())
+                let .Ok(step) = step_res else { continue }
+                if !step.outbound.is_empty() {
+                    send_control_batch(
+                        mut c.endpoint,
+                        c.peer,
+                        step.outbound.view_of(),
+                        c.secret,
+                        c.hide_avps,
+                        deadline_ns,
+                    )?
+                }
+            },
+        }
+    }
+}
+
+/// Sends `StopCCN` to tear down the tunnel and awaits the peer's ZLB ACK.
+pub fn TunnelClient.disconnect_tunnel(
+    mut c: TunnelClient,
+    result_code: u16,
+    error_code: u16,
+    error_msg: str,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let step0: TunnelStep = c.tunnel.close_tunnel(
+        result_code,
+        error_code,
+        error_msg,
+        std.perf.now_ns(),
+    )
+    send_control_batch(
+        mut c.endpoint,
+        c.peer,
+        step0.outbound.view_of(),
+        c.secret,
+        c.hide_avps,
+        deadline_ns,
+    )?
+    loop {
+        if c.tunnel.in_flight_count() == 0u64 { return }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        drive_tunnel_tick(
+            mut c.endpoint,
+            c.peer,
+            mut c.tunnel,
+            c.secret,
+            c.hide_avps,
+            now,
+            deadline_ns,
+        )?
+        let wait_dl: u64 = next_wait_deadline(deadline_ns, 50u64)
+        let dg_opt: Option<ReceivedDatagram> = endpoint_recv_deadline(mut c.endpoint, wait_dl)?
+        match dg_opt {
+            .None => (),
+            .Some(dg) => {
+                if dg.addr != c.peer { continue }
+                let pkt_res = try decode_v2_for_wire(dg.data.view_of(), c.secret)
+                let .Ok(.Control(ctrl)) = pkt_res else { continue }
+                match try c.tunnel.on_control(ctrl, std.perf.now_ns()) {
+                    .Ok(step) => {
+                        if !step.outbound.is_empty() {
+                            send_control_batch(
+                                mut c.endpoint,
+                                c.peer,
+                                step.outbound.view_of(),
+                                c.secret,
+                                c.hide_avps,
+                                deadline_ns,
+                            )?
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            },
+        }
+    }
+}
+
+/// Securely zeroizes secrets and closes `c`'s UDP socket and poller.
+pub fn TunnelClient.close(move c: TunnelClient) needs { std.sys.Net, std.sys.Poll } {
+    let TunnelClient { endpoint, peer: _, tunnel, secret, hide_avps: _ } = move c
+    tunnel.wipe()
+    if secret is .Some(s) {
+        let mut_s: SharedSecret = s
+        mut_s.wipe()
+    }
+    Endpoint.close(move endpoint)
+}
+
+// --- Live Linear UDP L2TPv2 TunnelServer (LNS) ---
+
+/// Live linear UDP L2TPv2 LNS responder accepting a tunnel handshake (`SCCRQ/SCCRP/SCCCN/ZLB`),
+/// incoming sessions (`ICRQ/ICRP/ICCN/ZLB`), PPP data exchange, and `CDN`/`StopCCN` teardown.
+pub linear struct TunnelServer {
+    priv endpoint: Endpoint,
+    pub peer: Option<std.sys.SocketAddr>,
+    pub tunnel: TunnelMachine,
+    priv secret: Option<SharedSecret>,
+    priv hide_avps: bool,
+}
+
+/// Binds a non-blocking UDP LNS server on `bind_addr`.
+pub fn TunnelServer.bind(
+    bind_addr: std.sys.SocketAddr,
+    config: TunnelConfig,
+) -> TunnelServer needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if !(config.role is .Lns) {
+        fail .InvalidState { detail: "TunnelServer requires TunnelRole.Lns" }
+    }
+    let sec_copy: Option<SharedSecret> = match config.secret {
+        .Some(s) => .Some(s.clone_secret()),
+        .None => .None,
+    }
+    let hide_avps: bool = config.hide_avps
+    let tunnel: TunnelMachine = match try TunnelMachine.new(config) {
+        .Ok(t) => t,
+        .Err(e) => {
+            wipe_opt_secret(mut sec_copy)
+            fail e
+        },
+    }
+    let endpoint: Endpoint = match try Endpoint.bind(bind_addr) {
+        .Ok(ep) => ep,
+        .Err(e) => {
+            tunnel.wipe()
+            wipe_opt_secret(mut sec_copy)
+            fail e
+        },
+    }
+    TunnelServer { endpoint, peer: .None, tunnel, secret: move sec_copy, hide_avps }
+}
+
+/// Borrows the underlying UDP socket descriptor.
+pub fn TunnelServer.borrow_fd(s: TunnelServer) -> std.os.BorrowedFd from { s } {
+    s.endpoint.borrow_fd()
+}
+
+/// Returns the local bound UDP port.
+pub fn TunnelServer.local_port(s: TunnelServer) -> u16 needs { std.sys.Net } fails { Error } {
+    s.endpoint.local_port()?
+}
+
+/// Accepts one L2TPv2 tunnel handshake (`SCCRQ -> SCCRP -> SCCCN -> ZLB`) and returns the peer's
+/// UDP socket address.
+pub fn TunnelServer.accept_tunnel(
+    mut s: TunnelServer,
+    timeout_ms: u32,
+) -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        if s.tunnel.state is .Established {
+            let .Some(peer_addr) = s.peer else {
+                fail .InvalidState { detail: "missing peer address" }
+            }
+            return peer_addr
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        if s.peer is .Some(peer_addr) {
+            drive_tunnel_tick(
+                mut s.endpoint,
+                peer_addr,
+                mut s.tunnel,
+                s.secret,
+                s.hide_avps,
+                now,
+                deadline_ns,
+            )?
+        }
+        let wait_dl: u64 = next_wait_deadline(deadline_ns, 50u64)
+        let dg_opt: Option<ReceivedDatagram> = endpoint_recv_deadline(mut s.endpoint, wait_dl)?
+        match dg_opt {
+            .None => (),
+            .Some(dg) => {
+                if s.peer is .Some(bound_peer) && dg.addr != bound_peer { continue }
+                let pkt_res = try decode_v2_for_wire(dg.data.view_of(), s.secret)
+                let .Ok(.Control(ctrl)) = pkt_res else { continue }
+                let step_res = try s.tunnel.on_control(ctrl, std.perf.now_ns())
+                let .Ok(step) = step_res else { continue }
+                // Bind peer ONLY after a valid SCCRQ transitions the tunnel out of Idle.
+                if s.peer is .None && !(s.tunnel.state is .Idle) && !(s.tunnel.state is .Closed) {
+                    s.peer = .Some(dg.addr)
+                }
+                if !step.outbound.is_empty() {
+                    send_control_batch(
+                        mut s.endpoint,
+                        dg.addr,
+                        step.outbound.view_of(),
+                        s.secret,
+                        s.hide_avps,
+                        deadline_ns,
+                    )?
+                }
+                match step.event {
+                    .AuthFailed => fail .AuthenticationFailed,
+                    .UnsupportedMandatoryAvp { vendor_id, attr_type } => {
+                        fail .UnsupportedMandatoryAvp { vendor_id, attr_type }
+                    },
+                    .Closed { .. } => fail .InvalidState { detail: "peer closed tunnel before establishment" },
+                    _ => (),
+                }
+            },
+        }
+    }
+}
+
+/// Accepts one incoming L2TPv2 session (`ICRQ -> ICRP -> ICCN -> ZLB`) on an established tunnel.
+pub fn TunnelServer.accept_incoming_session(
+    mut s: TunnelServer,
+    mut session: SessionMachine,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let .Some(peer_addr) = s.peer else {
+        fail .InvalidState { detail: "tunnel not accepted yet" }
+    }
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        if session.state is .Established { return }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        drive_tunnel_tick(
+            mut s.endpoint,
+            peer_addr,
+            mut s.tunnel,
+            s.secret,
+            s.hide_avps,
+            now,
+            deadline_ns,
+        )?
+        let wait_dl: u64 = next_wait_deadline(deadline_ns, 50u64)
+        let dg_opt: Option<ReceivedDatagram> = endpoint_recv_deadline(mut s.endpoint, wait_dl)?
+        match dg_opt {
+            .None => (),
+            .Some(dg) => {
+                if dg.addr != peer_addr { continue }
+                let pkt_res = try decode_v2_for_wire(dg.data.view_of(), s.secret)
+                let .Ok(.Control(ctrl)) = pkt_res else { continue }
+                let step_res = try s.tunnel.on_control(ctrl, std.perf.now_ns())
+                let .Ok(step) = step_res else { continue }
+                if !step.outbound.is_empty() {
+                    send_control_batch(
+                        mut s.endpoint,
+                        peer_addr,
+                        step.outbound.view_of(),
+                        s.secret,
+                        s.hide_avps,
+                        deadline_ns,
+                    )?
+                }
+                match step.event {
+                    .SessionControl { session_id: _, msg_type: .Icrq, avps } => {
+                        let icrp: SessionControlMessage = session.on_icrq(avps.view_of())?
+                        let step1: TunnelStep = s.tunnel.send_session_control(
+                            icrp.remote_session_id,
+                            icrp.avps.view_of(),
+                            std.perf.now_ns(),
+                        )?
+                        send_control_batch(
+                            mut s.endpoint,
+                            peer_addr,
+                            step1.outbound.view_of(),
+                            s.secret,
+                            s.hide_avps,
+                            deadline_ns,
+                        )?
+                    },
+                    .SessionControl { session_id, msg_type: .Iccn, avps } => {
+                        if session_id == session.local_session_id {
+                            session.on_iccn(avps.view_of())?
+                        }
+                    },
+                    .Closed { .. } => fail .InvalidState { detail: "peer closed tunnel during session setup" },
+                    _ => (),
+                }
+            },
+        }
+    }
+}
+
+/// Receives one encapsulated PPP data frame for `session` from the connected LAC.
+pub fn TunnelServer.recv_ppp_data(
+    mut s: TunnelServer,
+    mut session: SessionMachine,
+    timeout_ms: u32,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let .Some(peer_addr) = s.peer else {
+        fail .InvalidState { detail: "tunnel not accepted yet" }
+    }
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+        let dg_opt: Option<ReceivedDatagram> = endpoint_recv_deadline(mut s.endpoint, deadline_ns)?
+        let .Some(dg) = dg_opt else { fail .Timeout }
+        if dg.addr != peer_addr { continue }
+        let pkt_res = try decode_v2_for_wire(dg.data.view_of(), s.secret)
+        let .Ok(pkt) = pkt_res else { continue }
+        match pkt {
+            .Data(dpkt) => {
+                if dpkt.tunnel_id != s.tunnel.local_tunnel_id
+                    || dpkt.session_id != session.local_session_id
+                {
+                    continue
+                }
+                return session.decapsulate_data(dpkt)?
+            },
+            .Control(ctrl) => {
+                let step_res = try s.tunnel.on_control(ctrl, std.perf.now_ns())
+                let .Ok(step) = step_res else { continue }
+                if !step.outbound.is_empty() {
+                    send_control_batch(
+                        mut s.endpoint,
+                        peer_addr,
+                        step.outbound.view_of(),
+                        s.secret,
+                        s.hide_avps,
+                        deadline_ns,
+                    )?
+                }
+            },
+        }
+    }
+}
+
+/// Sends an encapsulated PPP data frame for `session` to the connected LAC.
+pub fn TunnelServer.send_ppp_data(
+    mut s: TunnelServer,
+    mut session: SessionMachine,
+    ppp_frame: [u8],
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let .Some(peer_addr) = s.peer else {
+        fail .InvalidState { detail: "tunnel not accepted yet" }
+    }
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let pkt: V2DataPacket = session.encapsulate_data(s.tunnel.remote_tunnel_id, ppp_frame)?
+    let wire: Vec<u8> = encode_v2_data(pkt)?
+    endpoint_send_deadline(mut s.endpoint, peer_addr, wire.view_of(), deadline_ns)?
+}
+
+/// Serves incoming teardown messages (`CDN` for `session` and `StopCCN` for the tunnel), emitting
+/// ZLB ACKs until the tunnel reaches `.Closed`.
+pub fn TunnelServer.serve_teardown(
+    mut s: TunnelServer,
+    mut session: SessionMachine,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let .Some(peer_addr) = s.peer else {
+        fail .InvalidState { detail: "tunnel not accepted yet" }
+    }
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        if s.tunnel.state is .Closed { return }
+        if std.perf.now_ns() >= deadline_ns { fail .Timeout }
+        let dg_opt: Option<ReceivedDatagram> = endpoint_recv_deadline(mut s.endpoint, deadline_ns)?
+        let .Some(dg) = dg_opt else { fail .Timeout }
+        if dg.addr != peer_addr { continue }
+        let pkt_res = try decode_v2_for_wire(dg.data.view_of(), s.secret)
+        let .Ok(.Control(ctrl)) = pkt_res else { continue }
+        let step_res = try s.tunnel.on_control(ctrl, std.perf.now_ns())
+        let .Ok(step) = step_res else { continue }
+        if !step.outbound.is_empty() {
+            send_control_batch(
+                mut s.endpoint,
+                peer_addr,
+                step.outbound.view_of(),
+                s.secret,
+                s.hide_avps,
+                deadline_ns,
+            )?
+        }
+        if step.event is .SessionControl { session_id, msg_type: .Cdn, avps } {
+            if session_id == session.local_session_id {
+                session.on_cdn(avps.view_of())?
+            }
+        }
+    }
+}
+
+/// Securely zeroizes secrets and closes `s`'s UDP socket and poller.
+pub fn TunnelServer.close(move s: TunnelServer) needs { std.sys.Net, std.sys.Poll } {
+    let TunnelServer { endpoint, peer: _, tunnel, secret, hide_avps: _ } = move s
+    tunnel.wipe()
+    if secret is .Some(sec) {
+        let mut_sec: SharedSecret = sec
+        mut_sec.wipe()
+    }
+    Endpoint.close(move endpoint)
+}

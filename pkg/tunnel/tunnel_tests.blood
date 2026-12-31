@@ -1,0 +1,1283 @@
+/// Comprehensive unit, RFC wire-vector, adversarial/OOM, and property-based round-trip tests
+/// for `net.tunnel` (MPLS/PW-CW/G-ACh, GRE/NVGRE, VXLAN/VXLAN-GPE, GENEVE, IP-in-IP/6in4/4in6/6in6
+/// + RFC 6040 ECN/DSCP, and SRv6 SRH + RFC 8754 §2.1.2.1 HMAC-SHA-256).
+namespace net.tunnel
+
+// --- Test Helpers ---
+
+priv fn make_inner_ipv4(dscp: u8, ecn: u8, payload: [u8]) -> Vec<u8> fails { Error } {
+    let hdr: OuterIpv4 = OuterIpv4 {
+        src: std.sys.Ipv4Addr.from_octets([10u8, 1u8, 2u8, 3u8]),
+        dst: std.sys.Ipv4Addr.from_octets([10u8, 4u8, 5u8, 6u8]),
+        dscp,
+        ecn,
+        ident: 0x1234u16,
+        dont_fragment: true,
+        ttl: 64u8,
+        protocol: 17u8,
+    }
+    encode_outer_ipv4(hdr, payload)?
+}
+
+priv fn make_inner_ipv6(dscp: u8, ecn: u8, flow_label: u32, payload: [u8]) -> Vec<u8> fails { Error } {
+    let hdr: OuterIpv6 = OuterIpv6 {
+        src: std.sys.Ipv6Addr.from_octets([
+            0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 1u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        ]),
+        dst: std.sys.Ipv6Addr.from_octets([
+            0x20u8, 0x01u8, 0x0du8, 0xb8u8, 0u8, 0u8, 0u8, 2u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8,
+        ]),
+        dscp,
+        ecn,
+        flow_label,
+        next_header: 59u8,
+        hop_limit: 64u8,
+    }
+    encode_outer_ipv6(hdr, payload)?
+}
+
+priv fn sid(hi: u16, lo: u16) -> [u8; 16] {
+    [
+        0x20u8, 0x01u8, 0x0du8, 0xb8u8,
+        (hi >> 8u16).to_u8(), (hi & 0xffu16).to_u8(), 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, (lo >> 8u16).to_u8(), (lo & 0xffu16).to_u8(),
+    ]
+}
+
+// --- 1. Overflow-Safe RFC 1071 Checksum ---
+
+test "rfc1071 checksum matches RFC 1071 section 3 example and handles odd and large buffers" {
+    // RFC 1071 §3 example: 00 01 f2 03 f4 f5 f6 f7 -> sum = ddf2, complement = 220d
+    let sample: [u8; 8] = [0x00u8, 0x01u8, 0xf2u8, 0x03u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8]
+    assert rfc1071_checksum(sample) == 0x220du16
+
+    let with_csum: [u8; 10] = [
+        0x00u8, 0x01u8, 0xf2u8, 0x03u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0x22u8, 0x0du8,
+    ]
+    assert verify_rfc1071_checksum(with_csum)
+
+    // Odd-length buffer verification
+    let odd: [u8; 5] = [0x00u8, 0x00u8, 0x12u8, 0x34u8, 0x56u8]
+    let odd_csum: u16 = rfc1071_checksum(odd)
+    let odd_filled: [u8; 5] = [
+        (odd_csum >> 8u16).to_u8(), (odd_csum & 0xffu16).to_u8(), 0x12u8, 0x34u8, 0x56u8,
+    ]
+    assert verify_rfc1071_checksum(odd_filled)
+
+    // Empty and all-zero / all-ones edge cases
+    assert rfc1071_checksum(b"") == 0xffffu16
+    assert !verify_rfc1071_checksum([0x00u8, 0x00u8])
+    assert verify_rfc1071_checksum([0xffu8, 0xffu8])
+
+    // Large 64 KiB all-0xff buffer stresses carry accumulation without overflow
+    let big: Vec<u8> = Vec.filled(65_536u64, 0xffu8)
+    assert verify_rfc1071_checksum(big.view_of())
+}
+
+// --- 2. MPLS Label Stacks, PW Control Word & G-ACh ---
+
+test "mpls label entry wire encoding, reserved labels, and range checks" {
+    assert LABEL_IPV4_EXPLICIT_NULL == 0u32
+    assert LABEL_ROUTER_ALERT == 1u32
+    assert LABEL_IPV6_EXPLICIT_NULL == 2u32
+    assert LABEL_IMPLICIT_NULL == 3u32
+    assert LABEL_ENTROPY_INDICATOR == 7u32
+    assert LABEL_GAL == 13u32
+    assert LABEL_OAM_ALERT == 14u32
+    assert LABEL_MAX == 0x000f_ffffu32
+
+    let e: MplsLabelEntry = MplsLabelEntry {
+        label: 0x12345u32,
+        tc: 5u8,
+        bottom_of_stack: true,
+        ttl: 64u8,
+    }
+    assert !e.is_reserved()
+    assert (MplsLabelEntry.new(LABEL_GAL, 0u8, 1u8)?).is_reserved()
+
+    let wire: [u8; 4] = encode_mpls_entry(e)?
+    // 0x12345 << 12 = 0x12345000; tc=5 << 9 = 0x00000a00; S=1 << 8 = 0x00000100; ttl=0x40
+    // => 0x12345b40
+    assert wire == [0x12u8, 0x34u8, 0x5bu8, 0x40u8]
+    assert decode_mpls_entry(wire)? == e
+
+    // Out-of-range label and TC rejected
+    assert (try encode_mpls_entry(MplsLabelEntry { label: 0x0010_0000u32, tc: 0u8, bottom_of_stack: true, ttl: 1u8 }))
+        == .Err(.FieldOutOfRange)
+    assert (try encode_mpls_entry(MplsLabelEntry { label: 100u32, tc: 8u8, bottom_of_stack: true, ttl: 1u8 }))
+        == .Err(.FieldOutOfRange)
+    assert (try MplsLabelEntry.new(0x0010_0000u32, 0u8, 64u8)) == .Err(.FieldOutOfRange)
+    assert (try MplsLabelEntry.new(100u32, 8u8, 64u8)) == .Err(.FieldOutOfRange)
+    assert (try decode_mpls_entry([0x01u8, 0x02u8, 0x03u8])) == .Err(.Truncated)
+    assert (try decode_mpls_entry([0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8]))
+        == .Err(.TrailingBytes { remaining: 1u64 })
+}
+
+test "mpls multi-label stack round-trip and push/pop/swap/decrement_ttl helpers" {
+    // Transport LSP (1000) -> Entropy Indicator (7) -> Entropy Label (0x54321) -> Service/VPN (2000, S=1)
+    let stack: MplsStack = MplsStack {
+        labels: [],
+        payload: [0x45u8, 0x00u8, 0x00u8, 0x14u8],
+    }
+    stack.push_label(MplsLabelEntry { label: 2000u32, tc: 3u8, bottom_of_stack: false, ttl: 64u8 })?
+    stack.push_label(MplsLabelEntry { label: 0x54321u32, tc: 0u8, bottom_of_stack: false, ttl: 0u8 })?
+    stack.push_label(MplsLabelEntry { label: LABEL_ENTROPY_INDICATOR, tc: 0u8, bottom_of_stack: false, ttl: 1u8 })?
+    stack.push_label(MplsLabelEntry { label: 1000u32, tc: 6u8, bottom_of_stack: false, ttl: 2u8 })?
+
+    assert stack.labels.len() == 4u64
+    assert !stack.labels[0].bottom_of_stack
+    assert !stack.labels[1].bottom_of_stack
+    assert !stack.labels[2].bottom_of_stack
+    assert stack.labels[3].bottom_of_stack
+
+    let wire: Vec<u8> = encode_mpls_stack(stack)?
+    assert wire.len() == 20u64
+    let dec: MplsStack = decode_mpls_stack(wire.view_of())?
+    assert dec == stack
+    assert mpls_first_nibble(dec.payload.view_of()) == .Some(4u8)
+
+    // LSR swap_label preserves TC, BoS, TTL
+    stack.swap_label(9999u32)?
+    let .Some(swapped) = stack.top_label() else { assert false }
+    assert swapped.label == 9999u32 && swapped.tc == 6u8 && !swapped.bottom_of_stack && swapped.ttl == 2u8
+    assert (try stack.swap_label(LABEL_MAX + 1u32)) == .Err(.FieldOutOfRange)
+
+    // TTL decrement: 2 -> 1 succeeds; 1 -> .TtlExpired without mutating
+    assert stack.decrement_ttl()? == 1u8
+    assert (try stack.decrement_ttl()) == .Err(.TtlExpired)
+    assert stack.labels[0].ttl == 1u8
+
+    // Pop all 4 labels in LIFO wire order
+    let p0: MplsLabelEntry = stack.pop_label()?
+    assert p0.label == 9999u32 && !p0.bottom_of_stack
+    let p1: MplsLabelEntry = stack.pop_label()?
+    assert p1.label == LABEL_ENTROPY_INDICATOR
+    let p2: MplsLabelEntry = stack.pop_label()?
+    assert p2.label == 0x54321u32
+    // Remaining top label TTL == 0 check
+    let p3: MplsLabelEntry = stack.pop_label()?
+    assert p3.label == 2000u32 && p3.bottom_of_stack
+    assert stack.labels.is_empty()
+    assert (try stack.pop_label()) == .Err(.BadLabelStack)
+    assert (try stack.decrement_ttl()) == .Err(.BadLabelStack)
+}
+
+test "mpls stack enforces single BoS, non-empty, and MAX_MPLS_DEPTH = 32" {
+    assert (try encode_mpls_stack(MplsStack { labels: [], payload: [] })) == .Err(.BadLabelStack)
+    // Missing BoS on last entry
+    assert (try encode_mpls_stack(MplsStack {
+        labels: [MplsLabelEntry { label: 16u32, tc: 0u8, bottom_of_stack: false, ttl: 64u8 }],
+        payload: [],
+    })) == .Err(.BadLabelStack)
+    // Duplicate BoS (inner + outer both true)
+    assert (try encode_mpls_stack(MplsStack {
+        labels: [
+            MplsLabelEntry { label: 16u32, tc: 0u8, bottom_of_stack: true, ttl: 64u8 },
+            MplsLabelEntry { label: 17u32, tc: 0u8, bottom_of_stack: true, ttl: 64u8 },
+        ],
+        payload: [],
+    })) == .Err(.BadLabelStack)
+
+    // Exactly MAX_MPLS_DEPTH (32) succeeds; 33rd push fails .BadLabelStack
+    let max_stack: MplsStack = MplsStack { labels: [], payload: [0xaau8] }
+    for i in 0..MAX_MPLS_DEPTH {
+        max_stack.push_label(MplsLabelEntry { label: 100u32 + i.to_u32(), tc: 1u8, bottom_of_stack: false, ttl: 64u8 })?
+    }
+    assert (try max_stack.push_label(MplsLabelEntry { label: 999u32, tc: 0u8, bottom_of_stack: false, ttl: 64u8 }))
+        == .Err(.BadLabelStack)
+    let wire32: Vec<u8> = encode_mpls_stack(max_stack)?
+    assert decode_mpls_stack(wire32.view_of())? == max_stack
+
+    // 33 non-BoS entries on wire -> .BadLabelStack
+    let too_deep: Vec<u8> = Vec.filled(33u64 * 4u64, 0x00u8)
+    assert (try decode_mpls_stack(too_deep.view_of())) == .Err(.BadLabelStack)
+    // Truncated stream with S=0 -> .Truncated
+    assert (try decode_mpls_stack([0x00u8, 0x01u8, 0x00u8, 0x40u8])) == .Err(.Truncated)
+    assert (try decode_mpls_stack(b"")) == .Err(.Truncated)
+}
+
+test "pseudowire control word (RFC 4385) and G-ACh (RFC 5586) codecs" {
+    let cw: PwControlWord = PwControlWord {
+        flags: 0x0au8,
+        frag: 2u8,
+        length: 46u8,
+        seq_num: 0xbeefu16,
+    }
+    let cw_wire: [u8; 4] = encode_pw_control_word(cw)?
+    // byte 0: 0000_1010 = 0x0a; byte 1: 10_101110 = 0xae; bytes 2..4: 0xbe, 0xef
+    assert cw_wire == [0x0au8, 0xaeu8, 0xbeu8, 0xefu8]
+    assert decode_pw_control_word(cw_wire)? == cw
+
+    // Leading nibble check prevents IPv4 (0x4), IPv6 (0x6), and ACH (0x1) collisions
+    assert (try decode_pw_control_word([0x45u8, 0x00u8, 0x00u8, 0x14u8]))
+        == .Err(.BadFirstNibble { got: 4u8 })
+    assert (try decode_pw_control_word([0x60u8, 0x00u8, 0x00u8, 0x00u8]))
+        == .Err(.BadFirstNibble { got: 6u8 })
+    assert (try decode_pw_control_word([0x10u8, 0x00u8, 0x00u8, 0x22u8]))
+        == .Err(.BadFirstNibble { got: 1u8 })
+    assert (try encode_pw_control_word(PwControlWord { flags: 16u8, frag: 0u8, length: 0u8, seq_num: 0u16 }))
+        == .Err(.FieldOutOfRange)
+    assert (try encode_pw_control_word(PwControlWord { flags: 0u8, frag: 4u8, length: 0u8, seq_num: 0u16 }))
+        == .Err(.FieldOutOfRange)
+    assert (try encode_pw_control_word(PwControlWord { flags: 0u8, frag: 0u8, length: 64u8, seq_num: 0u16 }))
+        == .Err(.FieldOutOfRange)
+
+    // RFC 5586 GAL (label 13, S=1) + G-ACh (0001 | ver=0 | rsvd=0 | channel_type=0x0022 BFD)
+    let ach: AssociatedChannelHeader = AssociatedChannelHeader {
+        version: 0u8,
+        reserved: 0u8,
+        channel_type: ACH_CHANNEL_BFD_RAW,
+    }
+    let ach_wire: [u8; 4] = encode_ach(ach)?
+    assert ach_wire == [0x10u8, 0x00u8, 0x00u8, 0x22u8]
+    assert decode_ach(ach_wire)? == ach
+
+    let gal_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_ach_into(ach, mut gal_payload)?
+    gal_payload.push_bytes(b"bfd-oam")
+    let gal_stack: MplsStack = MplsStack {
+        labels: [MplsLabelEntry { label: LABEL_GAL, tc: 7u8, bottom_of_stack: true, ttl: 1u8 }],
+        payload: gal_payload.into_vec(),
+    }
+    let gal_wire: Vec<u8> = encode_mpls_stack(gal_stack)?
+    let dec_gal: MplsStack = decode_mpls_stack(gal_wire.view_of())?
+    assert mpls_first_nibble(dec_gal.payload.view_of()) == .Some(ACH_FIRST_NIBBLE)
+    assert decode_ach(dec_gal.payload.view_of())? == ach
+
+    assert (try decode_ach([0x00u8, 0x00u8, 0x00u8, 0x22u8])) == .Err(.BadFirstNibble { got: 0u8 })
+    assert (try decode_ach([0x12u8, 0x00u8, 0x00u8, 0x22u8])) == .Err(.BadVersion { got: 2u8 })
+    assert (try encode_ach(AssociatedChannelHeader { version: 1u8, reserved: 0u8, channel_type: 0x21u16 }))
+        == .Err(.BadVersion { got: 1u8 })
+}
+
+// --- 3. GRE & NVGRE (RFC 2784 / RFC 2890 / RFC 7637) ---
+
+test "gre plain, checksum, key, sequence, combined RFC 2890 ordering, and tamper detection" {
+    // Plain 4B GRE
+    let plain: GrePacket = GrePacket {
+        header: GreHeader { protocol_type: ETHERTYPE_IPV4 },
+        payload: [0x45u8, 0x00u8, 0x00u8, 0x14u8],
+    }
+    let plain_wire: Vec<u8> = encode_gre(plain)?
+    assert plain_wire.len() == 8u64
+    assert plain_wire[0] == 0x00u8 && plain_wire[1] == 0x00u8
+    assert plain_wire[2] == 0x08u8 && plain_wire[3] == 0x00u8
+    assert decode_gre(plain_wire.view_of())? == plain
+
+    // C + K + S combined (16B header in strict RFC 2890 order + odd-length payload!)
+    let full: GrePacket = GrePacket {
+        header: GreHeader {
+            protocol_type: ETHERTYPE_IPV6,
+            checksum: .Some(0u16),
+            key: .Some(0x1122_3344u32),
+            sequence_number: .Some(0x5566_7788u32),
+        },
+        payload: [0x60u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8],
+    }
+    let full_wire: Vec<u8> = encode_gre(full)?
+    assert full_wire.len() == 21u64
+    // Flags = 0x8000 | 0x2000 | 0x1000 = 0xb000
+    assert full_wire[0] == 0xb0u8 && full_wire[1] == 0x00u8
+    assert full_wire[2] == 0x86u8 && full_wire[3] == 0xddu8
+    // Reserved1 == 0
+    assert full_wire[6] == 0x00u8 && full_wire[7] == 0x00u8
+    // Key at offset 8..12, Sequence Number at offset 12..16
+    assert std.bytes.load_u32_be(full_wire.view_of(), 8u64) == 0x1122_3344u32
+    assert std.bytes.load_u32_be(full_wire.view_of(), 12u64) == 0x5566_7788u32
+    assert verify_rfc1071_checksum(full_wire.view_of())
+
+    let dec_full: GrePacket = decode_gre(full_wire.view_of())?
+    assert dec_full.header.protocol_type == ETHERTYPE_IPV6
+    assert dec_full.header.checksum.is_some()
+    assert dec_full.header.key == .Some(0x1122_3344u32)
+    assert dec_full.header.sequence_number == .Some(0x5566_7788u32)
+    assert dec_full.payload == full.payload
+    // Re-encoding decoded packet yields identical wire bytes
+    assert encode_gre(dec_full)? == full_wire
+
+    // Tamper 1 bit in payload -> decode_gre rejects .BadChecksum, decode_gre_unchecked parses
+    let tampered: Vec<u8> = full_wire.clone()
+    tampered[20] = tampered[20] ^ 0x01u8
+    assert (try decode_gre(tampered.view_of())) == .Err(.BadChecksum)
+    let unchecked: GrePacket = decode_gre_unchecked(tampered.view_of())?
+    assert unchecked.header.key == .Some(0x1122_3344u32)
+    assert unchecked.payload[4] == 0x05u8
+
+    // Unsupported GRE version (e.g. PPTP v1) and reserved0 bits rejected cleanly
+    assert (try decode_gre([0x00u8, 0x01u8, 0x88u8, 0x0bu8])) == .Err(.BadVersion { got: 1u8 })
+    assert (try encode_gre(GrePacket {
+        header: GreHeader { protocol_type: ETHERTYPE_IPV4, version: 1u8 },
+        payload: [],
+    })) == .Err(.BadVersion { got: 1u8 })
+    assert (try decode_gre([0x40u8, 0x00u8, 0x08u8, 0x00u8])) == .Err(.BadFlags { got: 0x4000u16 })
+    assert (try decode_gre([0xb0u8, 0x00u8, 0x08u8, 0x00u8, 0u8, 0u8, 0u8, 0u8])) == .Err(.Truncated)
+}
+
+test "nvgre (RFC 7637) 24-bit VSID + 8-bit FlowID encoding, decoding, and flag invariants" {
+    let key: NvgreKey = NvgreKey.new(0x00ab_cde0u32, 0x7fu8)?
+    assert !key.is_reserved_vsid()
+    assert (NvgreKey.new(0x0000_0005u32, 0u8)?).is_reserved_vsid()
+    assert (NvgreKey.new(NVGRE_VSID_MAX, 0u8)?).is_reserved_vsid()
+    assert (try NvgreKey.new(NVGRE_VSID_MAX + 1u32, 0u8)) == .Err(.FieldOutOfRange)
+
+    let pkt: NvgrePacket = NvgrePacket {
+        key,
+        payload: [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x08u8, 0x00u8],
+    }
+    let wire: Vec<u8> = encode_nvgre(pkt)?
+    assert wire.len() == NVGRE_HEADER_LEN + 14u64
+    // C=0, K=1, S=0 (0x2000), Proto=0x6558 (TEB), Key = 0xabcde07f
+    assert wire[0] == 0x20u8 && wire[1] == 0x00u8
+    assert wire[2] == 0x65u8 && wire[3] == 0x58u8
+    assert wire[4] == 0xabu8 && wire[5] == 0xcdu8 && wire[6] == 0xe0u8 && wire[7] == 0x7fu8
+    assert decode_nvgre(wire.view_of())? == pkt
+
+    // Reject GRE packet with wrong protocol or extra C/S flags
+    let wrong_proto: Vec<u8> = encode_gre(GrePacket {
+        header: GreHeader { protocol_type: ETHERTYPE_IPV4, key: .Some(0x0010_0001u32) },
+        payload: [],
+    })?
+    assert (try decode_nvgre(wrong_proto.view_of())) == .Err(.BadProtocol { got: ETHERTYPE_IPV4 })
+    let with_seq: Vec<u8> = encode_gre(GrePacket {
+        header: GreHeader {
+            protocol_type: ETHERTYPE_TEB,
+            key: .Some(0x0010_0001u32),
+            sequence_number: .Some(1u32),
+        },
+        payload: [],
+    })?
+    assert (try decode_nvgre(with_seq.view_of())) == .Err(.BadFlags { got: 0x3000u16 })
+}
+
+// --- 4. VXLAN & VXLAN-GPE ---
+
+test "vxlan (RFC 7348) and vxlan-gpe wire encoding, flags, and validation" {
+    assert PORT_VXLAN == 4789u16
+    assert PORT_VXLAN_GPE == 4790u16
+
+    let vx: VxlanPacket = VxlanPacket {
+        vni: 0x12_3456u32,
+        payload: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8],
+    }
+    let vx_wire: Vec<u8> = encode_vxlan(vx)?
+    assert vx_wire == [0x08u8, 0u8, 0u8, 0u8, 0x12u8, 0x34u8, 0x56u8, 0u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+    assert decode_vxlan(vx_wire.view_of())? == vx
+
+    // Missing I-bit (0x08) rejected
+    assert (try decode_vxlan([0x00u8, 0u8, 0u8, 0u8, 0x12u8, 0x34u8, 0x56u8, 0u8]))
+        == .Err(.BadFlags { got: 0u16 })
+    assert (try encode_vxlan(VxlanPacket { vni: VNI_MAX + 1u32, payload: [] }))
+        == .Err(.FieldOutOfRange)
+    assert (try decode_vxlan([0x08u8, 0u8, 0u8])) == .Err(.Truncated)
+
+    // VXLAN-GPE with I+P+B+O flags and MPLS next protocol
+    let gpe: VxlanGpePacket = VxlanGpePacket {
+        version: 0u8,
+        vni_present: true,
+        next_protocol_present: true,
+        bum: true,
+        oam: true,
+        next_protocol: .Mpls,
+        vni: 0xfe_dcba,
+        payload: [0x00u8, 0x01u8, 0x01u8, 0x40u8],
+    }
+    let gpe_wire: Vec<u8> = encode_vxlan_gpe(gpe)?
+    // flags = I(0x08) | P(0x04) | B(0x02) | O(0x01) = 0x0f; next_proto = 5 (MPLS)
+    assert gpe_wire[0] == 0x0fu8
+    assert gpe_wire[1] == 0u8 && gpe_wire[2] == 0u8 && gpe_wire[3] == VXLAN_GPE_NEXT_MPLS
+    assert gpe_wire[4] == 0xfeu8 && gpe_wire[5] == 0xdcu8 && gpe_wire[6] == 0xbau8 && gpe_wire[7] == 0u8
+    assert decode_vxlan_gpe(gpe_wire.view_of())? == gpe
+
+    // All standard VXLAN-GPE next-protocol mappings
+    assert VxlanGpeNextProtocol.from_u8(1u8) == .Ipv4
+    assert VxlanGpeNextProtocol.from_u8(2u8) == .Ipv6
+    assert VxlanGpeNextProtocol.from_u8(3u8) == .Ethernet
+    assert VxlanGpeNextProtocol.from_u8(4u8) == .Nsh
+    assert VxlanGpeNextProtocol.from_u8(5u8) == .Mpls
+    assert VxlanGpeNextProtocol.from_u8(99u8) == .Other(99u8)
+
+    // Non-zero VXLAN-GPE version rejected on encode and decode
+    assert (try decode_vxlan_gpe([0x1cu8, 0u8, 0u8, 3u8, 0u8, 0u8, 1u8, 0u8]))
+        == .Err(.BadVersion { got: 1u8 })
+    assert (try encode_vxlan_gpe(VxlanGpePacket {
+        version: 2u8,
+        vni: 1u32,
+        payload: [],
+    })) == .Err(.BadVersion { got: 2u8 })
+
+    // VXLAN-GPE with vni_present=false rejects non-zero VNI and round-trips VNI=0
+    assert (try encode_vxlan_gpe(VxlanGpePacket {
+        vni_present: false,
+        next_protocol_present: false,
+        next_protocol: .Other(0u8),
+        vni: 1u32,
+        payload: [],
+    })) == .Err(.FieldOutOfRange)
+    let no_vni: VxlanGpePacket = VxlanGpePacket {
+        vni_present: false,
+        next_protocol_present: false,
+        next_protocol: .Other(0u8),
+        vni: 0u32,
+        payload: [0x99u8],
+    }
+    assert decode_vxlan_gpe(encode_vxlan_gpe(no_vni)?.view_of())? == no_vni
+}
+
+// --- 5. GENEVE (RFC 8926) ---
+
+test "geneve (RFC 8926) base header, standard/critical TLV options, and invariant enforcement" {
+    assert PORT_GENEVE == 6081u16
+
+    let pkt: GenevePacket = GenevePacket {
+        oam: true,
+        critical_flag: false, // Must be auto-upgraded to true because option 1 is critical!
+        protocol_type: ETHERTYPE_TEB,
+        vni: 0x0a_bcde,
+        options: [
+            GeneveOption {
+                option_class: 0x0102u16,
+                critical: false,
+                option_type: 0x05u8,
+                data: [0x11u8, 0x22u8, 0x33u8, 0x44u8],
+            },
+            GeneveOption {
+                option_class: 0x0108u16,
+                critical: true,
+                option_type: 0x2au8,
+                data: [0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x00u8, 0x01u8],
+            },
+            GeneveOption {
+                option_class: 0xffffu16,
+                critical: false,
+                option_type: 0x7fu8,
+                data: [], // 0-byte option data (4B header only)
+            },
+        ],
+        payload: [0x01u8, 0x02u8, 0x03u8],
+    }
+    assert pkt.has_critical_options()
+    // Option bytes: (4+4) + (4+8) + (4+0) = 24 bytes = 6 words; total header = 8 + 24 = 32 bytes
+    assert pkt.header_len()? == 32u64
+
+    let wire: Vec<u8> = encode_geneve(pkt)?
+    assert wire.len() == 35u64
+    // Byte 0: ver=0 | opt_len=6 -> 0x06
+    // Byte 1: O(0x80) | C(0x40) -> 0xc0
+    assert wire[0] == 0x06u8
+    assert wire[1] == 0xc0u8
+    assert std.bytes.load_u16_be(wire.view_of(), 2u64) == ETHERTYPE_TEB
+    assert wire[4] == 0x0au8 && wire[5] == 0xbcu8 && wire[6] == 0xdeu8 && wire[7] == 0u8
+
+    let dec: GenevePacket = decode_geneve(wire.view_of())?
+    assert dec.critical_flag
+    assert dec.oam
+    assert dec.vni == 0x0a_bcde
+    assert dec.options == pkt.options
+    assert dec.payload == pkt.payload
+
+    // RFC 8926 §3.4 smuggling check: clearing header C bit while a critical option exists MUST fail!
+    let smuggled: Vec<u8> = wire.clone()
+    smuggled[1] = GENEVE_FLAG_OAM
+    assert (try decode_geneve(smuggled.view_of())) == .Err(.MissingCriticalFlag)
+
+    // Unaligned option data, >124B option data, >252B total options, bad option_type, bad version
+    assert (try encode_geneve(GenevePacket {
+        options: [GeneveOption { option_class: 1u16, option_type: 1u8, data: [1u8, 2u8, 3u8] }],
+    })) == .Err(.BadOptionLength)
+    assert (try encode_geneve(GenevePacket {
+        options: [GeneveOption { option_class: 1u16, option_type: 1u8, data: Vec.filled(128u64, 0u8) }],
+    })) == .Err(.BadOptionLength)
+    assert (try encode_geneve(GenevePacket {
+        options: [
+            GeneveOption { option_class: 1u16, option_type: 1u8, data: Vec.filled(124u64, 0u8) },
+            GeneveOption { option_class: 1u16, option_type: 2u8, data: Vec.filled(124u64, 0u8) },
+        ],
+    })) == .Err(.BadOptionLength) // 128 + 128 = 256 > 252
+    assert (try encode_geneve(GenevePacket {
+        options: [GeneveOption { option_class: 1u16, option_type: 0x80u8, data: [] }],
+    })) == .Err(.FieldOutOfRange)
+    assert (try decode_geneve([0x40u8, 0u8, 0x65u8, 0x58u8, 0u8, 0u8, 0u8, 0u8]))
+        == .Err(.BadVersion { got: 1u8 })
+
+    // Option length overrunning opt_len boundary -> .BadOptionLength
+    let overrun: [u8; 12] = [
+        0x01u8, 0x00u8, 0x65u8, 0x58u8, 0u8, 0u8, 1u8, 0u8,
+        0x01u8, 0x02u8, 0x01u8, 0x05u8, // claims 20B of option data in a 4B options block!
+    ]
+    assert (try decode_geneve(overrun)) == .Err(.BadOptionLength)
+}
+
+// --- 6. IP-in-IP / 6in4 / 4in6 / 6in6 & RFC 6040 ECN/DSCP ---
+
+test "ip-in-ip, 6in4, 4in6, and 6in6 encap/decap with checksum and version validation" {
+    let inner_v4: Vec<u8> = make_inner_ipv4(46u8, ECN_ECT0, b"hello-v4")?
+    let inner_v6: Vec<u8> = make_inner_ipv6(34u8, ECN_ECT1, 0x54321u32, b"hello-v6")?
+
+    let out_v4_base: OuterIpv4 = OuterIpv4 {
+        src: std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 1u8]),
+        dst: std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 1u8]),
+        ident: 0x2222u16,
+        dont_fragment: true,
+        ttl: 50u8,
+    }
+    let out_v6_base: OuterIpv6 = OuterIpv6 {
+        src: std.sys.Ipv6Addr.from_octets(sid(0x0001u16, 0x0001u16)),
+        dst: std.sys.Ipv6Addr.from_octets(sid(0x0002u16, 0x0002u16)),
+        flow_label: 0xabcdeu32,
+        hop_limit: 48u8,
+    }
+
+    // 4-in-4 (RFC 2003) with RFC 6040 Normal QoS copy
+    let out44: OuterIpv4 = out_v4_base.with_copied_qos(inner_v4.view_of(), .CopyInner, .Normal)?
+    assert out44.dscp == 46u8 && out44.ecn == ECN_ECT0
+    let pkt44: Vec<u8> = encap_ipv4_in_ipv4(out44, inner_v4.view_of())?
+    assert verify_rfc1071_checksum(pkt44.view_of()[0..20])
+    let dec44: DecapIpv4 = decap_ipv4_in_ipv4(pkt44.view_of())?
+    assert dec44.outer.protocol == IP_PROTO_IPIP
+    assert dec44.outer.dscp == 46u8 && dec44.outer.ecn == ECN_ECT0
+    assert dec44.inner_packet == inner_v4
+
+    // Outer IPv4 checksum tamper rejected
+    let bad_csum: Vec<u8> = pkt44.clone()
+    bad_csum[8] = bad_csum[8] ^ 0x01u8
+    assert (try decap_ipv4_in_ipv4(bad_csum.view_of())) == .Err(.BadChecksum)
+    // Wrong decap function fails .BadProtocol
+    assert (try decap_ipv6_in_ipv4(pkt44.view_of())) == .Err(.BadProtocol { got: 4u16 })
+
+    // 6-in-4 (RFC 4213)
+    let out64: OuterIpv4 = out_v4_base.with_copied_qos(inner_v6.view_of(), .Fixed(10u8), .Compatibility)?
+    assert out64.dscp == 10u8 && out64.ecn == ECN_NOT_ECT
+    let pkt64: Vec<u8> = encap_ipv6_in_ipv4(out64, inner_v6.view_of())?
+    let dec64: DecapIpv4 = decap_ipv6_in_ipv4(pkt64.view_of())?
+    assert dec64.outer.protocol == IP_PROTO_IPV6
+    assert dec64.inner_packet == inner_v6
+
+    // 4-in-6 (RFC 2473)
+    let out46: OuterIpv6 = out_v6_base.with_copied_qos(inner_v4.view_of(), .CopyInner, .Normal)?
+    let pkt46: Vec<u8> = encap_ipv4_in_ipv6(out46, inner_v4.view_of())?
+    let dec46: DecapIpv6 = decap_ipv4_in_ipv6(pkt46.view_of())?
+    assert dec46.outer.next_header == IP_PROTO_IPIP
+    assert dec46.outer.dscp == 46u8 && dec46.outer.ecn == ECN_ECT0
+    assert dec46.inner_packet == inner_v4
+
+    // 6-in-6 (RFC 2473)
+    let out66: OuterIpv6 = out_v6_base.with_copied_qos(inner_v6.view_of(), .CopyInner, .Normal)?
+    let pkt66: Vec<u8> = encap_ipv6_in_ipv6(out66, inner_v6.view_of())?
+    let dec66: DecapIpv6 = decap_ipv6_in_ipv6(pkt66.view_of())?
+    assert dec66.outer.next_header == IP_PROTO_IPV6
+    assert dec66.outer.dscp == 34u8 && dec66.outer.ecn == ECN_ECT1
+    assert dec66.outer.flow_label == 0xabcdeu32
+    assert dec66.inner_packet == inner_v6
+
+    // Mismatched inner IP version rejected on encap
+    assert (try encap_ipv4_in_ipv4(out_v4_base, inner_v6.view_of()))
+        == .Err(.BadIpVersion { expected: 4u8, got: 6u8 })
+    assert (try encap_ipv6_in_ipv6(out_v6_base, inner_v4.view_of()))
+        == .Err(.BadIpVersion { expected: 6u8, got: 4u8 })
+
+    // Smuggled trailing bytes after an inner IPv4 or IPv6 packet rejected on BOTH encap and decap!
+    let smuggled_v4: Vec<u8> = inner_v4.clone()
+    smuggled_v4.push(0xdeu8)
+    smuggled_v4.push(0xadu8)
+    assert (try encap_ipv4_in_ipv4(out44, smuggled_v4.view_of()))
+        == .Err(.TrailingBytes { remaining: 2u64 })
+    assert (try encap_ipv4_in_ipv6(out46, smuggled_v4.view_of()))
+        == .Err(.TrailingBytes { remaining: 2u64 })
+    let wire_smug_44: Vec<u8> = encode_outer_ipv4(
+        OuterIpv4 { protocol: IP_PROTO_IPIP, ..out44 },
+        smuggled_v4.view_of(),
+    )?
+    assert (try decap_ipv4_in_ipv4(wire_smug_44.view_of()))
+        == .Err(.TrailingBytes { remaining: 2u64 })
+    let wire_smug_46: Vec<u8> = encode_outer_ipv6(
+        OuterIpv6 { next_header: IP_PROTO_IPIP, ..out46 },
+        smuggled_v4.view_of(),
+    )?
+    assert (try decap_ipv4_in_ipv6(wire_smug_46.view_of()))
+        == .Err(.TrailingBytes { remaining: 2u64 })
+
+    let smuggled_v6: Vec<u8> = inner_v6.clone()
+    smuggled_v6.push(0xbeu8)
+    smuggled_v6.push(0xefu8)
+    smuggled_v6.push(0x01u8)
+    assert (try encap_ipv6_in_ipv4(out64, smuggled_v6.view_of()))
+        == .Err(.TrailingBytes { remaining: 3u64 })
+    assert (try encap_ipv6_in_ipv6(out66, smuggled_v6.view_of()))
+        == .Err(.TrailingBytes { remaining: 3u64 })
+    let wire_smug_64: Vec<u8> = encode_outer_ipv4(
+        OuterIpv4 { protocol: IP_PROTO_IPV6, ..out64 },
+        smuggled_v6.view_of(),
+    )?
+    assert (try decap_ipv6_in_ipv4(wire_smug_64.view_of()))
+        == .Err(.TrailingBytes { remaining: 3u64 })
+    let wire_smug_66: Vec<u8> = encode_outer_ipv6(
+        OuterIpv6 { next_header: IP_PROTO_IPV6, ..out66 },
+        smuggled_v6.view_of(),
+    )?
+    assert (try decap_ipv6_in_ipv6(wire_smug_66.view_of()))
+        == .Err(.TrailingBytes { remaining: 3u64 })
+
+    // Outer IPv4 with trailing link padding trimmed cleanly by total_len
+    let padded44: Vec<u8> = pkt44.clone()
+    padded44.push(0x00u8)
+    padded44.push(0x00u8)
+    let dec44_pad: DecapIpv4 = decap_ipv4_in_ipv4(padded44.view_of())?
+    assert dec44_pad.inner_packet == inner_v4
+
+    // Outer IPv4 with IHL = 6 (24B header with 4B NOP options) decapsulates cleanly
+    let opt_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total_opt: u16 = (24u64 + inner_v4.len()).to_u16()
+    opt_hdr.push_byte(0x46u8) // ver=4, ihl=6 (24B)
+    opt_hdr.push_byte(0u8)
+    opt_hdr.push_u16_be(total_opt)
+    opt_hdr.push_u16_be(0x1111u16)
+    opt_hdr.push_u16_be(0x4000u16)
+    opt_hdr.push_byte(64u8)
+    opt_hdr.push_byte(IP_PROTO_IPIP)
+    opt_hdr.push_u16_be(0u16)
+    opt_hdr.push_bytes([198u8, 51u8, 100u8, 1u8])
+    opt_hdr.push_bytes([203u8, 0u8, 113u8, 1u8])
+    opt_hdr.push_bytes([1u8, 1u8, 1u8, 0u8]) // 4B IPv4 NOP/EOL options
+    opt_hdr.push_bytes(inner_v4.view_of())
+    let opt_pkt: Vec<u8> = opt_hdr.into_vec()
+    let opt_csum: u16 = rfc1071_checksum(opt_pkt.view_of()[0..24])
+    opt_pkt[10] = (opt_csum >> 8u16).to_u8()
+    opt_pkt[11] = (opt_csum & 0xffu16).to_u8()
+    let dec_opt: DecapIpv4 = decap_ipv4_in_ipv4(opt_pkt.view_of())?
+    assert dec_opt.inner_packet == inner_v4
+
+    // Fragmented outer IPv4 packet (MF bit set) rejected cleanly
+    let frag_pkt: Vec<u8> = pkt44.clone()
+    frag_pkt[6] = 0x20u8 // MF=1
+    frag_pkt[10] = 0u8
+    frag_pkt[11] = 0u8
+    let fcsum: u16 = rfc1071_checksum(frag_pkt.view_of()[0..20])
+    frag_pkt[10] = (fcsum >> 8u16).to_u8()
+    frag_pkt[11] = (fcsum & 0xffu16).to_u8()
+    assert (try decap_ipv4_in_ipv4(frag_pkt.view_of())) == .Err(.BadFlags { got: 0x2000u16 })
+}
+
+test "rfc 6040 ECN decapsulation table and in-place inner IPv4/IPv6 ECN update" {
+    // Inner Not-ECT (00): drops on outer CE, forwards Not-ECT otherwise
+    assert rfc6040_decap_ecn(ECN_NOT_ECT, ECN_NOT_ECT) == .Forward(ECN_NOT_ECT)
+    assert rfc6040_decap_ecn(ECN_ECT0, ECN_NOT_ECT) == .Forward(ECN_NOT_ECT)
+    assert rfc6040_decap_ecn(ECN_ECT1, ECN_NOT_ECT) == .Forward(ECN_NOT_ECT)
+    assert rfc6040_decap_ecn(ECN_CE, ECN_NOT_ECT) == .Drop
+
+    // Inner ECT(0) (10): upgrades to ECT(1) on outer ECT(1), CE on outer CE
+    assert rfc6040_decap_ecn(ECN_NOT_ECT, ECN_ECT0) == .Forward(ECN_ECT0)
+    assert rfc6040_decap_ecn(ECN_ECT0, ECN_ECT0) == .Forward(ECN_ECT0)
+    assert rfc6040_decap_ecn(ECN_ECT1, ECN_ECT0) == .Forward(ECN_ECT1)
+    assert rfc6040_decap_ecn(ECN_CE, ECN_ECT0) == .Forward(ECN_CE)
+
+    // Inner ECT(1) (01): upgrades to CE on outer CE
+    assert rfc6040_decap_ecn(ECN_NOT_ECT, ECN_ECT1) == .Forward(ECN_ECT1)
+    assert rfc6040_decap_ecn(ECN_ECT0, ECN_ECT1) == .Forward(ECN_ECT1)
+    assert rfc6040_decap_ecn(ECN_ECT1, ECN_ECT1) == .Forward(ECN_ECT1)
+    assert rfc6040_decap_ecn(ECN_CE, ECN_ECT1) == .Forward(ECN_CE)
+
+    // Inner CE (11): always remains CE
+    assert rfc6040_decap_ecn(ECN_NOT_ECT, ECN_CE) == .Forward(ECN_CE)
+    assert rfc6040_decap_ecn(ECN_ECT0, ECN_CE) == .Forward(ECN_CE)
+    assert rfc6040_decap_ecn(ECN_ECT1, ECN_CE) == .Forward(ECN_CE)
+    assert rfc6040_decap_ecn(ECN_CE, ECN_CE) == .Forward(ECN_CE)
+
+    // In-place IPv4 ECN update preserves DSCP and keeps IPv4 header checksum valid
+    let v4: Vec<u8> = make_inner_ipv4(26u8, ECN_ECT0, b"data")?
+    apply_ecn_to_inner_packet(mut v4, ECN_CE)?
+    assert extract_dscp_ecn(v4.view_of())? == (26u8, ECN_CE)
+    assert verify_rfc1071_checksum(v4.view_of()[0..20])
+    // Second update (CE -> Not-ECT) and no-op update keep checksum exact
+    apply_ecn_to_inner_packet(mut v4, ECN_NOT_ECT)?
+    assert extract_dscp_ecn(v4.view_of())? == (26u8, ECN_NOT_ECT)
+    assert verify_rfc1071_checksum(v4.view_of()[0..20])
+
+    // Corrupted inner IPv4 header MUST fail .BadChecksum without being repaired or mutated!
+    let corrupt_v4: Vec<u8> = make_inner_ipv4(26u8, ECN_ECT0, b"data")?
+    corrupt_v4[19] = corrupt_v4[19] ^ 0x01u8 // corrupt dst IP byte -> invalid IPv4 header checksum
+    let corrupt_snapshot: Vec<u8> = corrupt_v4.clone()
+    assert (try apply_ecn_to_inner_packet(mut corrupt_v4, ECN_CE)) == .Err(.BadChecksum)
+    assert corrupt_v4 == corrupt_snapshot
+    assert !verify_rfc1071_checksum(corrupt_v4.view_of()[0..20])
+
+    // Corrupted checksum field directly MUST also fail .BadChecksum
+    let bad_csum_v4: Vec<u8> = make_inner_ipv4(10u8, ECN_ECT1, b"data")?
+    bad_csum_v4[10] = bad_csum_v4[10] ^ 0xffu8
+    assert (try apply_ecn_to_inner_packet(mut bad_csum_v4, ECN_CE)) == .Err(.BadChecksum)
+
+    // Valid inner IPv4 header with options (IHL = 6, 24B header) updates ECN cleanly
+    let opt_v4: Vec<u8> = [
+        0x46u8, (18u8 << 2u8) | ECN_ECT0, 0x00u8, 28u8,
+        0x11u8, 0x22u8, 0x40u8, 0x00u8,
+        64u8, 17u8, 0x00u8, 0x00u8,
+        10u8, 0u8, 0u8, 1u8,
+        10u8, 0u8, 0u8, 2u8,
+        1u8, 1u8, 1u8, 0u8,
+        0xdeu8, 0xadu8, 0xbeu8, 0xefu8,
+    ]
+    let oc: u16 = rfc1071_checksum(opt_v4.view_of()[0..24])
+    opt_v4[10] = (oc >> 8u16).to_u8()
+    opt_v4[11] = (oc & 0xffu16).to_u8()
+    apply_ecn_to_inner_packet(mut opt_v4, ECN_CE)?
+    assert extract_dscp_ecn(opt_v4.view_of())? == (18u8, ECN_CE)
+    assert verify_rfc1071_checksum(opt_v4.view_of()[0..24])
+
+    // In-place IPv6 ECN update preserves DSCP and 20-bit flow label
+    let v6: Vec<u8> = make_inner_ipv6(48u8, ECN_ECT0, 0x000f_a5a5u32, b"data")?
+    apply_ecn_to_inner_packet(mut v6, ECN_CE)?
+    assert extract_dscp_ecn(v6.view_of())? == (48u8, ECN_CE)
+    let dec_v6: DecapIpv6 = decode_outer_ipv6(v6.view_of())?
+    assert dec_v6.outer.dscp == 48u8 && dec_v6.outer.ecn == ECN_CE
+    assert dec_v6.outer.flow_label == 0x000f_a5a5u32
+}
+
+// --- 7. SRv6 Segment Routing Header (RFC 8754) ---
+
+test "srv6 srh wire layout, End advance progression, Pad1/PadN/Unknown TLVs, and prefix decode" {
+    assert IPV6_NEXT_HDR_ROUTING == 43u8
+    assert SRH_ROUTING_TYPE == 4u8
+
+    let s0: [u8; 16] = sid(0x0000u16, 0x000au16) // Final egress SID
+    let s1: [u8; 16] = sid(0x0000u16, 0x000bu16) // Transit SID
+    let s2: [u8; 16] = sid(0x0000u16, 0x000cu16) // First hop SID
+
+    let srh: Srh = Srh {
+        next_header: IP_PROTO_IPV6,
+        segments_left: 2u8,
+        flags: 0x00u8,
+        tag: 0x1234u16,
+        segments: [s0, s1, s2],
+        tlvs: [
+            .Unknown { tlv_type: 99u8, data: [0xdeu8, 0xadu8, 0xbeu8] }, // 5B
+            .Pad1, // +1B = 6B
+            .PadN { pad_len: 0u8 }, // +2B = 8B aligned!
+        ],
+    }
+    assert srh.last_entry() == .Some(2u8)
+    assert srh.active_segment() == .Some(s2)
+
+    let wire: Vec<u8> = encode_srh(srh)?
+    // 8B fixed + 48B (3 SIDs) + 8B TLVs = 64B => hdr_ext_len = (64/8) - 1 = 7
+    assert wire.len() == 64u64
+    assert wire[0] == IP_PROTO_IPV6
+    assert wire[1] == 7u8
+    assert wire[2] == SRH_ROUTING_TYPE
+    assert wire[3] == 2u8
+    assert wire[4] == 2u8
+    assert wire[5] == 0u8
+    assert wire[6] == 0x12u8 && wire[7] == 0x34u8
+
+    // Prefix decode with trailing upper-layer payload bytes
+    let with_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    with_payload.push_bytes(wire.view_of())
+    with_payload.push_bytes(b"upper-payload")
+    let (dec, consumed): (Srh, u64) = decode_srh_prefix(with_payload.view_of())?
+    assert consumed == 64u64
+    assert dec == srh
+
+    // RFC 8754 §4.3.1 End behavior progression: S2 -> S1 -> S0 -> .None
+    assert dec.active_segment() == .Some(s2)
+    assert dec.advance() == .Some(s1)
+    assert dec.segments_left == 1u8 && dec.active_segment() == .Some(s1)
+    assert dec.advance() == .Some(s0)
+    assert dec.segments_left == 0u8 && dec.active_segment() == .Some(s0)
+    assert dec.advance() == .None
+    assert dec.segments_left == 0u8
+
+    // pad_tlvs helper aligns arbitrary TLV length to 8-octet boundary
+    let unaligned: Srh = Srh {
+        next_header: 59u8,
+        segments_left: 0u8,
+        segments: [s0],
+        tlvs: [.Unknown { tlv_type: 77u8, data: [0x42u8] }], // 3B -> needs 5B = PadN(3)
+    }
+    assert (try encode_srh(unaligned)) == .Err(.BadSrhTlv)
+    unaligned.pad_tlvs()
+    assert unaligned.tlvs.len() == 2u64
+    assert unaligned.tlvs[1] == .PadN { pad_len: 3u8 }
+    let padded_wire: Vec<u8> = encode_srh(unaligned)?
+    assert decode_srh(padded_wire.view_of())? == unaligned
+}
+
+test "srv6 RFC 8754 section 2.1.2.1 HMAC-SHA-256 sign, verify, D-bit, End-advance invariance, and secret wiping" {
+    let secret: SrhHmacKey = SrhHmacKey.from_str("carrier-srv6-secret-key")?
+    let shown: str = ""
+    std.Show.show(secret, mut shown)
+    assert !shown.contains("carrier-srv6-secret-key")
+    assert shown.contains("<redacted>")
+    let secret_copy: SrhHmacKey = secret.clone_key()
+    assert secret == secret_copy
+
+    let src: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets(sid(0x00ffu16, 0x0001u16))
+    let s0: [u8; 16] = sid(0x0001u16, 0x0001u16)
+    let s1: [u8; 16] = sid(0x0002u16, 0x0002u16)
+    let s2: [u8; 16] = sid(0x0003u16, 0x0003u16)
+
+    let srh: Srh = Srh {
+        next_header: IP_PROTO_IPV6,
+        segments_left: 2u8,
+        flags: 0x00u8,
+        tag: 0x4321u16,
+        segments: [s0, s1, s2],
+        tlvs: [],
+    }
+    let key_id: u32 = 0x1020_3040u32
+    sign_srh_hmac_sha256(mut srh, src, key_id, secret.bytes(), .IncludeTag)?
+
+    // Independent RFC 8754 §2.1.2.1 preimage check
+    let manual: std.bytes.Bytes = std.bytes.Bytes.new()
+    manual.push_bytes(src.octets())
+    manual.push_byte(2u8) // Last Entry
+    manual.push_byte(0u8) // Flags
+    manual.push_u16_be(0x4321u16) // Tag (D = 0)
+    manual.push_u32_be(key_id)
+    manual.push_bytes(s0)
+    manual.push_bytes(s1)
+    manual.push_bytes(s2)
+    let expected_mac: [u8; 32] = std.crypto.hmac_sha256(secret.bytes(), manual.view_of())
+
+    let wire: Vec<u8> = encode_srh(srh)?
+    // 8B fixed + 48B SIDs + 40B HMAC-SHA-256 TLV = 96B (hdr_ext_len = 11)
+    assert wire.len() == 96u64
+    assert wire[56] == SRH_TLV_HMAC && wire[57] == SRH_HMAC_SHA256_TLV_LEN
+
+    let dec: Srh = decode_srh(wire.view_of())?
+    assert dec == srh
+    let .Hmac { d_bit, hmac_key_id, hmac } = dec.tlvs[0] else { assert false }
+    assert !d_bit && hmac_key_id == key_id
+    assert std.crypto.ct_eq(hmac.view_of(), expected_mac)
+    assert verify_srh_hmac_sha256(dec, src, secret.bytes())
+    assert verify_srh_hmac_sha256_with_key_id(dec, src, key_id, secret.bytes())
+    assert !verify_srh_hmac_sha256_with_key_id(dec, src, key_id + 1u32, secret.bytes())
+
+    // Advancing Segments Left along SRv6 path keeps HMAC-SHA-256 valid!
+    assert dec.advance() == .Some(s1)
+    assert verify_srh_hmac_sha256(dec, src, secret.bytes())
+    assert dec.advance() == .Some(s0)
+    assert verify_srh_hmac_sha256(dec, src, secret.bytes())
+
+    // Tampering tag (when D=0), src, flags, segment, or key fails verification
+    let bad_tag: Srh = decode_srh(wire.view_of())?
+    bad_tag.tag = 0x9999u16
+    assert !verify_srh_hmac_sha256(bad_tag, src, secret.bytes())
+
+    let wrong_src: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets(sid(0x00ffu16, 0x0002u16))
+    assert !verify_srh_hmac_sha256(dec, wrong_src, secret.bytes())
+    assert !verify_srh_hmac_sha256(dec, src, b"wrong-key")
+
+    let bad_sid: Srh = decode_srh(wire.view_of())?
+    bad_sid.segments[1][15] = bad_sid.segments[1][15] ^ 0x01u8
+    assert !verify_srh_hmac_sha256(bad_sid, src, secret.bytes())
+
+    // D = 1 (IgnoreTag): re-signing replaces existing HMAC TLV, and modifying Tag STILL verifies!
+    sign_srh_hmac_sha256(mut srh, src, key_id, secret.bytes(), .IgnoreTag)?
+    assert srh.tlvs.len() == 1u64
+    let wire_d1: Vec<u8> = encode_srh(srh)?
+    let dec_d1: Srh = decode_srh(wire_d1.view_of())?
+    assert verify_srh_hmac_sha256(dec_d1, src, secret.bytes())
+    dec_d1.tag = 0xffffu16
+    assert verify_srh_hmac_sha256(dec_d1, src, secret.bytes())
+    assert !verify_srh_hmac_sha256(dec_d1, wrong_src, secret.bytes())
+
+    // Wiping secret clears key material cleanly
+    secret.wipe()
+    assert secret.is_empty() && secret.len() == 0u64
+    assert !verify_srh_hmac_sha256(dec_d1, src, secret.bytes())
+    assert (try SrhHmacKey.new(b"")) == .Err(.BadHmac)
+    assert (try sign_srh_hmac_sha256(mut srh, src, key_id, b"", .IncludeTag)) == .Err(.BadHmac)
+
+    // End-to-end Outer IPv6 (next_header = 43 Routing) + SRH + Inner IPv6 packet composition
+    let inner_v6: Vec<u8> = make_inner_ipv6(12u8, ECN_ECT0, 0x1234u32, b"srv6-inner")?
+    let srh_plus_inner: std.bytes.Bytes = std.bytes.Bytes.new()
+    srh_plus_inner.push_bytes(wire_d1.view_of())
+    srh_plus_inner.push_bytes(inner_v6.view_of())
+    let outer_srv6: Vec<u8> = encode_outer_ipv6(
+        OuterIpv6 {
+            src,
+            dst: std.sys.Ipv6Addr.from_octets(s2),
+            next_header: IPV6_NEXT_HDR_ROUTING,
+            hop_limit: 64u8,
+        },
+        srh_plus_inner.view_of(),
+    )?
+    let dec_outer: DecapIpv6 = decode_outer_ipv6(outer_srv6.view_of())?
+    assert dec_outer.outer.next_header == IPV6_NEXT_HDR_ROUTING
+    let (dec_hdr, srh_len): (Srh, u64) = decode_srh_prefix(dec_outer.inner_packet.view_of())?
+    assert dec_hdr.next_header == IP_PROTO_IPV6
+    assert dec_outer.inner_packet.view_of()[srh_len..dec_outer.inner_packet.len()] == inner_v6.view_of()
+    let srh_shown: str = ""
+    std.Show.show(dec_hdr, mut srh_shown)
+    assert srh_shown.contains("Srh {")
+}
+
+test "srv6 Reduced SRH (RFC 8754 §4.1.1 / RFC 8986 §5.2) round-trip, advance, and HMAC-SHA-256" {
+    let secret: SrhHmacKey = SrhHmacKey.from_str("reduced-srh-secret")?
+    let src: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets(sid(0x00ffu16, 0x0010u16))
+    let s0: [u8; 16] = sid(0x0001u16, 0x000au16) // final SID
+    let s1: [u8; 16] = sid(0x0002u16, 0x000bu16) // second hop SID (first hop SID s2 is in outer IPv6 DA)
+
+    // Reduced SRH: 2 segments in SRH (last_entry = 1), segments_left = 2 == last_entry + 1
+    let reduced: Srh = Srh {
+        next_header: IP_PROTO_IPV6,
+        segments_left: 2u8,
+        flags: 0x00u8,
+        tag: 0x7788u16,
+        segments: [s0, s1],
+        tlvs: [],
+    }
+    assert reduced.last_entry() == .Some(1u8)
+    assert reduced.active_segment() == .None
+
+    let key_id: u32 = 0x55aa_1122u32
+    sign_srh_hmac_sha256(mut reduced, src, key_id, secret.bytes(), .IncludeTag)?
+    assert reduced.wire_len()? == 8u64 + 32u64 + 40u64
+
+    let wire: Vec<u8> = encode_srh(reduced)?
+    assert wire.len() == 80u64
+    assert wire[3] == 2u8 && wire[4] == 1u8 // segments_left == 2, last_entry == 1
+
+    let (dec, consumed): (Srh, u64) = decode_srh_prefix(wire.view_of())?
+    assert consumed == 80u64
+    assert dec == reduced
+    assert dec.active_segment() == .None
+    assert verify_srh_hmac_sha256_with_key_id(dec, src, key_id, secret.bytes())
+
+    // Advance from Reduced SRH (SL=2) -> SL=1 returns segments[last_entry] == s1, HMAC stays valid
+    assert dec.advance() == .Some(s1)
+    assert dec.segments_left == 1u8 && dec.active_segment() == .Some(s1)
+    assert verify_srh_hmac_sha256_with_key_id(dec, src, key_id, secret.bytes())
+
+    // Advance SL=1 -> SL=0 returns s0, HMAC stays valid
+    assert dec.advance() == .Some(s0)
+    assert dec.segments_left == 0u8 && dec.active_segment() == .Some(s0)
+    assert verify_srh_hmac_sha256_with_key_id(dec, src, key_id, secret.bytes())
+
+    // Final advance at SL=0 returns .None
+    assert dec.advance() == .None
+    assert dec.segments_left == 0u8
+
+    // Valid non-SHA-256 RFC 8754 §2.1.2 HMAC TLV lengths {8, 16, 24, 32} all round-trip cleanly
+    let valid_hmac_lens: [u64; 4] = [8u64, 16u64, 24u64, 32u64]
+    for i in 0u64..4u64 {
+        let hlen: u64 = valid_hmac_lens[i]
+        let h_srh: Srh = Srh {
+            next_header: 59u8,
+            segments_left: 1u8, // Reduced SRH with 1 segment (last_entry = 0, SL = 1)
+            segments: [s0],
+            tlvs: [.Hmac { d_bit: false, hmac_key_id: 7u32, hmac: Vec.filled(hlen, 0xa5u8) }],
+        }
+        let h_wire: Vec<u8> = encode_srh(h_srh)?
+        assert decode_srh(h_wire.view_of())? == h_srh
+    }
+
+    // Exceeding Reduced SRH bound (segments_left = 3 > segments.len() = 2) rejected everywhere
+    let too_high: Srh = Srh {
+        next_header: IP_PROTO_IPV6,
+        segments_left: 3u8,
+        segments: [s0, s1],
+        tlvs: [],
+    }
+    assert (try too_high.wire_len()) == .Err(.BadSrh)
+    assert (try encode_srh(too_high)) == .Err(.BadSrh)
+    assert (try compute_srh_hmac_sha256(too_high, src, key_id, secret.bytes(), .IncludeTag))
+        == .Err(.BadSrh)
+    assert too_high.advance() == .None
+    assert too_high.segments_left == 3u8
+
+    secret.wipe()
+}
+
+// --- 8. Adversarial, Malformed & OOM-Amplification Rejection ---
+
+test "adversarial malformed inputs and OOM count amplification fail cleanly without panic" {
+    // SRH: wrong routing type (2 != 4)
+    let bad_rt: Vec<u8> = Vec.filled(24u64, 0u8)
+    bad_rt[1] = 2u8
+    bad_rt[2] = 2u8
+    assert (try decode_srh(bad_rt.view_of())) == .Err(.BadSrh)
+
+    // SRH: OOM probe — claims hdr_ext_len = 255 (2048B) & last_entry = 126 on a 16-byte buffer
+    let oom_srh: [u8; 16] = [
+        41u8, 255u8, 4u8, 0u8, 126u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert (try decode_srh(oom_srh)) == .Err(.Truncated)
+
+    // SRH: 2 * (last_entry + 1) > hdr_ext_len (hdr_ext_len = 2, last_entry = 1 -> 4 > 2)
+    let bad_le: Vec<u8> = Vec.filled(24u64, 0u8)
+    bad_le[1] = 2u8
+    bad_le[2] = 4u8
+    bad_le[4] = 1u8
+    assert (try decode_srh(bad_le.view_of())) == .Err(.BadSrh)
+
+    // SRH: segments_left > last_entry + 1 (exceeds Reduced SRH bound)
+    let bad_sl: Vec<u8> = Vec.filled(24u64, 0u8)
+    bad_sl[1] = 2u8
+    bad_sl[2] = 4u8
+    bad_sl[3] = 2u8
+    bad_sl[4] = 0u8
+    assert (try decode_srh(bad_sl.view_of())) == .Err(.BadSrh)
+
+    // SRH: non-zero byte inside valid-length PadN TLV (Pad1 + PadN{pad_len: 5} = 8B)
+    let bad_padn: Vec<u8> = Vec.filled(32u64, 0u8)
+    bad_padn[1] = 3u8
+    bad_padn[2] = 4u8
+    bad_padn[24] = SRH_TLV_PAD1
+    bad_padn[25] = SRH_TLV_PADN
+    bad_padn[26] = 5u8
+    bad_padn[29] = 0x01u8 // non-zero pad byte!
+    assert (try decode_srh(bad_padn.view_of())) == .Err(.BadSrhTlv)
+
+    // SRH: all-zero PadN with pad_len = 6 (> 5, RFC 8754 §2.1.1.2) rejected on encode AND decode
+    let over_padn: Vec<u8> = Vec.filled(32u64, 0u8)
+    over_padn[1] = 3u8
+    over_padn[2] = 4u8
+    over_padn[24] = SRH_TLV_PADN
+    over_padn[25] = 6u8
+    assert (try decode_srh(over_padn.view_of())) == .Err(.BadSrhTlv)
+    assert (try encode_srh(Srh {
+        next_header: 59u8,
+        segments_left: 0u8,
+        segments: [sid(0u16, 1u16)],
+        tlvs: [.PadN { pad_len: 6u8 }],
+    })) == .Err(.BadSrhTlv)
+
+    // SRH: HMAC TLV too short (len = 4 < 6)
+    let short_hmac: Vec<u8> = Vec.filled(32u64, 0u8)
+    short_hmac[1] = 3u8
+    short_hmac[2] = 4u8
+    short_hmac[24] = SRH_TLV_HMAC
+    short_hmac[25] = 4u8
+    short_hmac[30] = SRH_TLV_PADN
+    short_hmac[31] = 0u8
+    assert (try decode_srh(short_hmac.view_of())) == .Err(.BadSrhTlv)
+
+    // SRH: invalid RFC 8754 §2.1.2 HMAC field lengths (0B, 12B, 40B) rejected on encode & decode
+    // 0-byte HMAC (tlv_len = 6, total TLV = 8B)
+    let zero_hmac_wire: Vec<u8> = Vec.filled(32u64, 0u8)
+    zero_hmac_wire[1] = 3u8
+    zero_hmac_wire[2] = 4u8
+    zero_hmac_wire[24] = SRH_TLV_HMAC
+    zero_hmac_wire[25] = 6u8
+    assert (try decode_srh(zero_hmac_wire.view_of())) == .Err(.BadSrhTlv)
+    assert (try encode_srh(Srh {
+        next_header: 59u8,
+        segments_left: 0u8,
+        segments: [sid(0u16, 1u16)],
+        tlvs: [.Hmac { d_bit: false, hmac_key_id: 1u32, hmac: [] }],
+    })) == .Err(.BadSrhTlv)
+
+    // 12-byte HMAC (tlv_len = 18, total TLV = 20B + 4B PadN{2} = 24B aligned)
+    let hmac12_wire: Vec<u8> = Vec.filled(48u64, 0u8)
+    hmac12_wire[1] = 5u8
+    hmac12_wire[2] = 4u8
+    hmac12_wire[24] = SRH_TLV_HMAC
+    hmac12_wire[25] = 18u8
+    hmac12_wire[44] = SRH_TLV_PADN
+    hmac12_wire[45] = 2u8
+    assert (try decode_srh(hmac12_wire.view_of())) == .Err(.BadSrhTlv)
+    assert (try encode_srh(Srh {
+        next_header: 59u8,
+        segments_left: 0u8,
+        segments: [sid(0u16, 1u16)],
+        tlvs: [
+            .Hmac { d_bit: false, hmac_key_id: 1u32, hmac: Vec.filled(12u64, 0u8) },
+            .PadN { pad_len: 2u8 },
+        ],
+    })) == .Err(.BadSrhTlv)
+
+    // 40-byte HMAC (tlv_len = 46, total TLV = 48B)
+    let hmac40_wire: Vec<u8> = Vec.filled(72u64, 0u8)
+    hmac40_wire[1] = 8u8
+    hmac40_wire[2] = 4u8
+    hmac40_wire[24] = SRH_TLV_HMAC
+    hmac40_wire[25] = 46u8
+    assert (try decode_srh(hmac40_wire.view_of())) == .Err(.BadSrhTlv)
+    assert (try encode_srh(Srh {
+        next_header: 59u8,
+        segments_left: 0u8,
+        segments: [sid(0u16, 1u16)],
+        tlvs: [.Hmac { d_bit: false, hmac_key_id: 1u32, hmac: Vec.filled(40u64, 0u8) }],
+    })) == .Err(.BadSrhTlv)
+
+    // SRH: duplicate valid HMAC TLVs (two 16B TLVs with 8B HMAC each) rejected on encode & decode
+    let dup_hmac: Vec<u8> = Vec.filled(56u64, 0u8)
+    dup_hmac[1] = 6u8 // 56B total: 8B fixed + 16B 1 SID + 32B TLVs (two valid 16B 8B-HMAC TLVs)
+    dup_hmac[2] = 4u8
+    dup_hmac[24] = SRH_TLV_HMAC
+    dup_hmac[25] = 14u8
+    dup_hmac[40] = SRH_TLV_HMAC
+    dup_hmac[41] = 14u8
+    assert (try decode_srh(dup_hmac.view_of())) == .Err(.BadSrhTlv)
+    assert (try encode_srh(Srh {
+        next_header: 59u8,
+        segments_left: 0u8,
+        segments: [sid(0u16, 1u16)],
+        tlvs: [
+            .Hmac { d_bit: false, hmac_key_id: 1u32, hmac: Vec.filled(32u64, 0x11u8) },
+            .Hmac { d_bit: false, hmac_key_id: 2u32, hmac: Vec.filled(32u64, 0x22u8) },
+        ],
+    })) == .Err(.BadSrhTlv)
+
+    // GENEVE: OOM probe — claims opt_len = 63 (252B) on 12B buffer
+    let oom_geneve: [u8; 12] = [0x3fu8, 0u8, 0x65u8, 0x58u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try decode_geneve(oom_geneve)) == .Err(.Truncated)
+
+    // IPv4/IPv6 OOM probes — huge total_len / payload_len on short buffers
+    let short_v4: Vec<u8> = Vec.filled(20u64, 0u8)
+    short_v4[0] = 0x45u8
+    short_v4[2] = 0xffu8
+    short_v4[3] = 0xffu8
+    assert (try decap_ipv4_in_ipv4(short_v4.view_of())) == .Err(.Truncated)
+
+    let short_v6: Vec<u8> = Vec.filled(40u64, 0u8)
+    short_v6[0] = 0x60u8
+    short_v6[4] = 0xffu8
+    short_v6[5] = 0xffu8
+    short_v6[6] = IP_PROTO_IPV6
+    assert (try decap_ipv6_in_ipv6(short_v6.view_of())) == .Err(.Truncated)
+}
+
+// --- 9. Property-Based Round-Trip Tests ---
+
+test "property: randomized MPLS stacks, GRE/NVGRE, VXLAN/GENEVE, IP-in-IP, and SRv6 SRH round-trip" (
+    _seed: u64,
+    mut random: std.Tape,
+) {
+    // 1. MPLS stack (1..=8 labels) + payload
+    let depth: u64 = 1u64 + random.pick(8u64)
+    let mpls: MplsStack = MplsStack { labels: [], payload: [] }
+    for _ in 0..depth {
+        let lbl: u32 = random.pick(LABEL_MAX.to_u64() + 1u64).to_u32()
+        let tc: u8 = random.pick(8u64).to_u8()
+        let ttl: u8 = random.pick(256u64).to_u8()
+        mpls.push_label(MplsLabelEntry { label: lbl, tc, bottom_of_stack: false, ttl })?
+    }
+    let mlen: u64 = random.pick(32u64)
+    for _ in 0..mlen { mpls.payload.push(random.pick(256u64).to_u8()) }
+    let mpls_wire: Vec<u8> = encode_mpls_stack(mpls)?
+    assert decode_mpls_stack(mpls_wire.view_of())? == mpls
+
+    // 2. GRE (random C, K, S flags + random payload)
+    let use_c: bool = random.pick(2u64) == 1u64
+    let use_k: bool = random.pick(2u64) == 1u64
+    let use_s: bool = random.pick(2u64) == 1u64
+    let gre_payload_len: u64 = random.pick(48u64)
+    let gre_payload: Vec<u8> = Vec.with_capacity(gre_payload_len)
+    for _ in 0..gre_payload_len { gre_payload.push(random.pick(256u64).to_u8()) }
+    let gre: GrePacket = GrePacket {
+        header: GreHeader {
+            protocol_type: random.pick(65_536u64).to_u16(),
+            checksum: if use_c { .Some(0u16) } else { .None },
+            key: if use_k { .Some(random.pick(0x1_0000_0000u64).to_u32()) } else { .None },
+            sequence_number: if use_s { .Some(random.pick(0x1_0000_0000u64).to_u32()) } else { .None },
+        },
+        payload: move gre_payload,
+    }
+    let gre_wire: Vec<u8> = encode_gre(gre)?
+    let gre_dec: GrePacket = decode_gre(gre_wire.view_of())?
+    assert gre_dec.header.protocol_type == gre.header.protocol_type
+    assert gre_dec.header.key == gre.header.key
+    assert gre_dec.header.sequence_number == gre.header.sequence_number
+    assert gre_dec.header.checksum.is_some() == use_c
+    assert gre_dec.payload == gre.payload
+
+    // 3. VXLAN, VXLAN-GPE, NVGRE & GENEVE (0..=4 random options)
+    let vni: u32 = random.pick(VNI_MAX.to_u64() + 1u64).to_u32()
+    let vx: VxlanPacket = VxlanPacket { vni, payload: gre.payload.clone() }
+    assert decode_vxlan(encode_vxlan(vx)?.view_of())? == vx
+
+    let nv: NvgrePacket = NvgrePacket {
+        key: NvgreKey.new(vni, random.pick(256u64).to_u8())?,
+        payload: gre.payload.clone(),
+    }
+    assert decode_nvgre(encode_nvgre(nv)?.view_of())? == nv
+
+    let gpe: VxlanGpePacket = VxlanGpePacket {
+        vni_present: true,
+        next_protocol_present: true,
+        bum: random.pick(2u64) == 1u64,
+        oam: random.pick(2u64) == 1u64,
+        next_protocol: VxlanGpeNextProtocol.from_u8((1u64 + random.pick(5u64)).to_u8()),
+        vni,
+        payload: gre.payload.clone(),
+    }
+    assert decode_vxlan_gpe(encode_vxlan_gpe(gpe)?.view_of())? == gpe
+
+    let pw: PwControlWord = PwControlWord {
+        flags: random.pick(16u64).to_u8(),
+        frag: random.pick(4u64).to_u8(),
+        length: random.pick(64u64).to_u8(),
+        seq_num: random.pick(65_536u64).to_u16(),
+    }
+    assert decode_pw_control_word(encode_pw_control_word(pw)?)? == pw
+
+    let ach: AssociatedChannelHeader = AssociatedChannelHeader {
+        version: 0u8,
+        reserved: random.pick(256u64).to_u8(),
+        channel_type: random.pick(65_536u64).to_u16(),
+    }
+    assert decode_ach(encode_ach(ach)?)? == ach
+
+    let inner4: Vec<u8> = make_inner_ipv4(random.pick(64u64).to_u8(), random.pick(4u64).to_u8(), gre.payload.view_of())?
+    let out4: OuterIpv4 = OuterIpv4 {
+        src: std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 1u8]),
+        dst: std.sys.Ipv4Addr.from_octets([192u8, 0u8, 2u8, 2u8]),
+        ident: random.pick(65_536u64).to_u16(),
+        ttl: 64u8,
+    }
+    assert decap_ipv4_in_ipv4(encap_ipv4_in_ipv4(out4, inner4.view_of())?.view_of())?.inner_packet == inner4
+
+    let opt_count: u64 = random.pick(5u64)
+    let opts: Vec<GeneveOption> = Vec.with_capacity(opt_count)
+    let any_crit: bool = false
+    for _ in 0..opt_count {
+        let crit: bool = random.pick(2u64) == 1u64
+        if crit { any_crit = true }
+        let words: u64 = random.pick(5u64) // 0..=16 bytes
+        let d: Vec<u8> = Vec.with_capacity(words * 4u64)
+        for _ in 0..(words * 4u64) { d.push(random.pick(256u64).to_u8()) }
+        opts.push(GeneveOption {
+            option_class: random.pick(65_536u64).to_u16(),
+            critical: crit,
+            option_type: random.pick(128u64).to_u8(),
+            data: move d,
+        })
+    }
+    let gen: GenevePacket = GenevePacket {
+        oam: random.pick(2u64) == 1u64,
+        critical_flag: any_crit,
+        protocol_type: ETHERTYPE_TEB,
+        vni,
+        options: move opts,
+        payload: gre.payload.clone(),
+    }
+    assert decode_geneve(encode_geneve(gen)?.view_of())? == gen
+
+    // 4. SRv6 SRH (1..=6 SIDs, including Reduced SRH SL == seg_count) + RFC 8754 HMAC-SHA-256
+    let seg_count: u64 = 1u64 + random.pick(6u64)
+    let segs: Vec<[u8; 16]> = Vec.with_capacity(seg_count)
+    for _ in 0..seg_count {
+        segs.push(sid(random.pick(65_536u64).to_u16(), random.pick(65_536u64).to_u16()))
+    }
+    let sl: u8 = random.pick(seg_count + 1u64).to_u8()
+    let srh: Srh = Srh {
+        next_header: IP_PROTO_IPV6,
+        segments_left: sl,
+        flags: random.pick(256u64).to_u8(),
+        tag: random.pick(65_536u64).to_u16(),
+        segments: move segs,
+        tlvs: [],
+    }
+    let src6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets(sid(0x2001u16, random.pick(65_536u64).to_u16()))
+    let mode: SrhHmacTagMode = if random.pick(2u64) == 0u64 { .IncludeTag } else { .IgnoreTag }
+    let key_id: u32 = random.pick(0x1_0000_0000u64).to_u32()
+    sign_srh_hmac_sha256(mut srh, src6, key_id, b"prop-test-srh-key", mode)?
+    let srh_wire: Vec<u8> = encode_srh(srh)?
+    let srh_dec: Srh = decode_srh(srh_wire.view_of())?
+    assert srh_dec == srh
+    assert verify_srh_hmac_sha256_with_key_id(srh_dec, src6, key_id, b"prop-test-srh-key")
+}

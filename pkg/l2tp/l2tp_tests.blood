@@ -1,0 +1,1632 @@
+/// Comprehensive test suite for `net.l2tp` covering L2TPv2/v3 wire codecs, all AVPs, RFC 2661
+/// §4.3 AVP hiding KATs, §5.1.1 Challenge auth KATs, sans-I/O tunnel/session FSMs, live loopback
+/// UDP transport, adversarial inputs, and property round-trips.
+namespace net.l2tp
+
+priv fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    let limit: u64 = hay.len() - needle.len()
+    for i in 0..(limit + 1u64) {
+        if std.bytes.eq(hay[i..i + needle.len()], needle) { return true }
+    }
+    false
+}
+
+// --- 1. L2TPv2 Control, ZLB, Data Codecs & UDP Version Demux ---
+
+test "l2tpv2 control, ZLB ACK, and data packet wire codecs" {
+    // ZLB ACK: exact 12-byte wire layout (flags = 0xC802, len = 12)
+    let zlb: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 0x1234u16,
+        session_id: 0x0000u16,
+        ns: 0x0007u16,
+        nr: 0x0009u16,
+        avps: [],
+    }
+    assert zlb.is_zlb()
+    let zlb_wire: Vec<u8> = encode_v2_control(zlb)?
+    assert zlb_wire.len() == 12u64
+    assert std.bytes.eq(zlb_wire.view_of(), [
+        0xc8u8, 0x02u8, 0x00u8, 0x0cu8,
+        0x12u8, 0x34u8, 0x00u8, 0x00u8,
+        0x00u8, 0x07u8, 0x00u8, 0x09u8,
+    ])
+    assert peek_udp_version(zlb_wire.view_of())? == VERSION_2
+    let zlb_dec: V2Packet = decode_v2_packet(zlb_wire.view_of())?
+    assert zlb_dec == V2Packet.Control(zlb)
+
+    // Minimal 6-byte L2TPv2 Data packet (L=0, S=0, O=0, P=0)
+    let dmin: V2DataPacket = V2DataPacket {
+        include_length: false,
+        priority: false,
+        tunnel_id: 42u16,
+        session_id: 99u16,
+        sequence: .None,
+        offset_pad: .None,
+        payload: [0xffu8, 0x03u8, 0x00u8, 0x21u8, 0x45u8, 0x00u8],
+    }
+    let dmin_wire: Vec<u8> = encode_v2_packet(.Data(dmin.clone()))?
+    assert dmin_wire.len() == 12u64
+    assert dmin_wire[0u64] == 0x00u8 && dmin_wire[1u64] == 0x02u8
+    assert decode_v2_packet(dmin_wire.view_of())? == V2Packet.Data(dmin)
+
+    // Full L2TPv2 Data packet with L=1, S=1, O=1, P=1 and 4-byte offset pad
+    let dfull: V2DataPacket = V2DataPacket {
+        include_length: true,
+        priority: true,
+        tunnel_id: 0x00abu16,
+        session_id: 0x00cdu16,
+        sequence: .Some(SequencePair { ns: 100u16, nr: 200u16 }),
+        offset_pad: .Some([0x11u8, 0x22u8, 0x33u8, 0x44u8]),
+        payload: [0xffu8, 0x03u8, 0xc0u8, 0x21u8, 0x01u8, 0x01u8],
+    }
+    let dfull_wire: Vec<u8> = encode_v2_data(dfull)?
+    // 2(flags) + 2(len) + 2(tid) + 2(sid) + 4(ns/nr) + 2(off_size) + 4(off_pad) + 6(payload) = 24
+    assert dfull_wire.len() == 24u64
+    assert std.bytes.load_u16_be(dfull_wire.view_of(), 0u64) == 0x4b02u16
+    assert std.bytes.load_u16_be(dfull_wire.view_of(), 2u64) == 24u16
+    assert decode_v2_data(dfull_wire.view_of())? == dfull
+
+    // Data packet with O=1 and 0-byte offset pad
+    let dzero_off: V2DataPacket = V2DataPacket {
+        include_length: false,
+        priority: false,
+        tunnel_id: 1u16,
+        session_id: 2u16,
+        sequence: .None,
+        offset_pad: .Some([]),
+        payload: [0x21u8, 0x45u8],
+    }
+    let dzero_wire: Vec<u8> = encode_v2_data(dzero_off)?
+    assert decode_v2_data(dzero_wire.view_of())? == dzero_off
+}
+
+// --- 2. L2TPv3 Over UDP (RFC 3931 §4.1.2) & Over IP Protocol 115 (RFC 3931 §4.1.1) ---
+
+test "l2tpv3 UDP and IP protocol 115 control and data wire codecs" {
+    let ctrl: V3ControlPacket = V3ControlPacket {
+        control_conn_id: 0x1122_3344u32,
+        ns: 12u16,
+        nr: 34u16,
+        avps: [
+            .MessageType(.Sccrq),
+            .RouterId(0xc0a8_0101u32),
+            .AssignedControlConnectionId(0x5566_7788u32),
+            .PseudowireCapabilities([PW_TYPE_ETHERNET_VLAN, PW_TYPE_ETHERNET, PW_TYPE_PPP, PW_TYPE_IP]),
+            .LocalSessionId(0x0000_1001u32),
+            .RemoteSessionId(0x0000_2002u32),
+            .AssignedCookie([0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]),
+            .RemoteEndId(std.bytes.of_str("eth0/1.100")),
+            .PseudowireType(PW_TYPE_ETHERNET),
+            .L2SpecificSublayer(L2SS_DEFAULT),
+            .DataSequencing(DATA_SEQ_ALL),
+            .CircuitStatus(CIRCUIT_STATUS_ACTIVE | CIRCUIT_STATUS_NEW),
+            .PreferredLanguage("en-US"),
+            .ControlMessageAuthNonce([0x99u8; 16].to_vec()),
+            .ExtendedVendorId { vendor_id: 0x0000_0009u32, attr_type: 101u16, value: [0x01u8, 0x02u8] },
+            .MessageDigest([0xaau8; 16].to_vec()),
+            .TxConnectSpeed64(10_000_000_000u64),
+            .RxConnectSpeed64(10_000_000_000u64),
+        ],
+    }
+
+    // L2TPv3 over UDP Control (12-byte header starting with 0xC803)
+    let udp_ctrl_wire: Vec<u8> = encode_v3_udp_packet(.Control(ctrl.clone()))?
+    assert peek_udp_version(udp_ctrl_wire.view_of())? == VERSION_3
+    assert std.bytes.load_u16_be(udp_ctrl_wire.view_of(), 0u64) == 0xc803u16
+    assert std.bytes.load_u16_be(udp_ctrl_wire.view_of(), 2u64).to_u64() == udp_ctrl_wire.len()
+    assert std.bytes.load_u32_be(udp_ctrl_wire.view_of(), 4u64) == 0x1122_3344u32
+    let udp_ctrl_dec: V3Packet = decode_v3_udp_packet(udp_ctrl_wire.view_of(), V3SessionFormat {})?
+    assert udp_ctrl_dec == V3Packet.Control(ctrl.clone())
+
+    // L2TPv3 explicit ACK control message (MessageType = 20) over IP protocol 115
+    let ack_ctrl: V3ControlPacket = V3ControlPacket {
+        control_conn_id: 0x0bad_f00du32,
+        ns: 5u16,
+        nr: 6u16,
+        avps: [.MessageType(.Ack)],
+    }
+    let ip_ctrl_wire: Vec<u8> = encode_v3_ip_packet(.Control(ack_ctrl.clone()))?
+    // Leading 4 zero bytes (Session ID = 0) + 12B control header + 8B MessageType AVP = 24 bytes!
+    assert ip_ctrl_wire.len() == 24u64
+    assert std.bytes.load_u32_be(ip_ctrl_wire.view_of(), 0u64) == 0u32
+    assert std.bytes.load_u16_be(ip_ctrl_wire.view_of(), 4u64) == 0xc803u16
+    // RFC 3931 §4.1.1.2: Length does NOT include the 4 leading zero bytes! (24 - 4 = 20)
+    assert std.bytes.load_u16_be(ip_ctrl_wire.view_of(), 6u64) == 20u16
+    let ip_ctrl_dec: V3Packet = decode_v3_ip_packet(ip_ctrl_wire.view_of(), V3SessionFormat {})?
+    assert ip_ctrl_dec == V3Packet.Control(ack_ctrl)
+
+    // L2TPv3 Default L2-Specific Sublayer helper (RFC 3931 §4.6)
+    let l2ss: DefaultL2Sublayer = DefaultL2Sublayer { sequenced: true, sequence_number: 0x0012_3456u32 }
+    let l2ss_word: u32 = l2ss.to_u32()
+    assert l2ss_word == 0x4012_3456u32
+    assert DefaultL2Sublayer.from_u32(l2ss_word) == l2ss
+    let l2ss_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    l2ss_bytes.push_u32_be(l2ss_word)
+
+    // L2TPv3 Data with 8-byte cookie + 4-byte Default L2SS over BOTH UDP and IP
+    let data_pkt: V3DataPacket = V3DataPacket {
+        session_id: 0x0001_0002u32,
+        cookie: [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8],
+        l2_sublayer: l2ss_bytes.into_vec(),
+        payload: [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x08u8, 0x00u8],
+    }
+    let fmt: V3SessionFormat = V3SessionFormat { cookie_len: 8u64, l2_sublayer_len: 4u64 }
+
+    let udp_data_wire: Vec<u8> = encode_v3_udp_packet(.Data(data_pkt.clone()))?
+    // 2(flags=0x0003) + 2(rsvd=0) + 4(sid) + 8(cookie) + 4(l2ss) + 8(payload) = 28
+    assert udp_data_wire.len() == 28u64
+    assert std.bytes.load_u16_be(udp_data_wire.view_of(), 0u64) == 0x0003u16
+    assert std.bytes.load_u16_be(udp_data_wire.view_of(), 2u64) == 0x0000u16
+    assert std.bytes.load_u32_be(udp_data_wire.view_of(), 4u64) == 0x0001_0002u32
+    assert decode_v3_udp_packet(udp_data_wire.view_of(), fmt)? == V3Packet.Data(data_pkt.clone())
+
+    let ip_data_wire: Vec<u8> = encode_v3_ip_packet(.Data(data_pkt.clone()))?
+    // 4(sid) + 8(cookie) + 4(l2ss) + 8(payload) = 24
+    assert ip_data_wire.len() == 24u64
+    assert std.bytes.load_u32_be(ip_data_wire.view_of(), 0u64) == 0x0001_0002u32
+    assert decode_v3_ip_packet(ip_data_wire.view_of(), fmt)? == V3Packet.Data(data_pkt)
+
+    // 4-byte cookie & 0-byte cookie cases
+    let d4: V3DataPacket = V3DataPacket {
+        session_id: 99u32,
+        cookie: [1u8, 2u8, 3u8, 4u8],
+        l2_sublayer: [],
+        payload: b"ip-pw-frame".to_vec(),
+    }
+    let w4: Vec<u8> = encode_v3_ip_data(d4)?
+    assert decode_v3_ip_packet(w4.view_of(), V3SessionFormat { cookie_len: 4u64, l2_sublayer_len: 0u64 })? == V3Packet.Data(d4)
+}
+
+// --- 3. Complete RFC 2661 §4.4 & RFC 3931 §5.4 AVP Coverage ---
+
+test "all RFC 2661 and RFC 3931 AVPs and ControlMessageType values round-trip" {
+    let all_types: [ControlMessageType; 19] = [
+        .Sccrq, .Sccrp, .Scccn, .StopCcn, .Hello,
+        .Ocrq, .Ocrp, .Occn, .Icrq, .Icrp, .Iccn,
+        .Cdn, .Wen, .Sli, .Fsrq, .Fsrp, .Fscn, .Ack, .Unknown(255u16),
+    ]
+    for i in 0..19u64 {
+        let m: ControlMessageType = all_types[i]
+        assert ControlMessageType.from_u16(m.to_u16()) == m
+    }
+
+    let avps: Vec<Avp> = [
+        .MessageType(.Iccn),
+        .ResultCode { result_code: STOP_RESULT_GENERAL_REQUEST, error_code: 0u16, error_msg: "" },
+        .ResultCode { result_code: STOP_RESULT_GENERAL_ERROR, error_code: ERR_CODE_UNKNOWN_MANDATORY_AVP, error_msg: "unknown AVP" },
+        .ProtocolVersion { version: 1u8, revision: 0u8 },
+        .FramingCapabilities(FRAMING_SYNC | FRAMING_ASYNC),
+        .BearerCapabilities(BEARER_DIGITAL | BEARER_ANALOG),
+        .TieBreaker([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]),
+        .FirmwareRevision(0x0203u16),
+        .HostName("lac-01.isp.example"),
+        .VendorName("blood-net"),
+        .AssignedTunnelId(1001u16),
+        .ReceiveWindowSize(8u16),
+        .Challenge([0x0au8, 0x0bu8, 0x0cu8, 0x0du8]),
+        .Q931CauseCode { cause_code: 16u16, cause_msg: 0x45u8, advisory_msg: "normal clearing" },
+        .ChallengeResponse([0xeeu8; 16]),
+        .AssignedSessionId(2002u16),
+        .CallSerialNumber(42_000u32),
+        .MinimumBps(64_000u32),
+        .MaximumBps(1_000_000_000u32),
+        .BearerType(BEARER_DIGITAL),
+        .FramingType(FRAMING_SYNC),
+        .CalledNumber("isp-bng-01"),
+        .CallingNumber("+15550199"),
+        .SubAddress("vlan-400"),
+        .TxConnectSpeed(100_000_000u32),
+        .PhysicalChannelId(7u32),
+        .InitialReceivedLcpConfreq([0x01u8, 0x01u8, 0x00u8, 0x04u8]),
+        .LastSentLcpConfreq([0x01u8, 0x02u8, 0x00u8, 0x04u8]),
+        .LastReceivedLcpConfreq([0x01u8, 0x03u8, 0x00u8, 0x04u8]),
+        .ProxyAuthenType(PROXY_AUTH_PPP_CHAP),
+        .ProxyAuthenName("alice@isp.example"),
+        .ProxyAuthenChallenge([0x11u8, 0x22u8, 0x33u8, 0x44u8]),
+        .ProxyAuthenId(0x007fu16),
+        .ProxyAuthenResponse([0x55u8; 16].to_vec()),
+        .CallErrors {
+            crc_errors: 1u32,
+            framing_errors: 2u32,
+            hardware_overruns: 3u32,
+            buffer_overruns: 4u32,
+            timeout_errors: 5u32,
+            alignment_errors: 6u32,
+        },
+        .Accm { send_accm: 0x0000_0000u32, recv_accm: 0xFFFF_FFFFu32 },
+        .RandomVector([0xaau8, 0xbbu8, 0xccu8, 0xddu8]),
+        .PrivateGroupId(std.bytes.of_str("vrf-enterprise-a")),
+        .RxConnectSpeed(50_000_000u32),
+        .SequencingRequired,
+        .Raw { mandatory: false, hidden: false, vendor_id: 9u16, attr_type: 110u16, value: [0xdeu8, 0xadu8] },
+        .Raw { mandatory: true, hidden: false, vendor_id: 0u16, attr_type: 999u16, value: [0x42u8] },
+    ]
+    let wire: Vec<u8> = encode_avps(avps.view_of())?
+    let dec: Vec<Avp> = decode_avps(wire.view_of())?
+    assert dec == avps
+    assert find_unsupported_mandatory_avp(dec.view_of()) == .Some((0u16, 999u16))
+}
+
+// --- 4. RFC 2661 §4.3 Multi-Block AVP Hiding & §5.1.1 Challenge Auth KATs ---
+
+test "RFC 2661 §4.3 multi-block AVP hiding and §5.1.1 challenge auth independent KATs" {
+    let secret: SharedSecret = SharedSecret.from_str("l2tp-isp-secret")?
+    let secret_dup: SharedSecret = SharedSecret.new(b"l2tp-isp-secret")?
+    assert secret == secret_dup
+
+    // Redacted Show must NEVER leak secret plaintext!
+    let shown: str = std.text.show(secret)
+    let shown_bytes: [u8] = shown
+    assert bytes_contains(shown_bytes, b"<redacted>")
+    assert !bytes_contains(shown_bytes, b"l2tp-isp-secret")
+
+    // 1. RFC 2661 §5.1.1 Challenge Response KAT (verified with Python hashlib.md5)
+    let challenge: [u8; 16] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8, 0x10u8,
+    ]
+    let want_sccrp: [u8; 16] = [
+        0x07u8, 0x50u8, 0x70u8, 0xb6u8, 0x5eu8, 0x67u8, 0xf3u8, 0xe5u8,
+        0xf7u8, 0xa0u8, 0xbdu8, 0x94u8, 0x7du8, 0x87u8, 0x32u8, 0x75u8,
+    ]
+    let want_scccn: [u8; 16] = [
+        0xaeu8, 0x8du8, 0x35u8, 0xfdu8, 0xa4u8, 0xc2u8, 0x69u8, 0xb4u8,
+        0x90u8, 0x25u8, 0xefu8, 0xbdu8, 0x20u8, 0xc6u8, 0x7bu8, 0xa1u8,
+    ]
+    let got_sccrp: [u8; 16] = compute_challenge_response(2u8, secret.bytes(), challenge)
+    let got_scccn: [u8; 16] = compute_challenge_response(3u8, secret.bytes(), challenge)
+    assert got_sccrp == want_sccrp
+    assert got_scccn == want_scccn
+    assert verify_challenge_response(2u8, secret.bytes(), challenge, got_sccrp)
+    assert verify_challenge_response(3u8, secret.bytes(), challenge, got_scccn)
+    // Wrong message type byte or tampered digest rejected
+    assert !verify_challenge_response(3u8, secret.bytes(), challenge, got_sccrp)
+    let tampered: [u8; 16] = got_sccrp
+    tampered[15u64] = tampered[15u64] ^ 0x01u8
+    assert !verify_challenge_response(2u8, secret.bytes(), challenge, tampered)
+    assert !verify_challenge_response(2u8, b"wrong-secret", challenge, got_sccrp)
+
+    // 2. RFC 2661 §4.3 Multi-block (>16B: 38 bytes = 16 + 16 + 6!) AVP hiding KAT
+    // (using hideable AVP_VENDOR_NAME = 8; RFC 2661 §4.4.3 forbids hiding AVP_HOST_NAME = 7)
+    let rv: [u8; 16] = [
+        0xa1u8, 0xa2u8, 0xa3u8, 0xa4u8, 0xa5u8, 0xa6u8, 0xa7u8, 0xa8u8,
+        0xb1u8, 0xb2u8, 0xb3u8, 0xb4u8, 0xb5u8, 0xb6u8, 0xb7u8, 0xb8u8,
+    ]
+    let vendor_bytes: [u8] = b"bng-core-vendor-01.us-west.isp.net"
+    let pad2: [u8; 2] = [0xdeu8, 0xadu8]
+    let want_ct: [u8; 38] = [
+        0x52u8, 0x46u8, 0x52u8, 0x0fu8, 0x5eu8, 0xafu8, 0xc2u8, 0x33u8,
+        0x4bu8, 0x64u8, 0x35u8, 0xb9u8, 0x97u8, 0x86u8, 0x40u8, 0x00u8,
+        0x3cu8, 0xc9u8, 0x3au8, 0x26u8, 0x86u8, 0x0eu8, 0xd5u8, 0xc5u8,
+        0x7au8, 0xe1u8, 0xa8u8, 0xc5u8, 0xbau8, 0xafu8, 0x4du8, 0xd5u8,
+        0xe3u8, 0xd3u8, 0x57u8, 0xbdu8, 0xf2u8, 0x61u8,
+    ]
+    let ct: Vec<u8> = hide_avp_value(AVP_VENDOR_NAME, secret.bytes(), rv, vendor_bytes, pad2)?
+    assert std.bytes.eq(ct.view_of(), want_ct)
+    let recovered: Vec<u8> = unhide_avp_value(AVP_VENDOR_NAME, secret.bytes(), rv, ct.view_of())?
+    assert std.bytes.eq(recovered.view_of(), vendor_bytes)
+
+    // Short (<16B) AVP hiding KAT
+    let short_ct: Vec<u8> = hide_avp_value(AVP_ASSIGNED_TUNNEL_ID, secret.bytes(), rv, [0x12u8, 0x34u8], b"")?
+    assert std.bytes.eq(short_ct.view_of(), [0x0fu8, 0xa9u8, 0x0eu8, 0x0eu8])
+    let short_plain: Vec<u8> = unhide_avp_value(AVP_ASSIGNED_TUNNEL_ID, secret.bytes(), rv, short_ct.view_of())?
+    assert std.bytes.eq(short_plain.view_of(), [0x12u8, 0x34u8])
+
+    // Wrong secret rejected (.BadHiddenAvp)
+    assert (try unhide_avp_value(AVP_VENDOR_NAME, b"wrong-secret", rv, ct.view_of())) is .Err(.BadHiddenAvp)
+    // Non-hideable AVPs rejected (RFC 2661 §4.4 & RFC 3931 §5.4.1)
+    assert (try hide_avp_value(AVP_MESSAGE_TYPE, secret.bytes(), rv, [0x00u8, 0x01u8], b"")) is .Err(.NonHideableAvp { attr_type: 0u16 })
+    assert (try hide_avp_value(AVP_PROTOCOL_VERSION, secret.bytes(), rv, [0x01u8, 0x00u8], b"")) is .Err(.NonHideableAvp { attr_type: 2u16 })
+    assert (try hide_avp_value(AVP_HOST_NAME, secret.bytes(), rv, b"lac-1", b"")) is .Err(.NonHideableAvp { attr_type: 7u16 })
+    assert (try hide_avp_value(AVP_RECEIVE_WINDOW_SIZE, secret.bytes(), rv, [0x00u8, 0x04u8], b"")) is .Err(.NonHideableAvp { attr_type: 10u16 })
+    assert (try hide_avp_value(AVP_Q931_CAUSE_CODE, secret.bytes(), rv, [0u8, 1u8, 2u8], b"")) is .Err(.NonHideableAvp { attr_type: 12u16 })
+    assert (try hide_avp_value(AVP_RANDOM_VECTOR, secret.bytes(), rv, [0x01u8], b"")) is .Err(.NonHideableAvp { attr_type: 36u16 })
+    assert (try hide_avp_value(AVP_SEQUENCING_REQUIRED, secret.bytes(), rv, b"", b"")) is .Err(.NonHideableAvp { attr_type: 39u16 })
+    assert (try hide_avp_value(AVP_MESSAGE_DIGEST, secret.bytes(), rv, [0x01u8; 16], b"")) is .Err(.NonHideableAvp { attr_type: 59u16 })
+
+    // Full control packet encode_v2_control_with_hidden + decode_v2_control_with_secret
+    let ctrl: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 0u16,
+        session_id: 0u16,
+        ns: 0u16,
+        nr: 0u16,
+        avps: [
+            .MessageType(.Sccrq),
+            .HostName("lac-public-host"),
+            .VendorName("bng-core-vendor-01.us-west.isp.net"),
+            .ProxyAuthenName("subscriber-secret-login"),
+            .AssignedTunnelId(77u16),
+        ],
+    }
+    let hwire: Vec<u8> = encode_v2_control_with_hidden(
+        ctrl,
+        secret.bytes(),
+        rv,
+        [AVP_VENDOR_NAME, AVP_PROXY_AUTHEN_NAME],
+        [0x5au8, 0xa5u8, 0x33u8],
+    )?
+    // HostName remains cleartext per RFC 2661 §4.4.3; hidden AVPs MUST NOT appear in cleartext!
+    assert bytes_contains(hwire.view_of(), b"lac-public-host")
+    assert !bytes_contains(hwire.view_of(), b"bng-core-vendor-01")
+    assert !bytes_contains(hwire.view_of(), b"subscriber-secret-login")
+
+    // Without secret: hidden AVPs preserved as Raw { hidden: true }
+    let no_sec: V2ControlPacket = decode_v2_control(hwire.view_of())?
+    assert no_sec.avps[1u64] == .HostName("lac-public-host")
+    assert no_sec.avps[2u64] is .RandomVector(_)
+    assert no_sec.avps[3u64] is .Raw { hidden: true, attr_type: 8u16, .. }
+    assert no_sec.avps[4u64] is .Raw { hidden: true, attr_type: 30u16, .. }
+
+    // With secret: automatically unhidden back into typed VendorName & ProxyAuthenName!
+    let unhidden: V2ControlPacket = decode_v2_control_with_secret(hwire.view_of(), secret.bytes())?
+    assert find_host_name(unhidden.avps.view_of()) == .Some("lac-public-host")
+    assert find_vendor_name(unhidden.avps.view_of()) == .Some("bng-core-vendor-01.us-west.isp.net")
+    assert unhidden.avps[4u64] == .ProxyAuthenName("subscriber-secret-login")
+    assert find_assigned_tunnel_id(unhidden.avps.view_of()) == .Some(77u16)
+
+    // Hidden AVP without preceding RandomVector MUST fail .MissingRandomVector
+    let bare_hidden: Vec<u8> = encode_hidden_avp(.VendorName("no-rv"), secret.bytes(), rv, b"")?
+    assert (try decode_avps_with_secret(bare_hidden.view_of(), secret.bytes())) is .Err(.MissingRandomVector)
+
+    // Multiple RandomVector AVPs mid-message update the active RV for subsequent hidden AVPs,
+    // and L2TPv3 UDP + IP control decoders unhide them cleanly too.
+    let rv2: [u8; 8] = [0xf1u8, 0xf2u8, 0xf3u8, 0xf4u8, 0xf5u8, 0xf6u8, 0xf7u8, 0xf8u8]
+    let multi_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    push_avp(mut multi_buf, .MessageType(.Sccrq))?
+    push_avp(mut multi_buf, .RandomVector(rv.to_vec()))?
+    let h1: Vec<u8> = encode_hidden_avp(.CalledNumber("first-rv-called"), secret.bytes(), rv, b"")?
+    multi_buf.push_bytes(h1.view_of())
+    push_avp(mut multi_buf, .RandomVector(rv2.to_vec()))?
+    let h2: Vec<u8> = encode_hidden_avp(.VendorName("second-rv-vendor"), secret.bytes(), rv2, [0x00u8, 0xffu8])?
+    multi_buf.push_bytes(h2.view_of())
+    let multi_avps: Vec<Avp> = decode_avps_with_secret(multi_buf.view_of(), secret.bytes())?
+    assert find_called_number(multi_avps.view_of()) == .Some("first-rv-called")
+    assert find_vendor_name(multi_avps.view_of()) == .Some("second-rv-vendor")
+
+    // Verify L2TPv3 UDP & IP decode_*_with_secret over hidden AVPs
+    let v3_udp_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let v3_len: u16 = (V3_CONTROL_HEADER_LEN + multi_buf.len()).to_u16()
+    v3_udp_raw.push_u16_be(0xc803u16)
+    v3_udp_raw.push_u16_be(v3_len)
+    v3_udp_raw.push_u32_be(0x4242_4242u32)
+    v3_udp_raw.push_u16_be(1u16)
+    v3_udp_raw.push_u16_be(0u16)
+    v3_udp_raw.push_bytes(multi_buf.view_of())
+    let v3_udp_dec: V3ControlPacket = decode_v3_udp_control_with_secret(v3_udp_raw.view_of(), secret.bytes())?
+    assert find_called_number(v3_udp_dec.avps.view_of()) == .Some("first-rv-called")
+    assert find_vendor_name(v3_udp_dec.avps.view_of()) == .Some("second-rv-vendor")
+
+    let v3_ip_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + v3_udp_raw.len())
+    v3_ip_raw.push_u32_be(0u32)
+    v3_ip_raw.push_bytes(v3_udp_raw.view_of())
+    let v3_ip_dec: V3ControlPacket = decode_v3_ip_control_with_secret(v3_ip_raw.view_of(), secret.bytes())?
+    assert v3_ip_dec == v3_udp_dec
+
+    // Wipe cleans secret in place
+    secret.wipe()
+    assert secret.is_empty()
+    secret_dup.wipe()
+}
+
+// --- 5. Sans-I/O Tunnel & Session FSM (Wraparound, Auth, Retransmit, Hello, Incoming & Outgoing) ---
+
+test "16-bit modular sequence wraparound arithmetic (RFC 2661 §5.8)" {
+    assert seq_diff(0u16, 65_535u16) == 1i16
+    assert seq_diff(65_535u16, 0u16) == -1i16
+    assert seq_lt(65_535u16, 0u16)
+    assert !seq_lt(0u16, 65_535u16)
+    assert seq_le(65_535u16, 65_535u16)
+    assert seq_next(65_535u16) == 0u16
+    assert seq_in_window(0u16, 65_534u16, 4u16)
+    assert seq_in_window(1u16, 65_534u16, 4u16)
+    assert !seq_in_window(2u16, 65_534u16, 4u16)
+    assert !seq_in_window(65_533u16, 65_534u16, 4u16)
+}
+
+test "sans-IO LAC <-> LNS tunnel & session FSM with mutual challenge auth, retransmit, hello, and teardown" {
+    let sec_lac: SharedSecret = SharedSecret.from_str("carrier-bng-shared-secret")?
+    let sec_lns: SharedSecret = SharedSecret.from_str("carrier-bng-shared-secret")?
+    let lac: TunnelMachine = TunnelMachine.new(TunnelConfig {
+        role: .Lac,
+        local_tunnel_id: 101u16,
+        host_name: "lac-edge-01",
+        secret: .Some(sec_lac.clone_secret()),
+        local_challenge: .Some([0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8]),
+        hello_interval_ms: 5000u32,
+        rto_initial_ms: 500u32,
+        max_retransmits: 3u8,
+    })?
+    let lns: TunnelMachine = TunnelMachine.new(TunnelConfig {
+        role: .Lns,
+        local_tunnel_id: 202u16,
+        host_name: "lns-core-01",
+        secret: .Some(sec_lns.clone_secret()),
+        local_challenge: .Some([0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8]),
+        hello_interval_ms: 5000u32,
+        rto_initial_ms: 500u32,
+        max_retransmits: 3u8,
+    })?
+    sec_lac.wipe()
+    sec_lns.wipe()
+
+    let t0: u64 = 1_000_000_000u64
+
+    // 1. LAC initiates SCCRQ -> WaitCtlReply
+    let s1: TunnelStep = lac.initiate(t0)?
+    assert lac.state is .WaitCtlReply
+    assert lac.in_flight_count() == 1u64
+    assert s1.outbound.len() == 1u64
+    assert s1.outbound[0u64].tunnel_id == 0u16
+
+    // Simulate packet loss: tick after 600ms triggers retransmission of SCCRQ
+    let retx: TunnelStep = lac.tick(t0 + 600_000_000u64)
+    assert retx.outbound.len() == 1u64
+    assert retx.outbound[0u64].ns == 0u16
+
+    // 2. LNS accepts SCCRQ -> emits SCCRP (WaitCtlConn)
+    let s2: TunnelStep = lns.on_control(s1.outbound[0u64], t0 + 10_000_000u64)?
+    assert lns.state is .WaitCtlConn
+    assert lns.remote_tunnel_id == 101u16
+    assert lns.peer_host_name == "lac-edge-01"
+    assert s2.outbound.len() == 1u64
+
+    // Duplicate SCCRQ at LNS -> ignored, emits ZLB
+    let dup: TunnelStep = lns.on_control(retx.outbound[0u64], t0 + 15_000_000u64)?
+    assert dup.event is .DuplicateIgnored { ns: 0u16 }
+    assert dup.outbound.len() == 1u64 && dup.outbound[0u64].is_zlb()
+
+    // 3. LAC accepts SCCRP (verifies LNS ChallengeResponse, answers LNS challenge in SCCCN) -> Established
+    let s3: TunnelStep = lac.on_control(s2.outbound[0u64], t0 + 20_000_000u64)?
+    assert lac.state is .Established
+    assert lac.remote_tunnel_id == 202u16
+    assert s3.event is .Established { remote_tunnel_id: 202u16, .. }
+    assert s3.outbound.len() == 1u64
+
+    // 4. LNS accepts SCCCN (verifies LAC ChallengeResponse) -> Established + emits ZLB ACK
+    let s4: TunnelStep = lns.on_control(s3.outbound[0u64], t0 + 30_000_000u64)?
+    assert lns.state is .Established
+    assert lns.in_flight_count() == 0u64
+    assert s4.outbound.len() == 1u64 && s4.outbound[0u64].is_zlb()
+
+    // 5. LAC processes ZLB ACK -> tx_queue drained
+    let s5: TunnelStep = lac.on_control(s4.outbound[0u64], t0 + 40_000_000u64)?
+    assert s5.event is .AckReceived { nr: 2u16 }
+    assert lac.in_flight_count() == 0u64
+
+    // 6. Idle tick triggers Hello keepalive; LNS replies with ZLB
+    let hstep: TunnelStep = lac.tick(t0 + 6_000_000_000u64)
+    assert hstep.outbound.len() == 1u64
+    assert find_message_type(hstep.outbound[0u64].avps.view_of()) == .Some(.Hello)
+    let hrx: TunnelStep = lns.on_control(hstep.outbound[0u64], t0 + 6_010_000_000u64)?
+    assert hrx.event is .HelloReceived
+    assert hrx.outbound.len() == 1u64 && hrx.outbound[0u64].is_zlb()
+    let _ = lac.on_control(hrx.outbound[0u64], t0 + 6_020_000_000u64)?
+    assert lac.in_flight_count() == 0u64
+
+    // 7. Incoming Call Session FSM: ICRQ -> ICRP -> ICCN -> ZLB -> sequenced PPP data -> CDN
+    let lac_sess: SessionMachine = SessionMachine.new(SessionConfig {
+        local_session_id: 501u16,
+        sequencing_required: true,
+        called_number: "bng-pool-1",
+        calling_number: "sub-0001",
+    })?
+    let lns_sess: SessionMachine = SessionMachine.new(SessionConfig {
+        local_session_id: 601u16,
+    })?
+
+    let icrq: SessionControlMessage = lac_sess.initiate_incoming(9001u32)?
+    assert lac_sess.state is .WaitReply
+    let m_icrq: TunnelStep = lac.send_session_control(icrq.remote_session_id, icrq.avps.view_of(), t0 + 7_000_000_000u64)?
+    let r_icrq: TunnelStep = lns.on_control(m_icrq.outbound[0u64], t0 + 7_010_000_000u64)?
+    let .SessionControl { msg_type: .Icrq, avps: icrq_avps, .. } = r_icrq.event else { assert false; return }
+
+    let icrp: SessionControlMessage = lns_sess.on_icrq(icrq_avps.view_of())?
+    assert lns_sess.state is .WaitConnect
+    let m_icrp: TunnelStep = lns.send_session_control(icrp.remote_session_id, icrp.avps.view_of(), t0 + 7_020_000_000u64)?
+    let r_icrp: TunnelStep = lac.on_control(m_icrp.outbound[0u64], t0 + 7_030_000_000u64)?
+    let .SessionControl { session_id: 501u16, msg_type: .Icrp, avps: icrp_avps } = r_icrp.event else { assert false; return }
+
+    let iccn: SessionControlMessage = lac_sess.on_icrp(icrp_avps.view_of())?
+    assert lac_sess.state is .Established
+    let m_iccn: TunnelStep = lac.send_session_control(iccn.remote_session_id, iccn.avps.view_of(), t0 + 7_040_000_000u64)?
+    let r_iccn: TunnelStep = lns.on_control(m_iccn.outbound[0u64], t0 + 7_050_000_000u64)?
+    assert r_iccn.outbound.len() == 1u64 && r_iccn.outbound[0u64].is_zlb()
+    let .SessionControl { session_id: 601u16, msg_type: .Iccn, avps: iccn_avps } = r_iccn.event else { assert false; return }
+    lns_sess.on_iccn(iccn_avps.view_of())?
+    assert lns_sess.state is .Established
+    assert lns_sess.sequencing_required
+    let _ = lac.on_control(r_iccn.outbound[0u64], t0 + 7_060_000_000u64)?
+
+    // Sequenced PPP data frame encapsulation & decapsulation + stale frame rejection
+    let f0: V2DataPacket = lac_sess.encapsulate_data(lac.remote_tunnel_id, b"\xff\x03\x00\x21pkt-0")?
+    let f1: V2DataPacket = lac_sess.encapsulate_data(lac.remote_tunnel_id, b"\xff\x03\x00\x21pkt-1")?
+    assert std.bytes.eq(lns_sess.decapsulate_data(f0)?.view_of(), b"\xff\x03\x00\x21pkt-0")
+    assert std.bytes.eq(lns_sess.decapsulate_data(f1)?.view_of(), b"\xff\x03\x00\x21pkt-1")
+    // Replaying stale sequence f0 must be rejected!
+    assert (try lns_sess.decapsulate_data(f0)) is .Err(.InvalidState { .. })
+
+    // CDN session teardown
+    let cdn: SessionControlMessage = lac_sess.disconnect(CDN_RESULT_ADMIN_REASON, 0u16, "bye")?
+    assert lac_sess.state is .Closed
+    let m_cdn: TunnelStep = lac.send_session_control(cdn.remote_session_id, cdn.avps.view_of(), t0 + 8_000_000_000u64)?
+    let r_cdn: TunnelStep = lns.on_control(m_cdn.outbound[0u64], t0 + 8_010_000_000u64)?
+    let .SessionControl { msg_type: .Cdn, avps: cdn_avps, .. } = r_cdn.event else { assert false; return }
+    lns_sess.on_cdn(cdn_avps.view_of())?
+    assert lns_sess.state is .Closed
+    assert lns_sess.disconnect_result == .Some((CDN_RESULT_ADMIN_REASON, 0u16, "bye"))
+    let _ = lac.on_control(r_cdn.outbound[0u64], t0 + 8_020_000_000u64)?
+
+    // Outgoing Call Session FSM: OCRQ -> OCRP -> OCCN
+    let out_lns: SessionMachine = SessionMachine.new(SessionConfig {
+        local_session_id: 701u16,
+        direction: .Outgoing,
+        called_number: "+15550100",
+    })?
+    let out_lac: SessionMachine = SessionMachine.new(SessionConfig { local_session_id: 801u16 })?
+    let ocrq: SessionControlMessage = out_lns.initiate_outgoing(55u32, 64_000u32, 1_000_000u32)?
+    let ocrp: SessionControlMessage = out_lac.on_ocrq(ocrq.avps.view_of())?
+    out_lns.on_ocrp(ocrp.avps.view_of())?
+    let occn: SessionControlMessage = out_lac.complete_outgoing()?
+    out_lns.on_occn(occn.avps.view_of())?
+    assert out_lac.state is .Established && out_lns.state is .Established
+
+    // StopCCN tunnel teardown
+    let stop: TunnelStep = lac.close_tunnel(STOP_RESULT_GENERAL_REQUEST, 0u16, "shutdown", t0 + 9_000_000_000u64)
+    assert lac.state is .Closed
+    let stop_rx: TunnelStep = lns.on_control(stop.outbound[0u64], t0 + 9_010_000_000u64)?
+    assert lns.state is .Closed
+    assert stop_rx.event == .Closed { result_code: STOP_RESULT_GENERAL_REQUEST, error_code: 0u16, error_msg: "shutdown" }
+    let zlb_rx: TunnelStep = lac.on_control(stop_rx.outbound[0u64], t0 + 9_020_000_000u64)?
+    assert zlb_rx.event is .AckReceived { .. }
+    assert lac.in_flight_count() == 0u64
+
+    lac.wipe()
+    lns.wipe()
+}
+
+test "sans-IO FSM rejects bad auth, unknown mandatory AVP, out-of-order Ns, and retransmit exhaustion" {
+    let sec_a: SharedSecret = SharedSecret.from_str("secret-A")?
+    let sec_b: SharedSecret = SharedSecret.from_str("secret-B")?
+
+    // 1. Mismatched shared secret -> LAC rejects LNS SCCRP and emits StopCCN(result=4)
+    let lac: TunnelMachine = TunnelMachine.new(TunnelConfig {
+        role: .Lac,
+        local_tunnel_id: 11u16,
+        secret: .Some(sec_a.clone_secret()),
+        local_challenge: .Some([0x55u8; 8].to_vec()),
+    })?
+    let lns: TunnelMachine = TunnelMachine.new(TunnelConfig {
+        role: .Lns,
+        local_tunnel_id: 22u16,
+        secret: .Some(sec_b.clone_secret()),
+    })?
+    let req: TunnelStep = lac.initiate(100u64)?
+    let rep: TunnelStep = lns.on_control(req.outbound[0u64], 200u64)?
+    let bad: TunnelStep = lac.on_control(rep.outbound[0u64], 300u64)?
+    assert bad.event is .AuthFailed
+    assert lac.state is .Closed
+    assert find_result_code(bad.outbound[0u64].avps.view_of()) == .Some((STOP_RESULT_NOT_AUTHORIZED, 0u16, "challenge authentication failed"))
+    lac.wipe()
+    lns.wipe()
+
+    // 2. Unsupported mandatory AVP -> LNS emits StopCCN(result=2, error=8) and closes
+    let lns2: TunnelMachine = TunnelMachine.new(TunnelConfig { role: .Lns, local_tunnel_id: 33u16 })?
+    let bad_sccrq: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 0u16,
+        session_id: 0u16,
+        ns: 0u16,
+        nr: 0u16,
+        avps: [
+            .MessageType(.Sccrq),
+            .ProtocolVersion { version: 1u8, revision: 0u8 },
+            .HostName("bad-lac"),
+            .FramingCapabilities(FRAMING_SYNC),
+            .AssignedTunnelId(44u16),
+            .Raw { mandatory: true, hidden: false, vendor_id: 0u16, attr_type: 777u16, value: [1u8] },
+        ],
+    }
+    let um: TunnelStep = lns2.on_control(bad_sccrq, 100u64)?
+    assert um.event == .UnsupportedMandatoryAvp { vendor_id: 0u16, attr_type: 777u16 }
+    assert lns2.state is .Closed
+    assert find_result_code(um.outbound[0u64].avps.view_of()) == .Some((STOP_RESULT_GENERAL_ERROR, ERR_CODE_UNKNOWN_MANDATORY_AVP, "unsupported mandatory AVP"))
+
+    // 3. Out-of-order future Ns does NOT advance expected_nr; retransmit exhaustion closes tunnel
+    let lac3: TunnelMachine = TunnelMachine.new(TunnelConfig {
+        role: .Lac,
+        local_tunnel_id: 55u16,
+        rto_initial_ms: 100u32,
+        max_retransmits: 2u8,
+    })?
+    let _ = lac3.initiate(0u64)?
+    let ooo: TunnelStep = lac3.on_control(V2ControlPacket {
+        tunnel_id: 55u16,
+        session_id: 0u16,
+        ns: 5u16,
+        nr: 0u16,
+        avps: [.MessageType(.Hello)],
+    }, 50_000_000u64)?
+    assert ooo.event == .OutOfOrder { expected: 0u16, got: 5u16 }
+    assert lac3.expected_nr == 0u16
+
+    // 1st retry (100ms), 2nd retry (+200ms), 3rd tick exhausts max_retransmits=2 -> TimedOut & Closed
+    let r1: TunnelStep = lac3.tick(150_000_000u64)
+    assert r1.outbound.len() == 1u64
+    let r2: TunnelStep = lac3.tick(400_000_000u64)
+    assert r2.outbound.len() == 1u64
+    let r3: TunnelStep = lac3.tick(900_000_000u64)
+    assert r3.event is .TimedOut
+    assert lac3.state is .Closed
+
+    sec_a.wipe()
+    sec_b.wipe()
+}
+
+// --- 6. Live UDP Loopback Transport (Handshake + Hidden AVPs + Challenge Auth + PPP Data + Teardown) ---
+
+test "live UDP Endpoint borrow_fd, timeout, and anti-oversize RX guard" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let ep: Endpoint = Endpoint.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer Endpoint.close(move ep)
+        let _fd: std.os.BorrowedFd = ep.borrow_fd()
+        let port: u16 = ep.local_port()?
+        assert port != 0u16
+
+        // Timeout returns .None cleanly
+        assert ep.recv_from(30u32)? is .None
+
+        // Oversized (> MAX_UDP_DATAGRAM) datagram is silently dropped, valid datagram received next
+        let sender: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch {
+            std.sys.IoError { kind, .. } => fail Error.Io { kind }
+        }
+        defer std.sys.Net.close_quiet(move sender)
+        let dst: std.sys.SocketAddr = std.sys.SocketAddr.localhost(port)
+        let huge: Vec<u8> = Vec.filled(MAX_UDP_DATAGRAM + 64u64, 0x41u8)
+        let _ = std.sys.Net.send_to(sender, dst, huge.view_of()) catch {
+            std.sys.IoError { kind, .. } => fail Error.Io { kind }
+        }
+        let _ = std.sys.Net.send_to(sender, dst, b"valid-l2tp-datagram") catch {
+            std.sys.IoError { kind, .. } => fail Error.Io { kind }
+        }
+        let got: Option<ReceivedDatagram> = ep.recv_from(1000u32)?
+        let .Some(dg) = got else { assert false; return }
+        assert std.bytes.eq(dg.data.view_of(), b"valid-l2tp-datagram")
+    }
+}
+
+test "live UDP loopback end-to-end L2TPv2 handshake with challenge auth, hidden AVPs, PPP data, and StopCCN" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let srv_sec: SharedSecret = SharedSecret.from_str("loopback-l2tp-secret-2026")?
+        let srv: TunnelServer = TunnelServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            TunnelConfig {
+                role: .Lns,
+                local_tunnel_id: 0x2001u16,
+                host_name: "lns-loopback-01.isp.net",
+                secret: .Some(srv_sec.clone_secret()),
+                local_challenge: .Some([0x91u8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8]),
+                hide_avps: true,
+            },
+        )?
+        srv_sec.wipe()
+        defer TunnelServer.close(move srv)
+        let srv_port: u16 = srv.local_port()?
+
+        scope {
+            let t_cli = fork {
+                let cli_sec: SharedSecret = SharedSecret.from_str("loopback-l2tp-secret-2026")?
+                let cli: TunnelClient = TunnelClient.bind(
+                    std.sys.SocketAddr.localhost(0u16),
+                    std.sys.SocketAddr.localhost(srv_port),
+                    TunnelConfig {
+                        role: .Lac,
+                        local_tunnel_id: 0x1001u16,
+                        host_name: "lac-loopback-01.isp.net",
+                        secret: .Some(cli_sec.clone_secret()),
+                        local_challenge: .Some([0x81u8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8, 0x88u8]),
+                        hide_avps: true,
+                    },
+                )?
+                cli_sec.wipe()
+                defer TunnelClient.close(move cli)
+
+                // 1. Live SCCRQ -> SCCRP -> SCCCN -> ZLB (with hidden HostName & mutual challenge auth!)
+                cli.connect(3000u32)?
+                assert cli.tunnel.state is .Established
+                assert cli.tunnel.remote_tunnel_id == 0x2001u16
+                assert cli.tunnel.peer_host_name == "lns-loopback-01.isp.net"
+
+                // 2. Live ICRQ -> ICRP -> ICCN -> ZLB
+                let cli_sess: SessionMachine = SessionMachine.new(SessionConfig {
+                    local_session_id: 0x3001u16,
+                    sequencing_required: true,
+                    called_number: "bng-01",
+                    calling_number: "dsl-user-42",
+                })?
+                cli.open_incoming_session(mut cli_sess, 12345u32, 3000u32)?
+                assert cli_sess.state is .Established
+                assert cli_sess.remote_session_id == 0x4001u16
+
+                // 3. Bidirectional PPP data exchange over UDP
+                cli.send_ppp_data(mut cli_sess, b"\xff\x03\x00\x21hello-from-lac", 3000u32)?
+                let echo: Vec<u8> = cli.recv_ppp_data(mut cli_sess, 3000u32)?
+                assert std.bytes.eq(echo.view_of(), b"\xff\x03\x00\x21reply-from-lns")
+
+                // 4. Clean CDN + StopCCN teardown
+                cli.disconnect_session(mut cli_sess, CDN_RESULT_ADMIN_REASON, 0u16, "session-done", 3000u32)?
+                assert cli_sess.state is .Closed
+                cli.disconnect_tunnel(STOP_RESULT_GENERAL_REQUEST, 0u16, "tunnel-done", 3000u32)?
+                assert cli.tunnel.state is .Closed
+                0u8
+            }
+
+            let srv_res = try {
+                let _peer = srv.accept_tunnel(3000u32)?
+                assert srv.tunnel.state is .Established
+                assert srv.tunnel.remote_tunnel_id == 0x1001u16
+                // HostName stays cleartext; VendorName was hidden on wire and unhidden by TunnelServer!
+                assert srv.tunnel.peer_host_name == "lac-loopback-01.isp.net"
+                assert srv.tunnel.peer_vendor_name == "blood-net"
+
+                let srv_sess: SessionMachine = SessionMachine.new(SessionConfig { local_session_id: 0x4001u16 })?
+                srv.accept_incoming_session(mut srv_sess, 3000u32)?
+                assert srv_sess.state is .Established
+                assert srv_sess.sequencing_required
+
+                let rx_ppp: Vec<u8> = srv.recv_ppp_data(mut srv_sess, 3000u32)?
+                assert std.bytes.eq(rx_ppp.view_of(), b"\xff\x03\x00\x21hello-from-lac")
+                srv.send_ppp_data(mut srv_sess, b"\xff\x03\x00\x21reply-from-lns", 3000u32)?
+
+                srv.serve_teardown(mut srv_sess, 3000u32)?
+                assert srv_sess.state is .Closed
+                assert srv.tunnel.state is .Closed
+            }
+            let cli_res = t_cli.join()
+            srv_res?
+            let _ = cli_res?
+        }
+    }
+}
+
+test "live UDP loopback rejects wrong shared secret and honors cumulative deadline under flood" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // 1. Auth mismatch fails cleanly on both ends
+        let srv_sec: SharedSecret = SharedSecret.from_str("server-real-secret")?
+        let srv: TunnelServer = TunnelServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            TunnelConfig {
+                role: .Lns,
+                local_tunnel_id: 0x2002u16,
+                secret: .Some(srv_sec.clone_secret()),
+                local_challenge: .Some([0x77u8; 8].to_vec()),
+            },
+        )?
+        srv_sec.wipe()
+        defer TunnelServer.close(move srv)
+        let srv_port: u16 = srv.local_port()?
+
+        scope {
+            let t_cli = fork {
+                let bad_sec: SharedSecret = SharedSecret.from_str("client-wrong-secret")?
+                let cli: TunnelClient = TunnelClient.bind(
+                    std.sys.SocketAddr.localhost(0u16),
+                    std.sys.SocketAddr.localhost(srv_port),
+                    TunnelConfig {
+                        role: .Lac,
+                        local_tunnel_id: 0x1002u16,
+                        secret: .Some(bad_sec.clone_secret()),
+                    },
+                )?
+                bad_sec.wipe()
+                defer TunnelClient.close(move cli)
+                let res = try cli.connect(1500u32)
+                assert res is .Err(.AuthenticationFailed)
+                0u8
+            }
+            let srv_res = try srv.accept_tunnel(1500u32)
+            let cli_res = t_cli.join()
+            assert srv_res is .Err(.AuthenticationFailed)
+            let _ = cli_res?
+        }
+
+        // 2. Cumulative deadline holds even under continuous rogue UDP flood
+        let cli_flood: TunnelClient = TunnelClient.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.SocketAddr.localhost(1u16),
+            TunnelConfig { role: .Lac, local_tunnel_id: 0x1003u16 },
+        )?
+        defer TunnelClient.close(move cli_flood)
+        let cport: u16 = cli_flood.local_port()?
+        let start_ns: u64 = std.perf.now_ns()
+        scope {
+            let t_flood = fork {
+                let ffd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16)) catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io { kind }
+                }
+                defer std.sys.Net.close_quiet(move ffd)
+                let target: std.sys.SocketAddr = std.sys.SocketAddr.localhost(cport)
+                let stop_ns: u64 = deadline_from_ms(160u32)
+                while std.perf.now_ns() < stop_ns {
+                    match try std.sys.Net.send_to(ffd, target, b"spoofed-garbage-l2tp") {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                }
+                0u8
+            }
+            let conn_res = try cli_flood.connect(80u32)
+            let elapsed_ms: u64 = (std.perf.now_ns() - start_ns) / 1_000_000u64
+            let _ = t_flood.join()?
+            assert conn_res is .Err(.Timeout)
+            assert elapsed_ms < 500u64
+        }
+    }
+}
+
+// --- 7. Adversarial Malformed / Truncated / Bad-AVP-Len / OOM Hardening Tests ---
+
+test "adversarial malformed, truncated, bad-flags, bad-AVP-len, and OOM inputs rejected cleanly" {
+    // Truncated packets
+    assert (try decode_v2_packet(b"")) is .Err(.Truncated)
+    assert (try decode_v2_packet([0xc8u8, 0x02u8, 0x00u8, 0x0cu8, 0x00u8])) is .Err(.Truncated)
+    assert (try decode_v2_control([0xc8u8, 0x02u8, 0x00u8, 0x0cu8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8])) is .Err(.Truncated)
+    // Declared length < 12 on control packet
+    assert (try decode_v2_control([0xc8u8, 0x02u8, 0x00u8, 0x08u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) is .Err(.BadLength { .. })
+    // Declared length > buffer on control packet
+    assert (try decode_v2_control([0xc8u8, 0x02u8, 0x00u8, 0x40u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) is .Err(.Truncated)
+    // Bad versions
+    assert (try decode_v2_packet([0xc8u8, 0x01u8, 0u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) is .Err(.BadVersion { version: 1u8 })
+    assert (try peek_udp_version([0x00u8, 0x04u8])) is .Err(.BadVersion { version: 4u8 })
+    // Control flags violations: L=0, S=0, O=1, P=1
+    assert (try decode_v2_control([0x88u8, 0x02u8, 0u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) is .Err(.BadFlags { .. })
+    assert (try decode_v2_control([0xc0u8, 0x02u8, 0u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) is .Err(.BadFlags { .. })
+    assert (try decode_v2_control([0xcau8, 0x02u8, 0u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) is .Err(.BadFlags { .. })
+    assert (try decode_v2_control([0xc9u8, 0x02u8, 0u8, 12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) is .Err(.BadFlags { .. })
+
+    // Data packet with O=1 and offset_size larger than remaining bytes (OOM / bounds check!)
+    assert (try decode_v2_data([0x02u8, 0x02u8, 0x00u8, 0x01u8, 0x00u8, 0x02u8, 0xffu8, 0xffu8])) is .Err(.Truncated)
+    // Data packet with L=1 and declared length smaller than header
+    assert (try decode_v2_data([0x40u8, 0x02u8, 0x00u8, 0x04u8, 0x00u8, 0x01u8, 0x00u8, 0x02u8])) is .Err(.BadLength { .. })
+
+    // Bad AVP overall_len < 6 (0 and 5) and overall_len past buffer
+    assert (try decode_avps([0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])) is .Err(.BadAvpLength { attr_type: 0u16, len: 0u64 })
+    assert (try decode_avps([0x80u8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])) is .Err(.BadAvpLength { attr_type: 0u16, len: 5u64 })
+    assert (try decode_avps([0x83u8, 0xffu8, 0x00u8, 0x00u8, 0x00u8, 0x07u8, 0x41u8])) is .Err(.Truncated)
+    // 3-byte ResultCode (invalid!)
+    assert (try decode_avps([0x80u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8])) is .Err(.BadAvpLength { attr_type: 1u16, len: 3u64 })
+    // Odd-length PseudowireCapabilities
+    assert (try decode_avps([0x80u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0x3eu8, 0x00u8, 0x05u8, 0x00u8])) is .Err(.BadAvpLength { attr_type: 62u16, len: 3u64 })
+    // Invalid UTF-8 in HostName
+    assert (try decode_avps([0x80u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x07u8, 0xffu8, 0xfeu8])) is .Err(.InvalidUtf8)
+    // Oversized AVP (> 1023 bytes total) rejected on encode
+    assert (try encode_avp(.PrivateGroupId(Vec.filled(1018u64, 0x41u8)))) is .Err(.AvpTooLarge { .. })
+
+    // L2TPv3 error cases: zero session ID on data, invalid cookie length, truncated IP control
+    assert (try encode_v3_udp_data(V3DataPacket { session_id: 0u32, payload: [] })) is .Err(.ZeroSessionId)
+    assert (try encode_v3_ip_data(V3DataPacket { session_id: 0u32, payload: [] })) is .Err(.ZeroSessionId)
+    assert (try encode_v3_ip_data(V3DataPacket { session_id: 1u32, cookie: [1u8, 2u8, 3u8], payload: [] })) is .Err(.BadCookieLength { len: 3u64 })
+    assert (try decode_v3_udp_packet([0x00u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], V3SessionFormat {})) is .Err(.ZeroSessionId)
+    assert (try decode_v3_ip_packet([0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xc8u8, 0x03u8], V3SessionFormat {})) is .Err(.Truncated)
+    assert (try decode_v3_ip_packet([0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8], V3SessionFormat { cookie_len: 8u64, l2_sublayer_len: 0u64 })) is .Err(.Truncated)
+}
+
+// --- 8. Property-Based Round-Trip Test ---
+
+test "property: L2TPv2/v3 codecs, hidden AVPs, and 16-bit sequence arithmetic round-trip" (seed: u64, mut random: std.Tape) {
+    // 1. L2TPv2 Control with mixed typed AVPs + hidden HostName
+    let tid: u16 = random.pick(65_536u64).to_u16()
+    let sid: u16 = random.pick(65_536u64).to_u16()
+    let ns: u16 = random.pick(65_536u64).to_u16()
+    let nr: u16 = random.pick(65_536u64).to_u16()
+    let speed: u32 = random.pick(1_000_000_000u64).to_u32()
+    let ctrl: V2ControlPacket = V2ControlPacket {
+        tunnel_id: tid,
+        session_id: sid,
+        ns,
+        nr,
+        avps: [
+            .MessageType(.Sccrq),
+            .ProtocolVersion { version: 1u8, revision: 0u8 },
+            .AssignedTunnelId(tid),
+            .ReceiveWindowSize(4u16),
+            .TxConnectSpeed(speed),
+            .SequencingRequired,
+        ],
+    }
+    let w_ctrl: Vec<u8> = encode_v2_packet(.Control(ctrl.clone()))?
+    assert decode_v2_packet(w_ctrl.view_of())? == V2Packet.Control(ctrl)
+
+    // 2. Hidden AVP round-trip across variable plaintext lengths (0..48 bytes -> 1..4 MD5 blocks!)
+    let plen: u64 = random.pick(49u64)
+    let padlen: u64 = random.pick(17u64)
+    let pbytes: Vec<u8> = Vec.with_capacity(plen)
+    for _ in 0..plen { pbytes.push(random.pick(256u64).to_u8()) }
+    let padbytes: Vec<u8> = Vec.with_capacity(padlen)
+    for _ in 0..padlen { padbytes.push(random.pick(256u64).to_u8()) }
+    let rv: Vec<u8> = Vec.with_capacity(16u64)
+    for _ in 0..16u64 { rv.push(random.pick(256u64).to_u8()) }
+    let ct: Vec<u8> = hide_avp_value(AVP_PRIVATE_GROUP_ID, b"prop-secret", rv.view_of(), pbytes.view_of(), padbytes.view_of())?
+    let dec_p: Vec<u8> = unhide_avp_value(AVP_PRIVATE_GROUP_ID, b"prop-secret", rv.view_of(), ct.view_of())?
+    assert std.bytes.eq(dec_p.view_of(), pbytes.view_of())
+
+    // 3. L2TPv2 Data with random flags
+    let inc_len: bool = random.pick(2u64) == 1u64
+    let prio: bool = random.pick(2u64) == 1u64
+    let has_seq: bool = random.pick(2u64) == 1u64
+    let has_off: bool = random.pick(2u64) == 1u64
+    let pay_len: u64 = random.pick(64u64)
+    let pay: Vec<u8> = Vec.with_capacity(pay_len)
+    for _ in 0..pay_len { pay.push(random.pick(256u64).to_u8()) }
+    let dpkt: V2DataPacket = V2DataPacket {
+        include_length: inc_len,
+        priority: prio,
+        tunnel_id: tid,
+        session_id: sid,
+        sequence: if has_seq { .Some(SequencePair { ns, nr }) } else { .None },
+        offset_pad: if has_off { .Some([0x12u8, 0x34u8]) } else { .None },
+        payload: move pay,
+    }
+    let w_data: Vec<u8> = encode_v2_data(dpkt)?
+    assert decode_v2_data(w_data.view_of())? == dpkt
+
+    // 4. L2TPv3 UDP & IP Data round-trip with 0/4/8B cookies and Default L2SS
+    let v3_sid: u32 = random.pick(1_000_000u64).to_u32() + 1u32
+    let cookie_pick: u64 = random.pick(3u64)
+    let cookie_len: u64 = if cookie_pick == 0u64 { 0u64 } else if cookie_pick == 1u64 { 4u64 } else { 8u64 }
+    let cookie: Vec<u8> = Vec.with_capacity(cookie_len)
+    for _ in 0..cookie_len { cookie.push(random.pick(256u64).to_u8()) }
+    let v3_data: V3DataPacket = V3DataPacket {
+        session_id: v3_sid,
+        cookie: move cookie,
+        l2_sublayer: [0x40u8, 0x00u8, 0x01u8, 0x02u8],
+        payload: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8],
+    }
+    let fmt: V3SessionFormat = V3SessionFormat { cookie_len, l2_sublayer_len: 4u64 }
+    let w_v3_udp: Vec<u8> = encode_v3_udp_packet(.Data(v3_data.clone()))?
+    assert decode_v3_udp_packet(w_v3_udp.view_of(), fmt)? == V3Packet.Data(v3_data.clone())
+    let w_v3_ip: Vec<u8> = encode_v3_ip_packet(.Data(v3_data.clone()))?
+    assert decode_v3_ip_packet(w_v3_ip.view_of(), fmt)? == V3Packet.Data(v3_data)
+
+    // 5. Sequence invariant: seq_next(ns) is always strictly ahead of ns
+    assert seq_lt(ns, seq_next(ns))
+    assert seq_diff(seq_next(ns), ns) == 1i16
+}
+
+// --- 9. Targeted Adversarial Review Regression Tests (Findings 1-7) ---
+
+test "regression F1: malformed or spoofed packets to Idle LNS do not mutate state or pin TunnelServer peer" {
+    // (a) Sans-I/O: malformed SCCRQ (missing mandatory AVPs), ZLB, Hello, and SCCRQ(Ns=5) sent to Idle LNS
+    // MUST NOT advance expected_nr or set remote_tunnel_id, and subsequent valid SCCRQ(Ns=0) succeeds!
+    let lns: TunnelMachine = TunnelMachine.new(TunnelConfig {
+        role: .Lns,
+        local_tunnel_id: 0x3333u16,
+        host_name: "lns-f1",
+    })?
+
+    // Missing HostName (has AssignedTunnelId) -> must NOT set remote_tunnel_id or advance expected_nr!
+    let bad_sccrq_no_host: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 0u16,
+        session_id: 0u16,
+        ns: 0u16,
+        nr: 0u16,
+        avps: [
+            .MessageType(.Sccrq),
+            .ProtocolVersion { version: 1u8, revision: 0u8 },
+            .FramingCapabilities(FRAMING_SYNC),
+            .AssignedTunnelId(0x9999u16),
+        ],
+    }
+    assert (try lns.on_control(bad_sccrq_no_host, 100u64)) is .Err(.MissingMandatoryAvp { attr_type: 7u16 })
+    assert lns.state is .Idle
+    assert lns.expected_nr == 0u16
+    assert lns.remote_tunnel_id == 0u16
+    assert lns.last_rx_ns == 0u64
+
+    // Missing FramingCapabilities -> zero state mutation
+    let bad_sccrq_no_fram: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 0u16,
+        session_id: 0u16,
+        ns: 0u16,
+        nr: 0u16,
+        avps: [
+            .MessageType(.Sccrq),
+            .ProtocolVersion { version: 1u8, revision: 0u8 },
+            .HostName("attacker"),
+            .AssignedTunnelId(0x9999u16),
+        ],
+    }
+    assert (try lns.on_control(bad_sccrq_no_fram, 110u64)) is .Err(.MissingMandatoryAvp { attr_type: 3u16 })
+    assert lns.expected_nr == 0u16 && lns.remote_tunnel_id == 0u16
+
+    // Spoofed SCCRQ(Ns=5), ZLB, and non-SCCRQ (Hello) in Idle -> all rejected with Err, zero mutation
+    let spoofed_ns5: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 0u16,
+        session_id: 0u16,
+        ns: 5u16,
+        nr: 0u16,
+        avps: [
+            .MessageType(.Sccrq),
+            .ProtocolVersion { version: 1u8, revision: 0u8 },
+            .HostName("spoof"),
+            .FramingCapabilities(FRAMING_SYNC),
+            .AssignedTunnelId(0x8888u16),
+        ],
+    }
+    assert (try lns.on_control(spoofed_ns5, 120u64)) is .Err(.InvalidState { .. })
+    assert (try lns.on_control(V2ControlPacket { tunnel_id: 0u16, session_id: 0u16, ns: 0u16, nr: 0u16, avps: [] }, 125u64)) is .Err(.InvalidState { .. })
+    assert (try lns.on_control(V2ControlPacket { tunnel_id: 0x3333u16, session_id: 0u16, ns: 0u16, nr: 0u16, avps: [.MessageType(.Hello)] }, 130u64)) is .Err(.InvalidState { .. })
+    assert lns.state is .Idle && lns.expected_nr == 0u16 && lns.remote_tunnel_id == 0u16
+
+    // Real LAC SCCRQ(Ns=0) succeeds cleanly right after all malformed/spoofed attempts!
+    let lac: TunnelMachine = TunnelMachine.new(TunnelConfig {
+        role: .Lac,
+        local_tunnel_id: 0x4444u16,
+        host_name: "real-lac",
+    })?
+    let s1: TunnelStep = lac.initiate(200u64)?
+    let s2: TunnelStep = lns.on_control(s1.outbound[0u64], 210u64)?
+    assert lns.state is .WaitCtlConn
+    assert lns.remote_tunnel_id == 0x4444u16
+    assert lns.expected_nr == 1u16
+
+    // Malformed SCCRP (missing HostName) sent to WaitCtlReply LAC must NOT mutate LAC state or tx_queue!
+    let bad_sccrp: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 0x4444u16,
+        session_id: 0u16,
+        ns: 0u16,
+        nr: 1u16,
+        avps: [
+            .MessageType(.Sccrp),
+            .ProtocolVersion { version: 1u8, revision: 0u8 },
+            .FramingCapabilities(FRAMING_SYNC),
+            .AssignedTunnelId(0x7777u16),
+        ],
+    }
+    assert (try lac.on_control(bad_sccrp, 220u64)) is .Err(.MissingMandatoryAvp { attr_type: 7u16 })
+    assert lac.state is .WaitCtlReply
+    assert lac.expected_nr == 0u16
+    assert lac.remote_tunnel_id == 0u16
+    assert lac.in_flight_count() == 1u64
+
+    // Real SCCRP then completes handshake cleanly!
+    let s3: TunnelStep = lac.on_control(s2.outbound[0u64], 230u64)?
+    assert lac.state is .Established
+    assert lac.remote_tunnel_id == 0x3333u16
+    let _ = lns.on_control(s3.outbound[0u64], 240u64)?
+    assert lns.state is .Established
+
+    // (b) Live UDP: spoofed SCCRQ(Ns=5) from attacker port MUST NOT pin s.peer on TunnelServer.accept_tunnel!
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let srv: TunnelServer = TunnelServer.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            TunnelConfig { role: .Lns, local_tunnel_id: 0x5100u16, host_name: "lns-live-f1" },
+        )?
+        defer TunnelServer.close(move srv)
+        let srv_port: u16 = srv.local_port()?
+
+        scope {
+            let t_cli = fork {
+                // First, attacker sends spoofed SCCRQ(Ns=5), malformed SCCRQ, and ZLB from a separate UDP socket
+                let atk: Endpoint = Endpoint.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer Endpoint.close(move atk)
+                let atk_port: u16 = atk.local_port()?
+                let dst: std.sys.SocketAddr = std.sys.SocketAddr.localhost(srv_port)
+                let w_ns5: Vec<u8> = encode_v2_control(spoofed_ns5)?
+                atk.send_to(dst, w_ns5.view_of(), 500u32)?
+                let w_bad: Vec<u8> = encode_v2_control(bad_sccrq_no_host)?
+                atk.send_to(dst, w_bad.view_of(), 500u32)?
+                let w_zlb: Vec<u8> = encode_v2_control(V2ControlPacket {
+                    tunnel_id: 0u16, session_id: 0u16, ns: 0u16, nr: 0u16, avps: [],
+                })?
+                atk.send_to(dst, w_zlb.view_of(), 500u32)?
+
+                // Now legitimate LAC connects from a distinct ephemeral port!
+                let cli: TunnelClient = TunnelClient.bind(
+                    std.sys.SocketAddr.localhost(0u16),
+                    dst,
+                    TunnelConfig { role: .Lac, local_tunnel_id: 0x5200u16, host_name: "legit-lac" },
+                )?
+                defer TunnelClient.close(move cli)
+                let legit_port: u16 = cli.local_port()?
+                assert legit_port != atk_port
+                cli.connect(2000u32)?
+                assert cli.tunnel.state is .Established
+                legit_port
+            }
+            let acc_res = try srv.accept_tunnel(2000u32)
+            let cli_res = t_cli.join()
+            let accepted_peer: std.sys.SocketAddr = acc_res?
+            let legit_port: u16 = cli_res?
+            assert srv.tunnel.state is .Established
+            assert srv.tunnel.peer_host_name == "legit-lac"
+            assert accepted_peer == std.sys.SocketAddr.localhost(legit_port)
+        }
+    }
+}
+
+test "regression F2: RFC 2661/3931 non-hideable AVPs rejected on wire and vendor/already-hidden AVPs preserved" {
+    let secret: [u8] = b"f2-secret"
+    let rv: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+
+    // Wire H=1 on HostName (7), ProtocolVersion (2), ReceiveWindowSize (10), SequencingRequired (39), MessageDigest (59)
+    let forbidden: [u16; 5] = [
+        AVP_PROTOCOL_VERSION,
+        AVP_HOST_NAME,
+        AVP_RECEIVE_WINDOW_SIZE,
+        AVP_SEQUENCING_REQUIRED,
+        AVP_MESSAGE_DIGEST,
+    ]
+    for i in 0..5u64 {
+        let atype: u16 = forbidden[i]
+        assert !is_avp_hideable(atype)
+        // Craft raw AVP header with M=1, H=1, len=10, vendor=0, attr_type=atype, 4 dummy bytes
+        let raw_avp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64)
+        raw_avp.push_u16_be(AVP_FLAG_MANDATORY | AVP_FLAG_HIDDEN | 10u16)
+        raw_avp.push_u16_be(VENDOR_IETF)
+        raw_avp.push_u16_be(atype)
+        raw_avp.push_bytes([0x11u8, 0x22u8, 0x33u8, 0x44u8])
+        assert (try decode_avps(raw_avp.view_of())) is .Err(.NonHideableAvp { .. })
+        // Also with preceding RandomVector and decode_avps_with_secret
+        let with_rv: std.bytes.Bytes = std.bytes.Bytes.with_capacity(28u64)
+        push_avp(mut with_rv, .RandomVector(rv.to_vec()))?
+        with_rv.push_bytes(raw_avp.view_of())
+        assert (try decode_avps_with_secret(with_rv.view_of(), secret)) is .Err(.NonHideableAvp { .. })
+    }
+
+    // encode_v2_control_with_hidden MUST NOT hide non-IETF vendor AVP colliding with AVP_VENDOR_NAME (8)
+    // and MUST NOT double-hide an already-hidden Raw AVP!
+    let pre_hidden_val: Vec<u8> = hide_avp_value(AVP_VENDOR_NAME, secret, rv, b"pre-hidden", b"")?
+    let pkt: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 1u16,
+        session_id: 0u16,
+        ns: 0u16,
+        nr: 0u16,
+        avps: [
+            .MessageType(.Sccrq),
+            .RandomVector(rv.to_vec()),
+            .Raw { mandatory: false, hidden: false, vendor_id: 9u16, attr_type: AVP_VENDOR_NAME, value: b"cisco-attr-8".to_vec() },
+            .Raw { mandatory: false, hidden: true, vendor_id: VENDOR_IETF, attr_type: AVP_VENDOR_NAME, value: pre_hidden_val.clone() },
+        ],
+    }
+    let wire: Vec<u8> = encode_v2_control_with_hidden(pkt, secret, rv, [AVP_VENDOR_NAME], b"")?
+    // Non-IETF vendor AVP stays cleartext!
+    assert bytes_contains(wire.view_of(), b"cisco-attr-8")
+    let dec: V2ControlPacket = decode_v2_control_with_secret(wire.view_of(), secret)?
+    assert dec.avps[2u64] == .Raw {
+        mandatory: false,
+        hidden: false,
+        vendor_id: 9u16,
+        attr_type: AVP_VENDOR_NAME,
+        value: b"cisco-attr-8".to_vec(),
+    }
+    // Pre-hidden AVP was NOT double-hidden, so single unhide recovers "pre-hidden" cleanly!
+    assert dec.avps[3u64] == .VendorName("pre-hidden")
+}
+
+test "regression F3: live UDP retransmission timer fires without starvation under continuous UDP traffic" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let mock_lns: Endpoint = Endpoint.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer Endpoint.close(move mock_lns)
+        let lns_port: u16 = mock_lns.local_port()?
+
+        let cli: TunnelClient = TunnelClient.bind(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.SocketAddr.localhost(lns_port),
+            TunnelConfig {
+                role: .Lac,
+                local_tunnel_id: 0x6100u16,
+                host_name: "lac-f3",
+                rto_initial_ms: 40u32,
+                max_retransmits: 2u8,
+            },
+        )?
+        defer TunnelClient.close(move cli)
+        let cli_port: u16 = cli.local_port()?
+
+        scope {
+            // Flood client continuously with rogue datagrams every ~2ms so recv_deadline always sees .Some(dg)!
+            let t_flood = fork {
+                let fep: Endpoint = Endpoint.bind(std.sys.SocketAddr.localhost(0u16))?
+                defer Endpoint.close(move fep)
+                let target: std.sys.SocketAddr = std.sys.SocketAddr.localhost(cli_port)
+                let stop_ns: u64 = deadline_from_ms(450u32)
+                while std.perf.now_ns() < stop_ns {
+                    let _ = try fep.send_to(target, b"flood-starvation-probe", 20u32)
+                    let _ = try fep.recv_from(2u32)
+                }
+                0u8
+            }
+
+            // Overall deadline 1500ms >> max_retransmits=2 backoff (40ms + 80ms + 160ms = 280ms).
+            // Must fail RetransmitExhausted (NOT Timeout!), proving tick() ran despite continuous flood!
+            let cli_res = try cli.connect(1500u32)
+            let flood_res = t_flood.join()
+            assert cli_res is .Err(.RetransmitExhausted)
+            let _ = flood_res?
+        }
+
+        // Verify mock_lns actually received the initial SCCRQ plus at least 2 retransmissions (buffered in UDP rx queue)!
+        let sccrq_count: u64 = 0u64
+        while sccrq_count < 3u64 {
+            let .Some(dg) = mock_lns.recv_from(200u32)? else { break }
+            if (try decode_v2_control(dg.data.view_of())) is .Ok(ctrl) {
+                if ctrl.avps.len() > 0u64 && ctrl.avps[0u64] == .MessageType(.Sccrq) {
+                    sccrq_count += 1u64
+                }
+            }
+        }
+        assert sccrq_count >= 3u64
+    }
+}
+
+test "regression F4: MessageType AVP must be first and non-duplicated in v2 and v3 control packets" {
+    // 1. L2TPv2: MessageType at index 1 (HostName first) rejected on decode
+    let bad_order_v2: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 1u16,
+        session_id: 0u16,
+        ns: 0u16,
+        nr: 0u16,
+        avps: [.HostName("bad-first"), .MessageType(.Hello)],
+    }
+    let w_v2_order: Vec<u8> = encode_v2_control(bad_order_v2)?
+    assert (try decode_v2_control(w_v2_order.view_of())) is .Err(.MissingMandatoryAvp { attr_type: 0u16 })
+
+    // 2. L2TPv2: Duplicate MessageType at index > 0 rejected on decode
+    let dup_mt_v2: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 1u16,
+        session_id: 0u16,
+        ns: 0u16,
+        nr: 0u16,
+        avps: [.MessageType(.Hello), .MessageType(.StopCcn)],
+    }
+    let w_v2_dup: Vec<u8> = encode_v2_control(dup_mt_v2)?
+    assert (try decode_v2_control(w_v2_dup.view_of())) is .Err(.BadAvpValue { attr_type: 0u16 })
+
+    // 3. L2TPv3 UDP & IP: non-first and duplicate MessageType rejected on decode
+    let bad_order_v3: V3ControlPacket = V3ControlPacket {
+        control_conn_id: 1u32,
+        ns: 0u16,
+        nr: 0u16,
+        avps: [.RouterId(1u32), .MessageType(.Hello)],
+    }
+    let w_v3_udp: Vec<u8> = encode_v3_udp_control(bad_order_v3)?
+    assert (try decode_v3_udp_packet(w_v3_udp.view_of(), V3SessionFormat {})) is .Err(.MissingMandatoryAvp { attr_type: 0u16 })
+    let w_v3_ip: Vec<u8> = encode_v3_ip_control(bad_order_v3)?
+    assert (try decode_v3_ip_packet(w_v3_ip.view_of(), V3SessionFormat {})) is .Err(.MissingMandatoryAvp { attr_type: 0u16 })
+
+    let dup_mt_v3: V3ControlPacket = V3ControlPacket {
+        control_conn_id: 1u32,
+        ns: 0u16,
+        nr: 0u16,
+        avps: [.MessageType(.Hello), .MessageType(.Ack)],
+    }
+    let w_v3_dup: Vec<u8> = encode_v3_udp_control(dup_mt_v3)?
+    assert (try decode_v3_udp_packet(w_v3_dup.view_of(), V3SessionFormat {})) is .Err(.BadAvpValue { attr_type: 0u16 })
+
+    // 4. TunnelMachine.on_control directly rejects in-memory packets with non-first or duplicate MessageType
+    let lns: TunnelMachine = TunnelMachine.new(TunnelConfig { role: .Lns, local_tunnel_id: 10u16 })?
+    assert (try lns.on_control(bad_order_v2, 100u64)) is .Err(.MissingMandatoryAvp { attr_type: 0u16 })
+    assert (try lns.on_control(dup_mt_v2, 100u64)) is .Err(.BadAvpValue { attr_type: 0u16 })
+}
+
+test "regression F5: ReceiveWindowSize(0) rejected and peer_rws tx_queue flow control enforced" {
+    // 1. Encode and wire decode reject ReceiveWindowSize(0) with .BadAvpValue
+    assert (try encode_avp(.ReceiveWindowSize(0u16))) is .Err(.BadAvpValue { attr_type: 10u16 })
+    let raw_rws0: [u8; 8] = [0x80u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x0au8, 0x00u8, 0x00u8]
+    assert (try decode_avps(raw_rws0)) is .Err(.BadAvpValue { attr_type: 10u16 })
+
+    // 2. In-memory SCCRQ with ReceiveWindowSize(0) tears down LNS with StopCCN
+    let lns0: TunnelMachine = TunnelMachine.new(TunnelConfig { role: .Lns, local_tunnel_id: 100u16 })?
+    let sccrq_rws0: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 0u16,
+        session_id: 0u16,
+        ns: 0u16,
+        nr: 0u16,
+        avps: [
+            .MessageType(.Sccrq),
+            .ProtocolVersion { version: 1u8, revision: 0u8 },
+            .HostName("bad-rws"),
+            .FramingCapabilities(FRAMING_SYNC),
+            .AssignedTunnelId(101u16),
+            .ReceiveWindowSize(0u16),
+        ],
+    }
+    let st_rws0: TunnelStep = lns0.on_control(sccrq_rws0, 100u64)?
+    assert lns0.state is .Closed
+    assert st_rws0.event == .Closed {
+        result_code: STOP_RESULT_GENERAL_ERROR,
+        error_code: ERR_CODE_BAD_VALUE,
+        error_msg: "receive window size must be non-zero",
+    }
+    assert st_rws0.outbound.len() == 1u64
+    assert find_message_type(st_rws0.outbound[0u64].avps.view_of()) == .Some(.StopCcn)
+
+    // 3. In-memory SCCRP with ReceiveWindowSize(0) tears down LAC with StopCCN
+    let lac0: TunnelMachine = TunnelMachine.new(TunnelConfig { role: .Lac, local_tunnel_id: 102u16 })?
+    let _ = lac0.initiate(100u64)?
+    let sccrp_rws0: V2ControlPacket = V2ControlPacket {
+        tunnel_id: 102u16,
+        session_id: 0u16,
+        ns: 0u16,
+        nr: 1u16,
+        avps: [
+            .MessageType(.Sccrp),
+            .ProtocolVersion { version: 1u8, revision: 0u8 },
+            .HostName("bad-lns"),
+            .FramingCapabilities(FRAMING_SYNC),
+            .AssignedTunnelId(103u16),
+            .ReceiveWindowSize(0u16),
+        ],
+    }
+    let st_lac_rws0: TunnelStep = lac0.on_control(sccrp_rws0, 110u64)?
+    assert lac0.state is .Closed
+    assert find_message_type(st_lac_rws0.outbound[0u64].avps.view_of()) == .Some(.StopCcn)
+
+    // 4. peer_rws flow control blocks send_hello and send_session_control when window is full
+    let lac: TunnelMachine = TunnelMachine.new(TunnelConfig {
+        role: .Lac,
+        local_tunnel_id: 201u16,
+        receive_window_size: 4u16,
+    })?
+    let lns: TunnelMachine = TunnelMachine.new(TunnelConfig {
+        role: .Lns,
+        local_tunnel_id: 202u16,
+        receive_window_size: 2u16,
+    })?
+    let p1: TunnelStep = lac.initiate(10u64)?
+    let p2: TunnelStep = lns.on_control(p1.outbound[0u64], 20u64)?
+    let p3: TunnelStep = lac.on_control(p2.outbound[0u64], 30u64)?
+    let p4: TunnelStep = lns.on_control(p3.outbound[0u64], 40u64)?
+    let _ = lac.on_control(p4.outbound[0u64], 50u64)?
+    assert lac.peer_rws == 2u16
+    assert lac.in_flight_count() == 0u64
+
+    let h1: TunnelStep = lac.send_hello(60u64)?
+    let _h2: TunnelStep = lac.send_hello(70u64)?
+    assert lac.in_flight_count() == 2u64
+    assert !lac.peer_window_available()
+    assert (try lac.send_hello(80u64)) is .Err(.InvalidState { .. })
+    assert (try lac.send_session_control(1u16, [.MessageType(.Icrq)], 80u64)) is .Err(.InvalidState { .. })
+
+    // Once LNS ACKs h1 via ZLB, window opens and send_hello succeeds again!
+    let ack1: TunnelStep = lns.on_control(h1.outbound[0u64], 90u64)?
+    let _ = lac.on_control(ack1.outbound[0u64], 100u64)?
+    assert lac.in_flight_count() == 1u64
+    assert lac.peer_window_available()
+    let _h3: TunnelStep = lac.send_hello(110u64)?
+    assert lac.in_flight_count() == 2u64
+}
+
+test "regression F6: UnsupportedMandatoryAvp on Hello/Wen/Sli/StopCcn/OCRQ/OCRP/OCCN/CDN, OCRQ mandatory AVPs, and simultaneous StopCCN ZLB" {
+    let bad_avp: Avp = .Raw { mandatory: true, hidden: false, vendor_id: 0u16, attr_type: 888u16, value: [1u8] }
+
+    // Establish a tunnel pair to test Hello, Wen, Sli, StopCcn
+    let lac: TunnelMachine = TunnelMachine.new(TunnelConfig { role: .Lac, local_tunnel_id: 301u16 })?
+    let lns: TunnelMachine = TunnelMachine.new(TunnelConfig { role: .Lns, local_tunnel_id: 302u16 })?
+    let s1: TunnelStep = lac.initiate(10u64)?
+    let s2: TunnelStep = lns.on_control(s1.outbound[0u64], 20u64)?
+    let s3: TunnelStep = lac.on_control(s2.outbound[0u64], 30u64)?
+    let s4: TunnelStep = lns.on_control(s3.outbound[0u64], 40u64)?
+    let _ = lac.on_control(s4.outbound[0u64], 50u64)?
+
+    // WEN with unsupported mandatory AVP -> reports UnsupportedMandatoryAvp + emits ZLB (tunnel stays Established)
+    let wen_step: TunnelStep = lns.on_control(V2ControlPacket {
+        tunnel_id: 302u16,
+        session_id: 10u16,
+        ns: 2u16,
+        nr: 1u16,
+        avps: [.MessageType(.Wen), bad_avp.clone()],
+    }, 60u64)?
+    assert wen_step.event == .UnsupportedMandatoryAvp { vendor_id: 0u16, attr_type: 888u16 }
+    assert wen_step.outbound.len() == 1u64 && wen_step.outbound[0u64].is_zlb()
+    assert lns.state is .Established
+
+    // SLI with unsupported mandatory AVP -> reports UnsupportedMandatoryAvp + emits ZLB
+    let sli_step: TunnelStep = lns.on_control(V2ControlPacket {
+        tunnel_id: 302u16,
+        session_id: 10u16,
+        ns: 3u16,
+        nr: 1u16,
+        avps: [.MessageType(.Sli), bad_avp.clone()],
+    }, 70u64)?
+    assert sli_step.event == .UnsupportedMandatoryAvp { vendor_id: 0u16, attr_type: 888u16 }
+    assert sli_step.outbound.len() == 1u64 && sli_step.outbound[0u64].is_zlb()
+    assert lns.state is .Established
+
+    // Hello with unsupported mandatory AVP -> closes tunnel and emits StopCCN
+    let hello_step: TunnelStep = lns.on_control(V2ControlPacket {
+        tunnel_id: 302u16,
+        session_id: 0u16,
+        ns: 4u16,
+        nr: 1u16,
+        avps: [.MessageType(.Hello), bad_avp.clone()],
+    }, 80u64)?
+    assert hello_step.event == .UnsupportedMandatoryAvp { vendor_id: 0u16, attr_type: 888u16 }
+    assert lns.state is .Closed
+    assert find_message_type(hello_step.outbound[0u64].avps.view_of()) == .Some(.StopCcn)
+
+    // StopCCN with unsupported mandatory AVP -> closes tunnel, emits ZLB, surfaces UnsupportedMandatoryAvp
+    let stop_step: TunnelStep = lac.on_control(V2ControlPacket {
+        tunnel_id: 301u16,
+        session_id: 0u16,
+        ns: 1u16,
+        nr: 2u16,
+        avps: [
+            .MessageType(.StopCcn),
+            .AssignedTunnelId(302u16),
+            .ResultCode { result_code: STOP_RESULT_GENERAL_REQUEST, error_code: 0u16, error_msg: "" },
+            bad_avp.clone(),
+        ],
+    }, 90u64)?
+    assert stop_step.event == .UnsupportedMandatoryAvp { vendor_id: 0u16, attr_type: 888u16 }
+    assert lac.state is .Closed
+    assert stop_step.outbound.len() == 1u64 && stop_step.outbound[0u64].is_zlb()
+
+    // SessionMachine: OCRQ mandatory RFC 2661 §6.11 AVPs & UnsupportedMandatoryAvp on OCRQ/OCRP/OCCN/CDN
+    let s_ocrq: SessionMachine = SessionMachine.new(SessionConfig { local_session_id: 1u16 })?
+    // Missing MinimumBps
+    assert (try s_ocrq.on_ocrq([
+        .MessageType(.Ocrq), .AssignedSessionId(2u16), .CallSerialNumber(1u32),
+        .MaximumBps(1000u32), .BearerType(BEARER_DIGITAL), .FramingType(FRAMING_SYNC), .CalledNumber("123"),
+    ])) is .Err(.MissingMandatoryAvp { attr_type: 16u16 })
+    // Missing MaximumBps
+    assert (try s_ocrq.on_ocrq([
+        .MessageType(.Ocrq), .AssignedSessionId(2u16), .CallSerialNumber(1u32),
+        .MinimumBps(100u32), .BearerType(BEARER_DIGITAL), .FramingType(FRAMING_SYNC), .CalledNumber("123"),
+    ])) is .Err(.MissingMandatoryAvp { attr_type: 17u16 })
+    // MaximumBps < MinimumBps
+    assert (try s_ocrq.on_ocrq([
+        .MessageType(.Ocrq), .AssignedSessionId(2u16), .CallSerialNumber(1u32),
+        .MinimumBps(1000u32), .MaximumBps(500u32), .BearerType(BEARER_DIGITAL), .FramingType(FRAMING_SYNC), .CalledNumber("123"),
+    ])) is .Err(.BadAvpValue { attr_type: 17u16 })
+    // Missing BearerType, FramingType, CalledNumber
+    assert (try s_ocrq.on_ocrq([
+        .MessageType(.Ocrq), .AssignedSessionId(2u16), .CallSerialNumber(1u32),
+        .MinimumBps(100u32), .MaximumBps(1000u32), .FramingType(FRAMING_SYNC), .CalledNumber("123"),
+    ])) is .Err(.MissingMandatoryAvp { attr_type: 18u16 })
+    assert (try s_ocrq.on_ocrq([
+        .MessageType(.Ocrq), .AssignedSessionId(2u16), .CallSerialNumber(1u32),
+        .MinimumBps(100u32), .MaximumBps(1000u32), .BearerType(BEARER_DIGITAL), .CalledNumber("123"),
+    ])) is .Err(.MissingMandatoryAvp { attr_type: 19u16 })
+    assert (try s_ocrq.on_ocrq([
+        .MessageType(.Ocrq), .AssignedSessionId(2u16), .CallSerialNumber(1u32),
+        .MinimumBps(100u32), .MaximumBps(1000u32), .BearerType(BEARER_DIGITAL), .FramingType(FRAMING_SYNC),
+    ])) is .Err(.MissingMandatoryAvp { attr_type: 21u16 })
+    // UnsupportedMandatoryAvp on OCRQ
+    assert (try s_ocrq.on_ocrq([
+        .MessageType(.Ocrq), .AssignedSessionId(2u16), .CallSerialNumber(1u32),
+        .MinimumBps(100u32), .MaximumBps(1000u32), .BearerType(BEARER_DIGITAL), .FramingType(FRAMING_SYNC),
+        .CalledNumber("123"), bad_avp.clone(),
+    ])) is .Err(.UnsupportedMandatoryAvp { vendor_id: 0u16, attr_type: 888u16 })
+
+    // UnsupportedMandatoryAvp on OCRP, OCCN, CDN
+    let s_lns: SessionMachine = SessionMachine.new(SessionConfig { local_session_id: 10u16, direction: .Outgoing, called_number: "999" })?
+    let _ = s_lns.initiate_outgoing(1u32, 64_000u32, 1_000_000u32)?
+    assert (try s_lns.on_ocrp([.MessageType(.Ocrp), .AssignedSessionId(11u16), bad_avp.clone()])) is .Err(.UnsupportedMandatoryAvp { vendor_id: 0u16, attr_type: 888u16 })
+    s_lns.on_ocrp([.MessageType(.Ocrp), .AssignedSessionId(11u16)])?
+    assert (try s_lns.on_occn([.MessageType(.Occn), .TxConnectSpeed(1000u32), .FramingType(FRAMING_SYNC), bad_avp.clone()])) is .Err(.UnsupportedMandatoryAvp { vendor_id: 0u16, attr_type: 888u16 })
+    s_lns.on_occn([.MessageType(.Occn), .TxConnectSpeed(1000u32), .FramingType(FRAMING_SYNC)])?
+    assert (try s_lns.on_cdn([.MessageType(.Cdn), .ResultCode { result_code: 3u16, error_code: 0u16, error_msg: "" }, bad_avp.clone()])) is .Err(.UnsupportedMandatoryAvp { vendor_id: 0u16, attr_type: 888u16 })
+
+    // Live UDP: simultaneous StopCCN in TunnelClient.disconnect_tunnel transmits ZLB ACK to peer!
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let peer_ep: Endpoint = Endpoint.bind(std.sys.SocketAddr.localhost(0u16))?
+        defer Endpoint.close(move peer_ep)
+        let peer_port: u16 = peer_ep.local_port()?
+
+        scope {
+            let t_cli = fork {
+                let cli: TunnelClient = TunnelClient.bind(
+                    std.sys.SocketAddr.localhost(0u16),
+                    std.sys.SocketAddr.localhost(peer_port),
+                    TunnelConfig { role: .Lac, local_tunnel_id: 0x7100u16, host_name: "lac-sim-stop" },
+                )?
+                defer TunnelClient.close(move cli)
+                cli.connect(2000u32)?
+                cli.disconnect_tunnel(STOP_RESULT_GENERAL_REQUEST, 0u16, "lac-close", 2000u32)?
+                assert cli.tunnel.state is .Closed
+                0u8
+            }
+
+            let peer_res = try {
+                let peer_fsm: TunnelMachine = TunnelMachine.new(TunnelConfig {
+                    role: .Lns,
+                    local_tunnel_id: 0x7200u16,
+                    host_name: "lns-sim-stop",
+                })?
+                let cli_addr: Option<std.sys.SocketAddr> = .None
+                // Drive handshake until LNS is Established
+                while !(peer_fsm.state is .Established) {
+                    let .Some(dg) = peer_ep.recv_from(2000u32)? else { fail Error.Timeout }
+                    cli_addr = .Some(dg.addr)
+                    let ctrl: V2ControlPacket = decode_v2_control(dg.data.view_of())?
+                    let st: TunnelStep = peer_fsm.on_control(ctrl, std.perf.now_ns())?
+                    for i in 0..st.outbound.len() {
+                        let w: Vec<u8> = encode_v2_control(st.outbound[i])?
+                        peer_ep.send_to(dg.addr, w.view_of(), 500u32)?
+                    }
+                }
+                let .Some(caddr) = cli_addr else { fail Error.Timeout }
+
+                // Wait for LAC's StopCCN (Ns=2), then send peer's OWN simultaneous StopCCN (Ns=1, Nr=2 NOT yet acking Ns=2!)
+                let .Some(stop_dg) = peer_ep.recv_from(2000u32)? else { fail Error.Timeout }
+                let lac_stop: V2ControlPacket = decode_v2_control(stop_dg.data.view_of())?
+                assert find_message_type(lac_stop.avps.view_of()) == .Some(.StopCcn)
+                let sim_stop: TunnelStep = peer_fsm.close_tunnel(STOP_RESULT_SHUTTING_DOWN, 0u16, "lns-close", std.perf.now_ns())
+                let sim_wire: Vec<u8> = encode_v2_control(sim_stop.outbound[0u64])?
+                peer_ep.send_to(caddr, sim_wire.view_of(), 500u32)?
+
+                // Client's disconnect_tunnel MUST transmit ZLB ACK acknowledging our simultaneous StopCCN (Nr == 2)!
+                let saw_zlb_for_peer_stop: bool = false
+                let wait_dl: u64 = deadline_from_ms(1000u32)
+                while !saw_zlb_for_peer_stop && std.perf.now_ns() < wait_dl {
+                    if peer_ep.recv_from(100u32)? is .Some(z_dg) {
+                        let z_ctrl: V2ControlPacket = decode_v2_control(z_dg.data.view_of())?
+                        if z_ctrl.is_zlb() && z_ctrl.nr == 2u16 {
+                            saw_zlb_for_peer_stop = true
+                        }
+                    }
+                }
+                assert saw_zlb_for_peer_stop
+
+                // Now ACK LAC's StopCCN (Nr = 3) so disconnect_tunnel finishes cleanly
+                let final_zlb: V2ControlPacket = V2ControlPacket {
+                    tunnel_id: 0x7100u16,
+                    session_id: 0u16,
+                    ns: 2u16,
+                    nr: 3u16,
+                    avps: [],
+                }
+                let fw: Vec<u8> = encode_v2_control(final_zlb)?
+                peer_ep.send_to(caddr, fw.view_of(), 500u32)?
+            }
+            let cli_res = t_cli.join()
+            peer_res?
+            let _ = cli_res?
+        }
+    }
+}
+
+test "regression F7: empty local_challenge rejected and bind error cleans up secrets" {
+    let sec: SharedSecret = SharedSecret.from_str("f7-secret")?
+    // Empty local_challenge rejected in TunnelMachine.new (matching set_local_challenge)
+    assert (try TunnelMachine.new(TunnelConfig {
+        role: .Lac,
+        local_tunnel_id: 1u16,
+        secret: .Some(sec.clone_secret()),
+        local_challenge: .Some([]),
+    })) is .Err(.BadAvpLength { attr_type: 11u16, len: 0u64 })
+
+    // Bind error paths (TunnelMachine.new failure with secret present) propagate cleanly
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let cli_err = try {
+            let c: TunnelClient = TunnelClient.bind(
+                std.sys.SocketAddr.localhost(0u16),
+                std.sys.SocketAddr.localhost(1701u16),
+                TunnelConfig {
+                    role: .Lac,
+                    local_tunnel_id: 0u16,
+                    secret: .Some(sec.clone_secret()),
+                },
+            )?
+            TunnelClient.close(move c)
+        }
+        assert cli_err is .Err(.InvalidState { .. })
+
+        let srv_err = try {
+            let s: TunnelServer = TunnelServer.bind(
+                std.sys.SocketAddr.localhost(0u16),
+                TunnelConfig {
+                    role: .Lns,
+                    local_tunnel_id: 1u16,
+                    secret: .Some(sec.clone_secret()),
+                    local_challenge: .Some([]),
+                },
+            )?
+            TunnelServer.close(move s)
+        }
+        assert srv_err is .Err(.BadAvpLength { attr_type: 11u16, len: 0u64 })
+    }
+    sec.wipe()
+}
