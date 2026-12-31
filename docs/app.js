@@ -1,8 +1,8 @@
-const REF_ARGS = "--branch main";
+const VERSION = "v0.9.0";
 const REPO = "https://github.com/z23/blood-net/tree/main";
 
 function installCmd(path, name, flags = "") {
-  return `blood pkg add github:z23/blood-net ${REF_ARGS} --path ${path} --name ${name}${flags ? ` ${flags}` : ""}`;
+  return `blood pkg add github:z23/blood-net@${VERSION} --path ${path} --name ${name}${flags ? ` ${flags}` : ""}`;
 }
 
 const PACKAGES = [
