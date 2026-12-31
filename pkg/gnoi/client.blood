@@ -1,0 +1,1038 @@
+/// OpenConfig gNOI gRPC client over `grpc.Channel` with explicit `tls.Tls` capability,
+/// redacted metadata credentials, unary, server-streaming, client-streaming, and
+/// bidirectional-streaming RPCs across System, Cert, File, Interface, BGP, and OS
+/// (`namespace net.gnoi`).
+namespace net.gnoi
+
+priv fn map_grpc_err(st: grpc.Status) -> Error {
+    .Grpc { code: st.code, message: st.message.clone() }
+}
+
+priv fn attach_credentials(move opts: grpc.CallOptions, creds: Option<Credentials>) -> grpc.CallOptions fails { Error } {
+    let .Some(c) = creds else { return move opts }
+    let meta: grpc.Metadata = opts.metadata
+    match c.kind {
+        .None => (),
+        .Cleartext => {
+            let pw: str = c.secret_text()?
+            meta.append("username", c.username) catch { st => fail map_grpc_err(st) }
+            meta.append("password", pw) catch { st => fail map_grpc_err(st) }
+        },
+        .Hashed => fail .Config { detail: "hashed gnoi.types.Credentials are for RPC payloads, not gRPC metadata" },
+        .Bearer => {
+            let tok: str = c.secret_text()?
+            let header: str = "Bearer "
+            header.push(tok)
+            meta.append("authorization", header) catch { st => fail map_grpc_err(st) }
+        },
+    }
+    grpc.CallOptions { deadline: opts.deadline, compression: opts.compression, metadata: meta }
+}
+
+/// Reusable OpenConfig gNOI client backed by one HTTP/2 `grpc.Channel`.
+pub struct Client {
+    priv channel: grpc.Channel,
+    priv credentials: Option<Credentials>,
+    priv decode_options: DecodeOptions,
+    priv client_id: u64,
+}
+
+/// Wraps an opened `grpc.Channel` with optional metadata credentials and default decode limits.
+pub fn Client.new(move channel: grpc.Channel, credentials: Option<Credentials>) -> Client {
+    let tag: u64 = std.perf.now_ns() | 1u64
+    Client {
+        channel,
+        credentials: credentials.clone(),
+        decode_options: DecodeOptions {},
+        client_id: tag,
+    }
+}
+
+/// Wraps an opened `grpc.Channel` with explicit metadata credentials and [[DecodeOptions]].
+pub fn Client.with_decode_options(
+    move channel: grpc.Channel,
+    credentials: Option<Credentials>,
+    decode_options: DecodeOptions,
+) -> Client {
+    let tag: u64 = std.perf.now_ns() | 1u64
+    Client {
+        channel,
+        credentials: credentials.clone(),
+        decode_options,
+        client_id: tag,
+    }
+}
+
+/// Opens a new gNOI client from [[ClientConfig]] using explicit `tls.Tls` capability.
+///
+/// Uses TLS 1.3 for `https://` and `grpcs://` targets (with `ca_pem` or system roots) and
+/// cleartext HTTP/2 (`h2c`) for `http://`, `h2c://`, and `grpc://` targets.
+pub fn Client.connect(config: ClientConfig) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { Error } {
+    if config.timeout_ms == 0u64 {
+        fail .Config { detail: "timeout_ms must be greater than zero" }
+    }
+    if config.max_message_bytes == 0u64 {
+        fail .Config { detail: "max_message_bytes must be greater than zero" }
+    }
+    let parsed: ParsedTarget = parse_target_uri(config.target)?
+    if parsed.scheme == .Cleartext && config.ca_pem is .Some(_) {
+        fail .Config { detail: "ca_pem requires an https:// or grpcs:// target URI" }
+    }
+    let base_cfg: grpc.ChannelConfig = match parsed.scheme {
+        .Tls => {
+            let roots: tls.TrustStore = match config.ca_pem {
+                .Some(pem) => {
+                    let store: tls.TrustStore = tls.TrustStore.from_pem(pem.view_of()) catch {
+                        e => fail .Config { detail: std.text.show(e) }
+                    }
+                    if store.len() == 0u64 {
+                        fail .Config { detail: "ca_pem contains no valid trust anchor certificates" }
+                    }
+                    store
+                },
+                .None => tls.TrustStore.system() catch {
+                    e => fail .Config { detail: std.text.show(e) }
+                },
+            }
+            grpc.ChannelConfig.tls(parsed.host, parsed.port, move roots) catch { st => fail map_grpc_err(st) }
+        },
+        .Cleartext => {
+            grpc.ChannelConfig.cleartext(parsed.host, parsed.port) catch { st => fail map_grpc_err(st) }
+        },
+    }
+    let cfg_priv: grpc.ChannelConfig = if config.allow_private_ips {
+        base_cfg.with_private_ips()
+    } else {
+        move base_cfg
+    }
+    let limits: grpc.EnvelopeLimits = grpc.EnvelopeLimits {
+        max_recv_message_bytes: config.max_message_bytes,
+        max_send_message_bytes: config.max_message_bytes,
+    }
+    let cfg_final: grpc.ChannelConfig = cfg_priv
+        .with_connect_timeout_ms(config.timeout_ms)
+        .with_default_timeout_ms(config.timeout_ms)
+        .with_envelope_limits(limits)
+    let ch: grpc.Channel = grpc.Channel.open(move cfg_final) catch { st => fail map_grpc_err(st) }
+    let dec_opts: DecodeOptions = DecodeOptions { max_message_bytes: config.max_message_bytes }
+    Client.with_decode_options(move ch, config.credentials, dec_opts)
+}
+
+/// Zeroizes embedded credentials and closes the underlying HTTP/2 `grpc.Channel`.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Client { channel, credentials, .. } = move c
+    if credentials is .Some(creds) {
+        let tmp: Credentials = creds
+        std.crypto.Wipe.wipe_in_place(mut tmp)
+    }
+    grpc.Channel.close(move channel)
+}
+
+priv fn verify_stream_owner(stream_client_id: u64, c: Client, name: str) fails { Error } {
+    if stream_client_id != c.client_id {
+        let msg: str = name.clone()
+        msg.push(" does not belong to this Client")
+        fail .Grpc { code: .FailedPrecondition, message: msg }
+    }
+}
+
+priv fn call_unary(
+    mut c: Client,
+    path: str,
+    payload: [u8],
+    move options: grpc.CallOptions,
+) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let reply: grpc.UnaryReply = grpc.Channel.unary(mut c.channel, path, payload, move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+    reply.payload
+}
+
+// ============================================================================
+// Unary RPCs — System, Cert, File, Interface, BGP, OS
+// ============================================================================
+
+/// Invokes `/gnoi.system.System/Time`.
+pub fn Client.time(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> TimeResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_time_request(TimeRequest {})
+    let raw: Vec<u8> = call_unary(mut c, RPC_SYSTEM_TIME, req_bytes.view_of(), move options)?
+    decode_time_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.system.System/Reboot`.
+pub fn Client.reboot(
+    mut c: Client,
+    req: RebootRequest,
+    move options: grpc.CallOptions,
+) -> RebootResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_reboot_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_SYSTEM_REBOOT, req_bytes.view_of(), move options)?
+    decode_reboot_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.system.System/RebootStatus`.
+pub fn Client.reboot_status(
+    mut c: Client,
+    req: RebootStatusRequest,
+    move options: grpc.CallOptions,
+) -> RebootStatusResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_reboot_status_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_SYSTEM_REBOOT_STATUS, req_bytes.view_of(), move options)?
+    decode_reboot_status_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.system.System/CancelReboot`.
+pub fn Client.cancel_reboot(
+    mut c: Client,
+    req: CancelRebootRequest,
+    move options: grpc.CallOptions,
+) -> CancelRebootResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_cancel_reboot_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_SYSTEM_CANCEL_REBOOT, req_bytes.view_of(), move options)?
+    decode_cancel_reboot_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.system.System/SwitchControlProcessor`.
+pub fn Client.switch_control_processor(
+    mut c: Client,
+    req: SwitchControlProcessorRequest,
+    move options: grpc.CallOptions,
+) -> SwitchControlProcessorResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_switch_control_processor_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_SYSTEM_SWITCH_CONTROL_PROCESSOR, req_bytes.view_of(), move options)?
+    decode_switch_control_processor_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.system.System/KillProcess`.
+pub fn Client.kill_process(
+    mut c: Client,
+    req: KillProcessRequest,
+    move options: grpc.CallOptions,
+) -> KillProcessResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_kill_process_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_SYSTEM_KILL_PROCESS, req_bytes.view_of(), move options)?
+    decode_kill_process_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.certificate.CertificateManagement/GetCertificates`.
+pub fn Client.get_certificates(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> GetCertificatesResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_get_certificates_request(GetCertificatesRequest {})
+    let raw: Vec<u8> = call_unary(mut c, RPC_CERT_GET_CERTIFICATES, req_bytes.view_of(), move options)?
+    decode_get_certificates_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.certificate.CertificateManagement/RevokeCertificates`.
+pub fn Client.revoke_certificates(
+    mut c: Client,
+    req: RevokeCertificatesRequest,
+    move options: grpc.CallOptions,
+) -> RevokeCertificatesResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_revoke_certificates_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_CERT_REVOKE_CERTIFICATES, req_bytes.view_of(), move options)?
+    decode_revoke_certificates_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.certificate.CertificateManagement/CanGenerateCSR`.
+pub fn Client.can_generate_csr(
+    mut c: Client,
+    req: CanGenerateCsrRequest,
+    move options: grpc.CallOptions,
+) -> CanGenerateCsrResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_can_generate_csr_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_CERT_CAN_GENERATE_CSR, req_bytes.view_of(), move options)?
+    decode_can_generate_csr_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.certificate.CertificateManagement/LoadCertificate`.
+pub fn Client.load_certificate(
+    mut c: Client,
+    req: LoadCertificateRequest,
+    move options: grpc.CallOptions,
+) -> LoadCertificateResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_load_certificate_request(req)
+    defer std.crypto.Wipe.wipe_in_place(mut req_bytes)
+    let raw: Vec<u8> = call_unary(mut c, RPC_CERT_LOAD_CERTIFICATE, req_bytes.view_of(), move options)?
+    decode_load_certificate_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.file.File/Stat`.
+pub fn Client.stat(
+    mut c: Client,
+    req: StatRequest,
+    move options: grpc.CallOptions,
+) -> StatResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_stat_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_FILE_STAT, req_bytes.view_of(), move options)?
+    decode_stat_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.file.File/Remove`.
+pub fn Client.remove(
+    mut c: Client,
+    req: RemoveRequest,
+    move options: grpc.CallOptions,
+) -> RemoveResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_remove_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_FILE_REMOVE, req_bytes.view_of(), move options)?
+    decode_remove_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.file.File/TransferToRemote`.
+pub fn Client.transfer_to_remote(
+    mut c: Client,
+    req: TransferToRemoteRequest,
+    move options: grpc.CallOptions,
+) -> TransferToRemoteResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_transfer_to_remote_request(req)?
+    defer std.crypto.Wipe.wipe_in_place(mut req_bytes)
+    let raw: Vec<u8> = call_unary(mut c, RPC_FILE_TRANSFER_TO_REMOTE, req_bytes.view_of(), move options)?
+    decode_transfer_to_remote_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.interface.Interface/SetLoopbackMode`.
+pub fn Client.set_loopback_mode(
+    mut c: Client,
+    req: SetLoopbackModeRequest,
+    move options: grpc.CallOptions,
+) -> SetLoopbackModeResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_set_loopback_mode_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_INTERFACE_SET_LOOPBACK_MODE, req_bytes.view_of(), move options)?
+    decode_set_loopback_mode_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.interface.Interface/GetLoopbackMode`.
+pub fn Client.get_loopback_mode(
+    mut c: Client,
+    req: GetLoopbackModeRequest,
+    move options: grpc.CallOptions,
+) -> GetLoopbackModeResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_get_loopback_mode_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_INTERFACE_GET_LOOPBACK_MODE, req_bytes.view_of(), move options)?
+    decode_get_loopback_mode_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.interface.Interface/ClearInterfaceCounters`.
+pub fn Client.clear_interface_counters(
+    mut c: Client,
+    req: ClearInterfaceCountersRequest,
+    move options: grpc.CallOptions,
+) -> ClearInterfaceCountersResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_clear_interface_counters_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_INTERFACE_CLEAR_INTERFACE_COUNTERS, req_bytes.view_of(), move options)?
+    decode_clear_interface_counters_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.bgp.BGP/ClearBGPNeighbor`.
+pub fn Client.clear_bgp_neighbor(
+    mut c: Client,
+    req: ClearBgpNeighborRequest,
+    move options: grpc.CallOptions,
+) -> ClearBgpNeighborResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_clear_bgp_neighbor_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_BGP_CLEAR_BGP_NEIGHBOR, req_bytes.view_of(), move options)?
+    decode_clear_bgp_neighbor_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.os.OS/Activate`.
+pub fn Client.os_activate(
+    mut c: Client,
+    req: ActivateRequest,
+    move options: grpc.CallOptions,
+) -> ActivateResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_os_activate_request(req)
+    let raw: Vec<u8> = call_unary(mut c, RPC_OS_ACTIVATE, req_bytes.view_of(), move options)?
+    decode_os_activate_response_with(raw.view_of(), c.decode_options)?
+}
+
+/// Invokes `/gnoi.os.OS/Verify`.
+pub fn Client.os_verify(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> VerifyResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let req_bytes: Vec<u8> = encode_os_verify_request(VerifyRequest {})
+    let raw: Vec<u8> = call_unary(mut c, RPC_OS_VERIFY, req_bytes.view_of(), move options)?
+    decode_os_verify_response_with(raw.view_of(), c.decode_options)?
+}
+
+// ============================================================================
+// Server-Streaming RPCs (`Ping`, `Traceroute`, `File.Get`)
+// ============================================================================
+
+/// Must-consume handle for a server-streaming `/gnoi.system.System/Ping` RPC.
+pub linear struct PingStream {
+    priv client_id: u64,
+    priv rx: grpc.CallReceiver,
+    priv eof: bool = false,
+}
+
+/// Opens a server-streaming `/gnoi.system.System/Ping` call.
+pub fn Client.ping(
+    mut c: Client,
+    req: PingRequest,
+    move options: grpc.CallOptions,
+) -> PingStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let req_bytes: Vec<u8> = encode_ping_request(req)
+    let rx: grpc.CallReceiver = grpc.Channel.server_stream(mut c.channel, RPC_SYSTEM_PING, req_bytes.view_of(), move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+    PingStream { client_id: c.client_id, rx, eof: false }
+}
+
+/// Receives the next [[PingResponse]], or `.None` on clean stream completion.
+pub fn PingStream.recv(
+    mut s: PingStream,
+    mut c: Client,
+) -> Option<PingResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_stream_owner(s.client_id, c, "PingStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch {
+        st => {
+            s.eof = true
+            fail map_grpc_err(st)
+        }
+    }
+    match next {
+        .None => {
+            s.eof = true
+            .None
+        },
+        .Some(raw) => .Some(decode_ping_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Cancels (if not yet at EOF) and releases the server-streaming `Ping` call slot on `c`.
+pub fn PingStream.close(
+    move s: PingStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let PingStream { client_id, rx, eof } = move s
+    if client_id == c.client_id {
+        if !eof {
+            grpc.Channel.cancel(mut c.channel, rx)
+        }
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Must-consume handle for a server-streaming `/gnoi.system.System/Traceroute` RPC.
+pub linear struct TracerouteStream {
+    priv client_id: u64,
+    priv rx: grpc.CallReceiver,
+    priv eof: bool = false,
+}
+
+/// Opens a server-streaming `/gnoi.system.System/Traceroute` call.
+pub fn Client.traceroute(
+    mut c: Client,
+    req: TracerouteRequest,
+    move options: grpc.CallOptions,
+) -> TracerouteStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let req_bytes: Vec<u8> = encode_traceroute_request(req)
+    let rx: grpc.CallReceiver = grpc.Channel.server_stream(
+        mut c.channel,
+        RPC_SYSTEM_TRACEROUTE,
+        req_bytes.view_of(),
+        move opts,
+    ) catch { st => fail map_grpc_err(st) }
+    TracerouteStream { client_id: c.client_id, rx, eof: false }
+}
+
+/// Receives the next [[TracerouteResponse]], or `.None` on clean stream completion.
+pub fn TracerouteStream.recv(
+    mut s: TracerouteStream,
+    mut c: Client,
+) -> Option<TracerouteResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_stream_owner(s.client_id, c, "TracerouteStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch {
+        st => {
+            s.eof = true
+            fail map_grpc_err(st)
+        }
+    }
+    match next {
+        .None => {
+            s.eof = true
+            .None
+        },
+        .Some(raw) => .Some(decode_traceroute_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Cancels (if not yet at EOF) and releases the server-streaming `Traceroute` call slot on `c`.
+pub fn TracerouteStream.close(
+    move s: TracerouteStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let TracerouteStream { client_id, rx, eof } = move s
+    if client_id == c.client_id {
+        if !eof {
+            grpc.Channel.cancel(mut c.channel, rx)
+        }
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Must-consume handle for a server-streaming `/gnoi.file.File/Get` RPC.
+pub linear struct FileGetStream {
+    priv client_id: u64,
+    priv rx: grpc.CallReceiver,
+    priv eof: bool = false,
+}
+
+/// Opens a server-streaming `/gnoi.file.File/Get` call.
+pub fn Client.file_get(
+    mut c: Client,
+    req: GetRequest,
+    move options: grpc.CallOptions,
+) -> FileGetStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let req_bytes: Vec<u8> = encode_file_get_request(req)
+    let rx: grpc.CallReceiver = grpc.Channel.server_stream(
+        mut c.channel,
+        RPC_FILE_GET,
+        req_bytes.view_of(),
+        move opts,
+    ) catch { st => fail map_grpc_err(st) }
+    FileGetStream { client_id: c.client_id, rx, eof: false }
+}
+
+/// Receives the next [[GetResponse]] (`Contents` chunk or final `Hash`), or `.None` on EOF.
+pub fn FileGetStream.recv(
+    mut s: FileGetStream,
+    mut c: Client,
+) -> Option<GetResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_stream_owner(s.client_id, c, "FileGetStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch {
+        st => {
+            s.eof = true
+            fail map_grpc_err(st)
+        }
+    }
+    match next {
+        .None => {
+            s.eof = true
+            .None
+        },
+        .Some(raw) => .Some(decode_file_get_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Cancels (if not yet at EOF) and releases the server-streaming `File.Get` call slot on `c`.
+pub fn FileGetStream.close(
+    move s: FileGetStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let FileGetStream { client_id, rx, eof } = move s
+    if client_id == c.client_id {
+        if !eof {
+            grpc.Channel.cancel(mut c.channel, rx)
+        }
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+// ============================================================================
+// Client-Streaming RPCs (`File.Put`, `System.SetPackage`)
+// ============================================================================
+
+/// Must-consume handle for a client-streaming `/gnoi.file.File/Put` RPC.
+pub linear struct FilePutStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a client-streaming `/gnoi.file.File/Put` call.
+pub fn Client.file_put(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> FilePutStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let pair = grpc.Channel.client_stream(mut c.channel, RPC_FILE_PUT, move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+    FilePutStream { client_id: c.client_id, tx: pair.0, rx: pair.1 }
+}
+
+/// Sends one [[PutRequest]] (`Open`, `Contents`, or final `Hash`) on the upload stream.
+pub fn FilePutStream.send(
+    s: FilePutStream,
+    mut c: Client,
+    req: PutRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_stream_owner(s.client_id, c, "FilePutStream")?
+    let bytes: Vec<u8> = encode_file_put_request(req)
+    grpc.Channel.send(mut c.channel, s.tx, bytes.view_of()) catch { st => fail map_grpc_err(st) }
+}
+
+/// Half-closes the upload stream, awaits the unary [[PutResponse]], drains trailers to verify
+/// `grpc-status: 0`, and releases the call slot.
+pub fn FilePutStream.finish(
+    move s: FilePutStream,
+    mut c: Client,
+) -> PutResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let FilePutStream { client_id, tx, rx } = move s
+    if client_id != c.client_id {
+        fail .Grpc { code: .FailedPrecondition, message: "FilePutStream does not belong to this Client" }
+    }
+    let hc_res: Result<(), grpc.Status> = try grpc.Channel.half_close(mut c.channel, tx)
+    if hc_res is .Err(st) {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+        fail map_grpc_err(st)
+    }
+    let recv_res: Result<Option<Vec<u8>>, grpc.Status> = try grpc.Channel.recv(mut c.channel, rx)
+    let raw: Vec<u8> = match recv_res {
+        .Err(st) => {
+            grpc.Channel.release(mut c.channel, rx)
+            fail map_grpc_err(st)
+        },
+        .Ok(.None) => {
+            grpc.Channel.release(mut c.channel, rx)
+            fail .Grpc { code: .Internal, message: "File.Put stream closed without PutResponse" }
+        },
+        .Ok(.Some(bytes)) => bytes,
+    }
+    let eof_res: Result<Option<Vec<u8>>, grpc.Status> = try grpc.Channel.recv(mut c.channel, rx)
+    match eof_res {
+        .Ok(.None) => {
+            grpc.Channel.release(mut c.channel, rx)
+            decode_file_put_response_with(raw.view_of(), c.decode_options)?
+        },
+        .Ok(.Some(_extra)) => {
+            grpc.Channel.cancel(mut c.channel, rx)
+            grpc.Channel.release(mut c.channel, rx)
+            fail .Grpc { code: .Internal, message: "File.Put received multiple responses for unary reply" }
+        },
+        .Err(st) => {
+            grpc.Channel.release(mut c.channel, rx)
+            fail map_grpc_err(st)
+        },
+    }
+}
+
+/// Aborts an unfinished `File.Put` upload stream and releases the call slot.
+pub fn FilePutStream.cancel(
+    move s: FilePutStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let FilePutStream { client_id, rx, .. } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Must-consume handle for a client-streaming `/gnoi.system.System/SetPackage` RPC.
+pub linear struct SetPackageStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a client-streaming `/gnoi.system.System/SetPackage` call.
+pub fn Client.set_package(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> SetPackageStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let pair = grpc.Channel.client_stream(mut c.channel, RPC_SYSTEM_SET_PACKAGE, move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+    SetPackageStream { client_id: c.client_id, tx: pair.0, rx: pair.1 }
+}
+
+/// Sends one [[SetPackageRequest]] (`Package`, `Contents`, or `Hash`), wiping the wire buffer after transmission.
+pub fn SetPackageStream.send(
+    s: SetPackageStream,
+    mut c: Client,
+    req: SetPackageRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_stream_owner(s.client_id, c, "SetPackageStream")?
+    let bytes: Vec<u8> = encode_set_package_request(req)?
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    grpc.Channel.send(mut c.channel, s.tx, bytes.view_of()) catch { st => fail map_grpc_err(st) }
+}
+
+/// Half-closes the upload stream, awaits [[SetPackageResponse]], drains trailers to verify
+/// `grpc-status: 0`, and releases the call slot.
+pub fn SetPackageStream.finish(
+    move s: SetPackageStream,
+    mut c: Client,
+) -> SetPackageResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let SetPackageStream { client_id, tx, rx } = move s
+    if client_id != c.client_id {
+        fail .Grpc { code: .FailedPrecondition, message: "SetPackageStream does not belong to this Client" }
+    }
+    let hc_res: Result<(), grpc.Status> = try grpc.Channel.half_close(mut c.channel, tx)
+    if hc_res is .Err(st) {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+        fail map_grpc_err(st)
+    }
+    let recv_res: Result<Option<Vec<u8>>, grpc.Status> = try grpc.Channel.recv(mut c.channel, rx)
+    let raw: Vec<u8> = match recv_res {
+        .Err(st) => {
+            grpc.Channel.release(mut c.channel, rx)
+            fail map_grpc_err(st)
+        },
+        .Ok(.None) => {
+            grpc.Channel.release(mut c.channel, rx)
+            fail .Grpc { code: .Internal, message: "System.SetPackage closed without SetPackageResponse" }
+        },
+        .Ok(.Some(bytes)) => bytes,
+    }
+    let eof_res: Result<Option<Vec<u8>>, grpc.Status> = try grpc.Channel.recv(mut c.channel, rx)
+    match eof_res {
+        .Ok(.None) => {
+            grpc.Channel.release(mut c.channel, rx)
+            decode_set_package_response_with(raw.view_of(), c.decode_options)?
+        },
+        .Ok(.Some(_extra)) => {
+            grpc.Channel.cancel(mut c.channel, rx)
+            grpc.Channel.release(mut c.channel, rx)
+            fail .Grpc { code: .Internal, message: "System.SetPackage received multiple responses for unary reply" }
+        },
+        .Err(st) => {
+            grpc.Channel.release(mut c.channel, rx)
+            fail map_grpc_err(st)
+        },
+    }
+}
+
+/// Aborts an unfinished `SetPackage` upload stream and releases the call slot.
+pub fn SetPackageStream.cancel(
+    move s: SetPackageStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let SetPackageStream { client_id, rx, .. } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+// ============================================================================
+// Bidirectional-Streaming RPCs (`OS.Install`, `Cert.Install`, `Cert.Rotate`)
+// ============================================================================
+
+/// Must-consume handle for a bidirectional `/gnoi.os.OS/Install` stream.
+pub linear struct OsInstallStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a bidirectional `/gnoi.os.OS/Install` stream.
+pub fn Client.os_install(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> OsInstallStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let pair = grpc.Channel.bidi_stream(mut c.channel, RPC_OS_INSTALL, move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+    OsInstallStream { client_id: c.client_id, tx: pair.0, rx: pair.1 }
+}
+
+/// Sends an [[InstallRequest]] on the open `OS.Install` stream.
+pub fn OsInstallStream.send(
+    s: OsInstallStream,
+    mut c: Client,
+    req: InstallRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_stream_owner(s.client_id, c, "OsInstallStream")?
+    let bytes: Vec<u8> = encode_os_install_request(req)
+    grpc.Channel.send(mut c.channel, s.tx, bytes.view_of()) catch { st => fail map_grpc_err(st) }
+}
+
+/// Receives the next [[InstallResponse]], or `.None` on clean EOF.
+pub fn OsInstallStream.recv(
+    s: OsInstallStream,
+    mut c: Client,
+) -> Option<InstallResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_stream_owner(s.client_id, c, "OsInstallStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch { st => fail map_grpc_err(st) }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_os_install_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Half-closes the client request direction while continuing to read responses.
+pub fn OsInstallStream.half_close(
+    s: OsInstallStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_stream_owner(s.client_id, c, "OsInstallStream")?
+    grpc.Channel.half_close(mut c.channel, s.tx) catch { st => fail map_grpc_err(st) }
+}
+
+/// Half-closes (if still open) and releases the `OS.Install` call slot.
+pub fn OsInstallStream.close(
+    move s: OsInstallStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let OsInstallStream { client_id, tx, rx } = move s
+    if client_id == c.client_id {
+        match try grpc.Channel.half_close(mut c.channel, tx) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Cancels an active `OS.Install` stream (sending HTTP/2 `RST_STREAM(CANCEL)`) and releases the call slot.
+pub fn OsInstallStream.cancel(
+    move s: OsInstallStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let OsInstallStream { client_id, rx, .. } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Must-consume handle for a bidirectional `/gnoi.certificate.CertificateManagement/Install` stream.
+pub linear struct CertInstallStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a bidirectional `/gnoi.certificate.CertificateManagement/Install` stream.
+pub fn Client.cert_install(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> CertInstallStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let pair = grpc.Channel.bidi_stream(mut c.channel, RPC_CERT_INSTALL, move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+    CertInstallStream { client_id: c.client_id, tx: pair.0, rx: pair.1 }
+}
+
+/// Sends an [[InstallCertificateRequest]] on the open `Cert.Install` stream, wiping the wire buffer after transmission.
+pub fn CertInstallStream.send(
+    s: CertInstallStream,
+    mut c: Client,
+    req: InstallCertificateRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_stream_owner(s.client_id, c, "CertInstallStream")?
+    let bytes: Vec<u8> = encode_install_certificate_request(req)
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    grpc.Channel.send(mut c.channel, s.tx, bytes.view_of()) catch { st => fail map_grpc_err(st) }
+}
+
+/// Receives the next [[InstallCertificateResponse]], or `.None` on clean EOF.
+pub fn CertInstallStream.recv(
+    s: CertInstallStream,
+    mut c: Client,
+) -> Option<InstallCertificateResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_stream_owner(s.client_id, c, "CertInstallStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch { st => fail map_grpc_err(st) }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_install_certificate_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Half-closes the client request direction while continuing to read responses.
+pub fn CertInstallStream.half_close(
+    s: CertInstallStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_stream_owner(s.client_id, c, "CertInstallStream")?
+    grpc.Channel.half_close(mut c.channel, s.tx) catch { st => fail map_grpc_err(st) }
+}
+
+/// Half-closes (if still open) and releases the `Cert.Install` call slot.
+pub fn CertInstallStream.close(
+    move s: CertInstallStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let CertInstallStream { client_id, tx, rx } = move s
+    if client_id == c.client_id {
+        match try grpc.Channel.half_close(mut c.channel, tx) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Cancels an active `Cert.Install` stream (sending HTTP/2 `RST_STREAM(CANCEL)`) and releases the call slot.
+pub fn CertInstallStream.cancel(
+    move s: CertInstallStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let CertInstallStream { client_id, rx, .. } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Must-consume handle for a bidirectional `/gnoi.certificate.CertificateManagement/Rotate` stream.
+pub linear struct CertRotateStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+}
+
+/// Opens a bidirectional `/gnoi.certificate.CertificateManagement/Rotate` stream.
+pub fn Client.cert_rotate(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> CertRotateStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let pair = grpc.Channel.bidi_stream(mut c.channel, RPC_CERT_ROTATE, move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+    CertRotateStream { client_id: c.client_id, tx: pair.0, rx: pair.1 }
+}
+
+/// Sends a [[RotateCertificateRequest]] on the open `Cert.Rotate` stream, wiping the wire buffer after transmission.
+pub fn CertRotateStream.send(
+    s: CertRotateStream,
+    mut c: Client,
+    req: RotateCertificateRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_stream_owner(s.client_id, c, "CertRotateStream")?
+    let bytes: Vec<u8> = encode_rotate_certificate_request(req)
+    defer std.crypto.Wipe.wipe_in_place(mut bytes)
+    grpc.Channel.send(mut c.channel, s.tx, bytes.view_of()) catch { st => fail map_grpc_err(st) }
+}
+
+/// Receives the next [[RotateCertificateResponse]], or `.None` on clean EOF.
+pub fn CertRotateStream.recv(
+    s: CertRotateStream,
+    mut c: Client,
+) -> Option<RotateCertificateResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_stream_owner(s.client_id, c, "CertRotateStream")?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch { st => fail map_grpc_err(st) }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_rotate_certificate_response_with(raw.view_of(), c.decode_options)?),
+    }
+}
+
+/// Half-closes the client request direction while continuing to read responses.
+pub fn CertRotateStream.half_close(
+    s: CertRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_stream_owner(s.client_id, c, "CertRotateStream")?
+    grpc.Channel.half_close(mut c.channel, s.tx) catch { st => fail map_grpc_err(st) }
+}
+
+/// Half-closes (if still open) and releases the `Cert.Rotate` call slot.
+pub fn CertRotateStream.close(
+    move s: CertRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let CertRotateStream { client_id, tx, rx } = move s
+    if client_id == c.client_id {
+        match try grpc.Channel.half_close(mut c.channel, tx) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Cancels an active `Cert.Rotate` stream (sending HTTP/2 `RST_STREAM(CANCEL)`) and releases the call slot.
+pub fn CertRotateStream.cancel(
+    move s: CertRotateStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let CertRotateStream { client_id, rx, .. } = move s
+    if client_id == c.client_id {
+        grpc.Channel.cancel(mut c.channel, rx)
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}

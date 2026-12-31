@@ -1,0 +1,904 @@
+/// Live linear non-blocking UDP WireGuard [[Endpoint]] with persistent `std.sys.Poller`,
+/// `borrow_fd()`, cumulative monotonic deadlines (`std.sys.Clock.now()`), `EINTR`/`EMSGSIZE`
+/// resilience, multi-peer routing (`std.SecureMap`), authenticated-only endpoint roaming,
+/// `under_load` Cookie Reply DoS mitigation, and full secret zeroization on [[Endpoint.close]]
+/// (`namespace net.wireguard`). Zero FFI, zero `std.Unsafe`.
+namespace net.wireguard
+
+/// Reason an inbound UDP datagram was discarded without updating peer roaming state or replay windows.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum DropReason {
+    Malformed,
+    BadMac1,
+    BadMac2,
+    BadAuth,
+    UnknownPeer,
+    UnknownIndex,
+    ReplayedTimestamp,
+    ReplayRejected,
+    SessionExpired,
+    LowOrderKey,
+}
+
+/// Result of handling a single inbound datagram or timeout in [[Endpoint.poll_once]].
+@derive(std.Eq, std.Show)
+pub enum PollOutcome {
+    /// Deadline elapsed with no inbound UDP datagram.
+    Timeout,
+    /// Authenticated Type 1 Handshake Initiation handled and Type 2 Response transmitted.
+    HandshakeResponded { peer_pub: PublicKey },
+    /// Authenticated Type 2 Handshake Response handled, session activated, and keepalive sent.
+    HandshakeCompleted { peer_pub: PublicKey },
+    /// Endpoint is under load and transmitted a Type 3 Cookie Reply (no DH performed, no roaming).
+    CookieSent { addr: std.sys.SocketAddr },
+    /// Authenticated Type 3 Cookie Reply decrypted and stored for subsequent MAC2 attachment.
+    CookieReceived { peer_pub: PublicKey },
+    /// Authenticated empty Type 4 Transport Data keepalive received.
+    Keepalive { peer_pub: PublicKey },
+    /// Authenticated non-empty Type 4 Transport Data payload decrypted.
+    Data { peer_pub: PublicKey, payload: Vec<u8> },
+    /// Invalid, tampered, spoofed, replayed, or expired datagram dropped safely.
+    Rejected { reason: DropReason },
+}
+
+/// Decrypted application payload returned by [[Endpoint.recv_data]].
+@derive(std.Eq, std.Show)
+pub struct ReceivedData {
+    pub peer_pub: PublicKey,
+    pub payload: Vec<u8>,
+    pub from_addr: std.sys.SocketAddr,
+}
+
+priv struct PeerEntry {
+    session: PeerSession,
+    endpoint: Option<std.sys.SocketAddr>,
+}
+
+// --- Persistent Poller & Cumulative-Deadline Non-Blocking UDP Helpers ---
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), timeout_ms.to_u64() * 1_000_000u64)
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns { fail .Timeout }
+    deadline_ns - now
+}
+
+priv fn open_fd_poller(
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        interest,
+    )
+    if reg_res is .Err(std.sys.IoError { kind, .. }) {
+        close_poller_quiet(mut poller)
+        fail .Io { kind }
+    }
+    poller
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn is_eintr(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn is_emsgsize(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Other { code } => code == std.os.EMSGSIZE,
+        _ => false,
+    }
+}
+
+priv fn wait_on_poller(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) {
+            .Ok(ready) => {
+                if ready > 0u64 { return true }
+                if poller.was_interrupted() { continue }
+                return false
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+priv fn wait_fd_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    mut cur_interest: std.sys.Interest,
+    want_interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    if cur_interest != want_interest {
+        std.sys.Poll.modify_fd(
+            mut poller,
+            fd,
+            std.sys.Token { raw: 1u64 },
+            want_interest,
+        ) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind }
+        }
+        cur_interest = want_interest
+    }
+    wait_on_poller(mut poller, deadline_ns)?
+}
+
+priv fn is_fatal_udp_send_err(e: Error) -> bool {
+    match e {
+        .Io { kind: .Other { code } } => code == std.os.EBADF,
+        _ => false,
+    }
+}
+
+priv fn udp_send_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    dst: std.sys.SocketAddr,
+    wire: [u8],
+    max_dgram: u64,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if wire.len() > max_dgram { fail .MessageTooLarge }
+    let attempted: bool = false
+    loop {
+        if attempted {
+            let _rem: u64 = remaining_ns(deadline_ns)?
+        }
+        attempted = true
+        match try std.sys.Net.send_to(fd, dst, wire) {
+            .Ok(_) => return,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )?
+                if !ready { fail .Timeout }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) { continue }
+                if is_emsgsize(kind) { fail .MessageTooLarge }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+priv fn udp_send_best_effort(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    dst: std.sys.SocketAddr,
+    wire: [u8],
+    max_dgram: u64,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    match try udp_send_deadline(
+        fd,
+        mut poller,
+        mut cur_interest,
+        dst,
+        wire,
+        max_dgram,
+        deadline_ns,
+    ) {
+        .Ok(()) => true,
+        .Err(e) => {
+            if is_fatal_udp_send_err(e) { fail e }
+            false
+        },
+    }
+}
+
+priv fn udp_recv_deadline(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    mut rx_buf: std.bytes.Bytes,
+    max_dgram: u64,
+    deadline_ns: u64,
+) -> Option<std.sys.DatagramInfo> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let attempted: bool = false
+    loop {
+        if attempted && std.sys.Clock.now() >= deadline_ns { return .None }
+        attempted = true
+        rx_buf.clear()
+        match try std.sys.Net.recv_from(fd, mut rx_buf, max_dgram + 1u64) {
+            .Ok(info) => {
+                // Drop oversized datagrams so silent kernel truncation can never be misinterpreted.
+                if rx_buf.len() > max_dgram { continue }
+                return .Some(info)
+            },
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Readable),
+                    deadline_ns,
+                )?
+                if !ready { return .None }
+            },
+            .Err(std.sys.IoError { kind, .. }) => {
+                if is_eintr(kind) || is_emsgsize(kind) { continue }
+                fail .Io { kind }
+            },
+        }
+    }
+}
+
+priv fn error_to_drop_reason(e: Error) -> DropReason {
+    match e {
+        .BadMac1 => .BadMac1,
+        .BadMac2 => .BadMac2,
+        .BadAuth => .BadAuth,
+        .UnknownPeer => .UnknownPeer,
+        .UnknownIndex { .. } => .UnknownIndex,
+        .ReplayedTimestamp => .ReplayedTimestamp,
+        .ReplayRejected => .ReplayRejected,
+        .SessionExpired => .SessionExpired,
+        .LowOrderKey => .LowOrderKey,
+        _ => .Malformed,
+    }
+}
+
+// --- Live Linear Multi-Peer UDP WireGuard Endpoint ---
+
+/// Reusable linear non-blocking UDP WireGuard endpoint supporting multiple peers,
+/// `Noise_IKpsk2` handshakes, `under_load` Cookie Reply DoS mitigation, authenticated-only
+/// endpoint roaming, and mid-session key rotation.
+pub linear struct Endpoint {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv poll_interest: std.sys.Interest,
+    priv bind_addr: std.sys.SocketAddr,
+    priv local_private_key: StaticPrivateKey,
+    priv local_public_key: PublicKey,
+    priv config: TunnelConfig,
+    priv cookie_gen: CookieGenerator,
+    priv peers: Vec<PeerEntry>,
+    priv pub_to_peer: std.SecureMap<Vec<u8>, u64>,
+    priv index_to_peer: std.SecureMap<u32, u64>,
+    priv rx_buf: std.bytes.Bytes,
+}
+
+/// Binds a non-blocking UDP WireGuard [[Endpoint]] on `bind_addr` with default [[TunnelConfig]].
+pub fn Endpoint.bind(
+    bind_addr: std.sys.SocketAddr,
+    local_private_key: StaticPrivateKey,
+) -> Endpoint needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    Endpoint.bind_with_config(bind_addr, local_private_key, TunnelConfig {})?
+}
+
+/// Binds a non-blocking UDP WireGuard [[Endpoint]] on `bind_addr` with explicit `config`.
+pub fn Endpoint.bind_with_config(
+    bind_addr: std.sys.SocketAddr,
+    local_private_key: StaticPrivateKey,
+    config: TunnelConfig,
+) -> Endpoint needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if local_private_key.is_wiped() { fail .CryptoFailure }
+    let dgram_cap: u64 = if config.datagram_limit == 0u64 || config.datagram_limit > MAX_UDP_DATAGRAM {
+        MAX_UDP_DATAGRAM
+    } else if config.datagram_limit < HANDSHAKE_INITIATION_LEN {
+        HANDSHAKE_INITIATION_LEN
+    } else {
+        config.datagram_limit
+    }
+    let eff_cfg: TunnelConfig = TunnelConfig {
+        padding: config.padding,
+        persistent_keepalive_s: config.persistent_keepalive_s,
+        under_load: config.under_load,
+        datagram_limit: dgram_cap,
+    }
+    let local_public_key: PublicKey = local_private_key.public_key()
+    let now_ns: u64 = std.sys.Clock.now()
+    let cookie_gen: CookieGenerator = CookieGenerator.new(local_public_key, now_ns)?
+    let pub_to_peer: std.SecureMap<Vec<u8>, u64> = std.SecureMap.new<Vec<u8>, u64>() catch {
+        std.sys.IoError { kind, .. } => {
+            cookie_gen.wipe()
+            fail .Io { kind }
+        }
+    }
+    let index_to_peer: std.SecureMap<u32, u64> = std.SecureMap.new<u32, u64>() catch {
+        std.sys.IoError { kind, .. } => {
+            cookie_gen.wipe()
+            fail .Io { kind }
+        }
+    }
+
+    let fd: std.os.Fd = std.sys.bind_udp(bind_addr) catch {
+        std.sys.IoError { kind, .. } => {
+            cookie_gen.wipe()
+            fail .Io { kind }
+        }
+    }
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(std.sys.IoError { kind, .. }) {
+        cookie_gen.wipe()
+        std.sys.Net.close_quiet(move fd)
+        fail .Io { kind }
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            cookie_gen.wipe()
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    Endpoint {
+        fd,
+        poller,
+        poll_interest: init_interest,
+        bind_addr,
+        local_private_key: local_private_key.clone_key(),
+        local_public_key,
+        config: eff_cfg,
+        cookie_gen: move cookie_gen,
+        peers: [],
+        pub_to_peer: move pub_to_peer,
+        index_to_peer: move index_to_peer,
+        rx_buf: std.bytes.Bytes.with_capacity(dgram_cap + 1u64),
+    }
+}
+
+/// Borrows the underlying UDP socket descriptor so callers can apply OS socket options
+/// (e.g. DSCP/TOS, SO_MARK, VRF) without introducing FFI to `net.wireguard`.
+pub fn Endpoint.borrow_fd(ep: Endpoint) -> std.os.BorrowedFd from { ep } {
+    ep.fd.borrow()
+}
+
+/// Returns the actual local bound UDP port (resolving ephemeral port `0`).
+pub fn Endpoint.local_port(ep: Endpoint) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(ep.fd) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind }
+    }
+}
+
+/// Returns the local bound UDP socket address with its resolved port.
+pub fn Endpoint.local_addr(ep: Endpoint) -> std.sys.SocketAddr needs { std.sys.Net } fails { Error } {
+    let port: u16 = ep.local_port()?
+    ep.bind_addr.with_port(port)
+}
+
+/// Returns this endpoint's static X25519 [[PublicKey]].
+pub fn Endpoint.local_public_key(ep: Endpoint) -> PublicKey {
+    ep.local_public_key
+}
+
+/// Enables or disables WireGuard `under_load` DoS cookie enforcement.
+pub fn Endpoint.set_under_load(mut ep: Endpoint, enabled: bool) {
+    ep.config.under_load = enabled
+}
+
+/// Returns `true` when `under_load` DoS cookie enforcement is enabled.
+pub fn Endpoint.is_under_load(ep: Endpoint) -> bool {
+    ep.config.under_load
+}
+
+/// Registers an allowed peer identified by `peer_pub` with optional `preshared_key` and initial
+/// `remote_addr`, returning its internal peer slot index.
+pub fn Endpoint.add_peer(
+    mut ep: Endpoint,
+    peer_pub: PublicKey,
+    preshared_key: Option<PresharedKey>,
+    remote_addr: Option<std.sys.SocketAddr>,
+) -> u64 fails { Error } {
+    if ep.pub_to_peer.index_of_slice_opt(peer_pub.bytes) is .Some(_) {
+        fail .DuplicatePeer
+    }
+    let slot: u64 = ep.peers.len()
+    let session: PeerSession = PeerSession.new(
+        ep.local_private_key,
+        peer_pub,
+        preshared_key,
+        ep.config.padding,
+    )
+    ep.peers.push(PeerEntry {
+        session: move session,
+        endpoint: remote_addr,
+    })
+    ep.pub_to_peer.insert(peer_pub.to_vec(), slot)
+    slot
+}
+
+priv fn lookup_peer_slot(ep: Endpoint, peer_pub: PublicKey) -> Option<u64> {
+    let .Some(map_idx) = ep.pub_to_peer.index_of_slice_opt(peer_pub.bytes) else { return .None }
+    let vals: [u64] = ep.pub_to_peer.values_view()
+    .Some(vals[map_idx])
+}
+
+/// Returns the current authenticated remote UDP address for `peer_pub`, if known.
+pub fn Endpoint.peer_endpoint(ep: Endpoint, peer_pub: PublicKey) -> Option<std.sys.SocketAddr> {
+    let .Some(slot) = lookup_peer_slot(ep, peer_pub) else { return .None }
+    ep.peers[slot].endpoint
+}
+
+/// Returns `true` if `peer_pub` has an active confirmed WireGuard transport session.
+pub fn Endpoint.peer_has_session(ep: Endpoint, peer_pub: PublicKey) -> bool {
+    let .Some(slot) = lookup_peer_slot(ep, peer_pub) else { return false }
+    ep.peers[slot].session.has_session()
+}
+
+/// Returns `true` if `peer_pub` has no active session or has reached the whitepaper rekey threshold.
+pub fn Endpoint.peer_needs_rekey(
+    ep: Endpoint,
+    peer_pub: PublicKey,
+) -> bool needs { std.sys.Clock } {
+    let .Some(slot) = lookup_peer_slot(ep, peer_pub) else { return true }
+    ep.peers[slot].session.needs_rekey(std.sys.Clock.now())
+}
+
+priv fn alloc_unique_index(ep: Endpoint) -> u32 needs { std.sys.Random } fails { Error } {
+    loop {
+        let idx: u32 = random_u32_nonzero()?
+        if !ep.index_to_peer.contains(idx) { return idx }
+    }
+}
+
+priv fn sync_peer_indices(mut ep: Endpoint, slot: u64, old_indices: [u32]) {
+    let new_indices: Vec<u32> = ep.peers[slot].session.active_local_indices()
+    for idx in old_indices {
+        if !new_indices.contains(idx) {
+            let _removed: Option<u64> = ep.index_to_peer.remove(idx)
+        }
+    }
+    for idx in new_indices {
+        ep.index_to_peer.insert(idx, slot)
+    }
+}
+
+priv fn purge_peer_expired(mut ep: Endpoint, slot: u64, now_ns: u64) {
+    if peer_has_expired_state(ep.peers[slot].session, now_ns) {
+        let old_indices: Vec<u32> = ep.peers[slot].session.active_local_indices()
+        ep.peers[slot].session.purge_expired(now_ns)
+        sync_peer_indices(mut ep, slot, old_indices.view_of())
+    }
+}
+
+priv fn purge_all_expired(mut ep: Endpoint, now_ns: u64) {
+    for slot in 0..ep.peers.len() {
+        purge_peer_expired(mut ep, slot, now_ns)
+    }
+}
+
+/// Wipes expired keypairs, cookies, and stale session indices across all registered peers.
+pub fn Endpoint.purge_expired(mut ep: Endpoint) needs { std.sys.Clock } {
+    purge_all_expired(mut ep, std.sys.Clock.now())
+}
+
+priv fn initiate_handshake_deadline(
+    mut ep: Endpoint,
+    peer_pub: PublicKey,
+    deadline_ns: u64,
+) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let .Some(slot) = lookup_peer_slot(ep, peer_pub) else { fail .UnknownPeer }
+    let .Some(dst) = ep.peers[slot].endpoint else { fail .MissingEndpoint }
+    let sender_index: u32 = alloc_unique_index(ep)?
+    let now_ns: u64 = std.sys.Clock.now()
+    let old_indices: Vec<u32> = ep.peers[slot].session.active_local_indices()
+    let init_msg: HandshakeInitiation = ep.peers[slot].session.initiate_random(sender_index, now_ns)?
+    sync_peer_indices(mut ep, slot, old_indices.view_of())
+    let wire: Vec<u8> = encode_initiation(init_msg)
+    udp_send_deadline(
+        ep.fd,
+        mut ep.poller,
+        mut ep.poll_interest,
+        dst,
+        wire.view_of(),
+        ep.config.datagram_limit,
+        deadline_ns,
+    )?
+    sender_index
+}
+
+/// Sends a Type 1 Handshake Initiation to `peer_pub` and returns the allocated local `sender_index`.
+pub fn Endpoint.initiate_handshake(
+    mut ep: Endpoint,
+    peer_pub: PublicKey,
+    timeout_ms: u32,
+) -> u32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    initiate_handshake_deadline(mut ep, peer_pub, deadline_ns)?
+}
+
+priv fn handle_inbound_datagram(
+    mut ep: Endpoint,
+    src_addr: std.sys.SocketAddr,
+    wire: [u8],
+    deadline_ns: u64,
+) -> PollOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let pkt: Packet = match try decode_packet(wire) {
+        .Ok(p) => p,
+        .Err(e) => return .Rejected { reason: error_to_drop_reason(e) },
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    match pkt {
+        .Initiation(init_msg) => {
+            // Verify MAC1 BEFORE any Curve25519 scalar multiplication.
+            if !verify_message_mac1(ep.local_public_key, wire) {
+                return .Rejected { reason: .BadMac1 }
+            }
+            if ep.config.under_load {
+                ep.cookie_gen.maybe_rotate(now_ns)?
+                if !ep.cookie_gen.verify_mac2(src_addr, wire) {
+                    let reply: CookieReply = ep.cookie_gen.create_cookie_reply(
+                        init_msg.sender_index,
+                        init_msg.mac1,
+                        src_addr,
+                        now_ns,
+                    )?
+                    let reply_wire: Vec<u8> = encode_cookie_reply(reply)
+                    let sent: bool = udp_send_best_effort(
+                        ep.fd,
+                        mut ep.poller,
+                        mut ep.poll_interest,
+                        src_addr,
+                        reply_wire.view_of(),
+                        ep.config.datagram_limit,
+                        deadline_ns,
+                    )?
+                    if sent {
+                        return .CookieSent { addr: src_addr }
+                    }
+                    return .Rejected { reason: .BadMac2 }
+                }
+            }
+            let prefix: InitiationPrefix = match try decrypt_initiation_prefix(
+                ep.local_private_key,
+                ep.local_public_key,
+                init_msg,
+                wire,
+            ) {
+                .Ok(p) => p,
+                .Err(e) => return .Rejected { reason: error_to_drop_reason(e) },
+            }
+            let peer_pub: PublicKey = prefix.peer_public_key
+            let .Some(slot) = lookup_peer_slot(ep, peer_pub) else {
+                prefix.wipe()
+                return .Rejected { reason: .UnknownPeer }
+            }
+            let fin_res = try ep.peers[slot].session.finish_initiation_prefix(prefix, init_msg)
+            prefix.wipe()
+            if fin_res is .Err(e) {
+                return .Rejected { reason: error_to_drop_reason(e) }
+            }
+            // Initiation is fully authenticated + TAI64N strictly greater: safe to roam endpoint.
+            ep.peers[slot].endpoint = .Some(src_addr)
+
+            let resp_index: u32 = alloc_unique_index(ep)?
+            let old_indices: Vec<u32> = ep.peers[slot].session.active_local_indices()
+            let resp_msg: HandshakeResponse = ep.peers[slot].session.create_response_random(resp_index, now_ns)?
+            sync_peer_indices(mut ep, slot, old_indices.view_of())
+            let resp_wire: Vec<u8> = encode_response(resp_msg)
+            let _sent_resp: bool = udp_send_best_effort(
+                ep.fd,
+                mut ep.poller,
+                mut ep.poll_interest,
+                src_addr,
+                resp_wire.view_of(),
+                ep.config.datagram_limit,
+                deadline_ns,
+            )?
+            .HandshakeResponded { peer_pub }
+        },
+        .Response(resp_msg) => {
+            if !verify_message_mac1(ep.local_public_key, wire) {
+                return .Rejected { reason: .BadMac1 }
+            }
+            if ep.config.under_load {
+                ep.cookie_gen.maybe_rotate(now_ns)?
+                if !ep.cookie_gen.verify_mac2(src_addr, wire) {
+                    let reply: CookieReply = ep.cookie_gen.create_cookie_reply(
+                        resp_msg.sender_index,
+                        resp_msg.mac1,
+                        src_addr,
+                        now_ns,
+                    )?
+                    let reply_wire: Vec<u8> = encode_cookie_reply(reply)
+                    let sent: bool = udp_send_best_effort(
+                        ep.fd,
+                        mut ep.poller,
+                        mut ep.poll_interest,
+                        src_addr,
+                        reply_wire.view_of(),
+                        ep.config.datagram_limit,
+                        deadline_ns,
+                    )?
+                    if sent {
+                        return .CookieSent { addr: src_addr }
+                    }
+                    return .Rejected { reason: .BadMac2 }
+                }
+            }
+            let .Some(slot) = ep.index_to_peer.get_cloned(resp_msg.receiver_index) else {
+                return .Rejected { reason: .UnknownIndex }
+            }
+            let old_indices: Vec<u32> = ep.peers[slot].session.active_local_indices()
+            let res = try ep.peers[slot].session.consume_response(resp_msg, wire, now_ns)
+            if res is .Err(e) {
+                return .Rejected { reason: error_to_drop_reason(e) }
+            }
+            sync_peer_indices(mut ep, slot, old_indices.view_of())
+            // Handshake Response authenticated: safe to roam peer endpoint and send keepalive confirmation.
+            ep.peers[slot].endpoint = .Some(src_addr)
+            let peer_pub: PublicKey = ep.peers[slot].session.peer_public_key()
+            let ka: TransportData = ep.peers[slot].session.encrypt_keepalive(now_ns)?
+            let ka_wire: Vec<u8> = encode_transport_data(ka)?
+            let _sent_ka: bool = udp_send_best_effort(
+                ep.fd,
+                mut ep.poller,
+                mut ep.poll_interest,
+                src_addr,
+                ka_wire.view_of(),
+                ep.config.datagram_limit,
+                deadline_ns,
+            )?
+            .HandshakeCompleted { peer_pub }
+        },
+        .Cookie(cookie_msg) => {
+            let .Some(slot) = ep.index_to_peer.get_cloned(cookie_msg.receiver_index) else {
+                return .Rejected { reason: .UnknownIndex }
+            }
+            let old_indices: Vec<u32> = ep.peers[slot].session.active_local_indices()
+            let res = try ep.peers[slot].session.consume_cookie_reply(cookie_msg, now_ns)
+            if res is .Err(e) {
+                return .Rejected { reason: error_to_drop_reason(e) }
+            }
+            sync_peer_indices(mut ep, slot, old_indices.view_of())
+            let peer_pub: PublicKey = ep.peers[slot].session.peer_public_key()
+            .CookieReceived { peer_pub }
+        },
+        .Transport(data_msg) => {
+            let .Some(slot) = ep.index_to_peer.get_cloned(data_msg.receiver_index) else {
+                return .Rejected { reason: .UnknownIndex }
+            }
+            let old_indices: Vec<u32> = ep.peers[slot].session.active_local_indices()
+            let dec_res = try ep.peers[slot].session.decrypt_data(data_msg, now_ns)
+            let plain: Vec<u8> = match dec_res {
+                .Ok(p) => p,
+                .Err(e) => {
+                    if e is .SessionExpired {
+                        purge_peer_expired(mut ep, slot, now_ns)
+                    }
+                    return .Rejected { reason: error_to_drop_reason(e) }
+                },
+            }
+            sync_peer_indices(mut ep, slot, old_indices.view_of())
+            // Transport Data AEAD + anti-replay succeeded: safe to roam peer endpoint!
+            ep.peers[slot].endpoint = .Some(src_addr)
+            let peer_pub: PublicKey = ep.peers[slot].session.peer_public_key()
+            if plain.is_empty() {
+                .Keepalive { peer_pub }
+            } else {
+                .Data { peer_pub, payload: move plain }
+            }
+        },
+    }
+}
+
+priv fn poll_once_deadline(
+    mut ep: Endpoint,
+    deadline_ns: u64,
+) -> (PollOutcome, Option<std.sys.SocketAddr>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let info_opt: Option<std.sys.DatagramInfo> = udp_recv_deadline(
+        ep.fd,
+        mut ep.poller,
+        mut ep.poll_interest,
+        mut ep.rx_buf,
+        ep.config.datagram_limit,
+        deadline_ns,
+    )?
+    let .Some(info) = info_opt else {
+        purge_all_expired(mut ep, std.sys.Clock.now())
+        return (.Timeout, .None)
+    }
+    let wire_copy: Vec<u8> = copy_slice(ep.rx_buf.view_of(), 0u64, ep.rx_buf.len())
+    let outcome: PollOutcome = handle_inbound_datagram(
+        mut ep,
+        info.addr,
+        wire_copy.view_of(),
+        deadline_ns,
+    )?
+    purge_all_expired(mut ep, std.sys.Clock.now())
+    (outcome, .Some(info.addr))
+}
+
+/// Waits up to `timeout_ms` (cumulative monotonic deadline) for one inbound UDP datagram and
+/// processes it through the WireGuard state machine.
+pub fn Endpoint.poll_once(
+    mut ep: Endpoint,
+    timeout_ms: u32,
+) -> PollOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let (outcome, _addr): (PollOutcome, Option<std.sys.SocketAddr>) = poll_once_deadline(mut ep, deadline_ns)?
+    outcome
+}
+
+/// Performs a full initiator handshake with `peer_pub` within a single cumulative `timeout_ms`
+/// deadline, transparently retrying once immediately with `mac2` if the peer responds with a
+/// Type 3 Cookie Reply (rate-limiting any subsequent cookie retries behind `REKEY_TIMEOUT_S`).
+pub fn Endpoint.handshake_with(
+    mut ep: Endpoint,
+    peer_pub: PublicKey,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let _idx: u32 = initiate_handshake_deadline(mut ep, peer_pub, deadline_ns)?
+    let cookie_retries: u64 = 0u64
+    let last_cookie_retry_ns: u64 = 0u64
+    loop {
+        let _rem: u64 = remaining_ns(deadline_ns)?
+        let (outcome, _addr): (PollOutcome, Option<std.sys.SocketAddr>) = poll_once_deadline(mut ep, deadline_ns)?
+        match outcome {
+            .Timeout => fail .Timeout,
+            .HandshakeCompleted { peer_pub: got_pub } => {
+                if got_pub == peer_pub { return }
+            },
+            .CookieReceived { peer_pub: got_pub } => {
+                if got_pub == peer_pub {
+                    let now_ns: u64 = std.sys.Clock.now()
+                    if cookie_retries == 0u64 {
+                        cookie_retries = 1u64
+                        last_cookie_retry_ns = now_ns
+                        let _idx2: u32 = initiate_handshake_deadline(mut ep, peer_pub, deadline_ns)?
+                    } else if cookie_retries < 2u64
+                        && now_ns >= last_cookie_retry_ns
+                        && (now_ns - last_cookie_retry_ns) >= REKEY_TIMEOUT_S * NS_PER_SEC
+                    {
+                        cookie_retries += 1u64
+                        last_cookie_retry_ns = now_ns
+                        let _idx2: u32 = initiate_handshake_deadline(mut ep, peer_pub, deadline_ns)?
+                    } else {
+                        fail .CookieRequired
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Encrypts and transmits `plain` to `peer_pub` as a Type 4 Transport Data packet.
+pub fn Endpoint.send_data(
+    mut ep: Endpoint,
+    peer_pub: PublicKey,
+    plain: [u8],
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let .Some(slot) = lookup_peer_slot(ep, peer_pub) else { fail .UnknownPeer }
+    let .Some(dst) = ep.peers[slot].endpoint else { fail .MissingEndpoint }
+    let now_ns: u64 = std.sys.Clock.now()
+    let msg_res = try ep.peers[slot].session.encrypt_data(plain, now_ns)
+    purge_peer_expired(mut ep, slot, now_ns)
+    let msg: TransportData = msg_res?
+    let wire: Vec<u8> = encode_transport_data(msg)?
+    udp_send_deadline(
+        ep.fd,
+        mut ep.poller,
+        mut ep.poll_interest,
+        dst,
+        wire.view_of(),
+        ep.config.datagram_limit,
+        deadline_ns,
+    )?
+}
+
+/// Encrypts and transmits a 0-plaintext-byte (32-byte wire) WireGuard keepalive to `peer_pub`.
+pub fn Endpoint.send_keepalive(
+    mut ep: Endpoint,
+    peer_pub: PublicKey,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let .Some(slot) = lookup_peer_slot(ep, peer_pub) else { fail .UnknownPeer }
+    let .Some(dst) = ep.peers[slot].endpoint else { fail .MissingEndpoint }
+    let now_ns: u64 = std.sys.Clock.now()
+    let msg_res = try ep.peers[slot].session.encrypt_keepalive(now_ns)
+    purge_peer_expired(mut ep, slot, now_ns)
+    let msg: TransportData = msg_res?
+    let wire: Vec<u8> = encode_transport_data(msg)?
+    udp_send_deadline(
+        ep.fd,
+        mut ep.poller,
+        mut ep.poll_interest,
+        dst,
+        wire.view_of(),
+        ep.config.datagram_limit,
+        deadline_ns,
+    )?
+}
+
+/// Waits within a single cumulative `timeout_ms` deadline for the next authenticated non-empty
+/// Transport Data payload, transparently handling handshakes, cookies, keepalives, and rejecting
+/// invalid/tampered/replayed packets along the way.
+pub fn Endpoint.recv_data(
+    mut ep: Endpoint,
+    timeout_ms: u32,
+) -> ReceivedData needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    let attempted: bool = false
+    loop {
+        if attempted {
+            let _rem: u64 = remaining_ns(deadline_ns)?
+        }
+        attempted = true
+        let (outcome, addr_opt): (PollOutcome, Option<std.sys.SocketAddr>) = poll_once_deadline(mut ep, deadline_ns)?
+        match outcome {
+            .Timeout => fail .Timeout,
+            .Data { peer_pub, payload } => {
+                let from_addr: std.sys.SocketAddr = match addr_opt {
+                    .Some(a) => a,
+                    .None => ep.bind_addr,
+                }
+                return ReceivedData {
+                    peer_pub,
+                    payload: move payload,
+                    from_addr,
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Securely zeroizes all private keys, cookie secrets, PSKs, and peer session keypairs, then
+/// closes `ep`'s persistent poller and UDP socket.
+pub fn Endpoint.close(move ep: Endpoint) needs { std.sys.Net, std.sys.Poll } {
+    let Endpoint {
+        fd,
+        poller,
+        poll_interest: _,
+        bind_addr: _,
+        local_private_key,
+        local_public_key: _,
+        config: _,
+        cookie_gen,
+        peers,
+        pub_to_peer: _,
+        index_to_peer: _,
+        rx_buf,
+    } = move ep
+    local_private_key.wipe()
+    cookie_gen.wipe()
+    for i in 0..peers.len() {
+        peers[i].session.wipe()
+    }
+    std.crypto.Wipe.wipe_in_place(mut rx_buf)
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}

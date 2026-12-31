@@ -1,0 +1,918 @@
+/// Live non-blocking UDP/500 and NAT-T UDP/4500 IKEv2 transport ([[Endpoint]]) with persistent
+/// [[std.sys.Poller]], cumulative monotonic deadlines, `EINTR`/`EMSGSIZE` resilience, and
+/// spoofed/malformed datagram filtering (`namespace net.ike`). Zero FFI, zero `std.Unsafe`.
+namespace net.ike
+
+// --- Shared monotonic deadline & persistent Poller helpers ---
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 {
+    let eff_ms: u64 = if timeout_ms == 0u32 { 1u64 } else { timeout_ms.to_u64() }
+    std.u64.saturating_add(std.perf.now_ns(), eff_ms * 1_000_000u64)
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> u64 fails { Error } {
+    let now: u64 = std.perf.now_ns()
+    if now >= deadline_ns { fail .Timeout }
+    deadline_ns - now
+}
+
+priv fn is_msg_too_large(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => code == std.os.EMSGSIZE,
+        _ => false,
+    }
+}
+
+priv fn is_eintr(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+priv fn is_fatal_send_err(e: Error) -> bool {
+    match e {
+        .Io(std.sys.IoError { kind: .Other { code }, .. }) => code == std.os.EBADF,
+        _ => false,
+    }
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn open_fd_poller(
+    fd: std.os.BorrowedFd,
+    initial_interest: std.sys.Interest,
+) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg_res = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        initial_interest,
+    )
+    if reg_res is .Err(e) {
+        close_poller_quiet(mut poller)
+        fail .Io(e)
+    }
+    poller
+}
+
+priv fn wait_on_poller(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns)) {
+            .Ok(ready) => {
+                if ready > 0u64 { return true }
+                if !poller.was_interrupted() { return false }
+            },
+            .Err(e) => {
+                if is_eintr(e) { continue }
+                fail .Io(e)
+            },
+        }
+    }
+}
+
+priv fn wait_fd_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    mut cur_interest: std.sys.Interest,
+    want_interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll } fails { Error } {
+    if cur_interest != want_interest {
+        std.sys.Poll.modify_fd(
+            mut poller,
+            fd,
+            std.sys.Token { raw: 1u64 },
+            want_interest,
+        ) catch { e => fail .Io(e) }
+        cur_interest = want_interest
+    }
+    wait_on_poller(mut poller, deadline_ns)?
+}
+
+priv fn send_udp_deadline(
+    fd: std.os.Fd,
+    dest: std.sys.SocketAddr,
+    mut poller: std.sys.Poller,
+    mut cur_interest: std.sys.Interest,
+    data: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop {
+        let _rem: u64 = remaining_ns(deadline_ns)?
+        match try std.sys.Net.send_to(fd, dest, data) {
+            .Ok(_) => return,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready: bool = wait_fd_interest(
+                    mut poller,
+                    fd.borrow(),
+                    mut cur_interest,
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                )?
+                if !ready { fail .Timeout }
+            },
+            .Err(e) => {
+                if is_eintr(e) { continue }
+                fail .Io(e)
+            },
+        }
+    }
+}
+
+priv fn recv_udp_once(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    cap: u64,
+) -> Option<std.sys.DatagramInfo> needs { std.sys.Net } fails { Error } {
+    rx.clear()
+    match try std.sys.Net.recv_from(fd, mut rx, cap + 1u64) {
+        .Ok(info) => {
+            if rx.len() > cap { return .None }
+            .Some(info)
+        },
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => .None,
+        .Err(e) => {
+            if is_eintr(e) || is_msg_too_large(e) { return .None }
+            fail .Io(e)
+        },
+    }
+}
+
+priv fn effective_udp_cap(max_packet_len: u64) -> u64 {
+    if max_packet_len < HEADER_LEN + NON_ESP_MARKER_LEN {
+        HEADER_LEN + NON_ESP_MARKER_LEN
+    } else if max_packet_len > MAX_MESSAGE_BYTES {
+        MAX_MESSAGE_BYTES
+    } else {
+        max_packet_len
+    }
+}
+
+// --- Endpoint Configuration & Event Types ---
+
+/// Configuration for a live UDP [[Endpoint]].
+@derive(std.Eq, std.Show, Copy)
+pub struct EndpointConfig {
+    /// Wire framing mode: `.Raw` (UDP/500) or `.NatT` (UDP/4500 with 4-byte Non-ESP marker).
+    pub framing: Framing = .Raw,
+    /// Cumulative timeout in milliseconds for each high-level IKEv2 exchange.
+    pub timeout_ms: u32 = 3000u32,
+    /// Retransmission interval in milliseconds while waiting for a peer response.
+    pub retransmit_ms: u32 = 500u32,
+    /// Maximum accepted UDP datagram payload size in bytes.
+    pub max_packet_len: u64 = 4096u64,
+}
+
+/// Completed Responder SA and verified peer socket address returned by [[Endpoint.respond_sa]].
+pub struct ResponderSession {
+    pub sa: Sa,
+    pub peer: std.sys.SocketAddr,
+}
+
+/// Event handled by [[Endpoint.serve_established_once]] on an established [[Sa]].
+pub enum EstablishedEvent {
+    Dpd,
+    DeletedChildren { spis: Vec<[u8; 4]> },
+    DeletedSa,
+    CreatedChild(ChildSa),
+    RekeyedSa(Sa),
+    TimedOut,
+}
+
+// --- Reusable Linear UDP Endpoint ---
+
+/// Non-blocking UDP/500 or NAT-T UDP/4500 IKEv2 transport holding a bound socket and persistent
+/// [[std.sys.Poller]]. Must be explicitly released via [[Endpoint.close]].
+pub linear struct Endpoint {
+    pub config: EndpointConfig,
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv poll_interest: std.sys.Interest,
+    priv port: u16,
+    priv bound_addr: std.sys.SocketAddr,
+}
+
+/// Binds a non-blocking UDP IKEv2 [[Endpoint]] on `addr` (port `0` selects an ephemeral port).
+pub fn Endpoint.bind(
+    addr: std.sys.SocketAddr,
+    config: EndpointConfig,
+) -> Endpoint needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd: std.os.Fd = std.sys.bind_udp(addr) catch { e => fail .Io(e) }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let port: u16 = match try std.sys.Net.local_port(fd) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Io(e)
+        },
+    }
+    let init_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow(), init_interest) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let bound_addr: std.sys.SocketAddr = addr.with_port(port)
+    Endpoint {
+        config,
+        fd,
+        poller,
+        poll_interest: init_interest,
+        port,
+        bound_addr,
+    }
+}
+
+/// Returns the local UDP port bound by `ep`.
+pub fn Endpoint.local_port(ep: Endpoint) -> u16 { ep.port }
+
+/// Returns the local [[std.sys.SocketAddr]] (with actual bound port) of `ep`.
+pub fn Endpoint.local_addr(ep: Endpoint) -> std.sys.SocketAddr { ep.bound_addr }
+
+/// Borrows `ep`'s underlying UDP socket descriptor.
+pub fn Endpoint.borrow_fd(ep: Endpoint) -> std.os.BorrowedFd from { ep } {
+    ep.fd.borrow()
+}
+
+/// Closes `ep`'s persistent poller and UDP socket.
+pub fn Endpoint.close(move ep: Endpoint) needs { std.sys.Net, std.sys.Poll } {
+    let Endpoint {
+        config: _,
+        fd,
+        poller,
+        poll_interest: _,
+        port: _,
+        bound_addr: _,
+    } = move ep
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Endpoint.send_framed_deadline(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    ike_wire: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    match ep.config.framing {
+        .Raw => send_udp_deadline(
+            ep.fd,
+            peer,
+            mut ep.poller,
+            mut ep.poll_interest,
+            ike_wire,
+            deadline_ns,
+        )?,
+        .NatT => {
+            let wrapped: Vec<u8> = wrap_natt_ike(ike_wire)
+            send_udp_deadline(
+                ep.fd,
+                peer,
+                mut ep.poller,
+                mut ep.poll_interest,
+                wrapped.view_of(),
+                deadline_ns,
+            )?
+        },
+    }
+}
+
+priv fn send_framed_best_effort(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    ike_wire: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    match try ep.send_framed_deadline(peer, ike_wire, deadline_ns) {
+        .Ok(()) => (),
+        .Err(e) => {
+            if is_fatal_send_err(e) { fail e }
+        },
+    }
+}
+
+/// Sends a raw IKEv2 wire message to `peer` using `ep.config.framing` (Raw or NAT-T Non-ESP).
+pub fn Endpoint.send_message(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    ike_wire: [u8],
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(ep.config.timeout_ms)
+    ep.send_framed_deadline(peer, ike_wire, deadline_ns)?
+}
+
+/// Sends a 1-byte `0xFF` NAT-Keepalive datagram to `peer` (RFC 3948 §2.3).
+pub fn Endpoint.send_nat_keepalive(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(ep.config.timeout_ms)
+    let ka: [u8; 1] = nat_keepalive_packet()
+    send_udp_deadline(
+        ep.fd,
+        peer,
+        mut ep.poller,
+        mut ep.poll_interest,
+        ka,
+        deadline_ns,
+    )?
+}
+
+priv fn unwrap_received_ike(framing: Framing, datagram: [u8]) -> Option<Vec<u8>> {
+    match framing {
+        .Raw => {
+            if datagram.len() < HEADER_LEN {
+                .None
+            } else {
+                .Some(datagram.to_vec())
+            }
+        },
+        .NatT => {
+            match try decode_udp4500(datagram) {
+                .Ok(.Ike(raw)) => .Some(raw),
+                _ => .None,
+            }
+        },
+    }
+}
+
+priv fn next_step_deadline(overall_deadline_ns: u64, retransmit_ms: u32) -> u64 {
+    let step_ms: u64 = if retransmit_ms == 0u32 { 100u64 } else { retransmit_ms.to_u64() }
+    let cand: u64 = std.u64.saturating_add(std.perf.now_ns(), step_ms * 1_000_000u64)
+    if cand < overall_deadline_ns { cand } else { overall_deadline_ns }
+}
+
+priv fn Endpoint.run_initiate_sa(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    mut sa: Sa,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(ep.config.timeout_ms)
+    let cap: u64 = effective_udp_cap(ep.config.max_packet_len)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap + 1u64)
+    let local: Option<std.sys.SocketAddr> = .Some(ep.bound_addr)
+    let remote: Option<std.sys.SocketAddr> = .Some(peer)
+
+    // Phase 1: IKE_SA_INIT (with up to 4 COOKIE / INVALID_KE_PAYLOAD retries).
+    let init_done: bool = false
+    let init_retries: u64 = 0u64
+    let tried_groups: Vec<DhGroup> = []
+    if !sa.config.selector.sa_suites.is_empty() {
+        tried_groups.push(sa.config.selector.sa_suites[0].dh)
+    }
+    let init_wire: Vec<u8> = sa.build_ike_sa_init(local, remote)?
+    ep.send_framed_deadline(peer, init_wire.view_of(), deadline_ns)?
+    let next_retx: u64 = next_step_deadline(deadline_ns, ep.config.retransmit_ms)
+
+    while !init_done {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        if now >= next_retx {
+            ep.send_framed_deadline(peer, init_wire.view_of(), deadline_ns)?
+            next_retx = next_step_deadline(deadline_ns, ep.config.retransmit_ms)
+        }
+        let step_dl: u64 = if next_retx < deadline_ns { next_retx } else { deadline_ns }
+        let ready: bool = wait_fd_interest(
+            mut ep.poller,
+            ep.fd.borrow(),
+            mut ep.poll_interest,
+            std.sys.Interest.of(.Readable),
+            step_dl,
+        )?
+        if !ready { continue }
+        let .Some(info) = recv_udp_once(ep.fd, mut rx, cap)? else { continue }
+        if info.addr != peer { continue }
+        let .Some(ike_raw) = unwrap_received_ike(ep.config.framing, rx.view_of()) else { continue }
+        match try sa.process_ike_sa_init_response(ike_raw.view_of(), local, remote) {
+            .Ok(.ReadyForAuth) => init_done = true,
+            .Ok(.RetryWithCookie { .. }) => {
+                if init_retries >= 4u64 {
+                    fail .Malformed { detail: "too many COOKIE retries" }
+                }
+                init_retries += 1u64
+                init_wire = sa.build_ike_sa_init(local, remote)?
+                ep.send_framed_deadline(peer, init_wire.view_of(), deadline_ns)?
+                next_retx = next_step_deadline(deadline_ns, ep.config.retransmit_ms)
+            },
+            .Ok(.RetryWithDhGroup { group }) => {
+                if tried_groups.contains(group) {
+                    continue
+                }
+                if init_retries >= 4u64 {
+                    fail .Malformed { detail: "too many INVALID_KE_PAYLOAD retries" }
+                }
+                init_retries += 1u64
+                tried_groups.push(group)
+                let new_dh: DhKeyPair = DhKeyPair.generate(group)?
+                sa.switch_dh_keypair(move new_dh)?
+                init_wire = sa.build_ike_sa_init(local, remote)?
+                ep.send_framed_deadline(peer, init_wire.view_of(), deadline_ns)?
+                next_retx = next_step_deadline(deadline_ns, ep.config.retransmit_ms)
+            },
+            .Err(.RemoteNotify { notify_type }) => fail .RemoteNotify { notify_type },
+            .Err(_) => continue,
+        }
+    }
+
+    // Phase 2: IKE_AUTH.
+    let child_spi: [u8; 4] = random_nonzero_spi4()?
+    let auth_wire: Vec<u8> = sa.build_ike_auth(child_spi)?
+    ep.send_framed_deadline(peer, auth_wire.view_of(), deadline_ns)?
+    next_retx = next_step_deadline(deadline_ns, ep.config.retransmit_ms)
+
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        if now >= next_retx {
+            ep.send_framed_deadline(peer, auth_wire.view_of(), deadline_ns)?
+            next_retx = next_step_deadline(deadline_ns, ep.config.retransmit_ms)
+        }
+        let step_dl: u64 = if next_retx < deadline_ns { next_retx } else { deadline_ns }
+        let ready: bool = wait_fd_interest(
+            mut ep.poller,
+            ep.fd.borrow(),
+            mut ep.poll_interest,
+            std.sys.Interest.of(.Readable),
+            step_dl,
+        )?
+        if !ready { continue }
+        let .Some(info) = recv_udp_once(ep.fd, mut rx, cap)? else { continue }
+        if info.addr != peer { continue }
+        let .Some(ike_raw) = unwrap_received_ike(ep.config.framing, rx.view_of()) else { continue }
+        match try sa.process_ike_auth_response(ike_raw.view_of()) {
+            .Ok(_) => return,
+            .Err(.AuthenticationFailed) => fail .AuthenticationFailed,
+            .Err(.TsUnacceptable) => fail .TsUnacceptable,
+            .Err(.NoProposalChosen) => fail .NoProposalChosen,
+            .Err(.PeerIdMismatch) => fail .PeerIdMismatch,
+            .Err(.RemoteNotify { notify_type }) => fail .RemoteNotify { notify_type },
+            .Err(_) => continue,
+        }
+    }
+}
+
+/// Drives a complete live Initiator `IKE_SA_INIT` (handling `COOKIE` and `INVALID_KE_PAYLOAD`
+/// retries automatically) + `IKE_AUTH` handshake against `peer`, returning the established [[Sa]].
+pub fn Endpoint.initiate_sa(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    move config: SaConfig,
+) -> Sa needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let sa: Sa = Sa.new_initiator_random(move config)?
+    let res = try ep.run_initiate_sa(peer, mut sa)
+    match res {
+        .Ok(()) => sa,
+        .Err(e) => {
+            sa.wipe()
+            fail e
+        },
+    }
+}
+
+priv fn Endpoint.run_respond_sa(
+    mut ep: Endpoint,
+    mut sa: Sa,
+) -> std.sys.SocketAddr needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(ep.config.timeout_ms)
+    let cap: u64 = effective_udp_cap(ep.config.max_packet_len)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap + 1u64)
+    let local: Option<std.sys.SocketAddr> = .Some(ep.bound_addr)
+
+    // Phase 1: Wait for a valid IKE_SA_INIT request.
+    let peer_opt: Option<std.sys.SocketAddr> = .None
+    let last_init_reply: Vec<u8> = []
+    while peer_opt is .None {
+        let ready: bool = wait_fd_interest(
+            mut ep.poller,
+            ep.fd.borrow(),
+            mut ep.poll_interest,
+            std.sys.Interest.of(.Readable),
+            deadline_ns,
+        )?
+        if !ready { fail .Timeout }
+        let .Some(info) = recv_udp_once(ep.fd, mut rx, cap)? else { continue }
+        let .Some(ike_raw) = unwrap_received_ike(ep.config.framing, rx.view_of()) else { continue }
+        match try sa.handle_ike_sa_init_random(ike_raw.view_of(), local, .Some(info.addr)) {
+            .Ok(.ChallengeReply { wire }) => {
+                send_framed_best_effort(mut ep, info.addr, wire.view_of(), deadline_ns)?
+            },
+            .Ok(.Rejected { wire, .. }) => {
+                // Unauthenticated IKE_SA_INIT rejection: send best-effort notify and keep listening!
+                send_framed_best_effort(mut ep, info.addr, wire.view_of(), deadline_ns)?
+            },
+            .Ok(.Proceed { wire }) => {
+                send_framed_best_effort(mut ep, info.addr, wire.view_of(), deadline_ns)?
+                last_init_reply = wire
+                peer_opt = .Some(info.addr)
+            },
+            .Err(_) => continue,
+        }
+    }
+
+    let .Some(peer) = peer_opt else { fail .Timeout }
+
+    // Phase 2: Wait for IKE_AUTH from the verified peer (retransmitting IKE_SA_INIT reply ONLY
+    // on exact byte-match retransmit per RFC 7296 §2.1).
+    let child_spi: [u8; 4] = random_nonzero_spi4()?
+    loop {
+        let ready: bool = wait_fd_interest(
+            mut ep.poller,
+            ep.fd.borrow(),
+            mut ep.poll_interest,
+            std.sys.Interest.of(.Readable),
+            deadline_ns,
+        )?
+        if !ready { fail .Timeout }
+        let .Some(info) = recv_udp_once(ep.fd, mut rx, cap)? else { continue }
+        if info.addr != peer { continue }
+        let .Some(ike_raw) = unwrap_received_ike(ep.config.framing, rx.view_of()) else { continue }
+        if sa.is_exact_init_retransmit(ike_raw.view_of()) {
+            send_framed_best_effort(mut ep, peer, last_init_reply.view_of(), deadline_ns)?
+            continue
+        }
+        match try sa.handle_ike_auth_request(ike_raw.view_of(), child_spi) {
+            .Ok(.Established { wire, .. }) => {
+                ep.send_framed_deadline(peer, wire.view_of(), deadline_ns)?
+                return peer
+            },
+            .Ok(.Rejected { wire, reason }) => {
+                send_framed_best_effort(mut ep, peer, wire.view_of(), deadline_ns)?
+                fail reason
+            },
+            .Err(_) => continue,
+        }
+    }
+}
+
+/// Accepts one full Responder `IKE_SA_INIT` + `IKE_AUTH` handshake within the cumulative timeout,
+/// automatically serving stateless `COOKIE` or `INVALID_KE_PAYLOAD` challenges and filtering
+/// malformed or spoofed datagrams.
+pub fn Endpoint.respond_sa(
+    mut ep: Endpoint,
+    move config: SaConfig,
+) -> ResponderSession needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let sa: Sa = Sa.new_responder(move config)?
+    let res = try ep.run_respond_sa(mut sa)
+    match res {
+        .Ok(peer) => ResponderSession { sa, peer },
+        .Err(e) => {
+            sa.wipe()
+            fail e
+        },
+    }
+}
+
+priv fn Endpoint.wait_create_child_reply(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    mut sa: Sa,
+    req_wire: [u8],
+    deadline_ns: u64,
+) -> CreateChildResponseOutcome needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let cap: u64 = effective_udp_cap(ep.config.max_packet_len)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap + 1u64)
+    ep.send_framed_deadline(peer, req_wire, deadline_ns)?
+    let next_retx: u64 = next_step_deadline(deadline_ns, ep.config.retransmit_ms)
+
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        if now >= next_retx {
+            ep.send_framed_deadline(peer, req_wire, deadline_ns)?
+            next_retx = next_step_deadline(deadline_ns, ep.config.retransmit_ms)
+        }
+        let step_dl: u64 = if next_retx < deadline_ns { next_retx } else { deadline_ns }
+        let ready: bool = wait_fd_interest(
+            mut ep.poller,
+            ep.fd.borrow(),
+            mut ep.poll_interest,
+            std.sys.Interest.of(.Readable),
+            step_dl,
+        )?
+        if !ready { continue }
+        let .Some(info) = recv_udp_once(ep.fd, mut rx, cap)? else { continue }
+        if info.addr != peer { continue }
+        let .Some(ike_raw) = unwrap_received_ike(ep.config.framing, rx.view_of()) else { continue }
+        match try sa.process_create_child_sa_response(ike_raw.view_of()) {
+            .Ok(outcome) => return outcome,
+            .Err(e) => {
+                if !sa.has_pending_outbound() {
+                    fail e
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn Endpoint.wait_informational_reply(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    mut sa: Sa,
+    req_wire: [u8],
+    deadline_ns: u64,
+) -> InformationalResponseOutcome needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let cap: u64 = effective_udp_cap(ep.config.max_packet_len)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap + 1u64)
+    ep.send_framed_deadline(peer, req_wire, deadline_ns)?
+    let next_retx: u64 = next_step_deadline(deadline_ns, ep.config.retransmit_ms)
+
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { fail .Timeout }
+        if now >= next_retx {
+            ep.send_framed_deadline(peer, req_wire, deadline_ns)?
+            next_retx = next_step_deadline(deadline_ns, ep.config.retransmit_ms)
+        }
+        let step_dl: u64 = if next_retx < deadline_ns { next_retx } else { deadline_ns }
+        let ready: bool = wait_fd_interest(
+            mut ep.poller,
+            ep.fd.borrow(),
+            mut ep.poll_interest,
+            std.sys.Interest.of(.Readable),
+            step_dl,
+        )?
+        if !ready { continue }
+        let .Some(info) = recv_udp_once(ep.fd, mut rx, cap)? else { continue }
+        if info.addr != peer { continue }
+        let .Some(ike_raw) = unwrap_received_ike(ep.config.framing, rx.view_of()) else { continue }
+        match try sa.process_informational_response(ike_raw.view_of()) {
+            .Ok(outcome) => return outcome,
+            .Err(e) => {
+                if !sa.has_pending_outbound() {
+                    fail e
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Executes a live `CREATE_CHILD_SA` Child SA creation/rekey exchange over UDP with `peer`.
+pub fn Endpoint.create_child_sa(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    mut sa: Sa,
+    old_child_spi: [u8; 4],
+    pfs_dh_group: Option<DhGroup>,
+) -> ChildSa needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(ep.config.timeout_ms)
+    let new_spi: [u8; 4] = random_nonzero_spi4()?
+    let nonce: Vec<u8> = random_exact(32u64)?
+    let pfs_dh: Option<DhKeyPair> = match pfs_dh_group {
+        .Some(g) => match try DhKeyPair.generate(g) {
+            .Ok(kp) => .Some(kp),
+            .Err(e) => {
+                std.crypto.Wipe.wipe_in_place(mut nonce)
+                fail e
+            },
+        },
+        .None => .None,
+    }
+    let req_res = try sa.build_rekey_child_sa(old_child_spi, new_spi, nonce.clone(), move pfs_dh)
+    std.crypto.Wipe.wipe_in_place(mut nonce)
+    let req_wire: Vec<u8> = req_res?
+
+    let res = try ep.wait_create_child_reply(peer, mut sa, req_wire.view_of(), deadline_ns)
+    match res {
+        .Ok(.CreatedChild(c)) => c,
+        .Ok(.RekeyedSa(new_sa)) => {
+            new_sa.wipe()
+            fail .InvalidState { detail: "unexpected IKE rekey response" }
+        },
+        .Err(e) => {
+            if sa.has_pending_outbound() {
+                sa.abort_pending_outbound()
+            }
+            fail e
+        },
+    }
+}
+
+/// Executes a live `CREATE_CHILD_SA` IKE SA rekey exchange over UDP with `peer`, returning the
+/// newly established replacement [[Sa]] with fresh SPIs and `SKEYSEED_new`.
+pub fn Endpoint.rekey_sa(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    mut sa: Sa,
+) -> Sa needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if sa.config.selector.sa_suites.is_empty() {
+        fail .Malformed { detail: "no SA suite configured for rekey" }
+    }
+    let deadline_ns: u64 = deadline_from_ms(ep.config.timeout_ms)
+    let new_spi_i: [u8; 8] = random_nonzero_spi8()?
+    let nonce: Vec<u8> = random_exact(32u64)?
+    let dh: DhKeyPair = match try DhKeyPair.generate(sa.config.selector.sa_suites[0].dh) {
+        .Ok(kp) => kp,
+        .Err(e) => {
+            std.crypto.Wipe.wipe_in_place(mut nonce)
+            fail e
+        },
+    }
+    let req_res = try sa.build_rekey_ike_sa(new_spi_i, nonce.clone(), move dh)
+    std.crypto.Wipe.wipe_in_place(mut nonce)
+    let req_wire: Vec<u8> = req_res?
+
+    let res = try ep.wait_create_child_reply(peer, mut sa, req_wire.view_of(), deadline_ns)
+    match res {
+        .Ok(.RekeyedSa(new_sa)) => new_sa,
+        .Ok(.CreatedChild(c)) => {
+            c.wipe()
+            fail .InvalidState { detail: "unexpected child SA response" }
+        },
+        .Err(e) => {
+            if sa.has_pending_outbound() {
+                sa.abort_pending_outbound()
+            }
+            fail e
+        },
+    }
+}
+
+/// Executes a live `INFORMATIONAL` Dead Peer Detection (empty `SK`) exchange over UDP with `peer`.
+pub fn Endpoint.send_dpd(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    mut sa: Sa,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(ep.config.timeout_ms)
+    let req_wire: Vec<u8> = sa.build_dpd_request()?
+    let res = try ep.wait_informational_reply(peer, mut sa, req_wire.view_of(), deadline_ns)
+    if res is .Err(e) {
+        if sa.has_pending_outbound() {
+            sa.abort_pending_outbound()
+        }
+        fail e
+    }
+}
+
+/// Executes a live `INFORMATIONAL` `Delete(ESP)` exchange over UDP with `peer`.
+pub fn Endpoint.delete_child_sa(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    mut sa: Sa,
+    spis: Vec<[u8; 4]>,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(ep.config.timeout_ms)
+    let req_wire: Vec<u8> = sa.build_delete_child_request(spis)?
+    let res = try ep.wait_informational_reply(peer, mut sa, req_wire.view_of(), deadline_ns)
+    if res is .Err(e) {
+        if sa.has_pending_outbound() {
+            sa.abort_pending_outbound()
+        }
+        fail e
+    }
+}
+
+/// Executes a live `INFORMATIONAL` `Delete(IKE)` exchange closing `sa` over UDP with `peer`.
+pub fn Endpoint.delete_sa(
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    mut sa: Sa,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(ep.config.timeout_ms)
+    let req_wire: Vec<u8> = sa.build_delete_sa_request()?
+    let res = try ep.wait_informational_reply(peer, mut sa, req_wire.view_of(), deadline_ns)
+    if res is .Err(e) {
+        if sa.has_pending_outbound() {
+            sa.abort_pending_outbound()
+        }
+        fail e
+    }
+}
+
+/// Waits up to `ep.config.timeout_ms` (cumulative deadline) for one `CREATE_CHILD_SA` or
+/// `INFORMATIONAL` request on established `sa` from `expected_peer` (retransmitting the cached
+/// previous reply on exact `message_id == next_inbound_msg_id - 1` retransmits, emitting
+/// `UNSUPPORTED_CRITICAL_PAYLOAD` replies, and ignoring malformed, spoofed, or NAT-keepalive
+/// packets), processes it, sends the encrypted reply, and returns the event.
+pub fn Endpoint.serve_established_once(
+    mut ep: Endpoint,
+    expected_peer: std.sys.SocketAddr,
+    mut sa: Sa,
+) -> EstablishedEvent needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(ep.config.timeout_ms)
+    let cap: u64 = effective_udp_cap(ep.config.max_packet_len)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap + 1u64)
+
+    loop {
+        let ready: bool = wait_fd_interest(
+            mut ep.poller,
+            ep.fd.borrow(),
+            mut ep.poll_interest,
+            std.sys.Interest.of(.Readable),
+            deadline_ns,
+        )?
+        if !ready { return .TimedOut }
+        let .Some(info) = recv_udp_once(ep.fd, mut rx, cap)? else { continue }
+        if info.addr != expected_peer { continue }
+        let .Some(ike_raw) = unwrap_received_ike(ep.config.framing, rx.view_of()) else { continue }
+        let hdr: Header = match try decode_header(ike_raw.view_of()) {
+            .Ok(h) => h,
+            .Err(_) => continue,
+        }
+        if hdr.flags.response { continue }
+
+        // RFC 7296 §2.1: retransmit cached reply for exact previous inbound request.
+        if sa.cached_retransmit_reply(ike_raw.view_of()) is .Some(cached_wire) {
+            send_framed_best_effort(mut ep, expected_peer, cached_wire.view_of(), deadline_ns)?
+            continue
+        }
+
+        match hdr.exchange_type {
+            .Informational => {
+                match try sa.handle_informational_request(ike_raw.view_of()) {
+                    .Ok(.Dpd { wire }) => {
+                        ep.send_framed_deadline(expected_peer, wire.view_of(), deadline_ns)?
+                        return .Dpd
+                    },
+                    .Ok(.DeletedChildren { wire, spis }) => {
+                        ep.send_framed_deadline(expected_peer, wire.view_of(), deadline_ns)?
+                        return .DeletedChildren { spis }
+                    },
+                    .Ok(.DeletedSa { wire }) => {
+                        ep.send_framed_deadline(expected_peer, wire.view_of(), deadline_ns)?
+                        return .DeletedSa
+                    },
+                    .Ok(.Rejected { wire, .. }) => {
+                        send_framed_best_effort(mut ep, expected_peer, wire.view_of(), deadline_ns)?
+                        continue
+                    },
+                    .Err(_) => continue,
+                }
+            },
+            .CreateChildSa => {
+                let dh_opt: Option<DhKeyPair> =
+                    match try sa.peek_create_child_dh_group(ike_raw.view_of()) {
+                        .Ok(.Some(g)) => .Some(DhKeyPair.generate(g)?),
+                        .Ok(.None) => .None,
+                        .Err(.UnsupportedCriticalPayload { .. }) => .None,
+                        .Err(_) => continue,
+                    }
+                let new_child_spi: [u8; 4] = match try random_nonzero_spi4() {
+                    .Ok(s) => s,
+                    .Err(e) => {
+                        wipe_opt_dh(mut dh_opt)
+                        fail e
+                    },
+                }
+                let new_ike_spi: [u8; 8] = match try random_nonzero_spi8() {
+                    .Ok(s) => s,
+                    .Err(e) => {
+                        wipe_opt_dh(mut dh_opt)
+                        fail e
+                    },
+                }
+                let nr: Vec<u8> = match try random_exact(32u64) {
+                    .Ok(n) => n,
+                    .Err(e) => {
+                        wipe_opt_dh(mut dh_opt)
+                        fail e
+                    },
+                }
+                match try sa.handle_create_child_sa_request(
+                    ike_raw.view_of(),
+                    new_child_spi,
+                    new_ike_spi,
+                    nr,
+                    move dh_opt,
+                ) {
+                    .Ok(.CreatedChild { wire, child }) => {
+                        ep.send_framed_deadline(expected_peer, wire.view_of(), deadline_ns)?
+                        return .CreatedChild(child)
+                    },
+                    .Ok(.RekeyedSa { wire, new_sa }) => {
+                        ep.send_framed_deadline(expected_peer, wire.view_of(), deadline_ns)?
+                        return .RekeyedSa(new_sa)
+                    },
+                    .Ok(.Rejected { wire, .. }) => {
+                        send_framed_best_effort(mut ep, expected_peer, wire.view_of(), deadline_ns)?
+                        continue
+                    },
+                    .Err(_) => continue,
+                }
+            },
+            _ => continue,
+        }
+    }
+}

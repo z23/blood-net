@@ -1,0 +1,1410 @@
+/// Sans-I/O SSH-2 transport layer state machine (RFC 4253, RFC 8731, RFC 8308, OpenSSH Strict KEX).
+///
+/// Handles banner exchange, deterministic `SSH_MSG_KEXINIT` algorithm negotiation,
+/// `first_kex_packet_follows` guessed-packet discard, `curve25519-sha256` ephemeral ECDH,
+/// host-key signature verification & signing, `SSH_MSG_NEWKEYS` cipher activation, strict KEX
+/// sequence resets and unexpected-packet rejection, `SSH_MSG_EXT_INFO`, mid-session rekey
+/// preserving `session_id`, and AEAD packet framing with sequence-number / nonce limits.
+namespace net.ssh
+
+// ---------------------------------------------------------------------------
+// KEXINIT & EXT_INFO Wire Types
+// ---------------------------------------------------------------------------
+
+/// Decoded `SSH_MSG_KEXINIT` payload (RFC 4253 §7.1).
+@derive(std.Eq, std.Show)
+pub struct KexInit {
+    pub cookie: [u8; 16],
+    pub kex_algorithms: Vec<str>,
+    pub server_host_key_algorithms: Vec<str>,
+    pub encryption_c2s: Vec<str>,
+    pub encryption_s2c: Vec<str>,
+    pub mac_c2s: Vec<str>,
+    pub mac_s2c: Vec<str>,
+    pub compression_c2s: Vec<str>,
+    pub compression_s2c: Vec<str>,
+    pub languages_c2s: Vec<str>,
+    pub languages_s2c: Vec<str>,
+    pub first_kex_packet_follows: bool,
+    pub reserved: u32,
+}
+
+/// Encodes `kex` into an `SSH_MSG_KEXINIT` payload (starting with byte `20`).
+pub fn encode_kex_init(kex: KexInit) -> Vec<u8> {
+    let w: WireWriter = WireWriter.with_capacity(512u64)
+    w.write_u8(MSG_KEXINIT)
+    w.write_raw(kex.cookie)
+    w.write_name_list(kex.kex_algorithms.view_of())
+    w.write_name_list(kex.server_host_key_algorithms.view_of())
+    w.write_name_list(kex.encryption_c2s.view_of())
+    w.write_name_list(kex.encryption_s2c.view_of())
+    w.write_name_list(kex.mac_c2s.view_of())
+    w.write_name_list(kex.mac_s2c.view_of())
+    w.write_name_list(kex.compression_c2s.view_of())
+    w.write_name_list(kex.compression_s2c.view_of())
+    w.write_name_list(kex.languages_c2s.view_of())
+    w.write_name_list(kex.languages_s2c.view_of())
+    w.write_bool(kex.first_kex_packet_follows)
+    w.write_u32_be(kex.reserved)
+    w.into_vec()
+}
+
+/// Decodes an `SSH_MSG_KEXINIT` payload (starting with byte `20`).
+pub fn decode_kex_init(payload: [u8]) -> KexInit fails { Error } {
+    let r: WireReader = WireReader.new()
+    let msg_type: u8 = r.read_u8(payload)?
+    if msg_type != MSG_KEXINIT {
+        fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_KEXINIT" }
+    }
+    let cookie_slice: [u8] = r.read_fixed(payload, 16u64)?
+    let cookie: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { cookie[i] = cookie_slice[i] }
+    let lim: u64 = 16_384u64
+    let kex_algorithms: Vec<str> = r.read_name_list(payload, lim)?
+    let server_host_key_algorithms: Vec<str> = r.read_name_list(payload, lim)?
+    let encryption_c2s: Vec<str> = r.read_name_list(payload, lim)?
+    let encryption_s2c: Vec<str> = r.read_name_list(payload, lim)?
+    let mac_c2s: Vec<str> = r.read_name_list(payload, lim)?
+    let mac_s2c: Vec<str> = r.read_name_list(payload, lim)?
+    let compression_c2s: Vec<str> = r.read_name_list(payload, lim)?
+    let compression_s2c: Vec<str> = r.read_name_list(payload, lim)?
+    let languages_c2s: Vec<str> = r.read_name_list(payload, lim)?
+    let languages_s2c: Vec<str> = r.read_name_list(payload, lim)?
+    let first_kex_packet_follows: bool = r.read_bool(payload)?
+    let reserved: u32 = r.read_u32_be(payload)?
+    r.expect_done(payload)?
+    KexInit {
+        cookie,
+        kex_algorithms: move kex_algorithms,
+        server_host_key_algorithms: move server_host_key_algorithms,
+        encryption_c2s: move encryption_c2s,
+        encryption_s2c: move encryption_s2c,
+        mac_c2s: move mac_c2s,
+        mac_s2c: move mac_s2c,
+        compression_c2s: move compression_c2s,
+        compression_s2c: move compression_s2c,
+        languages_c2s: move languages_c2s,
+        languages_s2c: move languages_s2c,
+        first_kex_packet_follows,
+        reserved,
+    }
+}
+
+/// One extension entry inside RFC 8308 `SSH_MSG_EXT_INFO`.
+@derive(std.Eq, std.Show)
+pub struct ExtInfoEntry {
+    pub name: str,
+    pub value: Vec<u8>,
+}
+
+/// Decoded RFC 8308 `SSH_MSG_EXT_INFO` payload.
+@derive(std.Eq, std.Show)
+pub struct ExtInfo {
+    pub entries: Vec<ExtInfoEntry>,
+}
+
+/// Returns the `server-sig-algs` comma-separated algorithm list if advertised in `ext`.
+pub fn ExtInfo.server_sig_algs(ext: ExtInfo) -> Option<str> {
+    for i in 0..ext.entries.len() {
+        if ext.entries[i].name == "server-sig-algs" {
+            return match try std.text.from_utf8_slice(ext.entries[i].value.view_of()) {
+                .Ok(s) => .Some(s),
+                .Err(_) => .None,
+            }
+        }
+    }
+    .None
+}
+
+/// Encodes an RFC 8308 `SSH_MSG_EXT_INFO` payload (starting with byte `7`).
+pub fn encode_ext_info(ext: ExtInfo) -> Vec<u8> {
+    let w: WireWriter = WireWriter.with_capacity(128u64)
+    w.write_u8(MSG_EXT_INFO)
+    w.write_u32_be(ext.entries.len().to_u32())
+    for i in 0..ext.entries.len() {
+        w.write_string(ext.entries[i].name)
+        w.write_bytes(ext.entries[i].value.view_of())
+    }
+    w.into_vec()
+}
+
+/// Decodes an RFC 8308 `SSH_MSG_EXT_INFO` payload.
+pub fn decode_ext_info(payload: [u8]) -> ExtInfo fails { Error } {
+    let r: WireReader = WireReader.new()
+    let msg_type: u8 = r.read_u8(payload)?
+    if msg_type != MSG_EXT_INFO {
+        fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_EXT_INFO" }
+    }
+    let count: u64 = r.read_u32_be(payload)?.to_u64()
+    let rem: u64 = r.remaining(payload)
+    // Minimum entry is two uint32 length prefixes (8 bytes).
+    if count > rem / 8u64 { fail .Truncated }
+    if count > 64u64 {
+        fail .Malformed { detail: "SSH_MSG_EXT_INFO has too many extensions" }
+    }
+    let entries: Vec<ExtInfoEntry> = Vec.with_capacity(capped_cap(count, rem, 8u64))
+    for _ in 0..count {
+        let name: str = r.read_string(payload, 256u64)?
+        let value: Vec<u8> = r.read_bytes(payload, 8192u64)?
+        entries.push(ExtInfoEntry { name, value: move value })
+    }
+    r.expect_done(payload)?
+    ExtInfo { entries: move entries }
+}
+
+/// Encodes `SSH_MSG_DISCONNECT` (RFC 4253 §11.1).
+pub fn encode_disconnect(reason: DisconnectReason, description: str) -> Vec<u8> {
+    let w: WireWriter = WireWriter.with_capacity(description.len() + 24u64)
+    w.write_u8(MSG_DISCONNECT)
+    w.write_u32_be(reason.code())
+    w.write_string(description)
+    w.write_string("")
+    w.into_vec()
+}
+
+/// Decodes `SSH_MSG_DISCONNECT` into `(reason, description)`.
+pub fn decode_disconnect(payload: [u8]) -> (DisconnectReason, str) fails { Error } {
+    let r: WireReader = WireReader.new()
+    let msg_type: u8 = r.read_u8(payload)?
+    if msg_type != MSG_DISCONNECT {
+        fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_DISCONNECT" }
+    }
+    let code: u32 = r.read_u32_be(payload)?
+    let desc: str = r.read_string(payload, 4096u64)?
+    let _lang: str = r.read_string(payload, 256u64)?
+    r.expect_done(payload)?
+    (DisconnectReason.from_code(code), desc)
+}
+
+/// Encodes `SSH_MSG_KEX_ECDH_INIT` (RFC 8731 §3).
+pub fn encode_kex_ecdh_init(client_pub: [u8; 32]) -> Vec<u8> {
+    let w: WireWriter = WireWriter.with_capacity(40u64)
+    w.write_u8(MSG_KEX_ECDH_INIT)
+    w.write_bytes(client_pub)
+    w.into_vec()
+}
+
+/// Decodes `SSH_MSG_KEX_ECDH_INIT` into the 32-byte client X25519 public key `Q_C`.
+pub fn decode_kex_ecdh_init(payload: [u8]) -> [u8; 32] fails { Error } {
+    let r: WireReader = WireReader.new()
+    let msg_type: u8 = r.read_u8(payload)?
+    if msg_type != MSG_KEX_ECDH_INIT {
+        fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_KEX_ECDH_INIT" }
+    }
+    let q_slice: [u8] = r.read_slice(payload, 64u64)?
+    if q_slice.len() != 32u64 {
+        fail .Malformed { detail: "curve25519-sha256 Q_C must be 32 bytes" }
+    }
+    r.expect_done(payload)?
+    let q: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { q[i] = q_slice[i] }
+    q
+}
+
+/// Decoded `SSH_MSG_KEX_ECDH_REPLY` (RFC 8731 §3).
+@derive(std.Eq, std.Show)
+pub struct KexEcdhReply {
+    pub host_key_blob: Vec<u8>,
+    pub server_pub: [u8; 32],
+    pub signature_blob: Vec<u8>,
+}
+
+/// Encodes `SSH_MSG_KEX_ECDH_REPLY` (RFC 8731 §3).
+pub fn encode_kex_ecdh_reply(reply: KexEcdhReply) -> Vec<u8> {
+    let w: WireWriter = WireWriter.with_capacity(
+        reply.host_key_blob.len() + reply.signature_blob.len() + 64u64
+    )
+    w.write_u8(MSG_KEX_ECDH_REPLY)
+    w.write_bytes(reply.host_key_blob.view_of())
+    w.write_bytes(reply.server_pub)
+    w.write_bytes(reply.signature_blob.view_of())
+    w.into_vec()
+}
+
+/// Decodes `SSH_MSG_KEX_ECDH_REPLY`.
+pub fn decode_kex_ecdh_reply(payload: [u8]) -> KexEcdhReply fails { Error } {
+    let r: WireReader = WireReader.new()
+    let msg_type: u8 = r.read_u8(payload)?
+    if msg_type != MSG_KEX_ECDH_REPLY {
+        fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_KEX_ECDH_REPLY" }
+    }
+    let host_key_blob: Vec<u8> = r.read_bytes(payload, 8192u64)?
+    let q_slice: [u8] = r.read_slice(payload, 64u64)?
+    if q_slice.len() != 32u64 {
+        fail .Malformed { detail: "curve25519-sha256 Q_S must be 32 bytes" }
+    }
+    let server_pub: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { server_pub[i] = q_slice[i] }
+    let signature_blob: Vec<u8> = r.read_bytes(payload, 4096u64)?
+    r.expect_done(payload)?
+    KexEcdhReply {
+        host_key_blob: move host_key_blob,
+        server_pub,
+        signature_blob: move signature_blob,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic RFC 4253 §7.1 Algorithm Negotiation
+// ---------------------------------------------------------------------------
+
+/// Result of RFC 4253 §7.1 algorithm negotiation between client and server `KEXINIT`s.
+@derive(Copy, std.Eq, std.Show)
+pub struct NegotiatedAlgorithms {
+    pub kex: KexAlg,
+    pub host_key: HostKeyAlg,
+    pub cipher_c2s: CipherAlg,
+    pub cipher_s2c: CipherAlg,
+    pub strict_kex: bool,
+    pub peer_ext_info: bool,
+    pub client_guess_wrong: bool,
+    pub server_guess_wrong: bool,
+}
+
+priv fn list_contains_str(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+priv fn is_kex_pseudo_alg(name: str) -> bool {
+    name == KEX_STRICT_CLIENT
+        || name == KEX_STRICT_SERVER
+        || name == EXT_INFO_CLIENT
+        || name == EXT_INFO_SERVER
+}
+
+priv fn first_common_kex(client: [str], server: [str]) -> Option<KexAlg> {
+    for i in 0..client.len() {
+        let name: str = client[i]
+        if is_kex_pseudo_alg(name) { continue }
+        if list_contains_str(server, name) {
+            if KexAlg.from_wire_name(name) is .Some(alg) {
+                return .Some(alg)
+            }
+        }
+    }
+    .None
+}
+
+priv fn first_common_host_key(client: [str], server: [str]) -> Option<HostKeyAlg> {
+    for i in 0..client.len() {
+        let name: str = client[i]
+        if list_contains_str(server, name) {
+            if HostKeyAlg.from_wire_name(name) is .Some(alg) {
+                return .Some(alg)
+            }
+        }
+    }
+    .None
+}
+
+priv fn first_common_str(client: [str], server: [str]) -> Option<str> {
+    for i in 0..client.len() {
+        if list_contains_str(server, client[i]) {
+            return .Some(client[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn first_common_cipher(client: [str], server: [str]) -> Option<CipherAlg> {
+    for i in 0..client.len() {
+        let name: str = client[i]
+        if list_contains_str(server, name) {
+            if CipherAlg.from_wire_name(name) is .Some(alg) {
+                return .Some(alg)
+            }
+        }
+    }
+    .None
+}
+
+/// Phase marker for `negotiate_algorithms` distinguishing initial KEX from rekey.
+@derive(Copy, std.Eq, std.Show)
+pub enum KexStage {
+    Initial,
+    Rekey,
+}
+
+/// Deterministically negotiates SSH-2 algorithms per RFC 4253 §7.1, RFC 5647, RFC 8308,
+/// and OpenSSH strict KEX rules.
+pub fn negotiate_algorithms(
+    client: KexInit,
+    server: KexInit,
+    local_role: Role,
+    stage: KexStage,
+) -> NegotiatedAlgorithms fails { Error } {
+    let .Some(kex) = first_common_kex(client.kex_algorithms.view_of(), server.kex_algorithms.view_of()) else {
+        fail .AlgorithmNegotiationFailed { category: "kex" }
+    }
+    let .Some(host_key) = first_common_host_key(
+        client.server_host_key_algorithms.view_of(),
+        server.server_host_key_algorithms.view_of(),
+    ) else {
+        fail .AlgorithmNegotiationFailed { category: "server_host_key" }
+    }
+    let .Some(cipher_c2s) = first_common_cipher(
+        client.encryption_c2s.view_of(),
+        server.encryption_c2s.view_of(),
+    ) else {
+        fail .AlgorithmNegotiationFailed { category: "encryption_c2s" }
+    }
+    let .Some(cipher_s2c) = first_common_cipher(
+        client.encryption_s2c.view_of(),
+        server.encryption_s2c.view_of(),
+    ) else {
+        fail .AlgorithmNegotiationFailed { category: "encryption_s2c" }
+    }
+    // RFC 4253 §7.1: match the FIRST common compression algorithm and verify it is "none".
+    match first_common_str(client.compression_c2s.view_of(), server.compression_c2s.view_of()) {
+        .Some(alg) => {
+            if alg != COMPRESSION_NONE {
+                fail .AlgorithmNegotiationFailed { category: "compression_c2s" }
+            }
+        },
+        .None => fail .AlgorithmNegotiationFailed { category: "compression_c2s" },
+    }
+    match first_common_str(client.compression_s2c.view_of(), server.compression_s2c.view_of()) {
+        .Some(alg) => {
+            if alg != COMPRESSION_NONE {
+                fail .AlgorithmNegotiationFailed { category: "compression_s2c" }
+            }
+        },
+        .None => fail .AlgorithmNegotiationFailed { category: "compression_s2c" },
+    }
+    // Note: both supported ciphers are AEAD (`chacha20-poly1305@openssh.com`,
+    // `aes256-gcm@openssh.com`), so per RFC 5647 §5.1 / OpenSSH, MAC negotiation is implicit.
+
+    let strict_kex: bool = match stage {
+        .Initial => {
+            list_contains_str(client.kex_algorithms.view_of(), KEX_STRICT_CLIENT)
+                && list_contains_str(server.kex_algorithms.view_of(), KEX_STRICT_SERVER)
+        },
+        .Rekey => false,
+    }
+    let peer_ext_info: bool = match (stage, local_role) {
+        (.Initial, .Client) => list_contains_str(server.kex_algorithms.view_of(), EXT_INFO_SERVER),
+        (.Initial, .Server) => list_contains_str(client.kex_algorithms.view_of(), EXT_INFO_CLIENT),
+        (.Rekey, _) => false,
+    }
+
+    let kex_name: str = kex.wire_name()
+    let hk_name: str = host_key.wire_name()
+    let client_guess_wrong: bool = client.first_kex_packet_follows && (
+        client.kex_algorithms.is_empty()
+            || server.kex_algorithms.is_empty()
+            || client.server_host_key_algorithms.is_empty()
+            || server.server_host_key_algorithms.is_empty()
+            || client.kex_algorithms[0] != kex_name
+            || server.kex_algorithms[0] != kex_name
+            || client.server_host_key_algorithms[0] != hk_name
+            || server.server_host_key_algorithms[0] != hk_name
+    )
+    let server_guess_wrong: bool = server.first_kex_packet_follows && (
+        client.kex_algorithms.is_empty()
+            || server.kex_algorithms.is_empty()
+            || client.server_host_key_algorithms.is_empty()
+            || server.server_host_key_algorithms.is_empty()
+            || client.kex_algorithms[0] != kex_name
+            || server.kex_algorithms[0] != kex_name
+            || client.server_host_key_algorithms[0] != hk_name
+            || server.server_host_key_algorithms[0] != hk_name
+    )
+
+    NegotiatedAlgorithms {
+        kex,
+        host_key,
+        cipher_c2s,
+        cipher_s2c,
+        strict_kex,
+        peer_ext_info,
+        client_guess_wrong,
+        server_guess_wrong,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sans-I/O Transport State Machine
+// ---------------------------------------------------------------------------
+
+/// Configuration for the sans-I/O SSH-2 [[Transport]].
+pub struct TransportConfig {
+    pub role: Role,
+    pub software_version: str = DEFAULT_SOFTWARE_VERSION,
+    pub kex_algorithms: Vec<KexAlg> = [.Curve25519Sha256, .Curve25519Libssh],
+    pub host_key_algorithms: Vec<HostKeyAlg> = [
+        .SshEd25519,
+        .EcdsaSha2Nistp256,
+        .RsaSha2_256,
+        .RsaSha2_512,
+    ],
+    pub ciphers: Vec<CipherAlg> = [.ChaCha20Poly1305, .Aes256Gcm],
+    pub strict_kex: StrictKexMode = .Enabled,
+    pub ext_info: ExtInfoMode = .Enabled,
+    pub max_packet_len: u32 = DEFAULT_MAX_PACKET_LEN,
+    pub rekey_packet_limit: u64 = DEFAULT_REKEY_PACKET_LIMIT,
+    /// Client host-key verification policy (defaults to fail-closed [[HostKeyVerifier.RejectAll]]).
+    pub host_key_verifier: HostKeyVerifier = .RejectAll,
+    /// Server host private key (required when `role == .Server`, `None` for clients).
+    pub server_host_key: Option<PrivateKey> = .None,
+}
+
+/// Lifecycle phase of an SSH-2 [[Transport]].
+@derive(Copy, std.Eq, std.Show)
+pub enum TransportPhase {
+    BannerExchange,
+    KexInitExchange,
+    KexEcdh,
+    AwaitingNewKeys,
+    Established,
+    RekeyKexInit,
+    RekeyEcdh,
+    RekeyAwaitingNewKeys,
+    Closed,
+}
+
+/// Sans-I/O SSH-2 transport engine driving banner exchange, KEX, AEAD framing, and rekey.
+pub struct Transport {
+    priv config: TransportConfig,
+    priv phase: TransportPhase,
+    priv local_banner: str,
+    priv peer_banner: Option<VersionBanner>,
+    priv send_cipher: CipherState,
+    priv recv_cipher: CipherState,
+    priv pending_send_cipher: Option<CipherState>,
+    priv pending_recv_cipher: Option<CipherState>,
+    priv send_seq: u32,
+    priv recv_seq: u32,
+    priv packets_sent_under_key: u64,
+    priv packets_recv_under_key: u64,
+    priv initial_send_newkeys_done: bool,
+    priv initial_recv_newkeys_done: bool,
+    priv has_completed_initial_kex: bool,
+    priv strict_kex_active: bool,
+    priv saw_pre_kexinit_extraneous: bool,
+    priv pre_kex_control_packets: u32,
+    priv allow_peer_ext_info: bool,
+    priv discard_next_kex_packet: bool,
+    priv local_kexinit_sent: bool,
+    priv peer_kexinit_received: bool,
+    priv local_kexinit: Option<KexInit>,
+    priv peer_kexinit: Option<KexInit>,
+    priv local_kexinit_raw: Vec<u8>,
+    priv peer_kexinit_raw: Vec<u8>,
+    priv negotiated: Option<NegotiatedAlgorithms>,
+    priv session_id: Option<[u8; 32]>,
+    priv verified_server_host_key: Option<PublicKey>,
+    priv peer_ext_info: Option<ExtInfo>,
+    priv ephemeral_priv: Vec<u8>,
+    priv ephemeral_pub: [u8; 32],
+    priv rx_buf: std.bytes.Bytes,
+    priv tx_buf: std.bytes.Bytes,
+    priv inbound_packets: Vec<Vec<u8>>,
+    priv inbound_head: u64,
+    priv deferred_disconnect: Option<(DisconnectReason, str)>,
+}
+
+priv fn wipe_transport_config(mut config: TransportConfig) {
+    if std.mem.replace(mut config.server_host_key, .None) is .Some(sk) {
+        let k: PrivateKey = move sk
+        k.wipe()
+    }
+}
+
+/// Creates a new sans-I/O [[Transport]], immediately queuing the local `SSH-2.0-...` banner.
+pub fn Transport.new(move config: TransportConfig) -> Transport fails { Error } {
+    if config.max_packet_len < MIN_MAX_PACKET_LEN || config.max_packet_len > HARD_MAX_PACKET_LEN {
+        wipe_transport_config(mut config)
+        fail .Malformed { detail: "max_packet_len must be between 35000 and 262144 bytes" }
+    }
+    if config.kex_algorithms.is_empty() || config.ciphers.is_empty() {
+        wipe_transport_config(mut config)
+        fail .Malformed { detail: "transport requires at least one KEX and cipher algorithm" }
+    }
+    if config.role == .Server && config.server_host_key.is_none() {
+        wipe_transport_config(mut config)
+        fail .InvalidKey { detail: "server transport requires a host PrivateKey" }
+    }
+    let (local_banner, banner_wire): (str, Vec<u8>) = match try format_banner(config.software_version) {
+        .Ok(v) => v,
+        .Err(e) => {
+            wipe_transport_config(mut config)
+            fail e
+        },
+    }
+    let tx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    tx_buf.push_bytes(banner_wire.view_of())
+    Transport {
+        config: move config,
+        phase: .BannerExchange,
+        local_banner,
+        peer_banner: .None,
+        send_cipher: CipherState.none(),
+        recv_cipher: CipherState.none(),
+        pending_send_cipher: .None,
+        pending_recv_cipher: .None,
+        send_seq: 0u32,
+        recv_seq: 0u32,
+        packets_sent_under_key: 0u64,
+        packets_recv_under_key: 0u64,
+        initial_send_newkeys_done: false,
+        initial_recv_newkeys_done: false,
+        has_completed_initial_kex: false,
+        strict_kex_active: false,
+        saw_pre_kexinit_extraneous: false,
+        pre_kex_control_packets: 0u32,
+        allow_peer_ext_info: false,
+        discard_next_kex_packet: false,
+        local_kexinit_sent: false,
+        peer_kexinit_received: false,
+        local_kexinit: .None,
+        peer_kexinit: .None,
+        local_kexinit_raw: [],
+        peer_kexinit_raw: [],
+        negotiated: .None,
+        session_id: .None,
+        verified_server_host_key: .None,
+        peer_ext_info: .None,
+        ephemeral_priv: [],
+        ephemeral_pub: [0u8; 32],
+        rx_buf: std.bytes.Bytes.new(),
+        tx_buf: move tx_buf,
+        inbound_packets: [],
+        inbound_head: 0u64,
+        deferred_disconnect: .None,
+    }
+}
+
+pub fn Transport.phase(t: Transport) -> TransportPhase { t.phase }
+pub fn Transport.is_established(t: Transport) -> bool { t.phase == .Established }
+pub fn Transport.is_closed(t: Transport) -> bool { t.phase == .Closed || t.deferred_disconnect.is_some() }
+pub fn Transport.has_completed_initial_kex(t: Transport) -> bool { t.has_completed_initial_kex }
+pub fn Transport.is_rekeying(t: Transport) -> bool {
+    t.phase == .RekeyKexInit || t.phase == .RekeyEcdh || t.phase == .RekeyAwaitingNewKeys
+}
+pub fn Transport.send_seq(t: Transport) -> u32 { t.send_seq }
+pub fn Transport.recv_seq(t: Transport) -> u32 { t.recv_seq }
+pub fn Transport.session_id(t: Transport) -> Option<[u8; 32]> { t.session_id }
+pub fn Transport.server_host_key(t: Transport) -> Option<PublicKey> { t.verified_server_host_key.clone() }
+pub fn Transport.negotiated(t: Transport) -> Option<NegotiatedAlgorithms> { t.negotiated }
+pub fn Transport.peer_banner(t: Transport) -> Option<VersionBanner> { t.peer_banner.clone() }
+pub fn Transport.peer_ext_info(t: Transport) -> Option<ExtInfo> { t.peer_ext_info.clone() }
+pub fn Transport.has_outbound(t: Transport) -> bool { !t.tx_buf.is_empty() }
+pub fn Transport.outbound_view(t: Transport) -> [u8] from { t } { t.tx_buf.view_of() }
+pub fn Transport.consume_outbound(mut t: Transport, count: u64) { t.tx_buf.consume(count) }
+pub fn Transport.take_outbound(mut t: Transport) -> Vec<u8> {
+    let out: Vec<u8> = std.slice.to_vec(t.tx_buf.view_of())
+    t.tx_buf.clear()
+    out
+}
+
+/// Pops the next decrypted higher-layer payload (`USERAUTH`, `CONNECTION`, etc.), if any.
+pub fn Transport.pop_inbound_packet(mut t: Transport) -> Option<Vec<u8>> {
+    if t.inbound_head >= t.inbound_packets.len() {
+        return .None
+    }
+    let idx: u64 = t.inbound_head
+    t.inbound_head += 1u64
+    let pkt: Vec<u8> = std.mem.take(mut t.inbound_packets[idx])
+    if t.inbound_head == t.inbound_packets.len() {
+        t.inbound_packets.clear()
+        t.inbound_head = 0u64
+    }
+    .Some(move pkt)
+}
+
+/// Takes any orderly peer `SSH_MSG_DISCONNECT` that arrived in the same TCP read right after
+/// earlier valid inbound packets, once callers have drained `pop_inbound_packet()`.
+pub fn Transport.take_deferred_disconnect(mut t: Transport) -> Option<(DisconnectReason, str)> {
+    std.mem.replace(mut t.deferred_disconnect, .None)
+}
+
+/// Returns `true` if `t` should initiate a key re-exchange before sending more application packets.
+pub fn Transport.needs_rekey(t: Transport) -> bool {
+    if !t.has_completed_initial_kex { return false }
+    let limit: u64 = if t.config.rekey_packet_limit < MAX_PACKETS_BEFORE_REKEY {
+        t.config.rekey_packet_limit
+    } else {
+        MAX_PACKETS_BEFORE_REKEY
+    }
+    t.packets_sent_under_key >= limit || t.packets_recv_under_key >= limit
+}
+
+priv fn wipe_secrets_preserve_inbound(mut t: Transport) {
+    t.send_cipher.wipe()
+    t.recv_cipher.wipe()
+    if std.mem.replace(mut t.pending_send_cipher, .None) is .Some(pc) {
+        let c: CipherState = move pc
+        c.wipe()
+    }
+    if std.mem.replace(mut t.pending_recv_cipher, .None) is .Some(pc) {
+        let c: CipherState = move pc
+        c.wipe()
+    }
+    if std.mem.replace(mut t.config.server_host_key, .None) is .Some(sk) {
+        let k: PrivateKey = move sk
+        k.wipe()
+    }
+    wipe_vec(mut t.ephemeral_priv)
+    wipe_array_32(mut t.ephemeral_pub)
+    if t.session_id is .Some(sid) {
+        let copy_sid: [u8; 32] = sid
+        wipe_array_32(mut copy_sid)
+        t.session_id = .None
+    }
+    wipe_bytes(mut t.rx_buf)
+    wipe_bytes(mut t.tx_buf)
+    t.allow_peer_ext_info = false
+    t.pre_kex_control_packets = 0u32
+    t.phase = .Closed
+}
+
+/// Zeroizes all active/pending ciphers, ephemeral keys, session ID, and packet buffers.
+pub fn Transport.wipe(mut t: Transport) {
+    wipe_secrets_preserve_inbound(mut t)
+    for i in 0..t.inbound_packets.len() {
+        wipe_vec(mut t.inbound_packets[i])
+    }
+    t.inbound_packets.clear()
+    t.inbound_head = 0u64
+    t.deferred_disconnect = .None
+}
+
+// ---------------------------------------------------------------------------
+// Internal Random, KEXINIT Building, Packet Sealing & Key Installation
+// ---------------------------------------------------------------------------
+
+priv fn random_exact(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(n) catch { e => fail .RandomFailed(e) }
+    if raw.len() != n { fail .CryptoError { detail: "short CSPRNG read" } }
+    raw
+}
+
+priv fn effective_rekey_limit(t: Transport) -> u64 {
+    if t.config.rekey_packet_limit < MAX_PACKETS_BEFORE_REKEY {
+        t.config.rekey_packet_limit
+    } else {
+        MAX_PACKETS_BEFORE_REKEY
+    }
+}
+
+priv fn send_raw_packet(mut t: Transport, payload: [u8]) needs { std.sys.Random } fails { Error } {
+    if t.has_completed_initial_kex && t.send_cipher.is_none() {
+        fail .CryptoError { detail: "unencrypted cipher forbidden after initial NEWKEYS" }
+    }
+    let pad_len: u64 = compute_padding_len(t.send_cipher, payload.len()).to_u64()
+    let pad: Vec<u8> = random_exact(pad_len)?
+    t.send_cipher.seal_packet(
+        t.send_seq,
+        payload,
+        pad.view_of(),
+        t.config.max_packet_len,
+        mut t.tx_buf,
+    )?
+    t.send_seq = inc_seq_u32(t.send_seq)
+    if t.has_completed_initial_kex {
+        t.packets_sent_under_key += 1u64
+    }
+}
+
+/// Queues an encrypted higher-layer SSH payload (`USERAUTH`, `CONNECTION`, etc.) for transmission.
+/// Refuses plaintext transmission prior to initial KEX completion and enforces rekey limits.
+pub fn Transport.send_packet(mut t: Transport, payload: [u8]) needs { std.sys.Random } fails { Error } {
+    if std.mem.replace(mut t.deferred_disconnect, .None) is .Some((reason, description)) {
+        t.wipe()
+        fail .Disconnected { reason, description }
+    }
+    if t.phase == .Closed {
+        fail .ConnectionClosed
+    }
+    if t.phase != .Established {
+        fail .UnexpectedMessage {
+            msg_type: if payload.is_empty() { 0u8 } else { payload[0] },
+            expected: "Established transport phase",
+        }
+    }
+    if t.send_cipher.is_none() {
+        fail .CryptoError { detail: "cannot send application packet without active AEAD cipher" }
+    }
+    if t.packets_sent_under_key >= effective_rekey_limit(t) {
+        fail .RekeyRequired
+    }
+    send_raw_packet(mut t, payload)?
+}
+
+/// Queues `SSH_MSG_DISCONNECT` and transitions transport to `.Closed`.
+pub fn Transport.send_disconnect(
+    mut t: Transport,
+    reason: DisconnectReason,
+    description: str,
+) needs { std.sys.Random } fails { Error } {
+    if t.phase == .Closed || t.phase == .BannerExchange {
+        t.phase = .Closed
+        return
+    }
+    let payload: Vec<u8> = encode_disconnect(reason, description)
+    send_raw_packet(mut t, payload.view_of())?
+    t.phase = .Closed
+}
+
+priv fn build_local_kex_init(t: Transport, stage: KexStage) -> KexInit needs { std.sys.Random } fails { Error } {
+    let cookie_vec: Vec<u8> = random_exact(16u64)?
+    let cookie: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { cookie[i] = cookie_vec[i] }
+
+    let kex_names: Vec<str> = []
+    for i in 0..t.config.kex_algorithms.len() {
+        kex_names.push(t.config.kex_algorithms[i].wire_name())
+    }
+    if stage == .Initial {
+        if t.config.strict_kex == .Enabled {
+            match t.config.role {
+                .Client => kex_names.push(KEX_STRICT_CLIENT.clone()),
+                .Server => kex_names.push(KEX_STRICT_SERVER.clone()),
+            }
+        }
+        if t.config.ext_info == .Enabled {
+            match t.config.role {
+                .Client => kex_names.push(EXT_INFO_CLIENT.clone()),
+                .Server => kex_names.push(EXT_INFO_SERVER.clone()),
+            }
+        }
+    }
+
+    let hk_names: Vec<str> = []
+    match t.config.role {
+        .Client => {
+            for i in 0..t.config.host_key_algorithms.len() {
+                hk_names.push(t.config.host_key_algorithms[i].wire_name())
+            }
+        },
+        .Server => {
+            let .Some(sk) = t.config.server_host_key else {
+                fail .InvalidKey { detail: "missing server host key" }
+            }
+            hk_names.push(sk.algorithm().wire_name())
+        },
+    }
+
+    let cipher_names: Vec<str> = []
+    for i in 0..t.config.ciphers.len() {
+        cipher_names.push(t.config.ciphers[i].wire_name())
+    }
+
+    KexInit {
+        cookie,
+        kex_algorithms: move kex_names,
+        server_host_key_algorithms: move hk_names,
+        encryption_c2s: cipher_names.clone(),
+        encryption_s2c: move cipher_names,
+        mac_c2s: [MAC_PLACEHOLDER_SHA256],
+        mac_s2c: [MAC_PLACEHOLDER_SHA256],
+        compression_c2s: [COMPRESSION_NONE],
+        compression_s2c: [COMPRESSION_NONE],
+        languages_c2s: [],
+        languages_s2c: [],
+        first_kex_packet_follows: false,
+        reserved: 0u32,
+    }
+}
+
+priv fn send_local_kex_init(mut t: Transport, stage: KexStage) needs { std.sys.Random } fails { Error } {
+    let ki: KexInit = build_local_kex_init(t, stage)?
+    let raw: Vec<u8> = encode_kex_init(ki)
+    send_raw_packet(mut t, raw.view_of())?
+    t.local_kexinit = .Some(move ki)
+    t.local_kexinit_raw = move raw
+    t.local_kexinit_sent = true
+}
+
+/// Initiates a mid-session key re-exchange (`SSH_MSG_KEXINIT`) while preserving `session_id`.
+pub fn Transport.initiate_rekey(mut t: Transport) needs { std.sys.Random } fails { Error } {
+    if t.phase != .Established {
+        fail .UnexpectedMessage { msg_type: MSG_KEXINIT, expected: "Established transport for rekey" }
+    }
+    t.local_kexinit_sent = false
+    t.peer_kexinit_received = false
+    t.local_kexinit = .None
+    t.peer_kexinit = .None
+    t.local_kexinit_raw.clear()
+    t.peer_kexinit_raw.clear()
+    t.discard_next_kex_packet = false
+    send_local_kex_init(mut t, .Rekey)?
+    t.phase = .RekeyKexInit
+}
+
+priv fn derive_direction_cipher(
+    alg: CipherAlg,
+    k_mpint: [u8],
+    h: [u8; 32],
+    session_id: [u8; 32],
+    iv_letter: u8,
+    key_letter: u8,
+) -> CipherState fails { Error } {
+    match alg {
+        .ChaCha20Poly1305 => {
+            let key64: Vec<u8> = derive_key_sha256(k_mpint, h, key_letter, session_id, 64u64)
+            let res = try CipherState.chacha20_poly1305(key64.view_of())
+            wipe_vec(mut key64)
+            res?
+        },
+        .Aes256Gcm => {
+            let iv12: Vec<u8> = derive_key_sha256(k_mpint, h, iv_letter, session_id, 12u64)
+            let key32: Vec<u8> = derive_key_sha256(k_mpint, h, key_letter, session_id, 32u64)
+            let res = try CipherState.aes256_gcm(key32.view_of(), iv12.view_of())
+            wipe_vec(mut iv12)
+            wipe_vec(mut key32)
+            res?
+        },
+    }
+}
+
+priv fn derive_and_stage_keys(
+    mut t: Transport,
+    shared_secret: [u8; 32],
+    exchange_hash: [u8; 32],
+    neg: NegotiatedAlgorithms,
+) fails { Error } {
+    let sid: [u8; 32] = match t.session_id {
+        .Some(existing) => existing,
+        .None => {
+            t.session_id = .Some(exchange_hash)
+            exchange_hash
+        },
+    }
+    let k_mpint: Vec<u8> = encode_shared_secret_mpint(shared_secret)
+    let c2s_res = try derive_direction_cipher(
+        neg.cipher_c2s,
+        k_mpint.view_of(),
+        exchange_hash,
+        sid,
+        'A',
+        'C',
+    )
+    let s2c_res = try derive_direction_cipher(
+        neg.cipher_s2c,
+        k_mpint.view_of(),
+        exchange_hash,
+        sid,
+        'B',
+        'D',
+    )
+    wipe_vec(mut k_mpint)
+    let c2s: CipherState = match move c2s_res {
+        .Ok(c) => move c,
+        .Err(e) => {
+            if move s2c_res is .Ok(sc) {
+                let sc_w: CipherState = move sc
+                sc_w.wipe()
+            }
+            fail e
+        },
+    }
+    let s2c: CipherState = match move s2c_res {
+        .Ok(c) => move c,
+        .Err(e) => {
+            c2s.wipe()
+            fail e
+        },
+    }
+    // Wipe any stale pending ciphers before replacing.
+    if std.mem.replace(mut t.pending_send_cipher, .None) is .Some(old) {
+        let c: CipherState = move old
+        c.wipe()
+    }
+    if std.mem.replace(mut t.pending_recv_cipher, .None) is .Some(old) {
+        let c: CipherState = move old
+        c.wipe()
+    }
+    match t.config.role {
+        .Client => {
+            t.pending_send_cipher = .Some(move c2s)
+            t.pending_recv_cipher = .Some(move s2c)
+        },
+        .Server => {
+            t.pending_send_cipher = .Some(move s2c)
+            t.pending_recv_cipher = .Some(move c2s)
+        },
+    }
+}
+
+priv fn send_newkeys_and_activate(mut t: Transport, neg: NegotiatedAlgorithms) needs { std.sys.Random } fails { Error } {
+    let .Some(next_send) = std.mem.replace(mut t.pending_send_cipher, .None) else {
+        fail .CryptoError { detail: "missing derived outbound cipher for SSH_MSG_NEWKEYS" }
+    }
+    if next_send.is_none() {
+        fail .CryptoError { detail: "refusing to activate unencrypted cipher on NEWKEYS" }
+    }
+    let nk: [u8; 1] = [MSG_NEWKEYS]
+    if (try send_raw_packet(mut t, nk)) is .Err(e) {
+        next_send.wipe()
+        fail e
+    }
+    t.send_cipher.wipe()
+    t.send_cipher = move next_send
+    t.packets_sent_under_key = 0u64
+
+    let was_initial: bool = !t.initial_send_newkeys_done
+    if was_initial {
+        t.initial_send_newkeys_done = true
+        if t.strict_kex_active {
+            t.send_seq = 0u32
+        }
+        // RFC 8308 §2.4: send SSH_MSG_EXT_INFO immediately after first NEWKEYS if peer requested it.
+        if t.config.ext_info == .Enabled && neg.peer_ext_info && t.config.role == .Server {
+            let ext: ExtInfo = ExtInfo {
+                entries: [
+                    ExtInfoEntry {
+                        name: "server-sig-algs",
+                        value: std.bytes.of_str(
+                            "ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-256,rsa-sha2-512"
+                        ),
+                    },
+                ],
+            }
+            let ext_raw: Vec<u8> = encode_ext_info(ext)
+            send_raw_packet(mut t, ext_raw.view_of())?
+        }
+    }
+}
+
+priv fn receive_newkeys_and_activate(mut t: Transport) fails { Error } {
+    let .Some(next_recv) = std.mem.replace(mut t.pending_recv_cipher, .None) else {
+        fail .CryptoError { detail: "missing derived inbound cipher for SSH_MSG_NEWKEYS" }
+    }
+    if next_recv.is_none() {
+        fail .CryptoError { detail: "refusing to activate unencrypted cipher on NEWKEYS" }
+    }
+    t.recv_cipher.wipe()
+    t.recv_cipher = move next_recv
+    t.packets_recv_under_key = 0u64
+
+    if !t.initial_recv_newkeys_done {
+        t.initial_recv_newkeys_done = true
+        if t.strict_kex_active {
+            t.recv_seq = 0u32
+        }
+        // RFC 8308 §2.4: SSH_MSG_EXT_INFO may ONLY arrive as the very next packet after the
+        // peer's FIRST SSH_MSG_NEWKEYS (never on rekey), and only when ext-info was advertised.
+        t.allow_peer_ext_info = t.config.ext_info == .Enabled
+    } else {
+        t.allow_peer_ext_info = false
+    }
+    if t.initial_send_newkeys_done && t.initial_recv_newkeys_done {
+        t.has_completed_initial_kex = true
+        t.strict_kex_active = false
+        t.phase = .Established
+    }
+}
+
+priv fn start_client_ecdh(mut t: Transport) needs { std.sys.Random } fails { Error } {
+    let priv_vec: Vec<u8> = random_exact(32u64)?
+    let priv_arr: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { priv_arr[i] = priv_vec[i] }
+    let pub_arr: [u8; 32] = std.crypto.x25519_public(priv_arr)
+    wipe_array_32(mut priv_arr)
+    wipe_vec(mut t.ephemeral_priv)
+    t.ephemeral_priv = move priv_vec
+    t.ephemeral_pub = pub_arr
+    let init_payload: Vec<u8> = encode_kex_ecdh_init(pub_arr)
+    send_raw_packet(mut t, init_payload.view_of())?
+}
+
+priv fn finish_kexinit_negotiation(mut t: Transport) needs { std.sys.Random } fails { Error } {
+    let .Some(local_ki) = t.local_kexinit else {
+        fail .Malformed { detail: "missing local KEXINIT during negotiation" }
+    }
+    let .Some(peer_ki) = t.peer_kexinit else {
+        fail .Malformed { detail: "missing peer KEXINIT during negotiation" }
+    }
+    let stage: KexStage = if t.has_completed_initial_kex { .Rekey } else { .Initial }
+    let neg: NegotiatedAlgorithms = match t.config.role {
+        .Client => negotiate_algorithms(local_ki, peer_ki, .Client, stage)?,
+        .Server => negotiate_algorithms(peer_ki, local_ki, .Server, stage)?,
+    }
+    if stage == .Initial && neg.strict_kex {
+        if t.saw_pre_kexinit_extraneous {
+            fail .StrictKexViolation { msg_type: MSG_IGNORE }
+        }
+        t.strict_kex_active = true
+    }
+    t.negotiated = .Some(neg)
+    t.discard_next_kex_packet = match t.config.role {
+        .Client => neg.server_guess_wrong,
+        .Server => neg.client_guess_wrong,
+    }
+    t.phase = if stage == .Initial { .KexEcdh } else { .RekeyEcdh }
+    if t.config.role == .Client {
+        start_client_ecdh(mut t)?
+    }
+}
+
+priv fn handle_kex_ecdh_init_server(mut t: Transport, payload: [u8]) needs { std.sys.Random } fails { Error } {
+    let q_c: [u8; 32] = decode_kex_ecdh_init(payload)?
+    let .Some(neg) = t.negotiated else {
+        fail .Malformed { detail: "KEX_ECDH_INIT before negotiation" }
+    }
+    let .Some(peer_b) = t.peer_banner else {
+        fail .Malformed { detail: "KEX_ECDH_INIT before banner exchange" }
+    }
+    let .Some(sk) = t.config.server_host_key else {
+        fail .InvalidKey { detail: "server missing host PrivateKey" }
+    }
+
+    let priv_vec: Vec<u8> = random_exact(32u64)?
+    let srv_priv: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { srv_priv[i] = priv_vec[i] }
+    wipe_vec(mut priv_vec)
+    let q_s: [u8; 32] = std.crypto.x25519_public(srv_priv)
+    let shared_res = try x25519_shared_checked(srv_priv, q_c)
+    wipe_array_32(mut srv_priv)
+    let shared: [u8; 32] = shared_res?
+
+    let kex_res: Result<(), Error> = try {
+        let host_pub: PublicKey = sk.public_key()?
+        let k_s_blob: Vec<u8> = host_pub.encode_blob()
+        let v_c: [u8] = peer_b.identification
+        let v_s: [u8] = t.local_banner
+        let h: [u8; 32] = compute_exchange_hash_sha256(
+            v_c,
+            v_s,
+            t.peer_kexinit_raw.view_of(),
+            t.local_kexinit_raw.view_of(),
+            k_s_blob.view_of(),
+            q_c,
+            q_s,
+            shared,
+        )
+        let sig_blob: Vec<u8> = sk.sign(h)?
+        let reply_raw: Vec<u8> = encode_kex_ecdh_reply(KexEcdhReply {
+            host_key_blob: move k_s_blob,
+            server_pub: q_s,
+            signature_blob: move sig_blob,
+        })
+        send_raw_packet(mut t, reply_raw.view_of())?
+        derive_and_stage_keys(mut t, shared, h, neg)?
+    }
+    wipe_array_32(mut shared)
+    kex_res?
+    send_newkeys_and_activate(mut t, neg)?
+    t.phase = if t.has_completed_initial_kex { .RekeyAwaitingNewKeys } else { .AwaitingNewKeys }
+}
+
+priv fn handle_kex_ecdh_reply_client(mut t: Transport, payload: [u8]) needs { std.sys.Random } fails { Error } {
+    let reply: KexEcdhReply = decode_kex_ecdh_reply(payload)?
+    let .Some(neg) = t.negotiated else {
+        fail .Malformed { detail: "KEX_ECDH_REPLY before negotiation" }
+    }
+    let .Some(peer_b) = t.peer_banner else {
+        fail .Malformed { detail: "KEX_ECDH_REPLY before banner exchange" }
+    }
+    if t.ephemeral_priv.len() != 32u64 {
+        fail .CryptoError { detail: "missing client ephemeral X25519 private key" }
+    }
+    let cli_priv: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { cli_priv[i] = t.ephemeral_priv[i] }
+    wipe_vec(mut t.ephemeral_priv)
+
+    let pre_res: Result<(PublicKey, [u8; 32]), Error> = try {
+        let host_key: PublicKey = PublicKey.decode_blob(reply.host_key_blob.view_of())?
+        if !host_key.supports_alg(neg.host_key) {
+            fail .HostKeyRejected { detail: "server host key type does not match negotiated algorithm" }
+        }
+        // Fail-closed host key policy check (on rekey, must also match initially verified host key).
+        if t.verified_server_host_key is .Some(prev_hk) {
+            if host_key != prev_hk {
+                fail .HostKeyRejected { detail: "server host key changed during rekey" }
+            }
+        } else {
+            t.config.host_key_verifier.verify(host_key)?
+        }
+        let shared: [u8; 32] = x25519_shared_checked(cli_priv, reply.server_pub)?
+        (move host_key, shared)
+    }
+    wipe_array_32(mut cli_priv)
+    let (host_key, shared): (PublicKey, [u8; 32]) = pre_res?
+
+    let verify_and_derive: Result<(), Error> = try {
+        let v_c: [u8] = t.local_banner
+        let v_s: [u8] = peer_b.identification
+        let h: [u8; 32] = compute_exchange_hash_sha256(
+            v_c,
+            v_s,
+            t.local_kexinit_raw.view_of(),
+            t.peer_kexinit_raw.view_of(),
+            reply.host_key_blob.view_of(),
+            t.ephemeral_pub,
+            reply.server_pub,
+            shared,
+        )
+        verify_signature_for_alg(
+            host_key,
+            neg.host_key,
+            reply.signature_blob.view_of(),
+            h,
+        )?
+        derive_and_stage_keys(mut t, shared, h, neg)?
+    }
+    wipe_array_32(mut shared)
+    verify_and_derive?
+    t.verified_server_host_key = .Some(move host_key)
+    send_newkeys_and_activate(mut t, neg)?
+    t.phase = if t.has_completed_initial_kex { .RekeyAwaitingNewKeys } else { .AwaitingNewKeys }
+}
+
+priv fn dispatch_transport_packet(mut t: Transport, move payload: Vec<u8>) needs { std.sys.Random } fails { Error } {
+    if payload.is_empty() {
+        fail .Malformed { detail: "empty SSH packet payload" }
+    }
+    let msg_type: u8 = payload[0]
+
+    // DISCONNECT is always honored in every packet phase.
+    if msg_type == MSG_DISCONNECT {
+        let (reason, description): (DisconnectReason, str) = decode_disconnect(payload.view_of())?
+        if t.inbound_head < t.inbound_packets.len() {
+            t.deferred_disconnect = .Some((reason, description))
+            wipe_secrets_preserve_inbound(mut t)
+            return
+        }
+        t.phase = .Closed
+        fail .Disconnected { reason, description }
+    }
+
+    // Strict KEX enforcement during initial KEX (CVE-2023-48795 Terrapin defense).
+    if !t.has_completed_initial_kex {
+        if msg_type == MSG_IGNORE || msg_type == MSG_DEBUG || msg_type == MSG_UNIMPLEMENTED {
+            if t.strict_kex_active {
+                fail .StrictKexViolation { msg_type }
+            }
+            if !t.peer_kexinit_received && t.config.strict_kex == .Enabled {
+                fail .StrictKexViolation { msg_type }
+            }
+            if !t.peer_kexinit_received {
+                t.saw_pre_kexinit_extraneous = true
+            }
+            if t.pre_kex_control_packets >= MAX_PRE_KEX_CONTROL_PACKETS {
+                fail .Malformed { detail: "too many control packets during initial key exchange" }
+            }
+            t.pre_kex_control_packets += 1u32
+            return
+        }
+    } else if msg_type == MSG_IGNORE || msg_type == MSG_DEBUG || msg_type == MSG_UNIMPLEMENTED {
+        // RFC 4253 §11: IGNORE/DEBUG/UNIMPLEMENTED are valid in Established and all rekey phases;
+        // RFC 8308 §2.4: any packet after initial NEWKEYS closes the one-shot EXT_INFO window.
+        t.allow_peer_ext_info = false
+        return
+    }
+
+    // Handle RFC 4253 §7.1 wrong-guess discard right after KEXINIT negotiation.
+    if t.discard_next_kex_packet && (t.phase == .KexEcdh || t.phase == .RekeyEcdh) {
+        if msg_type < 30u8 || msg_type > 49u8 {
+            if t.strict_kex_active {
+                fail .StrictKexViolation { msg_type }
+            }
+            fail .UnexpectedMessage { msg_type, expected: "guessed KEX packet (30..=49)" }
+        }
+        t.discard_next_kex_packet = false
+        return
+    }
+
+    match t.phase {
+        .KexInitExchange => {
+            if msg_type != MSG_KEXINIT {
+                if t.config.strict_kex == .Enabled {
+                    fail .StrictKexViolation { msg_type }
+                }
+                fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_KEXINIT" }
+            }
+            let ki: KexInit = decode_kex_init(payload.view_of())?
+            t.peer_kexinit = .Some(move ki)
+            t.peer_kexinit_raw = move payload
+            t.peer_kexinit_received = true
+            if !t.local_kexinit_sent {
+                send_local_kex_init(mut t, .Initial)?
+            }
+            finish_kexinit_negotiation(mut t)?
+        },
+        .KexEcdh => {
+            match t.config.role {
+                .Server => {
+                    if msg_type != MSG_KEX_ECDH_INIT {
+                        if t.strict_kex_active { fail .StrictKexViolation { msg_type } }
+                        fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_KEX_ECDH_INIT" }
+                    }
+                    handle_kex_ecdh_init_server(mut t, payload.view_of())?
+                },
+                .Client => {
+                    if msg_type != MSG_KEX_ECDH_REPLY {
+                        if t.strict_kex_active { fail .StrictKexViolation { msg_type } }
+                        fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_KEX_ECDH_REPLY" }
+                    }
+                    handle_kex_ecdh_reply_client(mut t, payload.view_of())?
+                },
+            }
+        },
+        .AwaitingNewKeys => {
+            if msg_type != MSG_NEWKEYS {
+                if t.strict_kex_active { fail .StrictKexViolation { msg_type } }
+                fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_NEWKEYS" }
+            }
+            if payload.len() != 1u64 {
+                fail .Malformed { detail: "SSH_MSG_NEWKEYS must be exactly 1 byte" }
+            }
+            receive_newkeys_and_activate(mut t)?
+        },
+        .Established => {
+            let can_accept_ext_info: bool = t.allow_peer_ext_info
+            t.allow_peer_ext_info = false
+            if msg_type == MSG_KEXINIT {
+                let ki: KexInit = decode_kex_init(payload.view_of())?
+                t.local_kexinit_sent = false
+                t.peer_kexinit_received = true
+                t.peer_kexinit = .Some(move ki)
+                t.peer_kexinit_raw = move payload
+                send_local_kex_init(mut t, .Rekey)?
+                finish_kexinit_negotiation(mut t)?
+                return
+            }
+            if msg_type == MSG_EXT_INFO {
+                if !can_accept_ext_info {
+                    fail .UnexpectedMessage {
+                        msg_type: MSG_EXT_INFO,
+                        expected: "SSH_MSG_EXT_INFO only permitted immediately after initial NEWKEYS",
+                    }
+                }
+                let ext: ExtInfo = decode_ext_info(payload.view_of())?
+                t.peer_ext_info = .Some(move ext)
+                return
+            }
+            t.inbound_packets.push(move payload)
+        },
+        .RekeyKexInit => {
+            if msg_type == MSG_KEXINIT {
+                let ki: KexInit = decode_kex_init(payload.view_of())?
+                t.peer_kexinit = .Some(move ki)
+                t.peer_kexinit_raw = move payload
+                t.peer_kexinit_received = true
+                finish_kexinit_negotiation(mut t)?
+                return
+            }
+            // Per RFC 4253 §7.1, in-flight application packets sent by peer prior to its
+            // KEXINIT are still valid and delivered cleanly.
+            if msg_type >= 50u8 || msg_type == MSG_SERVICE_REQUEST || msg_type == MSG_SERVICE_ACCEPT {
+                t.inbound_packets.push(move payload)
+                return
+            }
+            fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_KEXINIT (rekey)" }
+        },
+        .RekeyEcdh => {
+            match t.config.role {
+                .Server => {
+                    if msg_type != MSG_KEX_ECDH_INIT {
+                        fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_KEX_ECDH_INIT (rekey)" }
+                    }
+                    handle_kex_ecdh_init_server(mut t, payload.view_of())?
+                },
+                .Client => {
+                    if msg_type != MSG_KEX_ECDH_REPLY {
+                        fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_KEX_ECDH_REPLY (rekey)" }
+                    }
+                    handle_kex_ecdh_reply_client(mut t, payload.view_of())?
+                },
+            }
+        },
+        .RekeyAwaitingNewKeys => {
+            if msg_type != MSG_NEWKEYS {
+                fail .UnexpectedMessage { msg_type, expected: "SSH_MSG_NEWKEYS (rekey)" }
+            }
+            if payload.len() != 1u64 {
+                fail .Malformed { detail: "SSH_MSG_NEWKEYS must be exactly 1 byte" }
+            }
+            receive_newkeys_and_activate(mut t)?
+        },
+        .BannerExchange => fail .UnexpectedMessage { msg_type, expected: "banner" },
+        .Closed => fail .ConnectionClosed,
+    }
+}
+
+priv fn feed_bytes_inner(mut t: Transport, data: [u8]) needs { std.sys.Random } fails { Error } {
+    let max_rx_buf: u64 = t.config.max_packet_len.to_u64() + 65_536u64
+    if t.rx_buf.len() + data.len() > max_rx_buf {
+        fail .PacketTooLarge {
+            length: (t.rx_buf.len() + data.len()).to_u32(),
+            max: t.config.max_packet_len,
+        }
+    }
+    t.rx_buf.push_bytes(data)
+
+    // Phase 1: Banner exchange (RFC 4253 §4.2).
+    if t.phase == .BannerExchange {
+        let peer_role: Role = match t.config.role {
+            .Client => .Server,
+            .Server => .Client,
+        }
+        match parse_banner(t.rx_buf.view_of(), peer_role)? {
+            .Incomplete => return,
+            .Complete { banner, consumed } => {
+                t.rx_buf.consume(consumed)
+                t.peer_banner = .Some(move banner)
+                t.phase = .KexInitExchange
+                send_local_kex_init(mut t, .Initial)?
+            },
+        }
+    }
+
+    // Phase 2+: Binary packet framing loop.
+    loop {
+        if t.phase == .Closed { break }
+        if t.rx_buf.len() < 4u64 { break }
+        if t.has_completed_initial_kex && t.recv_cipher.is_none() {
+            fail .CryptoError { detail: "unencrypted cipher forbidden after initial NEWKEYS" }
+        }
+        if t.has_completed_initial_kex {
+            let recv_hard_cap: u64 = if t.is_rekeying() {
+                MAX_PACKETS_BEFORE_REKEY + MAX_REKEY_GRACE_PACKETS
+            } else {
+                MAX_PACKETS_BEFORE_REKEY
+            }
+            if t.packets_recv_under_key >= recv_hard_cap {
+                fail .RekeyRequired
+            }
+        }
+        let pkt_len: u32 = t.recv_cipher.peek_packet_length(t.recv_seq, t.rx_buf.view_of()[0..4])?
+        t.recv_cipher.validate_packet_length(pkt_len, t.config.max_packet_len)?
+        let total_frame: u64 = 4u64 + pkt_len.to_u64() + t.recv_cipher.tag_len()
+        if t.rx_buf.len() < total_frame { break }
+
+        let payload: Vec<u8> = t.recv_cipher.open_packet(
+            t.recv_seq,
+            t.rx_buf.view_of()[0..total_frame],
+            pkt_len,
+            t.config.max_packet_len,
+        )?
+        t.rx_buf.consume(total_frame)
+        t.recv_seq = inc_seq_u32(t.recv_seq)
+        if t.has_completed_initial_kex {
+            t.packets_recv_under_key += 1u64
+        }
+        dispatch_transport_packet(mut t, move payload)?
+    }
+}
+
+/// Feeds received wire bytes into `t` and advances banner exchange, key exchange, AEAD packet
+/// decryption, and rekey state transitions as far as available bytes allow.
+/// On any fatal error, poisons `t` to `.Closed` and wipes all key material and buffers.
+pub fn Transport.feed_bytes(mut t: Transport, data: [u8]) needs { std.sys.Random } fails { Error } {
+    if std.mem.replace(mut t.deferred_disconnect, .None) is .Some((reason, description)) {
+        t.wipe()
+        fail .Disconnected { reason, description }
+    }
+    if t.phase == .Closed { fail .ConnectionClosed }
+    match try feed_bytes_inner(mut t, data) {
+        .Ok(()) => (),
+        .Err(e) => {
+            t.wipe()
+            fail e
+        },
+    }
+}

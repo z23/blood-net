@@ -1,0 +1,1327 @@
+/// IKEv2 cryptography (RFC 7296 §2.13–§2.18, RFC 4754, RFC 5282, RFC 5903, RFC 7427,
+/// RFC 7634, RFC 8031): DH Groups 14/19/20/31, PRFs and `prf+`, `SKEYSEED`/Child/Rekey
+/// key schedules, AEAD `SK` encryption/decryption, PSK/ECDSA/Ed25519/RSA authentication,
+/// secret redaction, and explicit zeroization (`namespace net.ike`). Zero FFI, zero `std.Unsafe`.
+namespace net.ike
+
+// --- RFC 7427 ASN.1 AlgorithmIdentifier DER constants ---
+
+// SEQUENCE { OID 1.3.101.112 (id-Ed25519) } — RFC 8410 §3 (no parameters)
+priv const ALG_ID_ED25519: [u8; 7] = [
+    0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2Bu8, 0x65u8, 0x70u8,
+]
+
+// SEQUENCE { OID 1.2.840.10045.4.3.2 (ecdsa-with-SHA256) } — RFC 7427 Appendix A.2
+priv const ALG_ID_ECDSA_SHA256: [u8; 12] = [
+    0x30u8, 0x0Au8, 0x06u8, 0x08u8, 0x2Au8, 0x86u8, 0x48u8, 0xCEu8,
+    0x3Du8, 0x04u8, 0x03u8, 0x02u8,
+]
+
+// SEQUENCE { OID 1.2.840.10045.4.3.3 (ecdsa-with-SHA384) } — RFC 7427 Appendix A.2
+priv const ALG_ID_ECDSA_SHA384: [u8; 12] = [
+    0x30u8, 0x0Au8, 0x06u8, 0x08u8, 0x2Au8, 0x86u8, 0x48u8, 0xCEu8,
+    0x3Du8, 0x04u8, 0x03u8, 0x03u8,
+]
+
+// SEQUENCE { OID 1.2.840.113549.1.1.11 (sha256WithRSAEncryption), NULL } — RFC 7427 Appendix A.1
+priv const ALG_ID_RSA_PKCS1_SHA256: [u8; 15] = [
+    0x30u8, 0x0Du8, 0x06u8, 0x09u8, 0x2Au8, 0x86u8, 0x48u8, 0x86u8,
+    0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x0Bu8, 0x05u8, 0x00u8,
+]
+
+// RFC 7296 §2.15 ASCII literal: "Key Pad for IKEv2" (17 bytes)
+priv const PSK_KEY_PAD: [u8; 17] = [
+    0x4Bu8, 0x65u8, 0x79u8, 0x20u8, 0x50u8, 0x61u8, 0x64u8, 0x20u8,
+    0x66u8, 0x6Fu8, 0x72u8, 0x20u8, 0x49u8, 0x4Bu8, 0x45u8, 0x76u8,
+    0x32u8,
+]
+
+// --- Diffie-Hellman Key Exchange (Groups 14, 19, 20, 31) ---
+
+/// Ephemeral Diffie-Hellman key pair. Private material is redacted in [[std.Show]] and must be
+/// wiped via [[DhKeyPair.wipe]] once the shared secret is derived.
+pub struct DhKeyPair {
+    pub group: DhGroup,
+    pub public_key: Vec<u8>,
+    priv private_key: Vec<u8>,
+}
+
+impl std.Show for DhKeyPair {
+    fn show(kp: DhKeyPair, mut s: str) {
+        s.push("DhKeyPair { group: ${kp.group}, public_len: ${kp.public_key.len()}, private_key: [REDACTED] }")
+    }
+}
+
+/// Wipes private key material in `kp` using volatile stores.
+pub fn DhKeyPair.wipe(mut kp: DhKeyPair) {
+    std.crypto.Wipe.wipe_in_place(mut kp.private_key)
+    kp.private_key.clear()
+}
+
+priv fn random_exact(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(n) catch { e => fail .RandomFailed(e) }
+    if raw.len() != n {
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        fail .InvalidKeyExchange { detail: "short CSPRNG read" }
+    }
+    raw
+}
+
+/// Builds a [[DhKeyPair]] from deterministic private key bytes (useful for KATs and sans-I/O).
+///
+/// Expected `priv_bytes` lengths:
+/// - `Modp2048`: `1..=256` bytes (typically 32 bytes)
+/// - `Ecp256`: 32-byte non-zero scalar `< n_P256`
+/// - `Ecp384`: 48-byte non-zero scalar `< n_P384`
+/// - `Curve25519`: 32-byte scalar
+pub fn DhKeyPair.from_private(group: DhGroup, priv_bytes: [u8]) -> DhKeyPair fails { Error } {
+    match group {
+        .Modp2048 => {
+            let pub_k: Vec<u8> = modp2048_public(priv_bytes)?
+            DhKeyPair {
+                group,
+                public_key: pub_k,
+                private_key: priv_bytes.to_vec(),
+            }
+        },
+        .Ecp256 => {
+            if priv_bytes.len() != 32u64 {
+                fail .InvalidKeyExchange { detail: "ECP-256 private scalar must be 32 bytes" }
+            }
+            let d: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 { d[i] = priv_bytes[i] }
+            if !tls.p256_scalar_valid(d) {
+                std.crypto.Wipe.wipe_in_place(mut d)
+                fail .InvalidKeyExchange { detail: "invalid ECP-256 private scalar" }
+            }
+            let pub_uncomp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65u64)
+            tls.p256_public(d, mut pub_uncomp)
+            std.crypto.Wipe.wipe_in_place(mut d)
+            if pub_uncomp.len() != 65u64 || pub_uncomp.view_of()[0] != 0x04u8 {
+                fail .InvalidKeyExchange { detail: "unexpected ECP-256 public point encoding" }
+            }
+            // RFC 5903 §7: strip leading 0x04; IKEv2 KE transmits raw 64-byte X || Y.
+            let pub_ke: Vec<u8> = pub_uncomp.view_of()[1u64..65u64].to_vec()
+            DhKeyPair {
+                group,
+                public_key: pub_ke,
+                private_key: priv_bytes.to_vec(),
+            }
+        },
+        .Ecp384 => {
+            if priv_bytes.len() != 48u64 {
+                fail .InvalidKeyExchange { detail: "ECP-384 private scalar must be 48 bytes" }
+            }
+            let d: [u8; 48] = [0u8; 48]
+            for i in 0..48u64 { d[i] = priv_bytes[i] }
+            if !tls.p384_scalar_valid(d) {
+                std.crypto.Wipe.wipe_in_place(mut d)
+                fail .InvalidKeyExchange { detail: "invalid ECP-384 private scalar" }
+            }
+            let pub_uncomp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(97u64)
+            tls.p384_public(d, mut pub_uncomp)
+            std.crypto.Wipe.wipe_in_place(mut d)
+            if pub_uncomp.len() != 97u64 || pub_uncomp.view_of()[0] != 0x04u8 {
+                fail .InvalidKeyExchange { detail: "unexpected ECP-384 public point encoding" }
+            }
+            // RFC 5903 §7: strip leading 0x04; IKEv2 KE transmits raw 96-byte X || Y.
+            let pub_ke: Vec<u8> = pub_uncomp.view_of()[1u64..97u64].to_vec()
+            DhKeyPair {
+                group,
+                public_key: pub_ke,
+                private_key: priv_bytes.to_vec(),
+            }
+        },
+        .Curve25519 => {
+            if priv_bytes.len() != 32u64 {
+                fail .InvalidKeyExchange { detail: "Curve25519 private scalar must be 32 bytes" }
+            }
+            let d: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 { d[i] = priv_bytes[i] }
+            let pub32: [u8; 32] = std.crypto.x25519_public(d)
+            std.crypto.Wipe.wipe_in_place(mut d)
+            let pub_ke: Vec<u8> = Vec.with_capacity(32u64)
+            for i in 0..32u64 { pub_ke.push(pub32[i]) }
+            DhKeyPair {
+                group,
+                public_key: pub_ke,
+                private_key: priv_bytes.to_vec(),
+            }
+        },
+    }
+}
+
+/// Generates a fresh CSPRNG [[DhKeyPair]] for `group`.
+pub fn DhKeyPair.generate(group: DhGroup) -> DhKeyPair needs { std.sys.Random } fails { Error } {
+    match group {
+        .Modp2048 => {
+            let priv_k: Vec<u8> = random_exact(MODP2048_PRIV_BYTES)?
+            // Set MSB for full 256-bit exponent and clear LSB so y^x lands in order-q subgroup.
+            priv_k[0] = priv_k[0] | 0x80u8
+            priv_k[31] = priv_k[31] & 0xFEu8
+            let res = try DhKeyPair.from_private(.Modp2048, priv_k.view_of())
+            std.crypto.Wipe.wipe_in_place(mut priv_k)
+            res?
+        },
+        .Ecp256 => {
+            for _ in 0..64u64 {
+                let priv_k: Vec<u8> = random_exact(32u64)?
+                let d: [u8; 32] = [0u8; 32]
+                for i in 0..32u64 { d[i] = priv_k[i] }
+                let ok: bool = tls.p256_scalar_valid(d)
+                std.crypto.Wipe.wipe_in_place(mut d)
+                if ok {
+                    let res = try DhKeyPair.from_private(.Ecp256, priv_k.view_of())
+                    std.crypto.Wipe.wipe_in_place(mut priv_k)
+                    return res?
+                }
+                std.crypto.Wipe.wipe_in_place(mut priv_k)
+            }
+            fail .InvalidKeyExchange { detail: "failed to sample valid ECP-256 scalar" }
+        },
+        .Ecp384 => {
+            for _ in 0..64u64 {
+                let priv_k: Vec<u8> = random_exact(48u64)?
+                let d: [u8; 48] = [0u8; 48]
+                for i in 0..48u64 { d[i] = priv_k[i] }
+                let ok: bool = tls.p384_scalar_valid(d)
+                std.crypto.Wipe.wipe_in_place(mut d)
+                if ok {
+                    let res = try DhKeyPair.from_private(.Ecp384, priv_k.view_of())
+                    std.crypto.Wipe.wipe_in_place(mut priv_k)
+                    return res?
+                }
+                std.crypto.Wipe.wipe_in_place(mut priv_k)
+            }
+            fail .InvalidKeyExchange { detail: "failed to sample valid ECP-384 scalar" }
+        },
+        .Curve25519 => {
+            let priv_k: Vec<u8> = random_exact(32u64)?
+            let res = try DhKeyPair.from_private(.Curve25519, priv_k.view_of())
+            std.crypto.Wipe.wipe_in_place(mut priv_k)
+            res?
+        },
+    }
+}
+
+/// Computes the Diffie-Hellman shared secret `g^ir` against `peer_public` (wire KE bytes).
+pub fn DhKeyPair.compute_shared(kp: DhKeyPair, peer_public: [u8]) -> Vec<u8> fails { Error } {
+    if peer_public.len() != kp.group.public_key_len() {
+        fail .InvalidKeyExchange { detail: "peer KE public key length mismatch for DH group" }
+    }
+    match kp.group {
+        .Modp2048 => modp2048_shared(kp.private_key.view_of(), peer_public)?,
+        .Ecp256 => {
+            if kp.private_key.len() != 32u64 {
+                fail .InvalidKeyExchange { detail: "ECP-256 keypair wiped or invalid" }
+            }
+            let d: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 { d[i] = kp.private_key[i] }
+            // RFC 5903 §7: prepend 0x04 uncompressed SEC1 marker before calling tls.p256_shared.
+            let peer65: [u8; 65] = [0u8; 65]
+            peer65[0] = 0x04u8
+            for i in 0..64u64 { peer65[1u64 + i] = peer_public[i] }
+            let sec_res = try tls.p256_shared(d, peer65)
+            std.crypto.Wipe.wipe_in_place(mut d)
+            let sec: tls.Secret32 = match sec_res {
+                .Ok(s) => s,
+                .Err(_) => fail .InvalidKeyExchange { detail: "invalid ECP-256 peer point" },
+            }
+            let raw: [u8; 32] = sec.expose()
+            tls.Secret32.wipe(move sec)
+            let out: Vec<u8> = Vec.with_capacity(32u64)
+            for i in 0..32u64 { out.push(raw[i]) }
+            std.crypto.Wipe.wipe_in_place(mut raw)
+            out
+        },
+        .Ecp384 => {
+            if kp.private_key.len() != 48u64 {
+                fail .InvalidKeyExchange { detail: "ECP-384 keypair wiped or invalid" }
+            }
+            let d: [u8; 48] = [0u8; 48]
+            for i in 0..48u64 { d[i] = kp.private_key[i] }
+            // RFC 5903 §7: prepend 0x04 uncompressed SEC1 marker before calling tls.p384_shared.
+            let peer97: [u8; 97] = [0u8; 97]
+            peer97[0] = 0x04u8
+            for i in 0..96u64 { peer97[1u64 + i] = peer_public[i] }
+            let sec_res = try tls.p384_shared(d, peer97)
+            std.crypto.Wipe.wipe_in_place(mut d)
+            let sec: tls.Secret48 = match sec_res {
+                .Ok(s) => s,
+                .Err(_) => fail .InvalidKeyExchange { detail: "invalid ECP-384 peer point" },
+            }
+            let raw: [u8; 48] = sec.expose()
+            tls.Secret48.wipe(move sec)
+            let out: Vec<u8> = Vec.with_capacity(48u64)
+            for i in 0..48u64 { out.push(raw[i]) }
+            std.crypto.Wipe.wipe_in_place(mut raw)
+            out
+        },
+        .Curve25519 => {
+            if kp.private_key.len() != 32u64 {
+                fail .InvalidKeyExchange { detail: "Curve25519 keypair wiped or invalid" }
+            }
+            let d: [u8; 32] = [0u8; 32]
+            let p: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 {
+                d[i] = kp.private_key[i]
+                p[i] = peer_public[i]
+            }
+            let sh_res = try std.crypto.x25519_shared(d, p)
+            std.crypto.Wipe.wipe_in_place(mut d)
+            let raw: [u8; 32] = match sh_res {
+                .Ok(r) => r,
+                .Err(_) => fail .InvalidKeyExchange { detail: "low-order Curve25519 peer key" },
+            }
+            let out: Vec<u8> = Vec.with_capacity(32u64)
+            for i in 0..32u64 { out.push(raw[i]) }
+            std.crypto.Wipe.wipe_in_place(mut raw)
+            out
+        },
+    }
+}
+
+// --- PRF and prf+ (RFC 7296 §2.13) ---
+
+/// Evaluates the negotiated IKEv2 HMAC-based PRF.
+pub fn prf(alg: PrfAlg, key: [u8], data: [u8]) -> Vec<u8> {
+    match alg {
+        .HmacSha256 => {
+            let tag: [u8; 32] = std.crypto.hmac_sha256(key, data)
+            let out: Vec<u8> = Vec.with_capacity(32u64)
+            for i in 0..32u64 { out.push(tag[i]) }
+            std.crypto.Wipe.wipe_in_place(mut tag)
+            out
+        },
+        .HmacSha384 => {
+            let tag: [u8; 48] = std.crypto.hmac_sha384(key, data)
+            let out: Vec<u8> = Vec.with_capacity(48u64)
+            for i in 0..48u64 { out.push(tag[i]) }
+            std.crypto.Wipe.wipe_in_place(mut tag)
+            out
+        },
+        .HmacSha512 => {
+            let tag: [u8; 64] = std.crypto.hmac_sha512(key, data)
+            let out: Vec<u8> = Vec.with_capacity(64u64)
+            for i in 0..64u64 { out.push(tag[i]) }
+            std.crypto.Wipe.wipe_in_place(mut tag)
+            out
+        },
+    }
+}
+
+/// Computes `prf+(key, seed)` truncated to `out_len` bytes per RFC 7296 §2.13:
+/// `T1 = prf(K, S | 0x01)`, `T2 = prf(K, T1 | S | 0x02)`, ...
+pub fn prf_plus(alg: PrfAlg, key: [u8], seed: [u8], out_len: u64) -> Vec<u8> fails { Error } {
+    if out_len == 0u64 {
+        return []
+    }
+    let block_len: u64 = alg.output_len()
+    let max_len: u64 = 255u64 * block_len
+    if out_len > max_len {
+        fail .Malformed { detail: "prf+ requested length exceeds 255 blocks" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    let prev: Vec<u8> = []
+    let counter: u8 = 1u8
+    let input_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(block_len + seed.len() + 1u64)
+    while out.len() < out_len {
+        input_buf.clear()
+        if !prev.is_empty() {
+            input_buf.push_bytes(prev.view_of())
+        }
+        input_buf.push_bytes(seed)
+        input_buf.push_byte(counter)
+        let block: Vec<u8> = prf(alg, key, input_buf.view_of())
+        let take: u64 = if out_len - out.len() < block.len() {
+            out_len - out.len()
+        } else {
+            block.len()
+        }
+        for i in 0..take {
+            out.push(block[i])
+        }
+        std.crypto.Wipe.wipe_in_place(mut prev)
+        prev = block
+        if out.len() < out_len {
+            if counter == 255u8 {
+                std.crypto.Wipe.wipe_in_place(mut prev)
+                std.crypto.Wipe.wipe_in_place(mut out)
+                fail .Malformed { detail: "prf+ counter exhausted" }
+            }
+            counter += 1u8
+        }
+    }
+    std.crypto.Wipe.wipe_in_place(mut prev)
+    let input_vec: Vec<u8> = std.bytes.Bytes.into_vec(move input_buf)
+    std.crypto.Wipe.wipe_in_place(mut input_vec)
+    out
+}
+
+// --- IKE SA & Child SA Key Schedules (RFC 7296 §2.14, §2.17, §2.18) ---
+
+/// Derived IKE SA keying material (RFC 7296 §2.14). Redacted in [[std.Show]].
+@derive(std.Eq)
+pub struct KeySchedule {
+    pub prf: PrfAlg,
+    pub encr: EncrAlg,
+    pub sk_d: Vec<u8>,
+    /// Empty for AEAD ciphers per RFC 7296 §5.2.8.
+    pub sk_ai: Vec<u8>,
+    /// Empty for AEAD ciphers per RFC 7296 §5.2.8.
+    pub sk_ar: Vec<u8>,
+    /// Initiator encryption key concatenated with 4-byte AEAD implicit salt.
+    pub sk_ei: Vec<u8>,
+    /// Responder encryption key concatenated with 4-byte AEAD implicit salt.
+    pub sk_er: Vec<u8>,
+    pub sk_pi: Vec<u8>,
+    pub sk_pr: Vec<u8>,
+}
+
+impl std.Show for KeySchedule {
+    fn show(ks: KeySchedule, mut s: str) {
+        s.push("KeySchedule { prf: ${ks.prf}, encr: ${ks.encr}, keys: [REDACTED] }")
+    }
+}
+
+/// Wipes all secret key slices inside `ks`.
+pub fn KeySchedule.wipe(mut ks: KeySchedule) {
+    std.crypto.Wipe.wipe_in_place(mut ks.sk_d)
+    std.crypto.Wipe.wipe_in_place(mut ks.sk_ai)
+    std.crypto.Wipe.wipe_in_place(mut ks.sk_ar)
+    std.crypto.Wipe.wipe_in_place(mut ks.sk_ei)
+    std.crypto.Wipe.wipe_in_place(mut ks.sk_er)
+    std.crypto.Wipe.wipe_in_place(mut ks.sk_pi)
+    std.crypto.Wipe.wipe_in_place(mut ks.sk_pr)
+    ks.sk_d.clear()
+    ks.sk_ai.clear()
+    ks.sk_ar.clear()
+    ks.sk_ei.clear()
+    ks.sk_er.clear()
+    ks.sk_pi.clear()
+    ks.sk_pr.clear()
+}
+
+priv fn slice_ike_keymat(
+    prf_alg: PrfAlg,
+    encr_alg: EncrAlg,
+    skeyseed: [u8],
+    ni: [u8],
+    nr: [u8],
+    spi_i: [u8; 8],
+    spi_r: [u8; 8],
+) -> KeySchedule fails { Error } {
+    let seed_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ni.len() + nr.len() + 16u64)
+    seed_buf.push_bytes(ni)
+    seed_buf.push_bytes(nr)
+    seed_buf.push_bytes(spi_i)
+    seed_buf.push_bytes(spi_r)
+
+    let prf_len: u64 = prf_alg.output_len()
+    let encr_len: u64 = encr_alg.sk_len()
+    // AEAD ciphers use 0 bytes for SK_ai / SK_ar (RFC 7296 §2.14 / §5.2.8).
+    let total_len: u64 = prf_len + 2u64 * encr_len + 2u64 * prf_len
+    let keymat: Vec<u8> = prf_plus(prf_alg, skeyseed, seed_buf.view_of(), total_len)?
+    let seed_vec: Vec<u8> = std.bytes.Bytes.into_vec(move seed_buf)
+    std.crypto.Wipe.wipe_in_place(mut seed_vec)
+
+    let off: u64 = 0u64
+    let sk_d: Vec<u8> = keymat[off..off + prf_len].to_vec()
+    off += prf_len
+    let sk_ei: Vec<u8> = keymat[off..off + encr_len].to_vec()
+    off += encr_len
+    let sk_er: Vec<u8> = keymat[off..off + encr_len].to_vec()
+    off += encr_len
+    let sk_pi: Vec<u8> = keymat[off..off + prf_len].to_vec()
+    off += prf_len
+    let sk_pr: Vec<u8> = keymat[off..off + prf_len].to_vec()
+    std.crypto.Wipe.wipe_in_place(mut keymat)
+
+    KeySchedule {
+        prf: prf_alg,
+        encr: encr_alg,
+        sk_d,
+        sk_ai: [],
+        sk_ar: [],
+        sk_ei,
+        sk_er,
+        sk_pi,
+        sk_pr,
+    }
+}
+
+/// Derives initial IKE SA keys per RFC 7296 §2.14:
+/// `SKEYSEED = prf(Ni | Nr, g^ir)` and `KEYMAT = prf+(SKEYSEED, Ni | Nr | SPIi | SPIr)`.
+pub fn derive_keys(
+    prf_alg: PrfAlg,
+    encr_alg: EncrAlg,
+    ni: [u8],
+    nr: [u8],
+    shared_secret: [u8],
+    spi_i: [u8; 8],
+    spi_r: [u8; 8],
+) -> KeySchedule fails { Error } {
+    let nonces: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ni.len() + nr.len())
+    nonces.push_bytes(ni)
+    nonces.push_bytes(nr)
+    let skeyseed: Vec<u8> = prf(prf_alg, nonces.view_of(), shared_secret)
+    let nonces_vec: Vec<u8> = std.bytes.Bytes.into_vec(move nonces)
+    std.crypto.Wipe.wipe_in_place(mut nonces_vec)
+    let ks_res = try slice_ike_keymat(
+        prf_alg,
+        encr_alg,
+        skeyseed.view_of(),
+        ni,
+        nr,
+        spi_i,
+        spi_r,
+    )
+    std.crypto.Wipe.wipe_in_place(mut skeyseed)
+    ks_res?
+}
+
+/// Derives rekeyed IKE SA keys per RFC 7296 §2.18:
+/// `SKEYSEED_new = prf_old(SK_d_old, g^ir_new | Ni | Nr)` and
+/// `KEYMAT = prf_new+(SKEYSEED_new, Ni | Nr | SPIi_new | SPIr_new)`.
+pub fn derive_rekey_keys(
+    old_prf: PrfAlg,
+    new_prf: PrfAlg,
+    encr_alg: EncrAlg,
+    old_sk_d: [u8],
+    shared_secret: [u8],
+    ni: [u8],
+    nr: [u8],
+    new_spi_i: [u8; 8],
+    new_spi_r: [u8; 8],
+) -> KeySchedule fails { Error } {
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        shared_secret.len() + ni.len() + nr.len(),
+    )
+    data.push_bytes(shared_secret)
+    data.push_bytes(ni)
+    data.push_bytes(nr)
+    let skeyseed: Vec<u8> = prf(old_prf, old_sk_d, data.view_of())
+    let data_vec: Vec<u8> = std.bytes.Bytes.into_vec(move data)
+    std.crypto.Wipe.wipe_in_place(mut data_vec)
+    let ks_res = try slice_ike_keymat(
+        new_prf,
+        encr_alg,
+        skeyseed.view_of(),
+        ni,
+        nr,
+        new_spi_i,
+        new_spi_r,
+    )
+    std.crypto.Wipe.wipe_in_place(mut skeyseed)
+    ks_res?
+}
+
+/// Derived directional ESP/AH Child SA keys (RFC 7296 §2.17). Redacted in [[std.Show]].
+@derive(std.Eq)
+pub struct ChildKeys {
+    /// Initiator -> Responder encryption key (with 4-byte salt for AEAD).
+    pub encr_i_to_r: Vec<u8>,
+    /// Initiator -> Responder integrity key (empty for AEAD).
+    pub integ_i_to_r: Vec<u8>,
+    /// Responder -> Initiator encryption key (with 4-byte salt for AEAD).
+    pub encr_r_to_i: Vec<u8>,
+    /// Responder -> Initiator integrity key (empty for AEAD).
+    pub integ_r_to_i: Vec<u8>,
+}
+
+impl std.Show for ChildKeys {
+    fn show(ck: ChildKeys, mut s: str) {
+        s.push("ChildKeys { encr_len: ${ck.encr_i_to_r.len()}, keys: [REDACTED] }")
+    }
+}
+
+pub fn ChildKeys.wipe(mut ck: ChildKeys) {
+    std.crypto.Wipe.wipe_in_place(mut ck.encr_i_to_r)
+    std.crypto.Wipe.wipe_in_place(mut ck.integ_i_to_r)
+    std.crypto.Wipe.wipe_in_place(mut ck.encr_r_to_i)
+    std.crypto.Wipe.wipe_in_place(mut ck.integ_r_to_i)
+    ck.encr_i_to_r.clear()
+    ck.integ_i_to_r.clear()
+    ck.encr_r_to_i.clear()
+    ck.integ_r_to_i.clear()
+}
+
+/// Derives Child SA `KEYMAT = prf+(SK_d, [g^ir |] Ni | Nr)` per RFC 7296 §2.17.
+/// Pass an empty slice for `pfs_shared` when PFS DH is not used.
+pub fn derive_child_keys(
+    prf_alg: PrfAlg,
+    sk_d: [u8],
+    pfs_shared: [u8],
+    ni: [u8],
+    nr: [u8],
+    encr_len: u64,
+    integ_len: u64,
+) -> ChildKeys fails { Error } {
+    let seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        pfs_shared.len() + ni.len() + nr.len(),
+    )
+    if !pfs_shared.is_empty() {
+        seed.push_bytes(pfs_shared)
+    }
+    seed.push_bytes(ni)
+    seed.push_bytes(nr)
+    let total: u64 = 2u64 * (encr_len + integ_len)
+    let km: Vec<u8> = prf_plus(prf_alg, sk_d, seed.view_of(), total)?
+    let seed_vec: Vec<u8> = std.bytes.Bytes.into_vec(move seed)
+    std.crypto.Wipe.wipe_in_place(mut seed_vec)
+
+    let off: u64 = 0u64
+    let encr_i_to_r: Vec<u8> = km[off..off + encr_len].to_vec()
+    off += encr_len
+    let integ_i_to_r: Vec<u8> = km[off..off + integ_len].to_vec()
+    off += integ_len
+    let encr_r_to_i: Vec<u8> = km[off..off + encr_len].to_vec()
+    off += encr_len
+    let integ_r_to_i: Vec<u8> = km[off..off + integ_len].to_vec()
+    std.crypto.Wipe.wipe_in_place(mut km)
+
+    ChildKeys {
+        encr_i_to_r,
+        integ_i_to_r,
+        encr_r_to_i,
+        integ_r_to_i,
+    }
+}
+
+// --- AEAD SK Message Protection (RFC 7296 §3.14, RFC 5282 §5.1, RFC 7634) ---
+
+/// Result of decrypting an AEAD-protected IKEv2 `SK` message.
+@derive(std.Eq, std.Show)
+pub struct DecryptedMessage {
+    pub header: Header,
+    /// Any unencrypted payloads preceding `SK` (authenticated via AAD).
+    pub unencrypted_payloads: Vec<PayloadEnvelope>,
+    /// Decrypted inner payloads recovered from `SK`.
+    pub inner_payloads: Vec<PayloadEnvelope>,
+    /// Explicit 8-byte AEAD IV observed on the wire.
+    pub iv: [u8; 8],
+}
+
+priv fn make_aead_nonce(salt4: [u8], iv8: [u8; 8]) -> [u8; 12] requires salt4.len() == 4u64 {
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0..4u64 { nonce[i] = salt4[i] }
+    for i in 0..8u64 { nonce[4u64 + i] = iv8[i] }
+    nonce
+}
+
+/// Encrypts `inner_payloads` into an IKEv2 message with a trailing AEAD `SK` payload.
+///
+/// Authenticates the entire outer 28-byte IKE header (with final message length), any
+/// `unencrypted_payloads`, and the 4-byte `SK` generic payload header as AEAD AAD per
+/// RFC 5282 §5.1. `sk_e` MUST be `encr.key_len() + 4` bytes (`key || salt`).
+pub fn encrypt_sk_message(
+    header: Header,
+    unencrypted_payloads: [PayloadEnvelope],
+    inner_payloads: [PayloadEnvelope],
+    encr: EncrAlg,
+    sk_e: [u8],
+    iv: [u8; 8],
+) -> Vec<u8> fails { Error } {
+    let key_len: u64 = encr.key_len()
+    if sk_e.len() != key_len + AEAD_SALT_LEN {
+        fail .Malformed { detail: "SK_e length does not match AEAD cipher key + 4-byte salt" }
+    }
+    // Encode inner payloads (forbidding nested SK) and append RFC 7296 §3.14 padding aligned to 4 bytes.
+    let plain_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first_inner_np: u8 = encode_payload_chain(inner_payloads, .ForbidSk, mut plain_buf)?
+    let rem_mod4: u64 = (plain_buf.len() + 1u64) % 4u64
+    let pad_len: u64 = if rem_mod4 == 0u64 { 0u64 } else { 4u64 - rem_mod4 }
+    for _ in 0..pad_len {
+        plain_buf.push_byte(0u8)
+    }
+    plain_buf.push_byte(pad_len.to_u8())
+
+    // Encode any preceding unencrypted payloads, linking the last one to PAYLOAD_SK.
+    let unenc_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first_outer_np: u8 = if unencrypted_payloads.is_empty() {
+        PAYLOAD_SK
+    } else {
+        if unencrypted_payloads.len() >= MAX_PAYLOADS {
+            fail .TooManyItems { detail: "too many unencrypted payloads" }
+        }
+        let first_u: u8 = unencrypted_payloads[0].payload.payload_type()
+        for i in 0..unencrypted_payloads.len() {
+            let env: PayloadEnvelope = unencrypted_payloads[i]
+            if env.payload is .Sk(_) {
+                fail .Malformed { detail: "nested SK payload is forbidden" }
+            }
+            let next_pt: u8 = if i + 1u64 < unencrypted_payloads.len() {
+                unencrypted_payloads[i + 1u64].payload.payload_type()
+            } else {
+                PAYLOAD_SK
+            }
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_payload_body(env.payload, mut b)?
+            let plen: u64 = GENERIC_PAYLOAD_HEADER_LEN + b.len()
+            if plen > 65_535u64 { fail .MessageTooLarge { len: plen } }
+            unenc_buf.push_byte(next_pt)
+            unenc_buf.push_byte(if env.critical { 0x80u8 } else { 0u8 })
+            unenc_buf.push_u16_be(plen.to_u16())
+            unenc_buf.push_bytes(b.view_of())
+        }
+        first_u
+    }
+
+    let sk_payload_len: u64 =
+        GENERIC_PAYLOAD_HEADER_LEN + AEAD_IV_LEN + plain_buf.len() + AEAD_ICV_LEN
+    if sk_payload_len > 65_535u64 {
+        let pv: Vec<u8> = std.bytes.Bytes.into_vec(move plain_buf)
+        std.crypto.Wipe.wipe_in_place(mut pv)
+        fail .MessageTooLarge { len: sk_payload_len }
+    }
+    let total_len: u64 = HEADER_LEN + unenc_buf.len() + sk_payload_len
+    if total_len > MAX_MESSAGE_BYTES {
+        let pv: Vec<u8> = std.bytes.Bytes.into_vec(move plain_buf)
+        std.crypto.Wipe.wipe_in_place(mut pv)
+        fail .MessageTooLarge { len: total_len }
+    }
+
+    // Build AAD = outer header (with final total_len) || unenc payloads || SK generic header.
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    let final_hdr: Header = Header {
+        initiator_spi: header.initiator_spi,
+        responder_spi: header.responder_spi,
+        next_payload: first_outer_np,
+        version: VERSION_2,
+        exchange_type: header.exchange_type,
+        flags: header.flags,
+        message_id: header.message_id,
+        length: total_len.to_u32(),
+    }
+    encode_header_into(final_hdr, mut out)
+    out.push_bytes(unenc_buf.view_of())
+    out.push_byte(first_inner_np)
+    out.push_byte(0u8)
+    out.push_u16_be(sk_payload_len.to_u16())
+
+    let key: [u8] = sk_e[0u64..key_len]
+    let salt: [u8] = sk_e[key_len..key_len + AEAD_SALT_LEN]
+    let nonce: [u8; 12] = make_aead_nonce(salt, iv)
+    let ct_tag: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain_buf.len() + AEAD_ICV_LEN)
+
+    let seal_ok: bool = match encr {
+        .AesGcm16Key128 | .AesGcm16Key256 => {
+            (try std.crypto.aes_gcm_seal(
+                key,
+                nonce,
+                out.view_of(),
+                plain_buf.view_of(),
+                mut ct_tag,
+            )) is .Ok(())
+        },
+        .ChaCha20Poly1305 => {
+            let k32: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 { k32[i] = key[i] }
+            let ok: bool = (try std.crypto.chacha20_poly1305_seal(
+                k32,
+                nonce,
+                out.view_of(),
+                plain_buf.view_of(),
+                mut ct_tag,
+            )) is .Ok(())
+            std.crypto.Wipe.wipe_in_place(mut k32)
+            ok
+        },
+    }
+    std.crypto.Wipe.wipe_in_place(mut nonce)
+    let plain_vec: Vec<u8> = std.bytes.Bytes.into_vec(move plain_buf)
+    std.crypto.Wipe.wipe_in_place(mut plain_vec)
+    if !seal_ok { fail .AeadFailed }
+
+    out.push_bytes(iv)
+    out.push_bytes(ct_tag.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decrypts and authenticates an IKEv2 `SK` message from raw wire bytes, verifying the AEAD ICV
+/// over the exact wire AAD (outer header + preceding unencrypted payloads + SK generic header),
+/// validating and stripping RFC 7296 §3.14 padding, and decoding the inner payload chain.
+pub fn decrypt_sk_message(
+    raw: [u8],
+    encr: EncrAlg,
+    sk_e: [u8],
+) -> DecryptedMessage fails { Error } {
+    let key_len: u64 = encr.key_len()
+    if sk_e.len() != key_len + AEAD_SALT_LEN {
+        fail .Malformed { detail: "SK_e length does not match AEAD cipher key + 4-byte salt" }
+    }
+    let header: Header = decode_header(raw)?
+    let pos: u64 = HEADER_LEN
+    let cur_type: u8 = header.next_payload
+    let unenc_count: u64 = 0u64
+    let found_sk: bool = false
+    let sk_header_start: u64 = 0u64
+    let sk_inner_np: u8 = PAYLOAD_NONE
+    let sk_body_start: u64 = 0u64
+
+    // Walk ONLY 4-byte generic payload headers before SK to compute AAD without parsing
+    // unauthenticated payload bodies (eliminates pre-auth parsing oracles).
+    while cur_type != PAYLOAD_NONE {
+        if unenc_count >= MAX_PAYLOADS {
+            fail .TooManyItems { detail: "too many outer payloads before SK" }
+        }
+        if pos + GENERIC_PAYLOAD_HEADER_LEN > raw.len() { fail .Truncated }
+        let next_type: u8 = raw[pos]
+        let plen: u64 = read_u16_be(raw, pos + 2u64)?.to_u64()
+        if plen < GENERIC_PAYLOAD_HEADER_LEN || pos + plen > raw.len() {
+            fail .Truncated
+        }
+        if cur_type == PAYLOAD_SK {
+            if pos + plen != raw.len() {
+                fail .Malformed { detail: "SK payload must be the final payload" }
+            }
+            found_sk = true
+            sk_header_start = pos
+            sk_inner_np = next_type
+            sk_body_start = pos + GENERIC_PAYLOAD_HEADER_LEN
+            break
+        }
+        unenc_count += 1u64
+        pos += plen
+        cur_type = next_type
+    }
+
+    if !found_sk {
+        fail .Malformed { detail: "expected SK encrypted payload" }
+    }
+    let sk_body_len: u64 = raw.len() - sk_body_start
+    if sk_body_len < AEAD_IV_LEN + 1u64 + AEAD_ICV_LEN {
+        fail .Truncated
+    }
+
+    let aad: [u8] = raw[0u64..sk_body_start]
+    let iv: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 { iv[i] = raw[sk_body_start + i] }
+    let sealed: [u8] = raw[sk_body_start + AEAD_IV_LEN..raw.len()]
+
+    let key: [u8] = sk_e[0u64..key_len]
+    let salt: [u8] = sk_e[key_len..key_len + AEAD_SALT_LEN]
+    let nonce: [u8; 12] = make_aead_nonce(salt, iv)
+    let plain_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sealed.len() - AEAD_ICV_LEN)
+
+    let open_ok: bool = match encr {
+        .AesGcm16Key128 | .AesGcm16Key256 => {
+            (try std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut plain_buf)) is .Ok(())
+        },
+        .ChaCha20Poly1305 => {
+            let k32: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 { k32[i] = key[i] }
+            let ok: bool = (try std.crypto.chacha20_poly1305_open(
+                k32,
+                nonce,
+                aad,
+                sealed,
+                mut plain_buf,
+            )) is .Ok(())
+            std.crypto.Wipe.wipe_in_place(mut k32)
+            ok
+        },
+    }
+    std.crypto.Wipe.wipe_in_place(mut nonce)
+    if !open_ok {
+        let pv: Vec<u8> = std.bytes.Bytes.into_vec(move plain_buf)
+        std.crypto.Wipe.wipe_in_place(mut pv)
+        fail .AeadFailed
+    }
+
+    let plain_vec: Vec<u8> = std.bytes.Bytes.into_vec(move plain_buf)
+    if plain_vec.is_empty() {
+        fail .InvalidPadding
+    }
+    let pad_len: u64 = plain_vec[plain_vec.len() - 1u64].to_u64()
+    if pad_len + 1u64 > plain_vec.len() {
+        std.crypto.Wipe.wipe_in_place(mut plain_vec)
+        fail .InvalidPadding
+    }
+    let inner_len: u64 = plain_vec.len() - 1u64 - pad_len
+
+    // AEAD authentication succeeded: now safely decode any preceding authenticated payload bodies.
+    let unenc: Vec<PayloadEnvelope> = Vec.with_capacity(unenc_count)
+    let upos: u64 = HEADER_LEN
+    let utype: u8 = header.next_payload
+    while upos < sk_header_start {
+        let unext: u8 = raw[upos]
+        let ucrit: bool = (raw[upos + 1u64] & 0x80u8) != 0u8
+        let uplen: u64 = read_u16_be(raw, upos + 2u64)?.to_u64()
+        let ubody: [u8] = raw[upos + GENERIC_PAYLOAD_HEADER_LEN..upos + uplen]
+        let env_res = try decode_single_non_sk(utype, ucrit, ubody)
+        match env_res {
+            .Ok(env) => unenc.push(move env),
+            .Err(e) => {
+                std.crypto.Wipe.wipe_in_place(mut plain_vec)
+                fail e
+            },
+        }
+        upos += uplen
+        utype = unext
+    }
+
+    let inner_res = try decode_payload_chain(
+        sk_inner_np,
+        plain_vec.view_of()[0u64..inner_len],
+        .ForbidSk,
+    )
+    std.crypto.Wipe.wipe_in_place(mut plain_vec)
+    let inner_payloads: Vec<PayloadEnvelope> = inner_res?
+    DecryptedMessage {
+        header,
+        unencrypted_payloads: unenc,
+        inner_payloads,
+        iv,
+    }
+}
+
+priv fn decode_single_non_sk(
+    payload_type: u8,
+    critical: bool,
+    body: [u8],
+) -> PayloadEnvelope fails { Error } {
+    let payload: Payload = match payload_type {
+        33u8 => .Sa(decode_sa_body(body)?),
+        34u8 => .Ke(decode_ke_body(body)?),
+        35u8 => .Idi(decode_id_body(body)?),
+        36u8 => .Idr(decode_id_body(body)?),
+        37u8 => .Cert(decode_cert_body(body)?),
+        38u8 => .CertReq(decode_certreq_body(body)?),
+        39u8 => .Auth(decode_auth_body(body)?),
+        40u8 => .Nonce(decode_nonce_body(body)?),
+        41u8 => .Notify(decode_notify_body(body)?),
+        42u8 => .Delete(decode_delete_body(body)?),
+        43u8 => .VendorId(body.to_vec()),
+        44u8 => .Tsi(decode_ts_body(body)?),
+        45u8 => .Tsr(decode_ts_body(body)?),
+        47u8 => .Cp(decode_cp_body(body)?),
+        48u8 => .Eap(body.to_vec()),
+        other => {
+            if critical {
+                fail .UnsupportedCriticalPayload { payload_type: other }
+            }
+            .Unknown {
+                payload_type: other,
+                data: body.to_vec(),
+            }
+        },
+    }
+    PayloadEnvelope { critical, payload }
+}
+
+// --- ECDSA ASN.1 DER <-> Fixed Raw (r || s) Helpers (RFC 4754) ---
+
+priv fn encode_der_uint(raw: [u8], mut out: std.bytes.Bytes) {
+    let start: u64 = 0u64
+    while start + 1u64 < raw.len() && raw[start] == 0u8 {
+        start += 1u64
+    }
+    let slice: [u8] = raw[start..raw.len()]
+    let need_zero: bool = !slice.is_empty() && (slice[0] & 0x80u8) != 0u8
+    let total: u64 = slice.len() + if need_zero { 1u64 } else { 0u64 }
+    out.push_byte(0x02u8)
+    out.push_byte(total.to_u8())
+    if need_zero {
+        out.push_byte(0u8)
+    }
+    out.push_bytes(slice)
+}
+
+/// Converts fixed-width RFC 4754 `r || s` bytes (`2 * coord_len`) to ASN.1 DER `Ecdsa-Sig-Value`.
+pub fn raw_ecdsa_to_der(raw: [u8], coord_len: u64) -> Vec<u8> fails { Error } {
+    if coord_len == 0u64 || coord_len > 66u64 || raw.len() != 2u64 * coord_len {
+        fail .Malformed { detail: "invalid raw ECDSA signature length" }
+    }
+    let inner: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 * coord_len + 8u64)
+    encode_der_uint(raw[0u64..coord_len], mut inner)
+    encode_der_uint(raw[coord_len..2u64 * coord_len], mut inner)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner.len() + 3u64)
+    out.push_byte(0x30u8)
+    if inner.len() < 128u64 {
+        out.push_byte(inner.len().to_u8())
+    } else {
+        out.push_byte(0x81u8)
+        out.push_byte(inner.len().to_u8())
+    }
+    out.push_bytes(inner.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_der_int_into(
+    der: [u8],
+    pos: u64,
+    coord_len: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { Error } {
+    if pos + 2u64 > der.len() || der[pos] != 0x02u8 {
+        fail .Malformed { detail: "expected DER INTEGER in ECDSA signature" }
+    }
+    let ilen: u64 = der[pos + 1u64].to_u64()
+    if ilen == 0u64 || ilen >= 128u64 || pos + 2u64 + ilen > der.len() {
+        fail .Malformed { detail: "invalid DER INTEGER length" }
+    }
+    let start: u64 = pos + 2u64
+    let end: u64 = start + ilen
+    if (der[start] & 0x80u8) != 0u8 {
+        fail .Malformed { detail: "negative DER INTEGER in ECDSA signature" }
+    }
+    if der[start] == 0u8 && ilen > 1u64 && (der[start + 1u64] & 0x80u8) == 0u8 {
+        fail .Malformed { detail: "non-minimal leading zero in DER INTEGER" }
+    }
+    let trimmed_start: u64 = if der[start] == 0u8 && ilen > 1u64 { start + 1u64 } else { start }
+    let trimmed_len: u64 = end - trimmed_start
+    if trimmed_len > coord_len {
+        fail .Malformed { detail: "DER INTEGER exceeds coordinate width" }
+    }
+    let pad: u64 = coord_len - trimmed_len
+    for _ in 0..pad {
+        out.push_byte(0u8)
+    }
+    out.push_bytes(der[trimmed_start..end])
+    end
+}
+
+/// Converts ASN.1 DER `Ecdsa-Sig-Value` to fixed-width RFC 4754 `r || s` (`2 * coord_len` bytes).
+pub fn der_ecdsa_to_raw(der: [u8], coord_len: u64) -> Vec<u8> fails { Error } {
+    if der.len() < 8u64 || der[0] != 0x30u8 {
+        fail .Malformed { detail: "expected DER SEQUENCE in ECDSA signature" }
+    }
+    let (seq_len, body_start): (u64, u64) = if der[1] < 128u8 {
+        (der[1].to_u64(), 2u64)
+    } else if der[1] == 0x81u8 && der.len() >= 3u64 {
+        let len_val: u64 = der[2].to_u64()
+        if len_val < 128u64 {
+            fail .Malformed { detail: "non-minimal DER SEQUENCE length" }
+        }
+        (len_val, 3u64)
+    } else {
+        fail .Malformed { detail: "unsupported DER SEQUENCE length" }
+    }
+    if body_start + seq_len != der.len() {
+        fail .Malformed { detail: "DER SEQUENCE length mismatch" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 * coord_len)
+    let after_r: u64 = parse_der_int_into(der, body_start, coord_len, mut out)?
+    let after_s: u64 = parse_der_int_into(der, after_r, coord_len, mut out)?
+    if after_s != der.len() {
+        fail .Malformed { detail: "trailing bytes in DER ECDSA signature" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- IKEv2 Authentication (RFC 7296 §2.15, RFC 4754, RFC 7427) ---
+
+/// Local signing credential for generating `AUTH` payloads. Redacted in [[std.Show]].
+@derive(std.Eq)
+pub enum AuthCredential {
+    /// Pre-Shared Key (`SHARED_KEY_MIC = 2`).
+    Psk(Vec<u8>),
+    /// Ed25519 32-byte seed using RFC 7427 `DIGITAL_SIGNATURE = 14`.
+    Ed25519 { seed: [u8; 32] },
+    /// ECDSA P-256 32-byte private scalar using RFC 4754 `ECDSA_SHA256_P256 = 9` (64B `r || s`).
+    EcdsaP256Raw { scalar: [u8; 32] },
+    /// ECDSA P-256 32-byte private scalar using RFC 7427 `DIGITAL_SIGNATURE = 14` (DER sig).
+    EcdsaP256DigitalSig { scalar: [u8; 32] },
+    /// ECDSA P-384 48-byte private scalar using RFC 4754 `ECDSA_SHA384_P384 = 10` (96B `r || s`).
+    EcdsaP384Raw { scalar: [u8; 48] },
+}
+
+impl std.Show for AuthCredential {
+    fn show(cred: AuthCredential, mut s: str) {
+        match cred {
+            .Psk(_) => s.push("AuthCredential.Psk([REDACTED])"),
+            .Ed25519 { .. } => s.push("AuthCredential.Ed25519([REDACTED])"),
+            .EcdsaP256Raw { .. } => s.push("AuthCredential.EcdsaP256Raw([REDACTED])"),
+            .EcdsaP256DigitalSig { .. } => s.push("AuthCredential.EcdsaP256DigitalSig([REDACTED])"),
+            .EcdsaP384Raw { .. } => s.push("AuthCredential.EcdsaP384Raw([REDACTED])"),
+        }
+    }
+}
+
+/// Wipes private signing secrets inside `cred`.
+pub fn AuthCredential.wipe(mut cred: AuthCredential) {
+    let old: AuthCredential = std.mem.replace(mut cred, .Psk([]))
+    match move old {
+        .Psk(p) => std.crypto.Wipe.wipe_in_place(mut p),
+        .Ed25519 { seed } => std.crypto.Wipe.wipe_in_place(mut seed),
+        .EcdsaP256Raw { scalar } => std.crypto.Wipe.wipe_in_place(mut scalar),
+        .EcdsaP256DigitalSig { scalar } => std.crypto.Wipe.wipe_in_place(mut scalar),
+        .EcdsaP384Raw { scalar } => std.crypto.Wipe.wipe_in_place(mut scalar),
+    }
+}
+
+/// Peer authentication verification key. PSK is redacted in [[std.Show]].
+@derive(std.Eq)
+pub enum PeerAuthKey {
+    /// Pre-Shared Key (`SHARED_KEY_MIC = 2`).
+    Psk(Vec<u8>),
+    /// Ed25519 32-byte public key (RFC 7427 `DIGITAL_SIGNATURE = 14`).
+    Ed25519 { public_key: [u8; 32] },
+    /// P-256 public key (65-byte `0x04 || X || Y` or 64-byte `X || Y`), accepts method `9` or `14`.
+    EcdsaP256 { public_key: Vec<u8> },
+    /// P-384 public key (97-byte `0x04 || X || Y` or 96-byte `X || Y`), accepts method `10` or `14`.
+    EcdsaP384 { public_key: Vec<u8> },
+    /// RSA public modulus `n` and exponent `e` (verifies PKCS#1 v1.5 SHA-256 in RFC 7427 method `14` only).
+    RsaSha256 { n: Vec<u8>, e: Vec<u8> },
+}
+
+impl std.Show for PeerAuthKey {
+    fn show(k: PeerAuthKey, mut s: str) {
+        match k {
+            .Psk(_) => s.push("PeerAuthKey.Psk([REDACTED])"),
+            .Ed25519 { .. } => s.push("PeerAuthKey.Ed25519([PUBLIC])"),
+            .EcdsaP256 { .. } => s.push("PeerAuthKey.EcdsaP256([PUBLIC])"),
+            .EcdsaP384 { .. } => s.push("PeerAuthKey.EcdsaP384([PUBLIC])"),
+            .RsaSha256 { .. } => s.push("PeerAuthKey.RsaSha256([PUBLIC])"),
+        }
+    }
+}
+
+pub fn PeerAuthKey.wipe(mut k: PeerAuthKey) {
+    let old: PeerAuthKey = std.mem.replace(mut k, .Psk([]))
+    match move old {
+        .Psk(p) => std.crypto.Wipe.wipe_in_place(mut p),
+        _ => (),
+    }
+}
+
+/// Builds RFC 7296 §2.15 `SignedOctets`:
+/// - Initiator: `RealMessage1 || Nr || prf(SK_pi, IDi_body)`
+/// - Responder: `RealMessage2 || Ni || prf(SK_pr, IDr_body)`
+pub fn build_signed_octets(
+    prf_alg: PrfAlg,
+    real_init_message: [u8],
+    peer_nonce: [u8],
+    sk_p: [u8],
+    id_payload: IdPayload,
+) -> Vec<u8> {
+    let id_body: Vec<u8> = id_payload.encode_body()
+    let mac_id: Vec<u8> = prf(prf_alg, sk_p, id_body.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        real_init_message.len() + peer_nonce.len() + mac_id.len(),
+    )
+    out.push_bytes(real_init_message)
+    out.push_bytes(peer_nonce)
+    out.push_bytes(mac_id.view_of())
+    std.crypto.Wipe.wipe_in_place(mut mac_id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Computes RFC 7296 §2.15 `SHARED_KEY_MIC`: `prf(prf(PSK, "Key Pad for IKEv2"), SignedOctets)`.
+pub fn compute_psk_auth(prf_alg: PrfAlg, psk: [u8], signed_octets: [u8]) -> Vec<u8> {
+    let k: Vec<u8> = prf(prf_alg, psk, PSK_KEY_PAD)
+    let auth: Vec<u8> = prf(prf_alg, k.view_of(), signed_octets)
+    std.crypto.Wipe.wipe_in_place(mut k)
+    auth
+}
+
+priv fn normalize_ec_point(raw: [u8], coord_len: u64) -> Vec<u8> fails { Error } {
+    let raw_xy: u64 = 2u64 * coord_len
+    if raw.len() == raw_xy + 1u64 && raw[0] == 0x04u8 {
+        return raw.to_vec()
+    }
+    if raw.len() == raw_xy {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_xy + 1u64)
+        out.push_byte(0x04u8)
+        out.push_bytes(raw)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    fail .AuthenticationFailed
+}
+
+/// Computes the wire [[AuthPayload]] over `signed_octets` using `credential`.
+pub fn compute_auth_payload(
+    prf_alg: PrfAlg,
+    credential: AuthCredential,
+    signed_octets: [u8],
+) -> AuthPayload fails { Error } {
+    match credential {
+        .Psk(psk) => {
+            let mac: Vec<u8> = compute_psk_auth(prf_alg, psk.view_of(), signed_octets)
+            AuthPayload { method: .SharedKeyMic, data: mac }
+        },
+        .Ed25519 { seed } => {
+            let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, signed_octets)
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + 7u64 + 64u64)
+            b.push_byte(7u8)
+            b.push_bytes(ALG_ID_ED25519)
+            b.push_bytes(sig)
+            AuthPayload {
+                method: .DigitalSignature,
+                data: std.bytes.Bytes.into_vec(move b),
+            }
+        },
+        .EcdsaP256Raw { scalar } => {
+            if !tls.p256_scalar_valid(scalar) {
+                fail .AuthenticationFailed
+            }
+            let digest: [u8; 32] = std.crypto.sha256(signed_octets)
+            let der: Vec<u8> = tls.ecdsa_p256_sign(scalar, digest)
+            let raw_sig: Vec<u8> = der_ecdsa_to_raw(der.view_of(), 32u64)?
+            AuthPayload { method: .EcdsaSha256P256, data: raw_sig }
+        },
+        .EcdsaP256DigitalSig { scalar } => {
+            if !tls.p256_scalar_valid(scalar) {
+                fail .AuthenticationFailed
+            }
+            let digest: [u8; 32] = std.crypto.sha256(signed_octets)
+            let der: Vec<u8> = tls.ecdsa_p256_sign(scalar, digest)
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + 12u64 + der.len())
+            b.push_byte(12u8)
+            b.push_bytes(ALG_ID_ECDSA_SHA256)
+            b.push_bytes(der.view_of())
+            AuthPayload {
+                method: .DigitalSignature,
+                data: std.bytes.Bytes.into_vec(move b),
+            }
+        },
+        .EcdsaP384Raw { scalar } => {
+            if !tls.p384_scalar_valid(scalar) {
+                fail .AuthenticationFailed
+            }
+            let digest: [u8; 48] = std.crypto.sha384(signed_octets)
+            let der: Vec<u8> = tls.ecdsa_p384_sign(scalar, digest)
+            let raw_sig: Vec<u8> = der_ecdsa_to_raw(der.view_of(), 48u64)?
+            AuthPayload { method: .EcdsaSha384P384, data: raw_sig }
+        },
+    }
+}
+
+/// Verifies a peer's [[AuthPayload]] against `signed_octets` and `peer_key`.
+/// Fails `.AuthenticationFailed` on any method mismatch, invalid encoding, or bad MAC/signature.
+pub fn verify_auth_payload(
+    prf_alg: PrfAlg,
+    peer_key: PeerAuthKey,
+    signed_octets: [u8],
+    received: AuthPayload,
+) fails { Error } {
+    match peer_key {
+        .Psk(psk) => {
+            if !(received.method is .SharedKeyMic) {
+                fail .AuthenticationFailed
+            }
+            let expected: Vec<u8> = compute_psk_auth(prf_alg, psk.view_of(), signed_octets)
+            let ok: bool = std.crypto.ct_eq(expected.view_of(), received.data.view_of())
+            std.crypto.Wipe.wipe_in_place(mut expected)
+            if !ok { fail .AuthenticationFailed }
+        },
+        .Ed25519 { public_key } => {
+            if !(received.method is .DigitalSignature) {
+                fail .AuthenticationFailed
+            }
+            if received.data.len() < 1u64 + 7u64 + 64u64 {
+                fail .AuthenticationFailed
+            }
+            let alg_len: u64 = received.data[0].to_u64()
+            if alg_len != 7u64 || 1u64 + alg_len + 64u64 != received.data.len() {
+                fail .AuthenticationFailed
+            }
+            if !std.bytes.eq(received.data.view_of()[1u64..8u64], ALG_ID_ED25519) {
+                fail .AuthenticationFailed
+            }
+            let sig: [u8] = received.data.view_of()[8u64..72u64]
+            if !(std.crypto.ed25519_verify_bytes(public_key, signed_octets, sig) is .Valid) {
+                fail .AuthenticationFailed
+            }
+        },
+        .EcdsaP256 { public_key } => {
+            let point65: Vec<u8> = normalize_ec_point(public_key.view_of(), 32u64)?
+            let digest: [u8; 32] = std.crypto.sha256(signed_octets)
+            match received.method {
+                .EcdsaSha256P256 => {
+                    let der: Vec<u8> = raw_ecdsa_to_der(received.data.view_of(), 32u64) catch {
+                        _ => fail .AuthenticationFailed,
+                    }
+                    tls.ecdsa_verify(
+                        tls.Curve.P256,
+                        point65.view_of(),
+                        digest,
+                        der.view_of(),
+                    ) catch { _ => fail .AuthenticationFailed }
+                },
+                .DigitalSignature => {
+                    if received.data.len() < 1u64 + 12u64 + 8u64 {
+                        fail .AuthenticationFailed
+                    }
+                    let alg_len: u64 = received.data[0].to_u64()
+                    if alg_len != 12u64 || 1u64 + alg_len >= received.data.len() {
+                        fail .AuthenticationFailed
+                    }
+                    if !std.bytes.eq(received.data.view_of()[1u64..13u64], ALG_ID_ECDSA_SHA256) {
+                        fail .AuthenticationFailed
+                    }
+                    let der_sig: [u8] = received.data.view_of()[13u64..received.data.len()]
+                    tls.ecdsa_verify(
+                        tls.Curve.P256,
+                        point65.view_of(),
+                        digest,
+                        der_sig,
+                    ) catch { _ => fail .AuthenticationFailed }
+                },
+                _ => fail .AuthenticationFailed,
+            }
+        },
+        .EcdsaP384 { public_key } => {
+            let point97: Vec<u8> = normalize_ec_point(public_key.view_of(), 48u64)?
+            let digest: [u8; 48] = std.crypto.sha384(signed_octets)
+            match received.method {
+                .EcdsaSha384P384 => {
+                    let der: Vec<u8> = raw_ecdsa_to_der(received.data.view_of(), 48u64) catch {
+                        _ => fail .AuthenticationFailed,
+                    }
+                    tls.ecdsa_verify(
+                        tls.Curve.P384,
+                        point97.view_of(),
+                        digest,
+                        der.view_of(),
+                    ) catch { _ => fail .AuthenticationFailed }
+                },
+                .DigitalSignature => {
+                    if received.data.len() < 1u64 + 12u64 + 8u64 {
+                        fail .AuthenticationFailed
+                    }
+                    let alg_len: u64 = received.data[0].to_u64()
+                    if alg_len != 12u64 || 1u64 + alg_len >= received.data.len() {
+                        fail .AuthenticationFailed
+                    }
+                    if !std.bytes.eq(received.data.view_of()[1u64..13u64], ALG_ID_ECDSA_SHA384) {
+                        fail .AuthenticationFailed
+                    }
+                    let der_sig: [u8] = received.data.view_of()[13u64..received.data.len()]
+                    tls.ecdsa_verify(
+                        tls.Curve.P384,
+                        point97.view_of(),
+                        digest,
+                        der_sig,
+                    ) catch { _ => fail .AuthenticationFailed }
+                },
+                _ => fail .AuthenticationFailed,
+            }
+        },
+        .RsaSha256 { n, e } => {
+            if !(received.method is .DigitalSignature) {
+                fail .AuthenticationFailed
+            }
+            if received.data.len() < 1u64 + 15u64 + 1u64 {
+                fail .AuthenticationFailed
+            }
+            let alg_len: u64 = received.data[0].to_u64()
+            if alg_len != 15u64 || 1u64 + alg_len >= received.data.len() {
+                fail .AuthenticationFailed
+            }
+            if !std.bytes.eq(received.data.view_of()[1u64..16u64], ALG_ID_RSA_PKCS1_SHA256) {
+                fail .AuthenticationFailed
+            }
+            let digest: [u8; 32] = std.crypto.sha256(signed_octets)
+            let sig: [u8] = received.data.view_of()[16u64..received.data.len()]
+            tls.rsa_pkcs1_verify(
+                n.view_of(),
+                e.view_of(),
+                tls.HashAlg.Sha256,
+                digest,
+                sig,
+            ) catch { _ => fail .AuthenticationFailed }
+        },
+    }
+}

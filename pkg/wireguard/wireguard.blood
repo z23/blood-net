@@ -1,0 +1,674 @@
+/// Pure-Blood WireGuard (`Noise_IKpsk2` handshake Initiation/Response/Cookie/Transport Data,
+/// X25519, BLAKE2s-256, HMAC-BLAKE2s-256, ChaCha20-Poly1305, XChaCha20-Poly1305 / HChaCha20,
+/// TAI64N timestamps, MAC1/MAC2 DoS cookies, RFC 6479 2048-bit anti-replay window, key rotation,
+/// and live non-blocking UDP endpoint) (`namespace net.wireguard`). Zero FFI, zero `std.Unsafe`.
+namespace net.wireguard
+
+/// Default IANA/WireGuard UDP listen port (`51820`).
+pub const DEFAULT_PORT: u16 = 51820u16
+
+/// Maximum UDP datagram payload cap accepted by [[Endpoint]] (`65_535` bytes).
+pub const MAX_UDP_DATAGRAM: u64 = 65_535u64
+
+/// Length in bytes of X25519 static/ephemeral keys, PSKs, and symmetric session keys (`32`).
+pub const KEY_LEN: u64 = 32u64
+
+/// Length in bytes of MAC1, MAC2, and WireGuard DoS cookie values (`16`).
+pub const MAC_LEN: u64 = 16u64
+
+/// Length in bytes of a WireGuard DoS cookie (`16`).
+pub const COOKIE_LEN: u64 = 16u64
+
+/// Length in bytes of a Poly1305 authentication tag (`16`).
+pub const AEAD_TAG_LEN: u64 = 16u64
+
+/// Length in bytes of a TAI64N timestamp (`12`: 8B BE seconds + 4B BE nanoseconds).
+pub const TAI64N_LEN: u64 = 12u64
+
+/// Length in bytes of an XChaCha20-Poly1305 nonce (`24`).
+pub const XAEAD_NONCE_LEN: u64 = 24u64
+
+/// TAI64 epoch offset (`2^62 + 10 = 4_611_686_018_427_387_914`, `0x4000_0000_0000_000a`).
+pub const TAI64_EPOCH_OFFSET: u64 = 0x4000_0000_0000_000au64
+
+/// WireGuard whitepaper §6.1 transport message soft rekey threshold (`2^60`).
+pub const REKEY_AFTER_MESSAGES: u64 = 0x1000_0000_0000_0000u64
+
+/// WireGuard whitepaper §6.1 hard transport message rejection limit (`2^64 - 2^13 - 1`).
+pub const REJECT_AFTER_MESSAGES: u64 = 0xffff_ffff_ffff_dfffu64
+
+/// WireGuard whitepaper §6.1 initiator rekey interval in seconds (`120`).
+pub const REKEY_AFTER_TIME_S: u64 = 120u64
+
+/// WireGuard whitepaper §6.1 hard session key expiry in seconds (`180`).
+pub const REJECT_AFTER_TIME_S: u64 = 180u64
+
+/// WireGuard whitepaper §6.1 maximum handshake retry attempt window in seconds (`90`).
+pub const REKEY_ATTEMPT_TIME_S: u64 = 90u64
+
+/// WireGuard whitepaper §6.1 handshake retransmission timeout in seconds (`5`).
+pub const REKEY_TIMEOUT_S: u64 = 5u64
+
+/// WireGuard whitepaper §6.1 passive keepalive delay in seconds (`10`).
+pub const KEEPALIVE_TIMEOUT_S: u64 = 10u64
+
+/// WireGuard whitepaper §5.4.7 client cookie validity duration in seconds (`120`).
+pub const COOKIE_LIFETIME_S: u64 = 120u64
+
+/// WireGuard whitepaper §5.4.7 server cookie secret rotation period in seconds (`120`).
+pub const COOKIE_SECRET_ROTATE_S: u64 = 120u64
+
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Error returned by `net.wireguard` codecs, cryptography, handshake state machine, and live UDP I/O.
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    Truncated,
+    BadLength { expected: u64, got: u64 },
+    UnknownMessageType { got: u8 },
+    NonZeroReserved,
+    BadKeyLength { got: u64 },
+    LowOrderKey,
+    BadMac1,
+    BadMac2,
+    BadAuth,
+    BadTimestamp,
+    ReplayedTimestamp,
+    ReplayRejected,
+    UnknownPeer,
+    DuplicatePeer,
+    UnknownIndex { index: u32 },
+    NoActiveSession,
+    NoPendingHandshake,
+    SessionExpired,
+    MissingEndpoint,
+    MessageTooLarge,
+    CookieRequired,
+    CryptoFailure,
+    Timeout,
+    RandomFailed { errno: i32 },
+    Io { kind: std.sys.IoKind },
+}
+
+/// Transport Data plaintext padding policy (WireGuard whitepaper §5.4.6).
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum PaddingMode {
+    /// Do not append trailing zero padding (preserves exact arbitrary byte payload lengths).
+    None,
+    /// Zero-pad non-empty payloads up to a multiple of 16 bytes; keepalives remain 0 bytes.
+    Block16,
+    /// Zero-pad non-empty payloads up to a multiple of 16 bytes capped at `mtu` (when `len <= mtu`).
+    Mtu { mtu: u64 },
+}
+
+/// Configuration for a WireGuard [[Endpoint]] and its [[PeerSession]] instances.
+@derive(std.Eq, std.Show, Copy)
+pub struct TunnelConfig {
+    /// Outbound transport plaintext padding mode.
+    pub padding: PaddingMode = .None,
+    /// Optional persistent keepalive interval in seconds (`0` disables persistent keepalive).
+    pub persistent_keepalive_s: u64 = 0u64,
+    /// When `true`, incoming handshakes must carry a valid `mac2` cookie or trigger a Type 3 Cookie Reply.
+    pub under_load: bool = false,
+    /// Maximum UDP payload size accepted/transmitted by [[Endpoint]].
+    pub datagram_limit: u64 = MAX_UDP_DATAGRAM,
+}
+
+/// 32-byte Curve25519 (X25519) static or ephemeral public key.
+@derive(std.Eq, std.Hash, Copy)
+pub struct PublicKey {
+    pub bytes: [u8; 32],
+}
+
+/// Constructs a [[PublicKey]] from a 32-byte array.
+pub fn PublicKey.from_bytes(bytes: [u8; 32]) -> PublicKey {
+    PublicKey { bytes }
+}
+
+/// Constructs a [[PublicKey]] from a byte slice, failing [[Error.BadKeyLength]] if not 32 bytes.
+pub fn PublicKey.from_slice(slice: [u8]) -> PublicKey fails { Error } {
+    if slice.len() != KEY_LEN { fail .BadKeyLength { got: slice.len() } }
+    PublicKey { bytes: copy_32(slice, 0u64) }
+}
+
+/// Returns the raw 32-byte array of `k`.
+pub fn PublicKey.to_bytes(k: PublicKey) -> [u8; 32] {
+    k.bytes
+}
+
+/// Returns a 32-byte owned `Vec<u8>` copy of `k`.
+pub fn PublicKey.to_vec(k: PublicKey) -> Vec<u8> {
+    copy_slice(k.bytes, 0u64, KEY_LEN)
+}
+
+/// Encodes `k` in standard Base64 (WireGuard configuration format).
+pub fn PublicKey.to_base64(k: PublicKey) -> str {
+    std.enc.base64_str(k.bytes, std.enc.Base64.Standard)
+}
+
+/// Decodes a standard Base64 32-byte WireGuard public key.
+pub fn PublicKey.from_base64(s: str) -> PublicKey fails { Error } {
+    let raw: [u8] = s
+    let decoded: Vec<u8> = std.enc.base64_decode_vec(raw, std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => fail .BadKeyLength { got: 0u64 }
+    }
+    PublicKey.from_slice(decoded.view_of())?
+}
+
+pub impl std.Show for PublicKey {
+    fn show(k: PublicKey, mut out: str) {
+        out.push("PublicKey(")
+        std.enc.push_hex(mut out, k.bytes, KEY_LEN)
+        out.push(")")
+    }
+}
+
+/// 32-byte Curve25519 (X25519) static private key.
+///
+/// Stored in a non-`Copy` heap buffer with redacted `std.Show`, constant-time `std.Eq`,
+/// and explicit volatile zeroization via [[StaticPrivateKey.wipe]] / `std.crypto.Wipe`.
+pub struct StaticPrivateKey {
+    priv bytes: Vec<u8>,
+}
+
+/// Wraps a 32-byte secret key in a [[StaticPrivateKey]].
+pub fn StaticPrivateKey.from_bytes(bytes: [u8; 32]) -> StaticPrivateKey {
+    StaticPrivateKey { bytes: copy_slice(bytes, 0u64, KEY_LEN) }
+}
+
+/// Wraps a 32-byte secret slice in a [[StaticPrivateKey]].
+pub fn StaticPrivateKey.from_slice(slice: [u8]) -> StaticPrivateKey fails { Error } {
+    if slice.len() != KEY_LEN { fail .BadKeyLength { got: slice.len() } }
+    StaticPrivateKey { bytes: copy_slice(slice, 0u64, KEY_LEN) }
+}
+
+/// Generates a fresh random clamped Curve25519 static private key using `std.sys.Random`.
+pub fn StaticPrivateKey.generate() -> StaticPrivateKey needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = random_bytes_exact(KEY_LEN)?
+    // Clamp per RFC 7748 §5 (matching `wg genkey`).
+    raw[0u64] = raw[0u64] & 248u8
+    raw[31u64] = (raw[31u64] & 127u8) | 64u8
+    StaticPrivateKey { bytes: move raw }
+}
+
+/// Derives the corresponding X25519 [[PublicKey]] (`DH_GENERATE`).
+pub fn StaticPrivateKey.public_key(k: StaticPrivateKey) -> PublicKey {
+    let raw: [u8; 32] = k.to_bytes()
+    let pub_bytes: [u8; 32] = dh_generate(raw)
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    PublicKey { bytes: pub_bytes }
+}
+
+/// Copies out the 32-byte private key material (callers MUST wipe the returned array after use).
+pub fn StaticPrivateKey.to_bytes(k: StaticPrivateKey) -> [u8; 32] {
+    if k.bytes.len() < KEY_LEN { return [0u8; 32] }
+    copy_32(k.bytes.view_of(), 0u64)
+}
+
+/// Explicitly clones `k`.
+pub fn StaticPrivateKey.clone_key(k: StaticPrivateKey) -> StaticPrivateKey {
+    StaticPrivateKey { bytes: k.bytes.clone() }
+}
+
+/// Returns `true` if `k` has been wiped.
+pub fn StaticPrivateKey.is_wiped(k: StaticPrivateKey) -> bool {
+    k.bytes.len() < KEY_LEN
+}
+
+/// Securely zeroizes `k` in place.
+pub fn StaticPrivateKey.wipe(mut k: StaticPrivateKey) {
+    std.crypto.Wipe.wipe_in_place(mut k)
+}
+
+pub impl std.Show for StaticPrivateKey {
+    fn show(_k: StaticPrivateKey, mut out: str) {
+        out.push("StaticPrivateKey(<redacted>)")
+    }
+}
+
+pub impl std.Eq for StaticPrivateKey {
+    fn eq(a: StaticPrivateKey, b: StaticPrivateKey) -> bool {
+        std.crypto.ct_eq(a.bytes.view_of(), b.bytes.view_of())
+    }
+}
+
+pub impl std.crypto.Wipe for StaticPrivateKey {
+    fn wipe_in_place(mut x: StaticPrivateKey) {
+        std.crypto.Wipe.wipe_in_place(mut x.bytes)
+        x.bytes.clear()
+    }
+
+    fn wipe_blank() -> StaticPrivateKey {
+        StaticPrivateKey { bytes: [] }
+    }
+
+    fn wipe_transfer(mut src: StaticPrivateKey, mut dst: StaticPrivateKey) {
+        std.crypto.Wipe.wipe_transfer(mut src.bytes, mut dst.bytes)
+    }
+}
+
+/// 32-byte optional WireGuard preshared symmetric key (`Q`, defaulting to all zeros per whitepaper §5.4.3).
+///
+/// Redacted in `std.Show`, constant-time `std.Eq`, and explicitly wipeable via `std.crypto.Wipe`.
+pub struct PresharedKey {
+    priv bytes: Vec<u8>,
+}
+
+/// Returns the default all-zero 32-byte preshared key (used when no PSK is configured).
+pub fn PresharedKey.zero() -> PresharedKey {
+    PresharedKey { bytes: Vec.filled(KEY_LEN, 0u8) }
+}
+
+/// Wraps a 32-byte preshared key.
+pub fn PresharedKey.from_bytes(bytes: [u8; 32]) -> PresharedKey {
+    PresharedKey { bytes: copy_slice(bytes, 0u64, KEY_LEN) }
+}
+
+/// Wraps a 32-byte slice as a [[PresharedKey]].
+pub fn PresharedKey.from_slice(slice: [u8]) -> PresharedKey fails { Error } {
+    if slice.len() != KEY_LEN { fail .BadKeyLength { got: slice.len() } }
+    PresharedKey { bytes: copy_slice(slice, 0u64, KEY_LEN) }
+}
+
+/// Generates a fresh 32-byte random preshared key using `std.sys.Random`.
+pub fn PresharedKey.generate() -> PresharedKey needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = random_bytes_exact(KEY_LEN)?
+    PresharedKey { bytes: move raw }
+}
+
+/// Copies out the 32-byte preshared key (returns all zeros if wiped).
+pub fn PresharedKey.to_bytes(k: PresharedKey) -> [u8; 32] {
+    if k.bytes.len() < KEY_LEN { return [0u8; 32] }
+    copy_32(k.bytes.view_of(), 0u64)
+}
+
+/// Explicitly clones `k`.
+pub fn PresharedKey.clone_key(k: PresharedKey) -> PresharedKey {
+    PresharedKey { bytes: k.bytes.clone() }
+}
+
+/// Returns `true` if `k` has been wiped.
+pub fn PresharedKey.is_wiped(k: PresharedKey) -> bool {
+    k.bytes.len() < KEY_LEN
+}
+
+/// Securely zeroizes `k` in place.
+pub fn PresharedKey.wipe(mut k: PresharedKey) {
+    std.crypto.Wipe.wipe_in_place(mut k)
+}
+
+pub impl std.Show for PresharedKey {
+    fn show(_k: PresharedKey, mut out: str) {
+        out.push("PresharedKey(<redacted>)")
+    }
+}
+
+pub impl std.Eq for PresharedKey {
+    fn eq(a: PresharedKey, b: PresharedKey) -> bool {
+        std.crypto.ct_eq(a.bytes.view_of(), b.bytes.view_of())
+    }
+}
+
+pub impl std.crypto.Wipe for PresharedKey {
+    fn wipe_in_place(mut x: PresharedKey) {
+        std.crypto.Wipe.wipe_in_place(mut x.bytes)
+        x.bytes.clear()
+    }
+
+    fn wipe_blank() -> PresharedKey {
+        PresharedKey { bytes: [] }
+    }
+
+    fn wipe_transfer(mut src: PresharedKey, mut dst: PresharedKey) {
+        std.crypto.Wipe.wipe_transfer(mut src.bytes, mut dst.bytes)
+    }
+}
+
+/// 16-byte WireGuard DoS mitigation cookie with monotonic creation timestamp (`120s` lifetime).
+pub struct Cookie {
+    priv bytes: Vec<u8>,
+    pub created_ns: u64,
+}
+
+/// Constructs a [[Cookie]] valid for [[COOKIE_LIFETIME_S]] seconds starting at `created_ns`.
+pub fn Cookie.new(value: [u8; 16], created_ns: u64) -> Cookie {
+    Cookie {
+        bytes: copy_slice(value, 0u64, COOKIE_LEN),
+        created_ns,
+    }
+}
+
+/// Copies out the 16-byte cookie value (all zeros if wiped).
+pub fn Cookie.to_bytes(c: Cookie) -> [u8; 16] {
+    if c.bytes.len() < COOKIE_LEN { return [0u8; 16] }
+    copy_16(c.bytes.view_of(), 0u64)
+}
+
+/// Returns `true` if `c` is non-wiped and within its 120-second validity window at `now_ns`.
+pub fn Cookie.is_valid_at(c: Cookie, now_ns: u64) -> bool {
+    if c.bytes.len() < COOKIE_LEN { return false }
+    if now_ns < c.created_ns { return false }
+    (now_ns - c.created_ns) < COOKIE_LIFETIME_S * NS_PER_SEC
+}
+
+/// Explicitly clones `c`.
+pub fn Cookie.clone_cookie(c: Cookie) -> Cookie {
+    Cookie { bytes: c.bytes.clone(), created_ns: c.created_ns }
+}
+
+/// Securely zeroizes `c` in place.
+pub fn Cookie.wipe(mut c: Cookie) {
+    std.crypto.Wipe.wipe_in_place(mut c)
+}
+
+pub impl std.Show for Cookie {
+    fn show(c: Cookie, mut out: str) {
+        out.push("Cookie { value: <redacted>, created_ns: ")
+        std.text.push_u64(mut out, c.created_ns)
+        out.push(" }")
+    }
+}
+
+pub impl std.Eq for Cookie {
+    fn eq(a: Cookie, b: Cookie) -> bool {
+        a.created_ns == b.created_ns && std.crypto.ct_eq(a.bytes.view_of(), b.bytes.view_of())
+    }
+}
+
+pub impl std.crypto.Wipe for Cookie {
+    fn wipe_in_place(mut x: Cookie) {
+        std.crypto.Wipe.wipe_in_place(mut x.bytes)
+        x.bytes.clear()
+        x.created_ns = 0u64
+    }
+
+    fn wipe_blank() -> Cookie {
+        Cookie { bytes: [], created_ns: 0u64 }
+    }
+
+    fn wipe_transfer(mut src: Cookie, mut dst: Cookie) {
+        dst.created_ns = src.created_ns
+        src.created_ns = 0u64
+        std.crypto.Wipe.wipe_transfer(mut src.bytes, mut dst.bytes)
+    }
+}
+
+/// Bidirectional 32-byte WireGuard transport encryption/decryption keys (`T_send`, `T_recv`).
+///
+/// Redacted in `std.Show`, constant-time `std.Eq`, and explicitly wipeable via `std.crypto.Wipe`.
+pub struct SessionKeys {
+    priv send_bytes: Vec<u8>,
+    priv recv_bytes: Vec<u8>,
+}
+
+/// Constructs a [[SessionKeys]] pair from 32-byte send and receive keys.
+pub fn SessionKeys.new(send_key: [u8; 32], recv_key: [u8; 32]) -> SessionKeys {
+    SessionKeys {
+        send_bytes: copy_slice(send_key, 0u64, KEY_LEN),
+        recv_bytes: copy_slice(recv_key, 0u64, KEY_LEN),
+    }
+}
+
+/// Copies out the 32-byte outbound transport key.
+pub fn SessionKeys.send_key(k: SessionKeys) -> [u8; 32] {
+    if k.send_bytes.len() < KEY_LEN { return [0u8; 32] }
+    copy_32(k.send_bytes.view_of(), 0u64)
+}
+
+/// Copies out the 32-byte inbound transport key.
+pub fn SessionKeys.recv_key(k: SessionKeys) -> [u8; 32] {
+    if k.recv_bytes.len() < KEY_LEN { return [0u8; 32] }
+    copy_32(k.recv_bytes.view_of(), 0u64)
+}
+
+/// Explicitly clones `k`.
+pub fn SessionKeys.clone_keys(k: SessionKeys) -> SessionKeys {
+    SessionKeys {
+        send_bytes: k.send_bytes.clone(),
+        recv_bytes: k.recv_bytes.clone(),
+    }
+}
+
+/// Returns `true` if `k` has been wiped.
+pub fn SessionKeys.is_wiped(k: SessionKeys) -> bool {
+    k.send_bytes.len() < KEY_LEN || k.recv_bytes.len() < KEY_LEN
+}
+
+/// Securely zeroizes both send and receive transport keys in place.
+pub fn SessionKeys.wipe(mut k: SessionKeys) {
+    std.crypto.Wipe.wipe_in_place(mut k)
+}
+
+pub impl std.Show for SessionKeys {
+    fn show(_k: SessionKeys, mut out: str) {
+        out.push("SessionKeys { send_key: <redacted>, recv_key: <redacted> }")
+    }
+}
+
+pub impl std.Eq for SessionKeys {
+    fn eq(a: SessionKeys, b: SessionKeys) -> bool {
+        std.crypto.ct_eq(a.send_bytes.view_of(), b.send_bytes.view_of())
+            && std.crypto.ct_eq(a.recv_bytes.view_of(), b.recv_bytes.view_of())
+    }
+}
+
+pub impl std.crypto.Wipe for SessionKeys {
+    fn wipe_in_place(mut x: SessionKeys) {
+        std.crypto.Wipe.wipe_in_place(mut x.send_bytes)
+        std.crypto.Wipe.wipe_in_place(mut x.recv_bytes)
+        x.send_bytes.clear()
+        x.recv_bytes.clear()
+    }
+
+    fn wipe_blank() -> SessionKeys {
+        SessionKeys { send_bytes: [], recv_bytes: [] }
+    }
+
+    fn wipe_transfer(mut src: SessionKeys, mut dst: SessionKeys) {
+        std.crypto.Wipe.wipe_transfer(mut src.send_bytes, mut dst.send_bytes)
+        std.crypto.Wipe.wipe_transfer(mut src.recv_bytes, mut dst.recv_bytes)
+    }
+}
+
+/// 12-byte WireGuard TAI64N timestamp (`8B BE seconds + 4B BE nanoseconds`).
+///
+/// Seconds are offset by [[TAI64_EPOCH_OFFSET]] (`2^62 + 10`) from the Unix epoch.
+/// Bytewise unsigned lexicographic order matches chronological order strictly.
+@derive(std.Eq, std.Hash, Copy)
+pub struct Tai64n {
+    pub bytes: [u8; 12],
+}
+
+/// All-zero TAI64N timestamp.
+pub fn Tai64n.zero() -> Tai64n {
+    Tai64n { bytes: [0u8; 12] }
+}
+
+/// Constructs a [[Tai64n]] directly from 12 big-endian wire bytes.
+pub fn Tai64n.from_bytes(bytes: [u8; 12]) -> Tai64n {
+    Tai64n { bytes }
+}
+
+/// Returns the 12-byte big-endian wire representation of `ts`.
+pub fn Tai64n.to_bytes(ts: Tai64n) -> [u8; 12] {
+    ts.bytes
+}
+
+/// Encodes Unix seconds and sub-second nanoseconds (`0..=999_999_999`) into a [[Tai64n]].
+@overflow(wrap)
+pub fn Tai64n.from_unix_secs_nanos(unix_secs: i64, nanos: u32) -> Tai64n fails { Error } {
+    if nanos >= 1_000_000_000u32 { fail .BadTimestamp }
+    let tai_secs: u64 = TAI64_EPOCH_OFFSET + unix_secs.to_u64()
+    let out: [u8; 12] = [0u8; 12]
+    std.bytes.store_u64_be_slice(mut out, 0u64, tai_secs)
+    std.bytes.store_u32_be_slice(mut out, 8u64, nanos)
+    Tai64n { bytes: out }
+}
+
+/// Converts nanoseconds since Unix epoch (1970-01-01T00:00:00Z) into a [[Tai64n]].
+@overflow(wrap)
+pub fn Tai64n.from_unix_ns(unix_ns: i64) -> Tai64n {
+    let ns_per_sec: i64 = 1_000_000_000i64
+    let raw_sec: i64 = unix_ns / ns_per_sec
+    let raw_rem: i64 = unix_ns % ns_per_sec
+    let (sec, nsec): (i64, u32) = if raw_rem < 0i64 {
+        (raw_sec - 1i64, (raw_rem + ns_per_sec).to_u32())
+    } else {
+        (raw_sec, raw_rem.to_u32())
+    }
+    let tai_secs: u64 = TAI64_EPOCH_OFFSET + sec.to_u64()
+    let out: [u8; 12] = [0u8; 12]
+    std.bytes.store_u64_be_slice(mut out, 0u64, tai_secs)
+    std.bytes.store_u32_be_slice(mut out, 8u64, nsec)
+    Tai64n { bytes: out }
+}
+
+/// Captures the current UTC wall-clock time as a [[Tai64n]] timestamp.
+pub fn Tai64n.now() -> Tai64n needs { std.sys.Clock } {
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    Tai64n.from_unix_ns(wall.ns)
+}
+
+/// Returns the 64-bit TAI64 seconds component of `ts`.
+pub fn Tai64n.seconds(ts: Tai64n) -> u64 {
+    std.bytes.load_u64_be(ts.bytes, 0u64)
+}
+
+/// Returns the 32-bit nanoseconds component of `ts`.
+pub fn Tai64n.nanos(ts: Tai64n) -> u32 {
+    std.bytes.load_u32_be(ts.bytes, 8u64)
+}
+
+/// Strict unsigned bytewise lexicographic comparison (`a > b`) for Handshake Initiation replay checks.
+pub fn Tai64n.is_strictly_greater(a: Tai64n, b: Tai64n) -> bool {
+    for i in 0..TAI64N_LEN {
+        if a.bytes[i] > b.bytes[i] { return true }
+        if a.bytes[i] < b.bytes[i] { return false }
+    }
+    false
+}
+
+/// Returns a [[Tai64n]] strictly greater than `ts` by 1 nanosecond (wrapping `999_999_999 -> 0`).
+pub fn Tai64n.next_after(ts: Tai64n) -> Tai64n {
+    let secs: u64 = ts.seconds()
+    let ns: u32 = ts.nanos()
+    let (next_secs, next_ns): (u64, u32) = if ns >= 999_999_999u32 {
+        (std.u64.saturating_add(secs, 1u64), 0u32)
+    } else {
+        (secs, ns + 1u32)
+    }
+    let out: [u8; 12] = [0u8; 12]
+    std.bytes.store_u64_be_slice(mut out, 0u64, next_secs)
+    std.bytes.store_u32_be_slice(mut out, 8u64, next_ns)
+    Tai64n { bytes: out }
+}
+
+pub impl std.Show for Tai64n {
+    fn show(ts: Tai64n, mut out: str) {
+        out.push("Tai64n(")
+        std.enc.push_hex(mut out, ts.bytes, TAI64N_LEN)
+        out.push(")")
+    }
+}
+
+// --- Shared internal copy, address, and RNG helpers ---
+
+priv fn copy_slice(src: [u8], start: u64, end: u64) -> Vec<u8> {
+    let len: u64 = end - start
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(src[start + i])
+    }
+    out
+}
+
+priv fn copy_12(src: [u8], offset: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { out[i] = src[offset + i] }
+    out
+}
+
+priv fn copy_16(src: [u8], offset: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = src[offset + i] }
+    out
+}
+
+priv fn copy_24(src: [u8], offset: u64) -> [u8; 24] {
+    let out: [u8; 24] = [0u8; 24]
+    for i in 0..24u64 { out[i] = src[offset + i] }
+    out
+}
+
+priv fn copy_28(src: [u8], offset: u64) -> [u8; 28] {
+    let out: [u8; 28] = [0u8; 28]
+    for i in 0..28u64 { out[i] = src[offset + i] }
+    out
+}
+
+priv fn copy_32(src: [u8], offset: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = src[offset + i] }
+    out
+}
+
+priv fn copy_48(src: [u8], offset: u64) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..48u64 { out[i] = src[offset + i] }
+    out
+}
+
+priv fn random_bytes_exact(count: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(count) catch {
+        std.os.Errno { code } => fail .RandomFailed { errno: code }
+    }
+    if raw.len() != count { fail .RandomFailed { errno: 0i32 } }
+    raw
+}
+
+priv fn random_24() -> [u8; 24] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = random_bytes_exact(24u64)?
+    let out: [u8; 24] = copy_24(raw.view_of(), 0u64)
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    out
+}
+
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = random_bytes_exact(32u64)?
+    let out: [u8; 32] = copy_32(raw.view_of(), 0u64)
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    out
+}
+
+priv fn random_ephemeral_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let k: [u8; 32] = random_32()?
+    k[0u64] = k[0u64] & 248u8
+    k[31u64] = (k[31u64] & 127u8) | 64u8
+    k
+}
+
+priv fn random_u32_nonzero() -> u32 needs { std.sys.Random } fails { Error } {
+    loop {
+        let raw: Vec<u8> = random_bytes_exact(4u64)?
+        let v: u32 = std.bytes.load_u32_le(raw.view_of(), 0u64)
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        if v != 0u32 { return v }
+    }
+}
+
+priv fn encode_socket_addr_bytes(addr: std.sys.SocketAddr) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64)
+    match addr {
+        .V4 { ip, port } => {
+            let octs: [u8; 4] = ip.octets()
+            out.push_bytes(octs)
+            out.push_u16_be(port)
+        },
+        .V6 { ip, port, scope_id: _ } => {
+            let octs: [u8; 16] = ip.octets()
+            out.push_bytes(octs)
+            out.push_u16_be(port)
+        },
+    }
+    out.into_vec()
+}

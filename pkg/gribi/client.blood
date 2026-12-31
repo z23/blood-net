@@ -1,0 +1,419 @@
+/// OpenConfig gRIBI gRPC client over `grpc.Channel`, linear `ModifyStream` / `GetStream`
+/// handles, and mockable `Gribi` service (`namespace net.gribi`).
+namespace net.gribi
+
+priv fn map_grpc_err(st: grpc.Status) -> Error {
+    .Grpc { code: st.code, message: st.message.clone(), details: st.details_wire() }
+}
+
+priv fn attach_credentials(move opts: grpc.CallOptions, creds: Option<Credentials>) -> grpc.CallOptions fails { Error } {
+    let .Some(c) = creds else { return move opts }
+    let meta: grpc.Metadata = opts.metadata
+    let pw: str = c.password_text()?
+    meta.append("username", c.username) catch { st => fail map_grpc_err(st) }
+    meta.append("password", pw) catch { st => fail map_grpc_err(st) }
+    grpc.CallOptions { deadline: opts.deadline, compression: opts.compression, metadata: meta }
+}
+
+/// Reusable gRIBI client backed by one HTTP/2 `grpc.Channel`.
+pub struct Client {
+    priv channel: grpc.Channel,
+    priv credentials: Option<Credentials>,
+    priv client_id: u64,
+}
+
+/// Wraps an opened `grpc.Channel` with optional OpenConfig gRIBI username/password metadata.
+pub fn Client.new(move channel: grpc.Channel, credentials: Option<Credentials>) -> Client {
+    let tag: u64 = std.perf.now_ns() | 1u64
+    Client { channel, credentials: credentials.clone(), client_id: tag }
+}
+
+/// Zeroizes any stored credential password bytes and closes the underlying HTTP/2 `grpc.Channel`.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Client { channel, credentials, .. } = move c
+    if credentials is .Some(creds) {
+        let tmp: Credentials = creds
+        std.crypto.Wipe.wipe_in_place(mut tmp)
+    }
+    grpc.Channel.close(move channel)
+}
+
+/// Must-consume handle for an active bidirectional `/gribi.gRIBI/Modify` stream bound to one [[Client]].
+pub linear struct ModifyStream {
+    priv client_id: u64,
+    priv tx: grpc.CallSender,
+    priv rx: grpc.CallReceiver,
+    priv send_closed: bool = false,
+}
+
+priv fn verify_modify_owner(s: ModifyStream, c: Client) fails { Error } {
+    if s.client_id != c.client_id {
+        fail .Grpc { code: .FailedPrecondition, message: "ModifyStream does not belong to this Client" }
+    }
+}
+
+/// Opens a bidirectional `/gribi.gRIBI/Modify` stream on `c`.
+pub fn Client.modify_stream(
+    mut c: Client,
+    move options: grpc.CallOptions,
+) -> ModifyStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let pair = grpc.Channel.bidi_stream(mut c.channel, RPC_MODIFY, move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+    ModifyStream { client_id: c.client_id, tx: pair.0, rx: pair.1, send_closed: false }
+}
+
+/// Sends an arbitrary [[ModifyRequest]] frame on an open [[ModifyStream]].
+pub fn ModifyStream.send_request(
+    s: ModifyStream,
+    mut c: Client,
+    req: ModifyRequest,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_modify_owner(s, c)?
+    let wire: Vec<u8> = encode_modify_request(req)
+    grpc.Channel.send(mut c.channel, s.tx, wire.view_of()) catch { st => fail map_grpc_err(st) }
+}
+
+/// Negotiates [[SessionParameters]] on an open [[ModifyStream]].
+pub fn ModifyStream.send_params(
+    s: ModifyStream,
+    mut c: Client,
+    params: SessionParameters,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    s.send_request(mut c, ModifyRequest.with_params(params))?
+}
+
+/// Advertises a `SINGLE_PRIMARY` 128-bit election ID on an open [[ModifyStream]].
+pub fn ModifyStream.send_election_id(
+    s: ModifyStream,
+    mut c: Client,
+    election_id: Uint128,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    s.send_request(mut c, ModifyRequest.with_election_id(election_id))?
+}
+
+/// Sends a batch of [[AftOperation]] entries on an open [[ModifyStream]].
+pub fn ModifyStream.send_operations(
+    s: ModifyStream,
+    mut c: Client,
+    move operations: Vec<AftOperation>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    s.send_request(mut c, ModifyRequest.with_operations(move operations))?
+}
+
+/// Receives the next [[ModifyResponse]] frame on an open [[ModifyStream]], or `.None` on EOF.
+pub fn ModifyStream.recv_response(
+    s: ModifyStream,
+    mut c: Client,
+) -> Option<ModifyResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_modify_owner(s, c)?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch { st => fail map_grpc_err(st) }
+    match next {
+        .None => .None,
+        .Some(raw) => .Some(decode_modify_response(raw.view_of())?),
+    }
+}
+
+/// Half-closes the client send side of `/gribi.gRIBI/Modify` while allowing remaining responses
+/// to be drained via [[ModifyStream.recv_response]].
+pub fn ModifyStream.close_send(
+    mut s: ModifyStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    verify_modify_owner(s, c)?
+    if !s.send_closed {
+        grpc.Channel.half_close(mut c.channel, s.tx) catch { st => fail map_grpc_err(st) }
+        s.send_closed = true
+    }
+}
+
+/// Consumes `s`, half-closes the request side if still open, and releases the gRPC call slot on `c`.
+pub fn ModifyStream.close(
+    move s: ModifyStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let ModifyStream { client_id, tx, rx, send_closed } = move s
+    if client_id == c.client_id {
+        if !send_closed {
+            let _hc = try grpc.Channel.half_close(mut c.channel, tx)
+        }
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Must-consume handle for a server-streaming `/gribi.gRIBI/Get` RPC bound to one [[Client]].
+pub linear struct GetStream {
+    priv client_id: u64,
+    priv rx: grpc.CallReceiver,
+    priv eof: bool = false,
+}
+
+priv fn verify_get_owner(s: GetStream, c: Client) fails { Error } {
+    if s.client_id != c.client_id {
+        fail .Grpc { code: .FailedPrecondition, message: "GetStream does not belong to this Client" }
+    }
+}
+
+/// Opens a server-streaming `/gribi.gRIBI/Get` RPC and returns a [[GetStream]] handle for
+/// incremental chunk retrieval.
+pub fn Client.get_stream(
+    mut c: Client,
+    req: GetRequest,
+    move options: grpc.CallOptions,
+) -> GetStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let wire: Vec<u8> = encode_get_request(req)
+    let rx: grpc.CallReceiver = grpc.Channel.server_stream(mut c.channel, RPC_GET, wire.view_of(), move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+    GetStream { client_id: c.client_id, rx, eof: false }
+}
+
+/// Receives the next [[GetResponse]] chunk from a server-streaming `/gribi.gRIBI/Get` call,
+/// or `.None` on clean EOF.
+pub fn GetStream.recv(
+    mut s: GetStream,
+    mut c: Client,
+) -> Option<GetResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    verify_get_owner(s, c)?
+    let next: Option<Vec<u8>> = grpc.Channel.recv(mut c.channel, s.rx) catch {
+        st => {
+            s.eof = true
+            fail map_grpc_err(st)
+        }
+    }
+    match next {
+        .None => {
+            s.eof = true
+            .None
+        },
+        .Some(raw) => .Some(decode_get_response(raw.view_of())?),
+    }
+}
+
+/// Consumes `s`, cancels the server stream if not yet at EOF, and releases the gRPC call slot on `c`.
+pub fn GetStream.close(
+    move s: GetStream,
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let GetStream { client_id, rx, eof } = move s
+    if client_id == c.client_id {
+        if !eof {
+            grpc.Channel.cancel(mut c.channel, rx)
+        }
+        grpc.Channel.release(mut c.channel, rx)
+    }
+}
+
+/// Invokes server-streaming `/gribi.gRIBI/Get` and collects up to `max_entries` streamed [[AftEntry]] records.
+///
+/// Fails with `Error.Grpc { code: .ResourceExhausted, .. }` (and cancels the stream) if the server
+/// sends more than `max_entries` records.
+pub fn Client.get_with_limit(
+    mut c: Client,
+    req: GetRequest,
+    move options: grpc.CallOptions,
+    max_entries: u64,
+) -> Vec<AftEntry>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let stream: GetStream = c.get_stream(req, move options)?
+    let out: Vec<AftEntry> = []
+    let loop_res: Result<(), Error> = try {
+        loop {
+            let next: Option<GetResponse> = stream.recv(mut c)?
+            let .Some(chunk) = next else { break }
+            if chunk.entries.len() > max_entries - out.len() {
+                fail .Grpc {
+                    code: .ResourceExhausted,
+                    message: "Get response exceeded max_entries limit",
+                }
+            }
+            for i in 0..chunk.entries.len() {
+                out.push(chunk.entries[i].clone())
+            }
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    GetStream.close(move stream, mut c)
+    match loop_res {
+        .Ok(_) => out,
+        .Err(e) => fail e,
+    }
+}
+
+/// Invokes server-streaming `/gribi.gRIBI/Get` and collects up to [[DEFAULT_MAX_GET_ENTRIES]] streamed
+/// [[AftEntry]] records.
+pub fn Client.get(
+    mut c: Client,
+    req: GetRequest,
+    move options: grpc.CallOptions,
+) -> Vec<AftEntry>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    c.get_with_limit(req, move options, DEFAULT_MAX_GET_ENTRIES)?
+}
+
+/// Invokes unary `/gribi.gRIBI/Flush`.
+pub fn Client.flush(
+    mut c: Client,
+    req: FlushRequest,
+    move options: grpc.CallOptions,
+) -> FlushResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { Error } {
+    let opts: grpc.CallOptions = attach_credentials(move options, c.credentials)?
+    let wire: Vec<u8> = encode_flush_request(req)
+    let reply: grpc.UnaryReply = grpc.Channel.unary(mut c.channel, RPC_FLUSH, wire.view_of(), move opts) catch {
+        st => fail map_grpc_err(st)
+    }
+    decode_flush_response(reply.payload.view_of())?
+}
+
+/// Connection configuration for [[open_client]] and [[Gribi.Live]].
+@derive(std.Eq, std.Show)
+pub struct LiveConfig {
+    pub host: str,
+    pub port: u16 = DEFAULT_PORT,
+    pub credentials: Option<Credentials> = .None,
+    /// When `true`, connects with TLS 1.3 using `ca_pem` (or system roots when `.None`).
+    pub use_tls: bool = false,
+    /// Optional PEM-encoded trust-anchor CA bundle for TLS verification.
+    pub ca_pem: Option<Vec<u8>> = .None,
+    pub timeout_ms: u64 = 15_000,
+    pub allow_private_ips: bool = false,
+}
+
+/// Zeroizes any embedded credentials in place.
+pub fn LiveConfig.wipe(mut config: LiveConfig) {
+    std.crypto.Wipe.wipe_in_place(mut config)
+}
+
+pub impl std.crypto.Wipe for LiveConfig {
+    fn wipe_in_place(mut x: LiveConfig) {
+        let old_creds: Option<Credentials> = std.mem.replace(mut x.credentials, .None)
+        if old_creds is .Some(c) {
+            let tmp: Credentials = c
+            std.crypto.Wipe.wipe_in_place(mut tmp)
+        }
+        let old_pem: Option<Vec<u8>> = std.mem.replace(mut x.ca_pem, .None)
+        if old_pem is .Some(pem) {
+            let tmp_p: Vec<u8> = pem
+            std.crypto.Wipe.wipe_in_place(mut tmp_p)
+        }
+    }
+
+    fn wipe_blank() -> LiveConfig {
+        LiveConfig { host: "" }
+    }
+
+    fn wipe_transfer(mut src: LiveConfig, mut dst: LiveConfig) {
+        std.crypto.Wipe.wipe_in_place(mut dst)
+        dst.host = src.host.clone()
+        dst.port = src.port
+        dst.use_tls = src.use_tls
+        dst.timeout_ms = src.timeout_ms
+        dst.allow_private_ips = src.allow_private_ips
+        dst.credentials = std.mem.replace(mut src.credentials, .None)
+        dst.ca_pem = std.mem.replace(mut src.ca_pem, .None)
+        src.host = ""
+    }
+}
+
+/// Opens a live gRPC [[Client]] from `config` using the caller's explicit `tls.Tls` capability.
+pub fn open_client(config: LiveConfig) -> Client
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { Error } {
+    let creds_copy: Option<Credentials> = config.credentials.clone()
+    let open_res: Result<grpc.Channel, Error> = try {
+        if config.timeout_ms == 0u64 {
+            fail .Grpc { code: .InvalidArgument, message: "timeout_ms must be greater than zero" }
+        }
+        if !config.use_tls && config.ca_pem is .Some(_) {
+            fail .Grpc { code: .InvalidArgument, message: "ca_pem requires use_tls: true" }
+        }
+        let cfg: grpc.ChannelConfig = if config.use_tls {
+            let roots: tls.TrustStore = match config.ca_pem {
+                .Some(pem) => {
+                    let store: tls.TrustStore = tls.TrustStore.from_pem(pem.view_of()) catch {
+                        e => fail .Grpc { code: .InvalidArgument, message: std.text.show(e) }
+                    }
+                    if store.len() == 0u64 {
+                        fail .Grpc {
+                            code: .InvalidArgument,
+                            message: "ca_pem contains no valid trust anchor certificates",
+                        }
+                    }
+                    store
+                },
+                .None => tls.TrustStore.system() catch {
+                    e => fail .Grpc { code: .Internal, message: std.text.show(e) }
+                },
+            }
+            grpc.ChannelConfig.tls(config.host, config.port, move roots) catch { st => fail map_grpc_err(st) }
+        } else {
+            grpc.ChannelConfig.cleartext(config.host, config.port) catch { st => fail map_grpc_err(st) }
+        }
+        let cfg2: grpc.ChannelConfig = if config.allow_private_ips { cfg.with_private_ips() } else { move cfg }
+        let cfg3: grpc.ChannelConfig = cfg2.with_connect_timeout_ms(config.timeout_ms).with_default_timeout_ms(config.timeout_ms)
+        let ch: grpc.Channel = grpc.Channel.open(move cfg3) catch { st => fail map_grpc_err(st) }
+        .Ok(move ch)
+    } catch { e => .Err(e) }
+    match open_res {
+        .Ok(ch) => {
+            let tag: u64 = std.perf.now_ns() | 1u64
+            Client { channel: ch, credentials: creds_copy, client_id: tag }
+        },
+        .Err(e) => {
+            if creds_copy is .Some(creds) {
+                let tmp: Credentials = creds
+                std.crypto.Wipe.wipe_in_place(mut tmp)
+            }
+            fail e
+        },
+    }
+}
+
+/// Mockable high-level gRIBI service for production wiring ([[Gribi.Live]]) and offline tests
+/// ([[Gribi.Mock]]).
+pub shareable service Gribi {
+    fn get(req: GetRequest) -> Vec<AftEntry> fails { Error }
+    fn flush(req: FlushRequest) -> FlushResponse fails { Error }
+}
+
+/// Live gRPC-backed layer for [[Gribi]].
+pub layer Gribi.Live(config: LiveConfig): Gribi
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    fn get(req: GetRequest) -> Vec<AftEntry> fails { Error } {
+        let client: Client = open_client(config)?
+        defer Client.close(move client)
+        client.get(req, grpc.CallOptions.default())?
+    }
+
+    fn flush(req: FlushRequest) -> FlushResponse fails { Error } {
+        let client: Client = open_client(config)?
+        defer Client.close(move client)
+        client.flush(req, grpc.CallOptions.default())?
+    }
+}
+
+/// Static fixture data backing [[Gribi.Mock]].
+pub struct MockTarget {
+    pub get_entries: Vec<AftEntry> = [],
+    pub flush_response: FlushResponse = FlushResponse { timestamp_ns: 0, result: .Ok },
+}
+
+/// Deterministic in-memory [[Gribi]] layer for offline tests.
+pub layer Gribi.Mock(target: MockTarget): Gribi {
+    fn get(_req: GetRequest) -> Vec<AftEntry> fails { Error } { target.get_entries.clone() }
+    fn flush(_req: FlushRequest) -> FlushResponse fails { Error } { target.flush_response }
+}

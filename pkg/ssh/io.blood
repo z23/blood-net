@@ -1,0 +1,1923 @@
+/// Live non-blocking TCP SSH-2 `Client` and `Server` using a persistent `std.sys.Poller` per
+/// connection, write-only `Interest.of(.Writable)` waits on backpressure, cumulative monotonic
+/// deadlines (`std.sys.Clock.now()`), `EINTR` retry, `broken` stream poisoning, `borrow_fd()`
+/// hooks, best-effort `DISCONNECT` on close, and volatile secret wiping.
+namespace net.ssh
+
+// ---------------------------------------------------------------------------
+// Cumulative Deadlines & Persistent Non-Blocking Socket Poller
+// ---------------------------------------------------------------------------
+
+priv fn deadline_from_ms(timeout_ms: u32) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), timeout_ms.to_u64() * 1_000_000u64)
+}
+
+priv fn remaining_ms_from_deadline(deadline_ns: u64) -> u32 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns { return 0u32 }
+    let rem_ns: u64 = deadline_ns - now
+    let ms: u64 = (rem_ns + 999_999u64) / 1_000_000u64
+    if ms > 0xffff_ffffu64 { 0xffff_ffffu32 } else { ms.to_u32() }
+}
+
+priv fn is_eintr(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum PollDirection {
+    Read,
+    Write,
+}
+
+priv linear struct SocketIo {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv direction: PollDirection,
+    priv broken: bool,
+}
+
+priv fn open_fd_poller(fd: std.os.BorrowedFd) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail .Io(e) }
+    let reg = try std.sys.Poll.register_fd(
+        mut poller,
+        fd,
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg is .Err(e) {
+        close_poller_quiet(mut poller)
+        fail .Io(e)
+    }
+    poller
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn wait_poller_deadline(
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns { return false }
+        let rem_ns: u64 = deadline_ns - now
+        events.clear()
+        let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))
+        match wait_res {
+            .Ok(ready) => {
+                if ready > 0u64 { return true }
+                if !poller.was_interrupted() { return false }
+            },
+            .Err(e) => {
+                if is_eintr(e) { continue }
+                fail .Io(e)
+            },
+        }
+    }
+}
+
+priv fn SocketIo.from_fd(move fd: std.os.Fd) -> SocketIo needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(fd.borrow()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    SocketIo {
+        fd: move fd,
+        poller,
+        direction: .Read,
+        broken: false,
+    }
+}
+
+priv fn SocketIo.connect(
+    addr: std.sys.SocketAddr,
+    timeout_ms: u32,
+) -> SocketIo needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let secs: i64 = timeout_ms.to_i64() / 1000i64
+    let nsec: i64 = (timeout_ms.to_i64() % 1000i64) * 1_000_000i64
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: secs, nsec })) catch {
+        e => fail .Io(e)
+    }
+    SocketIo.from_fd(move fd)?
+}
+
+priv fn SocketIo.borrow_fd(io: SocketIo) -> std.os.BorrowedFd from { io } {
+    io.fd.borrow()
+}
+
+priv fn SocketIo.set_direction(
+    mut io: SocketIo,
+    dir: PollDirection,
+) needs { std.sys.Poll } fails { Error } {
+    if io.direction == dir { return }
+    let interest: std.sys.Interest = match dir {
+        .Read => std.sys.Interest.of(.Readable),
+        .Write => std.sys.Interest.of(.Writable),
+    }
+    std.sys.Poll.modify_fd(mut io.poller, io.fd.borrow(), std.sys.Token { raw: 1u64 }, interest) catch {
+        e => fail .Io(e)
+    }
+    io.direction = dir
+}
+
+priv fn SocketIo.restore_readable_quiet(mut io: SocketIo) needs { std.sys.Poll } {
+    if io.direction == .Read { return }
+    match try std.sys.Poll.modify_fd(
+        mut io.poller,
+        io.fd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    ) {
+        .Ok(_) => { io.direction = .Read },
+        .Err(_) => (),
+    }
+}
+
+/// Sends all bytes of `data` before cumulative `deadline_ns`, waiting with write-only
+/// `Interest.of(.Writable)` on backpressure and restoring `.Readable` on exit.
+/// Poisons `io.broken = true` on timeout, EOF, or I/O error.
+priv fn SocketIo.send_all_deadline(
+    mut io: SocketIo,
+    data: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if io.broken { fail .ConnectionBroken }
+    let off: u64 = 0u64
+    let res: Result<(), Error> = try {
+        while off < data.len() {
+            if std.sys.Clock.now() >= deadline_ns { fail .Timeout }
+            match try std.sys.Net.send_vectored2(io.fd, data[off..data.len()], b"") {
+                .Ok(0u64) => fail .ConnectionClosed,
+                .Ok(n) => { off += n },
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                    io.set_direction(.Write)?
+                    if !wait_poller_deadline(mut io.poller, deadline_ns)? { fail .Timeout }
+                },
+                .Err(e) => {
+                    if is_eintr(e) { continue }
+                    fail .Io(e)
+                },
+            }
+        }
+    }
+    io.restore_readable_quiet()
+    match res {
+        .Ok(()) => (),
+        .Err(e) => {
+            io.broken = true
+            fail e
+        },
+    }
+}
+
+/// Reads at least 1 byte (up to `max_bytes`) into `out` before cumulative `deadline_ns`,
+/// returning `0` on clean peer EOF. Keeps `io.broken == false` on clean read timeout since
+/// the TCP byte stream, `rx_buf`, and AEAD state remain intact; poisons `io.broken = true`
+/// on hard I/O errors.
+priv fn SocketIo.recv_some_deadline(
+    mut io: SocketIo,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if io.broken { fail .ConnectionBroken }
+    io.set_direction(.Read)?
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            fail .Timeout
+        }
+        match try std.sys.Net.recv_upto(io.fd, mut out, max_bytes) {
+            .Ok(n) => return n,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let ready_res = try wait_poller_deadline(mut io.poller, deadline_ns)
+                match ready_res {
+                    .Ok(true) => (),
+                    .Ok(false) => {
+                        fail .Timeout
+                    },
+                    .Err(e) => {
+                        io.broken = true
+                        fail e.clone()
+                    },
+                }
+            },
+            .Err(e) => {
+                if is_eintr(e) { continue }
+                io.broken = true
+                fail .Io(e)
+            },
+        }
+    }
+}
+
+priv fn SocketIo.close(move io: SocketIo) needs { std.sys.Net, std.sys.Poll } {
+    let SocketIo { fd, poller, .. } = move io
+    match try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ---------------------------------------------------------------------------
+// Shared Transport + Socket Pump Helpers
+// ---------------------------------------------------------------------------
+
+priv fn flush_transport_deadline(
+    mut io: SocketIo,
+    mut transport: Transport,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !transport.has_outbound() { return }
+    let out: Vec<u8> = transport.take_outbound()
+    let res = try io.send_all_deadline(out.view_of(), deadline_ns)
+    wipe_vec(mut out)
+    res?
+}
+
+priv fn pump_transport_once_deadline(
+    mut io: SocketIo,
+    mut transport: Transport,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    flush_transport_deadline(mut io, mut transport, deadline_ns)?
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let n: u64 = io.recv_some_deadline(mut tmp, 16_384u64, deadline_ns)?
+    if n == 0u64 { return false }
+    let feed_res = try transport.feed_bytes(tmp.view_of())
+    wipe_bytes(mut tmp)
+    if feed_res is .Err(e) {
+        io.broken = true
+        fail e
+    }
+    flush_transport_deadline(mut io, mut transport, deadline_ns)?
+    true
+}
+
+priv fn drive_kex_to_established(
+    mut io: SocketIo,
+    mut transport: Transport,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    flush_transport_deadline(mut io, mut transport, deadline_ns)?
+    while !transport.is_established() {
+        if !pump_transport_once_deadline(mut io, mut transport, deadline_ns)? {
+            io.broken = true
+            fail .ConnectionClosed
+        }
+    }
+}
+
+priv fn ensure_established_for_send_deadline(
+    mut io: SocketIo,
+    mut transport: Transport,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if transport.is_rekeying() {
+        drive_kex_to_established(mut io, mut transport, deadline_ns)?
+    } else if transport.needs_rekey() {
+        transport.initiate_rekey()?
+        drive_kex_to_established(mut io, mut transport, deadline_ns)?
+    }
+}
+
+priv fn send_transport_packet_deadline(
+    mut io: SocketIo,
+    mut transport: Transport,
+    payload: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    ensure_established_for_send_deadline(mut io, mut transport, deadline_ns)?
+    transport.send_packet(payload)?
+    flush_transport_deadline(mut io, mut transport, deadline_ns)?
+}
+
+priv fn server_send_packet_deadline(
+    mut io: SocketIo,
+    mut transport: Transport,
+    payload: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    send_transport_packet_deadline(mut io, mut transport, payload, deadline_ns)?
+}
+
+priv fn server_send_disconnect_deadline(
+    mut io: SocketIo,
+    mut transport: Transport,
+    reason: DisconnectReason,
+    description: str,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match try transport.send_disconnect(reason, description) {
+        .Ok(()) => {
+            match try flush_transport_deadline(mut io, mut transport, deadline_ns) {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn recv_transport_packet_deadline(
+    mut io: SocketIo,
+    mut transport: Transport,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    loop {
+        if transport.pop_inbound_packet() is .Some(pkt) {
+            return pkt
+        }
+        if transport.take_deferred_disconnect() is .Some((reason, description)) {
+            io.broken = true
+            fail .Disconnected { reason, description }
+        }
+        if !pump_transport_once_deadline(mut io, mut transport, deadline_ns)? {
+            io.broken = true
+            fail .ConnectionClosed
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live SSH-2 Client
+// ---------------------------------------------------------------------------
+
+/// Configuration for a live TCP SSH-2 [[Client]].
+/// Defaults to fail-closed [[HostKeyVerifier.RejectAll]].
+pub struct ClientConfig {
+    pub software_version: str = DEFAULT_SOFTWARE_VERSION,
+    pub kex_algorithms: Vec<KexAlg> = [.Curve25519Sha256, .Curve25519Libssh],
+    pub host_key_algorithms: Vec<HostKeyAlg> = [
+        .SshEd25519,
+        .EcdsaSha2Nistp256,
+        .RsaSha2_256,
+        .RsaSha2_512,
+    ],
+    pub ciphers: Vec<CipherAlg> = [.ChaCha20Poly1305, .Aes256Gcm],
+    pub strict_kex: StrictKexMode = .Enabled,
+    pub ext_info: ExtInfoMode = .Enabled,
+    pub max_packet_len: u32 = DEFAULT_MAX_PACKET_LEN,
+    pub rekey_packet_limit: u64 = DEFAULT_REKEY_PACKET_LIMIT,
+    pub max_channels: u64 = DEFAULT_MAX_CHANNELS,
+    pub initial_window_size: u32 = DEFAULT_INITIAL_WINDOW,
+    pub max_channel_packet_size: u32 = DEFAULT_CHANNEL_MAX_PACKET,
+    pub timeout_ms: u32 = DEFAULT_TIMEOUT_MS,
+    /// Fail-closed by default: must be configured with a pinned key, fingerprint, or `known_hosts`.
+    pub host_key_verifier: HostKeyVerifier = .RejectAll,
+}
+
+/// Output captured by [[Client.exec]].
+@derive(std.Eq, std.Show)
+pub struct ExecResult {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_status: Option<u32>,
+    pub exit_signal: Option<ExitSignalInfo>,
+}
+
+/// Live authenticated SSH-2 TCP client supporting multiplexed channels, mid-session rekey,
+/// `exec`, interactive `shell` + PTY, arbitrary `subsystem` (e.g. `"netconf"`), and SFTP v3.
+pub linear struct Client {
+    priv io: SocketIo,
+    priv transport: Transport,
+    priv channels: ChannelTable,
+    priv timeout_ms: u32,
+    priv auth_banner: Option<str>,
+    priv pending_global_reply: Option<bool>,
+}
+
+/// Connects and authenticates an SSH-2 [[Client]] using default configuration and an explicit
+/// fail-closed [[HostKeyVerifier]].
+pub fn Client.connect(
+    addr: std.sys.SocketAddr,
+    move auth: ClientAuth,
+    host_key_verifier: HostKeyVerifier,
+) -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let config: ClientConfig = ClientConfig { host_key_verifier: host_key_verifier.clone() }
+    Client.connect_with_config(addr, move config, move auth)?
+}
+
+/// Connects and authenticates an SSH-2 [[Client]] with custom [[ClientConfig]].
+/// Always wipes `auth` secrets before returning (on both success and failure).
+pub fn Client.connect_with_config(
+    addr: std.sys.SocketAddr,
+    move config: ClientConfig,
+    move auth: ClientAuth,
+) -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(config.timeout_ms)
+    let timeout_ms: u32 = config.timeout_ms
+    let max_channels: u64 = config.max_channels
+    let initial_win: u32 = config.initial_window_size
+    let max_ch_pkt: u32 = config.max_channel_packet_size
+
+    let t_cfg: TransportConfig = TransportConfig {
+        role: .Client,
+        software_version: config.software_version,
+        kex_algorithms: move config.kex_algorithms,
+        host_key_algorithms: move config.host_key_algorithms,
+        ciphers: move config.ciphers,
+        strict_kex: config.strict_kex,
+        ext_info: config.ext_info,
+        max_packet_len: config.max_packet_len,
+        rekey_packet_limit: config.rekey_packet_limit,
+        host_key_verifier: move config.host_key_verifier,
+        server_host_key: .None,
+    }
+    let transport: Transport = match try Transport.new(move t_cfg) {
+        .Ok(t) => move t,
+        .Err(e) => {
+            auth.wipe()
+            fail e.clone()
+        },
+    }
+
+    let io: SocketIo = match try SocketIo.connect(addr, remaining_ms_from_deadline(deadline_ns)) {
+        .Ok(sio) => move sio,
+        .Err(e) => {
+            transport.wipe()
+            auth.wipe()
+            fail e.clone()
+        },
+    }
+
+    let auth_banner: Option<str> = .None
+    let hs_res: Result<(), Error> = try {
+        drive_kex_to_established(mut io, mut transport, deadline_ns)?
+        run_client_userauth(mut io, mut transport, auth, deadline_ns, mut auth_banner)?
+    }
+    auth.wipe()
+    if hs_res is .Err(e) {
+        transport.wipe()
+        io.close()
+        fail e
+    }
+    Client {
+        io: move io,
+        transport: move transport,
+        channels: ChannelTable.new(max_channels, initial_win, max_ch_pkt),
+        timeout_ms,
+        auth_banner,
+        pending_global_reply: .None,
+    }
+}
+
+priv fn run_client_userauth(
+    mut io: SocketIo,
+    mut transport: Transport,
+    auth: ClientAuth,
+    deadline_ns: u64,
+    mut auth_banner: Option<str>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let svc_req: Vec<u8> = encode_service_request(SERVICE_USERAUTH)
+    send_transport_packet_deadline(mut io, mut transport, svc_req.view_of(), deadline_ns)?
+
+    let svc_pkt: Vec<u8> = recv_transport_packet_deadline(mut io, mut transport, deadline_ns)?
+    let accepted_svc: str = decode_service_accept(svc_pkt.view_of())?
+    if accepted_svc != SERVICE_USERAUTH {
+        fail .ServiceRejected { service: SERVICE_USERAUTH }
+    }
+
+    let .Some(session_id) = transport.session_id() else {
+        fail .CryptoError { detail: "missing SSH session_id after KEX" }
+    }
+    if auth.steps.is_empty() {
+        fail .AuthenticationFailed { methods: [], partial_success: false }
+    }
+
+    for step_idx in 0..auth.steps.len() {
+        let succeeded: bool = match auth.steps[step_idx] {
+            .None => {
+                let req_raw: Vec<u8> = encode_userauth_request(UserAuthRequest {
+                    username: auth.username.clone(),
+                    service: SERVICE_CONNECTION,
+                    method: .None,
+                })
+                send_transport_packet_deadline(mut io, mut transport, req_raw.view_of(), deadline_ns)?
+                await_userauth_outcome(mut io, mut transport, deadline_ns, mut auth_banner, step_idx + 1u64 < auth.steps.len())?
+            },
+            .Password(pw) => {
+                let pw_req: UserAuthRequest = UserAuthRequest {
+                    username: auth.username.clone(),
+                    service: SERVICE_CONNECTION,
+                    method: .Password { password: pw.clone() },
+                }
+                let req_raw: Vec<u8> = encode_userauth_request(pw_req)
+                pw_req.wipe()
+                let send_res = try send_transport_packet_deadline(
+                    mut io,
+                    mut transport,
+                    req_raw.view_of(),
+                    deadline_ns,
+                )
+                wipe_vec(mut req_raw)
+                send_res?
+                await_userauth_outcome(mut io, mut transport, deadline_ns, mut auth_banner, step_idx + 1u64 < auth.steps.len())?
+            },
+            .PublicKey(pk) => {
+                let pub_key: PublicKey = pk.public_key()?
+                let alg_name: str = pk.algorithm().wire_name()
+                let pk_blob: Vec<u8> = pub_key.encode_blob()
+                // RFC 4252 §7 step 1: query whether server accepts this key.
+                let query_raw: Vec<u8> = encode_userauth_request(UserAuthRequest {
+                    username: auth.username.clone(),
+                    service: SERVICE_CONNECTION,
+                    method: .PublicKeyQuery {
+                        algorithm: alg_name.clone(),
+                        public_key_blob: pk_blob.clone(),
+                    },
+                })
+                send_transport_packet_deadline(mut io, mut transport, query_raw.view_of(), deadline_ns)?
+
+                let query_resp: Vec<u8> = loop {
+                    let p: Vec<u8> = recv_transport_packet_deadline(mut io, mut transport, deadline_ns)?
+                    if !p.is_empty() && p[0] == MSG_USERAUTH_BANNER {
+                        let b: UserAuthBanner = decode_userauth_banner(p.view_of())?
+                        auth_banner = .Some(b.message)
+                        continue
+                    }
+                    break move p
+                }
+                if query_resp.is_empty() { fail .Malformed { detail: "empty userauth response" } }
+                if query_resp[0] == MSG_USERAUTH_FAILURE {
+                    let f: UserAuthFailure = decode_userauth_failure(query_resp.view_of())?
+                    fail .AuthenticationFailed { methods: move f.methods, partial_success: f.partial_success }
+                }
+                let pk_ok: UserAuthPkOk = decode_userauth_pk_ok(query_resp.view_of())?
+                if pk_ok.algorithm != alg_name || !std.bytes.eq(pk_ok.public_key_blob.view_of(), pk_blob.view_of()) {
+                    fail .Malformed { detail: "SSH_MSG_USERAUTH_PK_OK key mismatch" }
+                }
+
+                // RFC 4252 §7 step 2: send signed publickey request.
+                let signed_req: UserAuthRequest = build_signed_publickey_request(
+                    session_id,
+                    auth.username,
+                    pk,
+                )?
+                let signed_raw: Vec<u8> = encode_userauth_request(signed_req)
+                send_transport_packet_deadline(mut io, mut transport, signed_raw.view_of(), deadline_ns)?
+                await_userauth_outcome(mut io, mut transport, deadline_ns, mut auth_banner, step_idx + 1u64 < auth.steps.len())?
+            },
+            .KeyboardInteractive { submethods, responses } => {
+                let req_raw: Vec<u8> = encode_userauth_request(UserAuthRequest {
+                    username: auth.username.clone(),
+                    service: SERVICE_CONNECTION,
+                    method: .KeyboardInteractive { language_tag: "", submethods: submethods.clone() },
+                })
+                send_transport_packet_deadline(mut io, mut transport, req_raw.view_of(), deadline_ns)?
+                let resp_cursor: u64 = 0u64
+                let kbi_rounds: u32 = 0u32
+                loop {
+                    let p: Vec<u8> = recv_transport_packet_deadline(mut io, mut transport, deadline_ns)?
+                    if p.is_empty() { fail .Malformed { detail: "empty userauth response" } }
+                    if p[0] == MSG_USERAUTH_BANNER {
+                        let b: UserAuthBanner = decode_userauth_banner(p.view_of())?
+                        auth_banner = .Some(b.message)
+                        continue
+                    }
+                    if p[0] == MSG_USERAUTH_INFO_REQUEST {
+                        if kbi_rounds >= MAX_KBI_ROUNDS {
+                            fail .Malformed { detail: "too many keyboard-interactive INFO_REQUEST rounds" }
+                        }
+                        kbi_rounds += 1u32
+                        let info_req: UserAuthInfoRequest = decode_userauth_info_request(p.view_of())?
+                        let remaining_resps: u64 = responses.len() - resp_cursor
+                        if info_req.prompts.len() > remaining_resps {
+                            fail .AuthenticationFailed {
+                                methods: ["keyboard-interactive"],
+                                partial_success: false,
+                            }
+                        }
+                        let reply_items: Vec<Vec<u8>> = []
+                        for _ in 0..info_req.prompts.len() {
+                            reply_items.push(responses[resp_cursor].clone())
+                            resp_cursor += 1u64
+                        }
+                        let resp_obj: UserAuthInfoResponse = UserAuthInfoResponse { responses: move reply_items }
+                        let resp_raw: Vec<u8> = encode_userauth_info_response(resp_obj)
+                        resp_obj.wipe()
+                        let send_res = try send_transport_packet_deadline(
+                            mut io,
+                            mut transport,
+                            resp_raw.view_of(),
+                            deadline_ns,
+                        )
+                        wipe_vec(mut resp_raw)
+                        send_res?
+                        continue
+                    }
+                    if p[0] == MSG_USERAUTH_SUCCESS {
+                        if p.len() != 1u64 { fail .Malformed { detail: "invalid USERAUTH_SUCCESS" } }
+                        break true
+                    }
+                    if p[0] == MSG_USERAUTH_FAILURE {
+                        let f: UserAuthFailure = decode_userauth_failure(p.view_of())?
+                        if f.partial_success && step_idx + 1u64 < auth.steps.len() {
+                            break false
+                        }
+                        fail .AuthenticationFailed { methods: move f.methods, partial_success: f.partial_success }
+                    }
+                    fail .UnexpectedMessage { msg_type: p[0], expected: "SSH_MSG_USERAUTH_*" }
+                }
+            },
+        }
+        if succeeded { return }
+    }
+    fail .AuthenticationFailed { methods: [], partial_success: true }
+}
+
+priv fn await_userauth_outcome(
+    mut io: SocketIo,
+    mut transport: Transport,
+    deadline_ns: u64,
+    mut auth_banner: Option<str>,
+    allow_partial: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    loop {
+        let p: Vec<u8> = recv_transport_packet_deadline(mut io, mut transport, deadline_ns)?
+        if p.is_empty() { fail .Malformed { detail: "empty userauth response" } }
+        if p[0] == MSG_USERAUTH_BANNER {
+            let b: UserAuthBanner = decode_userauth_banner(p.view_of())?
+            auth_banner = .Some(b.message)
+            continue
+        }
+        if p[0] == MSG_USERAUTH_SUCCESS {
+            if p.len() != 1u64 { fail .Malformed { detail: "SSH_MSG_USERAUTH_SUCCESS must be 1 byte" } }
+            return true
+        }
+        if p[0] == MSG_USERAUTH_FAILURE {
+            let f: UserAuthFailure = decode_userauth_failure(p.view_of())?
+            if f.partial_success && allow_partial { return false }
+            fail .AuthenticationFailed { methods: move f.methods, partial_success: f.partial_success }
+        }
+        fail .UnexpectedMessage { msg_type: p[0], expected: "SSH_MSG_USERAUTH_SUCCESS/FAILURE" }
+    }
+}
+
+pub fn Client.borrow_fd(c: Client) -> std.os.BorrowedFd from { c } {
+    c.io.borrow_fd()
+}
+
+pub fn Client.is_broken(c: Client) -> bool { c.io.broken }
+pub fn Client.timeout_ms(c: Client) -> u32 { c.timeout_ms }
+pub fn Client.auth_banner(c: Client) -> Option<str> { c.auth_banner.clone() }
+pub fn Client.server_host_key(c: Client) -> Option<PublicKey> { c.transport.server_host_key() }
+pub fn Client.negotiated(c: Client) -> Option<NegotiatedAlgorithms> { c.transport.negotiated() }
+pub fn Client.peer_ext_info(c: Client) -> Option<ExtInfo> { c.transport.peer_ext_info() }
+
+pub fn Client.session_id(c: Client) -> [u8; 32] fails { Error } {
+    let .Some(sid) = c.transport.session_id() else {
+        fail .CryptoError { detail: "session_id not established" }
+    }
+    sid
+}
+
+priv fn client_send_packet_deadline(
+    mut c: Client,
+    payload: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    send_transport_packet_deadline(mut c.io, mut c.transport, payload, deadline_ns)?
+}
+
+priv fn client_rekey_deadline(
+    mut c: Client,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !c.transport.is_rekeying() {
+        c.transport.initiate_rekey()?
+    }
+    drive_kex_to_established(mut c.io, mut c.transport, deadline_ns)?
+}
+
+/// Performs an explicit mid-session key re-exchange (`KEXINIT` + `KEX_ECDH` + `NEWKEYS`),
+/// rotating both AEAD ciphers while preserving `session_id` and all open channels.
+pub fn Client.rekey(
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    client_rekey_deadline(mut c, deadline_ns)?
+}
+
+priv fn client_dispatch_packet_deadline(
+    mut c: Client,
+    payload: Vec<u8>,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if payload.is_empty() { fail .Malformed { detail: "empty SSH connection payload" } }
+    let msg_type: u8 = payload[0]
+    match msg_type {
+        80u8 => {
+            let req: GlobalRequest = decode_global_request(payload.view_of())?
+            if req.want_reply {
+                let fail_pkt: Vec<u8> = encode_request_failure()
+                client_send_packet_deadline(mut c, fail_pkt.view_of(), deadline_ns)?
+            }
+        },
+        81u8 => { c.pending_global_reply = .Some(true) },
+        82u8 => { c.pending_global_reply = .Some(false) },
+        90u8 => {
+            let open_msg: ChannelOpen = decode_channel_open(payload.view_of())?
+            let rej: Vec<u8> = encode_channel_open_failure(ChannelOpenFailure {
+                recipient_channel: open_msg.sender_channel,
+                reason: .AdministrativelyProhibited,
+                description: "client does not accept inbound channel opens",
+                language_tag: "",
+            })
+            client_send_packet_deadline(mut c, rej.view_of(), deadline_ns)?
+        },
+        91u8 => {
+            let conf: ChannelOpenConfirmation = decode_channel_open_confirmation(payload.view_of())?
+            c.channels.confirm_open(conf)?
+        },
+        92u8 => {
+            let f: ChannelOpenFailure = decode_channel_open_failure(payload.view_of())?
+            c.channels.fail_open(f.recipient_channel, f.reason, f.description)?
+        },
+        93u8 => {
+            let (ch_id, add): (u32, u32) = decode_channel_window_adjust(payload.view_of())?
+            c.channels.apply_window_adjust(ch_id, add)?
+        },
+        94u8 => {
+            let max_pkt: u64 = c.channels.inbound_max_packet_for_payload(payload.view_of())
+            let (ch_id, data): (u32, Vec<u8>) = decode_channel_data(payload.view_of(), max_pkt)?
+            c.channels.record_inbound_data(ch_id, .Stdout, data.view_of())?
+        },
+        95u8 => {
+            let max_pkt: u64 = c.channels.inbound_max_packet_for_payload(payload.view_of())
+            let (ch_id, data_type, data): (u32, u32, Vec<u8>) =
+                decode_channel_extended_data(payload.view_of(), max_pkt)?
+            if data_type == EXTENDED_DATA_STDERR {
+                c.channels.record_inbound_data(ch_id, .Stderr, data.view_of())?
+            } else {
+                // Consume local window and discard unknown extended data types per RFC 4254 §5.2.
+                if c.channels.record_and_discard_inbound(ch_id, data.len())? is .Some((remote_id, delta)) {
+                    let wa: Vec<u8> = encode_channel_window_adjust(remote_id, delta)
+                    client_send_packet_deadline(mut c, wa.view_of(), deadline_ns)?
+                }
+            }
+        },
+        96u8 => {
+            let ch_id: u32 = decode_channel_simple(payload.view_of(), MSG_CHANNEL_EOF)?
+            c.channels.mark_eof_received(ch_id)?
+        },
+        97u8 => {
+            let ch_id: u32 = decode_channel_simple(payload.view_of(), MSG_CHANNEL_CLOSE)?
+            if c.channels.mark_close_received(ch_id)? is .Some(remote_id) {
+                let close_pkt: Vec<u8> = encode_channel_simple(MSG_CHANNEL_CLOSE, remote_id)
+                c.channels.mark_close_sent(ch_id)?
+                client_send_packet_deadline(mut c, close_pkt.view_of(), deadline_ns)?
+            }
+            c.channels.evict_if_app_closed(ch_id)
+        },
+        98u8 => {
+            let req: ChannelRequest = decode_channel_request(payload.view_of())?
+            let ch_id: u32 = req.recipient_channel
+            let remote_id: u32 = c.channels.require_open_for_inbound(ch_id)?
+            let accepted: bool = match req.request {
+                .ExitStatus { status } => {
+                    c.channels.record_exit_status(ch_id, status)?
+                    true
+                },
+                .ExitSignal(info) => {
+                    c.channels.record_exit_signal(ch_id, move info)?
+                    true
+                },
+                _ => false,
+            }
+            if req.want_reply && !c.channels.is_close_sent(ch_id) {
+                let reply_type: u8 = if accepted { MSG_CHANNEL_SUCCESS } else { MSG_CHANNEL_FAILURE }
+                let reply_pkt: Vec<u8> = encode_channel_simple(reply_type, remote_id)
+                client_send_packet_deadline(mut c, reply_pkt.view_of(), deadline_ns)?
+            }
+        },
+        99u8 => {
+            let ch_id: u32 = decode_channel_simple(payload.view_of(), MSG_CHANNEL_SUCCESS)?
+            c.channels.record_request_reply(ch_id, true)?
+        },
+        100u8 => {
+            let ch_id: u32 = decode_channel_simple(payload.view_of(), MSG_CHANNEL_FAILURE)?
+            c.channels.record_request_reply(ch_id, false)?
+        },
+        _ => (),
+    }
+}
+
+priv fn client_pump_one_deadline(
+    mut c: Client,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let pkt: Vec<u8> = recv_transport_packet_deadline(mut c.io, mut c.transport, deadline_ns)?
+    client_dispatch_packet_deadline(mut c, pkt, deadline_ns)?
+}
+
+/// Sends an OpenSSH `keepalive@openssh.com` global request and awaits the peer's response.
+pub fn Client.send_keepalive(
+    mut c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    c.pending_global_reply = .None
+    let pkt: Vec<u8> = encode_global_request(GlobalRequest {
+        request_name: GLOBAL_KEEPALIVE,
+        want_reply: true,
+        data: [],
+    })
+    client_send_packet_deadline(mut c, pkt.view_of(), deadline_ns)?
+    while c.pending_global_reply.is_none() {
+        client_pump_one_deadline(mut c, deadline_ns)?
+    }
+    c.pending_global_reply = .None
+}
+
+/// Opens a new `"session"` channel (`SSH_MSG_CHANNEL_OPEN`).
+pub fn Client.open_session(
+    mut c: Client,
+) -> Channel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.open_channel_kind(.Session)?
+}
+
+/// Opens a new `direct-tcpip` forwarding channel (`SSH_MSG_CHANNEL_OPEN`).
+pub fn Client.open_direct_tcpip(
+    mut c: Client,
+    target: DirectTcpIpTarget,
+) -> Channel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.open_channel_kind(.DirectTcpIp(target.clone()))?
+}
+
+priv fn Client.open_channel_kind(
+    mut c: Client,
+    kind: ChannelOpenKind,
+) -> Channel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    let local_id: u32 = c.channels.allocate_local()?
+    let open_pkt: Vec<u8> = encode_channel_open(ChannelOpen {
+        kind: kind.clone(),
+        sender_channel: local_id,
+        initial_window_size: c.channels.default_window(),
+        maximum_packet_size: c.channels.default_max_packet(),
+    })
+    client_send_packet_deadline(mut c, open_pkt.view_of(), deadline_ns)?
+    loop {
+        let .Some(idx) = c.channels.find_index(local_id) else {
+            fail .UnknownChannel { id: local_id }
+        }
+        if c.channels.entries[idx].lifecycle == .Open {
+            return Channel { id: local_id }
+        }
+        if c.channels.entries[idx].lifecycle == .Closed {
+            let info: Option<ChannelOpenFailureInfo> = c.channels.take_open_failure(local_id)
+            c.channels.remove_by_id(local_id)
+            match info {
+                .Some(f) => fail .ChannelOpenFailed { reason: f.reason, description: f.description },
+                .None => fail .ChannelOpenFailed {
+                    reason: .ConnectFailed,
+                    description: "channel closed before confirmation",
+                },
+            }
+        }
+        client_pump_one_deadline(mut c, deadline_ns)?
+    }
+}
+
+/// Sends a [[ChannelRequestKind]] on `ch`, optionally waiting for `CHANNEL_SUCCESS`/`FAILURE`.
+pub fn Client.channel_request(
+    mut c: Client,
+    ch: Channel,
+    request: ChannelRequestKind,
+    want_reply: WantReply,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    let remote_id: u32 = c.channels.require_open_for_outbound(ch.id)?
+    let _stale_reply: Option<bool> = c.channels.take_request_reply(ch.id)?
+    let req_label: str = match request {
+        .Exec { .. } => "exec",
+        .Shell => "shell",
+        .PtyReq(_) => "pty-req",
+        .Env(_) => "env",
+        .WindowChange(_) => "window-change",
+        .Subsystem { name } => name.clone(),
+        .ExitStatus { .. } => "exit-status",
+        .ExitSignal(_) => "exit-signal",
+        .Signal { .. } => "signal",
+        .Unknown { request_type, .. } => request_type.clone(),
+    }
+    let pkt: Vec<u8> = encode_channel_request(ChannelRequest {
+        recipient_channel: remote_id,
+        want_reply: want_reply.as_bool(),
+        request: request.clone(),
+    })
+    client_send_packet_deadline(mut c, pkt.view_of(), deadline_ns)?
+    if want_reply == .Yes {
+        loop {
+            if c.channels.take_request_reply(ch.id)? is .Some(ok) {
+                if !ok { fail .ChannelRequestFailed { request: req_label } }
+                return
+            }
+            if c.channels.is_close_received(ch.id)? {
+                fail .ChannelClosed { id: ch.id }
+            }
+            client_pump_one_deadline(mut c, deadline_ns)?
+        }
+    }
+}
+
+/// Opens a `"session"` channel and starts the named SSH subsystem (e.g. `"netconf"`, `"sftp"`).
+pub fn Client.open_subsystem(
+    mut c: Client,
+    name: str,
+) -> Channel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ch: Channel = c.open_session()?
+    let req_res = try c.channel_request(ch, .Subsystem { name: name.clone() }, .Yes)
+    if req_res is .Err(e) {
+        match try c.channel_close(ch) {
+            .Ok(()) => (),
+            .Err(_) => (),
+        }
+        fail e
+    }
+    ch
+}
+
+/// Opens a `"session"` channel, optionally requests a PTY (`pty-req`), and starts `"shell"`.
+pub fn Client.open_shell(
+    mut c: Client,
+    pty: Option<PtyRequest>,
+) -> Channel needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ch: Channel = c.open_session()?
+    let init_res: Result<(), Error> = try {
+        if pty is .Some(p) {
+            c.channel_request(ch, .PtyReq(p.clone()), .Yes)?
+        }
+        c.channel_request(ch, .Shell, .Yes)?
+    }
+    if init_res is .Err(e) {
+        match try c.channel_close(ch) {
+            .Ok(()) => (),
+            .Err(_) => (),
+        }
+        fail e
+    }
+    ch
+}
+
+/// Opens the `"sftp"` subsystem channel and completes SFTP v3 `SSH_FXP_INIT` / `SSH_FXP_VERSION`.
+pub fn Client.open_sftp(
+    mut c: Client,
+) -> SftpClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ch: Channel = c.open_subsystem("sftp")?
+    match try SftpClient.init_on_channel(mut c, ch) {
+        .Ok(sftp) => sftp,
+        .Err(e) => {
+            match try c.channel_close(ch) {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+            fail e.clone()
+        },
+    }
+}
+
+/// Sends an RFC 4254 §6.7 `window-change` request on `ch`.
+pub fn Client.channel_window_change(
+    mut c: Client,
+    ch: Channel,
+    change: WindowChange,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.channel_request(ch, .WindowChange(change), .No)?
+}
+
+/// Writes all bytes of `data` to `ch`, respecting remote window flow control and `max_packet_size`.
+pub fn Client.channel_write(
+    mut c: Client,
+    ch: Channel,
+    data: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    let off: u64 = 0u64
+    while off < data.len() {
+        let (remote_id, chunk): (u32, u64) = c.channels.reserve_send_chunk(ch.id, data.len() - off)?
+        if chunk == 0u64 {
+            client_pump_one_deadline(mut c, deadline_ns)?
+            continue
+        }
+        let pkt: Vec<u8> = encode_channel_data(remote_id, data[off..off + chunk])
+        client_send_packet_deadline(mut c, pkt.view_of(), deadline_ns)?
+        off += chunk
+    }
+}
+
+/// Reads up to `max_bytes` from `ch`'s stdout stream, automatically emitting `WINDOW_ADJUST`.
+/// Returns an empty `Vec<u8>` once EOF/close has been reached and all buffered bytes are drained.
+pub fn Client.channel_read(
+    mut c: Client,
+    ch: Channel,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.channel_read_stream_timeout(ch, .Stdout, max_bytes, c.timeout_ms)?
+}
+
+/// Reads up to `max_bytes` from `ch`'s stdout stream with an explicit timeout in milliseconds.
+pub fn Client.channel_read_with_timeout(
+    mut c: Client,
+    ch: Channel,
+    max_bytes: u64,
+    timeout_ms: u32,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.channel_read_stream_timeout(ch, .Stdout, max_bytes, timeout_ms)?
+}
+
+/// Reads up to `max_bytes` from `ch`'s stderr (`EXTENDED_DATA_STDERR`) stream.
+pub fn Client.channel_read_stderr(
+    mut c: Client,
+    ch: Channel,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    c.channel_read_stream_timeout(ch, .Stderr, max_bytes, c.timeout_ms)?
+}
+
+priv fn Client.channel_read_stream_timeout(
+    mut c: Client,
+    ch: Channel,
+    stream: ChannelStream,
+    max_bytes: u64,
+    timeout_ms: u32,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        if c.channels.has_buffered_stream(ch.id, stream)? {
+            let (out, adj): (Vec<u8>, Option<(u32, u32)>) = c.channels.drain_stream(ch.id, stream, max_bytes)?
+            if adj is .Some((remote_id, delta)) {
+                let wa: Vec<u8> = encode_channel_window_adjust(remote_id, delta)
+                client_send_packet_deadline(mut c, wa.view_of(), deadline_ns)?
+            }
+            return out
+        }
+        if c.channels.is_eof_or_closed(ch.id)? {
+            return []
+        }
+        client_pump_one_deadline(mut c, deadline_ns)?
+    }
+}
+
+/// Sends `SSH_MSG_CHANNEL_EOF` on `ch`.
+pub fn Client.channel_send_eof(
+    mut c: Client,
+    ch: Channel,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    let remote_id: u32 = c.channels.remote_id(ch.id)?
+    c.channels.mark_eof_sent(ch.id)?
+    let pkt: Vec<u8> = encode_channel_simple(MSG_CHANNEL_EOF, remote_id)
+    client_send_packet_deadline(mut c, pkt.view_of(), deadline_ns)?
+}
+
+/// Sends `SSH_MSG_CHANNEL_CLOSE` on `ch` if not already sent, and evicts closed entries.
+pub fn Client.channel_close(
+    mut c: Client,
+    ch: Channel,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let .Some(idx) = c.channels.find_index(ch.id) else {
+        return
+    }
+    c.channels.entries[idx].app_closed = true
+    if !c.channels.entries[idx].close_sent {
+        let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+        let remote_id: u32 = c.channels.entries[idx].remote_id
+        let was_open: bool = c.channels.entries[idx].lifecycle == .Open
+        c.channels.mark_close_sent(ch.id)?
+        if was_open {
+            let pkt: Vec<u8> = encode_channel_simple(MSG_CHANNEL_CLOSE, remote_id)
+            client_send_packet_deadline(mut c, pkt.view_of(), deadline_ns)?
+        }
+    }
+    c.channels.evict_if_closed(ch.id)
+}
+
+/// Returns the remote process exit status recorded on `ch`, if received.
+pub fn Client.channel_exit_status(c: Client, ch: Channel) -> Option<u32> fails { Error } {
+    c.channels.exit_status(ch.id)?
+}
+
+/// Executes `command` on a fresh `"session"` channel and collects stdout, stderr, and exit status.
+pub fn Client.exec(
+    mut c: Client,
+    command: str,
+) -> ExecResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(c.timeout_ms)
+    let ch: Channel = c.open_session()?
+    let exec_res: Result<ExecResult, Error> = try {
+        c.channel_request(ch, .Exec { command: command.clone() }, .Yes)?
+
+        let stdout: std.bytes.Bytes = std.bytes.Bytes.new()
+        let stderr: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop {
+            if c.channels.has_buffered_stream(ch.id, .Stdout)? {
+                let (chunk, adj): (Vec<u8>, Option<(u32, u32)>) = c.channels.drain_stream(ch.id, .Stdout, 65_536u64)?
+                stdout.push_bytes(chunk.view_of())
+                if adj is .Some((remote_id, delta)) {
+                    let wa: Vec<u8> = encode_channel_window_adjust(remote_id, delta)
+                    client_send_packet_deadline(mut c, wa.view_of(), deadline_ns)?
+                }
+            }
+            if c.channels.has_buffered_stream(ch.id, .Stderr)? {
+                let (chunk, adj): (Vec<u8>, Option<(u32, u32)>) = c.channels.drain_stream(ch.id, .Stderr, 65_536u64)?
+                stderr.push_bytes(chunk.view_of())
+                if adj is .Some((remote_id, delta)) {
+                    let wa: Vec<u8> = encode_channel_window_adjust(remote_id, delta)
+                    client_send_packet_deadline(mut c, wa.view_of(), deadline_ns)?
+                }
+            }
+            let .Some(idx) = c.channels.find_index(ch.id) else { break }
+            if c.channels.entries[idx].close_received {
+                break
+            }
+            client_pump_one_deadline(mut c, deadline_ns)?
+        }
+        let exit_status: Option<u32> = c.channels.exit_status(ch.id)?
+        let exit_signal: Option<ExitSignalInfo> = c.channels.exit_signal(ch.id)?
+        ExecResult {
+            stdout: std.bytes.Bytes.into_vec(move stdout),
+            stderr: std.bytes.Bytes.into_vec(move stderr),
+            exit_status,
+            exit_signal,
+        }
+    }
+    match move exec_res {
+        .Ok(res) => {
+            c.channel_close(ch)?
+            move res
+        },
+        .Err(e) => {
+            match try c.channel_close(ch) {
+                .Ok(()) => (),
+                .Err(_) => (),
+            }
+            fail e
+        },
+    }
+}
+
+/// Sends a best-effort `SSH_MSG_DISCONNECT`, closes the socket/poller, and wipes all session keys.
+pub fn Client.close(
+    move c: Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let Client { io, transport, channels, .. } = move c
+    if !io.broken && transport.is_established() {
+        let deadline_ns: u64 = deadline_from_ms(1000u32)
+        match try transport.send_disconnect(.ByApplication, "client closing") {
+            .Ok(()) => {
+                match try flush_transport_deadline(mut io, mut transport, deadline_ns) {
+                    .Ok(()) => (),
+                    .Err(_) => (),
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    channels.wipe()
+    transport.wipe()
+    io.close()
+}
+
+// ---------------------------------------------------------------------------
+// Live SSH-2 Server, Identity, and Handler Traits
+// ---------------------------------------------------------------------------
+
+/// Server host identity wrapping an Ed25519 or ECDSA P-256 [[PrivateKey]].
+pub struct ServerIdentity {
+    priv key: PrivateKey,
+}
+
+pub fn ServerIdentity.ed25519(seed: [u8; 32]) -> ServerIdentity {
+    ServerIdentity { key: PrivateKey.ed25519_from_seed(seed) }
+}
+
+pub fn ServerIdentity.ecdsa_p256(scalar: [u8; 32]) -> ServerIdentity fails { Error } {
+    ServerIdentity { key: PrivateKey.ecdsa_p256_from_scalar(scalar)? }
+}
+
+pub fn ServerIdentity.from_private_key(move key: PrivateKey) -> ServerIdentity {
+    ServerIdentity { key: move key }
+}
+
+pub fn ServerIdentity.public_key(id: ServerIdentity) -> PublicKey fails { Error } {
+    id.key.public_key()?
+}
+
+pub fn ServerIdentity.wipe(mut id: ServerIdentity) {
+    id.key.wipe()
+}
+
+/// Configuration for a live TCP SSH-2 [[Server]].
+pub struct ServerConfig {
+    pub identity: ServerIdentity,
+    pub software_version: str = DEFAULT_SOFTWARE_VERSION,
+    pub auth_banner: Option<str> = .None,
+    pub kex_algorithms: Vec<KexAlg> = [.Curve25519Sha256, .Curve25519Libssh],
+    pub ciphers: Vec<CipherAlg> = [.ChaCha20Poly1305, .Aes256Gcm],
+    pub strict_kex: StrictKexMode = .Enabled,
+    pub ext_info: ExtInfoMode = .Enabled,
+    pub max_packet_len: u32 = DEFAULT_MAX_PACKET_LEN,
+    pub rekey_packet_limit: u64 = DEFAULT_REKEY_PACKET_LIMIT,
+    pub max_channels: u64 = DEFAULT_MAX_CHANNELS,
+    pub initial_window_size: u32 = DEFAULT_INITIAL_WINDOW,
+    pub max_channel_packet_size: u32 = DEFAULT_CHANNEL_MAX_PACKET,
+    pub timeout_ms: u32 = DEFAULT_TIMEOUT_MS,
+    pub max_auth_attempts: u32 = 6u32,
+}
+
+/// Parameter wrapper for `AuthHandler.start_keyboard_interactive`.
+@derive(std.Eq, std.Show)
+pub struct KeyboardInteractiveStart {
+    pub username: str,
+    pub submethods: str,
+}
+
+/// Decision returned by an [[AuthHandler]] implementation.
+@derive(std.Eq, std.Show)
+pub enum AuthDecision {
+    Accept,
+    Reject { methods: Vec<str> },
+    PartialSuccess { methods: Vec<str> },
+    KeyboardChallenge { name: str, instruction: str, prompts: Vec<KeyboardPrompt> },
+}
+
+/// Pluggable server-side authentication policy trait (RFC 4252, RFC 4256).
+pub trait AuthHandler {
+    fn check_none(mut h: Self, username: str) -> AuthDecision
+    fn check_password(mut h: Self, username: str, password: [u8]) -> AuthDecision
+    /// Stateless query for `publickey` (`has_sig = false`); MUST NOT mutate auth/MFA state.
+    fn is_publickey_allowed(h: Self, username: str, key: PublicKey) -> bool
+    /// Verified login decision for cryptographically signed `publickey` (`has_sig = true`).
+    fn check_publickey(mut h: Self, username: str, key: PublicKey) -> AuthDecision
+    fn start_keyboard_interactive(mut h: Self, req: KeyboardInteractiveStart) -> AuthDecision
+    fn check_keyboard_interactive(mut h: Self, username: str, responses: Vec<Vec<u8>>) -> AuthDecision
+}
+
+/// Actions emitted by a [[SessionHandler]] in response to channel events.
+@derive(std.Eq, std.Show)
+pub enum SessionAction {
+    SendData(Vec<u8>),
+    SendStderr(Vec<u8>),
+    SendExitStatus(u32),
+    SendExitSignal(ExitSignalInfo),
+    SendEof,
+    Close,
+}
+
+/// Outcome returned by [[SessionHandler.on_channel_request]].
+@derive(std.Eq, std.Show)
+pub struct ChannelRequestOutcome {
+    pub accepted: bool,
+    pub actions: Vec<SessionAction>,
+}
+
+/// Pluggable server-side channel/session handler trait (`exec`, `shell` + PTY, `subsystem`).
+pub trait SessionHandler {
+    fn on_channel_open(mut h: Self, channel_id: u32, kind: ChannelOpenKind) -> bool
+    fn on_channel_request(mut h: Self, channel_id: u32, request: ChannelRequestKind) -> ChannelRequestOutcome
+    fn on_channel_data(mut h: Self, channel_id: u32, data: [u8]) -> Vec<SessionAction>
+    fn on_channel_eof(mut h: Self, channel_id: u32) -> Vec<SessionAction>
+    fn on_channel_close(mut h: Self, channel_id: u32)
+}
+
+/// Listening SSH-2 TCP server holding a bound listener socket and [[ServerConfig]].
+pub linear struct Server {
+    priv listener: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv config: ServerConfig,
+}
+
+/// Binds a non-blocking TCP listener for an SSH-2 [[Server]] on `addr`.
+pub fn Server.bind(
+    addr: std.sys.SocketAddr,
+    move config: ServerConfig,
+) -> Server needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        addr,
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None },
+    ) catch {
+        e => {
+            config.identity.wipe()
+            fail .Io(e)
+        }
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move listener)
+        config.identity.wipe()
+        fail .Io(e)
+    }
+    let poller: std.sys.Poller = match try open_fd_poller(listener.borrow()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            config.identity.wipe()
+            fail e
+        },
+    }
+    Server { listener: move listener, poller, config: move config }
+}
+
+pub fn Server.borrow_fd(s: Server) -> std.os.BorrowedFd from { s } {
+    s.listener.borrow()
+}
+
+pub fn Server.local_port(s: Server) -> u16 needs { std.sys.Net } fails { Error } {
+    std.sys.Net.local_port(s.listener) catch { e => fail .Io(e) }
+}
+
+/// Accepts one incoming TCP connection within `accept_timeout_ms` and serves it to completion.
+pub fn Server.accept_one<A: AuthHandler, S: SessionHandler>(
+    mut s: Server,
+    mut auth: A,
+    mut session: S,
+    accept_timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = deadline_from_ms(accept_timeout_ms)
+    let client_fd: std.os.Fd = loop {
+        if std.sys.Clock.now() >= deadline_ns { fail .Timeout }
+        match try std.sys.Net.accept_nonblocking(s.listener) {
+            .Ok(fd) => break move fd,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if !wait_poller_deadline(mut s.poller, deadline_ns)? { fail .Timeout }
+            },
+            .Err(e) => {
+                if is_eintr(e) { continue }
+                fail .Io(e)
+            },
+        }
+    }
+    let conn_config: ServerConfig = ServerConfig {
+        identity: ServerIdentity {
+            key: PrivateKey {
+                kind: s.config.identity.key.kind,
+                secret: s.config.identity.key.secret.clone(),
+            },
+        },
+        software_version: s.config.software_version.clone(),
+        auth_banner: s.config.auth_banner.clone(),
+        kex_algorithms: s.config.kex_algorithms.clone(),
+        ciphers: s.config.ciphers.clone(),
+        strict_kex: s.config.strict_kex,
+        ext_info: s.config.ext_info,
+        max_packet_len: s.config.max_packet_len,
+        rekey_packet_limit: s.config.rekey_packet_limit,
+        max_channels: s.config.max_channels,
+        initial_window_size: s.config.initial_window_size,
+        max_channel_packet_size: s.config.max_channel_packet_size,
+        timeout_ms: s.config.timeout_ms,
+        max_auth_attempts: s.config.max_auth_attempts,
+    }
+    Server.serve_connection(move client_fd, move conn_config, mut auth, mut session)?
+}
+
+/// Serves an already-accepted TCP connection `fd` through KEX, userauth, and multiplexed channels.
+/// Always closes `fd` and wipes all host/session key material on return.
+pub fn Server.serve_connection<A: AuthHandler, S: SessionHandler>(
+    move fd: std.os.Fd,
+    move config: ServerConfig,
+    mut auth: A,
+    mut session: S,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let timeout_ms: u32 = config.timeout_ms
+    let max_channels: u64 = config.max_channels
+    let initial_win: u32 = config.initial_window_size
+    let max_ch_pkt: u32 = config.max_channel_packet_size
+    let auth_banner: Option<str> = config.auth_banner.clone()
+    let max_attempts: u32 = config.max_auth_attempts
+
+    let t_cfg: TransportConfig = TransportConfig {
+        role: .Server,
+        software_version: config.software_version,
+        kex_algorithms: move config.kex_algorithms,
+        host_key_algorithms: [],
+        ciphers: move config.ciphers,
+        strict_kex: config.strict_kex,
+        ext_info: config.ext_info,
+        max_packet_len: config.max_packet_len,
+        rekey_packet_limit: config.rekey_packet_limit,
+        host_key_verifier: .RejectAll,
+        server_host_key: .Some(move config.identity.key),
+    }
+    let transport: Transport = match try Transport.new(move t_cfg) {
+        .Ok(t) => move t,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let io: SocketIo = match try SocketIo.from_fd(move fd) {
+        .Ok(sio) => move sio,
+        .Err(e) => {
+            transport.wipe()
+            fail e
+        },
+    }
+    let channels: ChannelTable = ChannelTable.new(max_channels, initial_win, max_ch_pkt)
+
+    let run_res: Result<(), Error> = try {
+        let hs_deadline: u64 = deadline_from_ms(timeout_ms)
+        drive_kex_to_established(mut io, mut transport, hs_deadline)?
+        run_server_userauth(
+            mut io,
+            mut transport,
+            mut auth,
+            auth_banner,
+            max_attempts,
+            hs_deadline,
+        )?
+        run_server_connection_loop(mut io, mut transport, mut channels, mut session, timeout_ms)?
+    }
+
+    channels.wipe()
+    transport.wipe()
+    io.close()
+    match run_res {
+        .Ok(()) => (),
+        .Err(.Disconnected { .. }) => (),
+        .Err(.ConnectionClosed) => (),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_server_userauth<A: AuthHandler>(
+    mut io: SocketIo,
+    mut transport: Transport,
+    mut auth: A,
+    auth_banner: Option<str>,
+    max_attempts: u32,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let svc_pkt: Vec<u8> = recv_transport_packet_deadline(mut io, mut transport, deadline_ns)?
+    let svc_name: str = decode_service_request(svc_pkt.view_of())?
+    if svc_name != SERVICE_USERAUTH {
+        server_send_disconnect_deadline(
+            mut io,
+            mut transport,
+            .ServiceNotAvailable,
+            "only ssh-userauth is supported",
+            deadline_ns,
+        )
+        fail .ServiceRejected { service: svc_name }
+    }
+    let acc_pkt: Vec<u8> = encode_service_accept(SERVICE_USERAUTH)
+    server_send_packet_deadline(mut io, mut transport, acc_pkt.view_of(), deadline_ns)?
+    if auth_banner is .Some(msg) {
+        let b_pkt: Vec<u8> = encode_userauth_banner(UserAuthBanner { message: msg.clone(), language_tag: "" })
+        server_send_packet_deadline(mut io, mut transport, b_pkt.view_of(), deadline_ns)?
+    }
+
+    let .Some(session_id) = transport.session_id() else {
+        fail .CryptoError { detail: "missing server session_id" }
+    }
+
+    let attempts: u32 = 0u32
+    let total_requests: u32 = 0u32
+    let max_total_u64: u64 = max_attempts.to_u64() * 3u64
+    let max_total_requests: u32 = if max_total_u64 > 0xffff_ffffu64 {
+        0xffff_ffffu32
+    } else {
+        max_total_u64.to_u32()
+    }
+    let locked_username: Option<str> = .None
+
+    loop {
+        if attempts >= max_attempts || total_requests >= max_total_requests {
+            server_send_disconnect_deadline(
+                mut io,
+                mut transport,
+                .NoMoreAuthMethodsAvailable,
+                "too many authentication attempts",
+                deadline_ns,
+            )
+            fail .AuthenticationFailed { methods: [], partial_success: false }
+        }
+        let pkt: Vec<u8> = recv_transport_packet_deadline(mut io, mut transport, deadline_ns)?
+        let req_res = try decode_userauth_request(pkt.view_of())
+        wipe_vec(mut pkt)
+        let req: UserAuthRequest = req_res?
+        total_requests += 1u32
+
+        // RFC 4252 §5: reject empty username and disallow switching username mid-auth.
+        if req.username.is_empty() {
+            req.wipe()
+            server_send_disconnect_deadline(
+                mut io,
+                mut transport,
+                .IllegalUserName,
+                "empty username is not allowed",
+                deadline_ns,
+            )
+            fail .Malformed { detail: "empty SSH username" }
+        }
+        match locked_username {
+            .None => {
+                locked_username = .Some(req.username.clone())
+            },
+            .Some(expected_user) => {
+                if req.username != expected_user {
+                    req.wipe()
+                    server_send_disconnect_deadline(
+                        mut io,
+                        mut transport,
+                        .IllegalUserName,
+                        "username changed during authentication",
+                        deadline_ns,
+                    )
+                    fail .Malformed { detail: "SSH username changed across authentication requests" }
+                }
+            },
+        }
+
+        if req.service != SERVICE_CONNECTION {
+            req.wipe()
+            let fail_pkt: Vec<u8> = encode_userauth_failure(UserAuthFailure {
+                methods: ["publickey", "password"],
+                partial_success: false,
+            })
+            server_send_packet_deadline(mut io, mut transport, fail_pkt.view_of(), deadline_ns)?
+            attempts += 1u32
+            continue
+        }
+
+        let decision: AuthDecision = match req.method {
+            .None => auth.check_none(req.username.clone()),
+            .Password { password } => {
+                let d: AuthDecision = auth.check_password(req.username.clone(), password.view_of())
+                req.wipe()
+                move d
+            },
+            .PublicKeyQuery { algorithm, public_key_blob } => {
+                let dec_res = try {
+                    let .Some(alg) = HostKeyAlg.from_wire_name(algorithm) else {
+                        fail .InvalidSignature
+                    }
+                    let pk: PublicKey = PublicKey.decode_blob(public_key_blob.view_of())?
+                    if !pk.supports_alg(alg) { fail .InvalidSignature }
+                    pk
+                }
+                match dec_res {
+                    .Ok(pk) => {
+                        if auth.is_publickey_allowed(req.username.clone(), pk) {
+                            let pk_ok: Vec<u8> = encode_userauth_pk_ok(UserAuthPkOk {
+                                algorithm: algorithm.clone(),
+                                public_key_blob: public_key_blob.clone(),
+                            })
+                            server_send_packet_deadline(mut io, mut transport, pk_ok.view_of(), deadline_ns)?
+                            continue
+                        }
+                        .Reject { methods: ["publickey", "password"] }
+                    },
+                    .Err(_) => .Reject { methods: ["publickey", "password"] },
+                }
+            },
+            .PublicKeySigned { .. } => {
+                let uname: str = req.username.clone()
+                match try verify_publickey_request(session_id, req) {
+                    .Ok(pk) => auth.check_publickey(uname, pk),
+                    .Err(_) => .Reject { methods: ["publickey", "password"] },
+                }
+            },
+            .KeyboardInteractive { submethods, .. } => {
+                let uname: str = req.username.clone()
+                let start_dec: AuthDecision = auth.start_keyboard_interactive(KeyboardInteractiveStart {
+                    username: uname.clone(),
+                    submethods: submethods.clone(),
+                })
+                match start_dec {
+                    .KeyboardChallenge { name, instruction, prompts } => {
+                        let prompt_count: u64 = prompts.len()
+                        let info_pkt: Vec<u8> = encode_userauth_info_request(UserAuthInfoRequest {
+                            name,
+                            instruction,
+                            language_tag: "",
+                            prompts: move prompts,
+                        })
+                        server_send_packet_deadline(mut io, mut transport, info_pkt.view_of(), deadline_ns)?
+                        let resp_pkt: Vec<u8> = recv_transport_packet_deadline(mut io, mut transport, deadline_ns)?
+                        let resp_res = try decode_userauth_info_response(resp_pkt.view_of())
+                        wipe_vec(mut resp_pkt)
+                        let resp: UserAuthInfoResponse = resp_res?
+                        if resp.responses.len() != prompt_count {
+                            resp.wipe()
+                            server_send_disconnect_deadline(
+                                mut io,
+                                mut transport,
+                                .ProtocolError,
+                                "keyboard-interactive response count mismatch",
+                                deadline_ns,
+                            )
+                            fail .Malformed { detail: "keyboard-interactive response count does not match prompt count" }
+                        }
+                        let final_dec: AuthDecision = auth.check_keyboard_interactive(uname, resp.responses)
+                        resp.wipe()
+                        move final_dec
+                    },
+                    other => move other,
+                }
+            },
+            .Unsupported { .. } => .Reject { methods: ["publickey", "password", "keyboard-interactive"] },
+        }
+
+        match decision {
+            .Accept => {
+                let ok_pkt: Vec<u8> = encode_userauth_success()
+                server_send_packet_deadline(mut io, mut transport, ok_pkt.view_of(), deadline_ns)?
+                return
+            },
+            .PartialSuccess { methods } => {
+                let f_pkt: Vec<u8> = encode_userauth_failure(UserAuthFailure {
+                    methods: move methods,
+                    partial_success: true,
+                })
+                server_send_packet_deadline(mut io, mut transport, f_pkt.view_of(), deadline_ns)?
+            },
+            .Reject { methods } => {
+                attempts += 1u32
+                let f_pkt: Vec<u8> = encode_userauth_failure(UserAuthFailure {
+                    methods: move methods,
+                    partial_success: false,
+                })
+                server_send_packet_deadline(mut io, mut transport, f_pkt.view_of(), deadline_ns)?
+            },
+            .KeyboardChallenge { .. } => {
+                attempts += 1u32
+                let f_pkt: Vec<u8> = encode_userauth_failure(UserAuthFailure {
+                    methods: ["keyboard-interactive"],
+                    partial_success: false,
+                })
+                server_send_packet_deadline(mut io, mut transport, f_pkt.view_of(), deadline_ns)?
+            },
+        }
+    }
+}
+
+priv fn enqueue_session_actions(
+    mut channels: ChannelTable,
+    local_id: u32,
+    actions: Vec<SessionAction>,
+) fails { Error } {
+    for i in 0..actions.len() {
+        let item: OutboundChannelItem = match actions[i] {
+            .SendData(d) => .Data { data: d.clone(), offset: 0u64 },
+            .SendStderr(d) => .Stderr { data: d.clone(), offset: 0u64 },
+            .SendExitStatus(code) => .ExitStatus(code),
+            .SendExitSignal(info) => .ExitSignal(info.clone()),
+            .SendEof => .Eof,
+            .Close => .Close,
+        }
+        channels.enqueue_outbound(local_id, move item)?
+    }
+}
+
+priv fn is_peer_disconnect_io(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .BrokenPipe => true,
+        .UnexpectedEof => true,
+        .Other { code } => code == std.os.ECONNRESET || code == std.os.EPIPE,
+        _ => false,
+    }
+}
+
+priv fn server_send_reply_if_open(
+    mut io: SocketIo,
+    mut transport: Transport,
+    payload: [u8],
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if transport.is_closed() || io.broken { return }
+    match try server_send_packet_deadline(mut io, mut transport, payload, deadline_ns) {
+        .Ok(()) => (),
+        .Err(.Disconnected { .. }) => (),
+        .Err(.ConnectionClosed) => (),
+        .Err(.Io(e)) => {
+            if !is_peer_disconnect_io(e) { fail .Io(e) }
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn drain_server_outbound_channels(
+    mut io: SocketIo,
+    mut transport: Transport,
+    mut channels: ChannelTable,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if transport.is_closed() || io.broken { return }
+    let idx: u64 = 0u64
+    while idx < channels.len() {
+        loop {
+            if transport.is_closed() || io.broken { return }
+            if !channels.has_pending_outbound_at(idx) { break }
+            match try ensure_established_for_send_deadline(mut io, mut transport, deadline_ns) {
+                .Ok(()) => (),
+                .Err(.Disconnected { .. }) => return,
+                .Err(.ConnectionClosed) => return,
+                .Err(.Io(e)) => {
+                    if is_peer_disconnect_io(e) { return }
+                    fail .Io(e)
+                },
+                .Err(e) => fail e,
+            }
+            if transport.is_closed() || io.broken { return }
+            let .Some(pkt) = channels.pop_next_outbound_packet_at(idx) else { break }
+            transport.send_packet(pkt.view_of())?
+        }
+        if channels.is_closed_at(idx) {
+            channels.remove_at(idx)
+        } else {
+            idx += 1u64
+        }
+    }
+    match try flush_transport_deadline(mut io, mut transport, deadline_ns) {
+        .Ok(()) => (),
+        .Err(.Disconnected { .. }) => (),
+        .Err(.ConnectionClosed) => (),
+        .Err(.Io(e)) => {
+            if !is_peer_disconnect_io(e) { fail .Io(e) }
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn run_server_connection_loop<S: SessionHandler>(
+    mut io: SocketIo,
+    mut transport: Transport,
+    mut channels: ChannelTable,
+    mut session: S,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    loop {
+        let step_deadline: u64 = deadline_from_ms(timeout_ms)
+        drain_server_outbound_channels(mut io, mut transport, mut channels, step_deadline)?
+        if io.broken { return }
+
+        let pkt: Vec<u8> = recv_transport_packet_deadline(mut io, mut transport, step_deadline) catch {
+            Error.ConnectionClosed => return,
+            Error.Disconnected { .. } => return,
+            Error.Io(e) => {
+                if is_peer_disconnect_io(e) { return }
+                fail .Io(e)
+            },
+            e => fail e,
+        }
+        if pkt.is_empty() { fail .Malformed { detail: "empty SSH connection packet" } }
+        let msg_type: u8 = pkt[0]
+
+        match msg_type {
+            80u8 => {
+                let greq: GlobalRequest = decode_global_request(pkt.view_of())?
+                if greq.want_reply {
+                    let reply: Vec<u8> = if greq.request_name == GLOBAL_KEEPALIVE {
+                        encode_request_success(b"")
+                    } else {
+                        encode_request_failure()
+                    }
+                    server_send_reply_if_open(mut io, mut transport, reply.view_of(), step_deadline)?
+                }
+            },
+            90u8 => {
+                let open_msg: ChannelOpen = decode_channel_open(pkt.view_of())?
+                let allow_res: Result<u32, Error> = try {
+                    let local_id: u32 = channels.accept_remote(
+                        open_msg.sender_channel,
+                        open_msg.initial_window_size,
+                        open_msg.maximum_packet_size,
+                    )?
+                    if !session.on_channel_open(local_id, open_msg.kind) {
+                        channels.remove_by_id(local_id)
+                        fail .ChannelOpenFailed {
+                            reason: .AdministrativelyProhibited,
+                            description: "channel open rejected by handler",
+                        }
+                    }
+                    local_id
+                }
+                match allow_res {
+                    .Ok(local_id) => {
+                        let conf: Vec<u8> = encode_channel_open_confirmation(ChannelOpenConfirmation {
+                            recipient_channel: open_msg.sender_channel,
+                            sender_channel: local_id,
+                            initial_window_size: channels.default_window(),
+                            maximum_packet_size: channels.default_max_packet(),
+                            extra: [],
+                        })
+                        server_send_packet_deadline(mut io, mut transport, conf.view_of(), step_deadline)?
+                    },
+                    .Err(.ChannelLimitReached) => {
+                        let f: Vec<u8> = encode_channel_open_failure(ChannelOpenFailure {
+                            recipient_channel: open_msg.sender_channel,
+                            reason: .ResourceShortage,
+                            description: "maximum concurrent channels reached",
+                            language_tag: "",
+                        })
+                        server_send_packet_deadline(mut io, mut transport, f.view_of(), step_deadline)?
+                    },
+                    .Err(.Malformed { detail }) => fail .Malformed { detail },
+                    .Err(_) => {
+                        let f: Vec<u8> = encode_channel_open_failure(ChannelOpenFailure {
+                            recipient_channel: open_msg.sender_channel,
+                            reason: .AdministrativelyProhibited,
+                            description: "channel open rejected",
+                            language_tag: "",
+                        })
+                        server_send_packet_deadline(mut io, mut transport, f.view_of(), step_deadline)?
+                    },
+                }
+            },
+            93u8 => {
+                let (local_id, add): (u32, u32) = decode_channel_window_adjust(pkt.view_of())?
+                channels.apply_window_adjust(local_id, add)?
+            },
+            94u8 => {
+                let max_pkt: u64 = channels.inbound_max_packet_for_payload(pkt.view_of())
+                let (local_id, data): (u32, Vec<u8>) = decode_channel_data(pkt.view_of(), max_pkt)?
+                channels.record_inbound_data(local_id, .Stdout, data.view_of())?
+                let (drained, adj): (Vec<u8>, Option<(u32, u32)>) =
+                    channels.drain_stream(local_id, .Stdout, data.len())?
+                if adj is .Some((remote_id, delta)) {
+                    let wa: Vec<u8> = encode_channel_window_adjust(remote_id, delta)
+                    server_send_packet_deadline(mut io, mut transport, wa.view_of(), step_deadline)?
+                }
+                if !channels.is_close_sent(local_id) {
+                    let acts: Vec<SessionAction> = session.on_channel_data(local_id, drained.view_of())
+                    enqueue_session_actions(mut channels, local_id, acts)?
+                }
+            },
+            95u8 => {
+                let max_pkt: u64 = channels.inbound_max_packet_for_payload(pkt.view_of())
+                let (local_id, _data_type, data): (u32, u32, Vec<u8>) =
+                    decode_channel_extended_data(pkt.view_of(), max_pkt)?
+                if channels.record_and_discard_inbound(local_id, data.len())? is .Some((remote_id, delta)) {
+                    let wa: Vec<u8> = encode_channel_window_adjust(remote_id, delta)
+                    server_send_packet_deadline(mut io, mut transport, wa.view_of(), step_deadline)?
+                }
+            },
+            96u8 => {
+                let local_id: u32 = decode_channel_simple(pkt.view_of(), MSG_CHANNEL_EOF)?
+                channels.mark_eof_received(local_id)?
+                if !channels.is_close_sent(local_id) {
+                    let acts: Vec<SessionAction> = session.on_channel_eof(local_id)
+                    enqueue_session_actions(mut channels, local_id, acts)?
+                }
+            },
+            97u8 => {
+                let local_id: u32 = decode_channel_simple(pkt.view_of(), MSG_CHANNEL_CLOSE)?
+                let reply_remote: Option<u32> = channels.mark_close_received(local_id)?
+                session.on_channel_close(local_id)
+                if reply_remote is .Some(remote_id) {
+                    channels.mark_close_sent(local_id)?
+                    let cp: Vec<u8> = encode_channel_simple(MSG_CHANNEL_CLOSE, remote_id)
+                    server_send_reply_if_open(mut io, mut transport, cp.view_of(), step_deadline)?
+                }
+                channels.evict_if_closed(local_id)
+            },
+            98u8 => {
+                let creq: ChannelRequest = decode_channel_request(pkt.view_of())?
+                let local_id: u32 = creq.recipient_channel
+                let remote_id: u32 = channels.require_open_for_inbound(local_id)?
+                if !channels.is_close_sent(local_id) {
+                    let outcome: ChannelRequestOutcome = session.on_channel_request(local_id, creq.request)
+                    if creq.want_reply {
+                        let reply_type: u8 = if outcome.accepted { MSG_CHANNEL_SUCCESS } else { MSG_CHANNEL_FAILURE }
+                        let rp: Vec<u8> = encode_channel_simple(reply_type, remote_id)
+                        server_send_reply_if_open(mut io, mut transport, rp.view_of(), step_deadline)?
+                    }
+                    enqueue_session_actions(mut channels, local_id, outcome.actions)?
+                }
+            },
+            _ => (),
+        }
+        drain_server_outbound_channels(mut io, mut transport, mut channels, step_deadline)?
+    }
+}
+
+/// Closes the [[Server]] listening socket and poller, and wipes the server host private key.
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { listener, poller, config } = move s
+    config.identity.wipe()
+    match try std.sys.Poll.deregister_fd(mut poller, listener.borrow()) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move listener)
+}
