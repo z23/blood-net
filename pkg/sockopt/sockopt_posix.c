@@ -22,6 +22,7 @@
 #include <limits.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -29,10 +30,6 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
-
-#ifdef __linux__
-#include <linux/tcp.h>
-#endif
 
 static int posix_fd_from_u64(uint64_t sock) {
     if (sock > (uint64_t)INT_MAX) return -1;

@@ -1,4 +1,4 @@
-const VERSION = "v0.9.2";
+const VERSION = "v0.9.3";
 const REPO = "https://github.com/z23/blood-net/tree/main";
 
 function installCmd(path, name, flags = "") {

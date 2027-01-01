@@ -34,10 +34,10 @@
 #include <unistd.h>
 
 #if defined(__linux__)
-#include <linux/if_ether.h>
-#include <linux/if_packet.h>
 #include <linux/sockios.h>
+#include <net/ethernet.h>
 #include <net/if_arp.h>
+#include <netpacket/packet.h>
 #elif defined(__APPLE__)
 #include <net/bpf.h>
 #include <stdio.h>
