@@ -8,6 +8,9 @@
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
 #endif
+#ifndef __APPLE_USE_RFC_3542
+#define __APPLE_USE_RFC_3542 1
+#endif
 
 #include "icmp_abi.h"
 
@@ -253,6 +256,12 @@ int32_t blood_icmp_open(
     int recv_buf = (opts->recv_buf_bytes != 0) ? (int)opts->recv_buf_bytes : (1 << 20);
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_buf, (socklen_t)sizeof(send_buf));
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &recv_buf, (socklen_t)sizeof(recv_buf));
+#ifdef IPV6_RECVPKTINFO
+    if (v6) {
+        int one = 1;
+        (void)setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, (socklen_t)sizeof(one));
+    }
+#endif
 
     darwin_icmp_handle_t *h = (darwin_icmp_handle_t *)calloc(1, sizeof(*h));
     if (h == NULL) {
@@ -350,12 +359,27 @@ int32_t blood_icmp_recv(
     darwin_icmp_handle_t *h = (darwin_icmp_handle_t *)(intptr_t)handle;
 
     struct sockaddr_storage peer_ss;
-    socklen_t peer_len = (socklen_t)sizeof(peer_ss);
     memset(&peer_ss, 0, sizeof(peer_ss));
+    struct iovec iov;
+    iov.iov_base = buf_ptr;
+    iov.iov_len = buf_len;
+    union {
+        struct cmsghdr align;
+        uint8_t        raw[256];
+    } cbuf;
+    memset(&cbuf, 0, sizeof(cbuf));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &peer_ss;
+    msg.msg_namelen = (socklen_t)sizeof(peer_ss);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.raw;
+    msg.msg_controllen = (socklen_t)sizeof(cbuf.raw);
 
     ssize_t n = -1;
     do {
-        n = recvfrom(h->fd, buf_ptr, buf_len, MSG_DONTWAIT, (struct sockaddr *)&peer_ss, &peer_len);
+        n = recvmsg(h->fd, &msg, MSG_DONTWAIT);
     } while (n < 0 && errno == EINTR);
 
     if (n < 0) return (errno == EWOULDBLOCK) ? EAGAIN : errno;
@@ -373,6 +397,27 @@ int32_t blood_icmp_recv(
         if (pkt_len > 0u) memmove(buf_ptr, buf_ptr + ihl, pkt_len);
     }
 
+    struct sockaddr_in6 pktinfo_local;
+    int have_pktinfo_local = 0;
+    memset(&pktinfo_local, 0, sizeof(pktinfo_local));
+#ifdef IPV6_PKTINFO
+    if (v6) {
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c != NULL; c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO &&
+                c->cmsg_len >= CMSG_LEN(sizeof(struct in6_pktinfo))) {
+                struct in6_pktinfo pktinfo;
+                memcpy(&pktinfo, CMSG_DATA(c), sizeof(pktinfo));
+                pktinfo_local.sin6_len = (uint8_t)sizeof(pktinfo_local);
+                pktinfo_local.sin6_family = AF_INET6;
+                memcpy(&pktinfo_local.sin6_addr, &pktinfo.ipi6_addr, 16);
+                pktinfo_local.sin6_scope_id = pktinfo.ipi6_ifindex;
+                have_pktinfo_local = 1;
+                break;
+            }
+        }
+    }
+#endif
+
     memset(out_rx, 0, sizeof(*out_rx));
     out_rx->kind = BLOOD_ICMP_RX_PACKET;
     out_rx->origin = v6 ? BLOOD_ICMP_ORIGIN_ICMP6 : BLOOD_ICMP_ORIGIN_ICMP4;
@@ -383,7 +428,9 @@ int32_t blood_icmp_recv(
     out_rx->has_kernel_ts = 0;
     out_rx->has_outer_ipv4 = 0u;
     sockaddr_to_addr((const struct sockaddr *)&peer_ss, &out_rx->peer);
-    {
+    if (have_pktinfo_local) {
+        sockaddr_to_addr((const struct sockaddr *)&pktinfo_local, &out_rx->target);
+    } else {
         struct sockaddr_storage local_ss;
         socklen_t local_len = (socklen_t)sizeof(local_ss);
         memset(&local_ss, 0, sizeof(local_ss));
