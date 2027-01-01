@@ -282,6 +282,7 @@ static int send_and_expect_ack(int fd, struct nlmsghdr *nlh, uint32_t seq) {
         } while (n < 0 && errno == EINTR);
         if (n < 0) return map_errno(errno);
         if (n == 0) return BLOOD_NL_ERR_PROTO;
+        /* SO_RCVTIMEO surfaces as EAGAIN/EWOULDBLOCK; treat a silent kernel as timeout. */
 
         size_t rem = (size_t)n;
         for (const struct nlmsghdr *r = (const struct nlmsghdr *)buf;

@@ -159,6 +159,8 @@ priv fn decode_as_segments(val: [u8], four_byte_asn: bool, code: u8) -> Vec<AsSe
             } else {
                 std.bytes.load_u16_be(val, at).to_u32()
             }
+            // RFC 7607 §2: AS 0 MUST NOT appear in AS_PATH / AS4_PATH.
+            if a == 0u32 { fail .BadAttribute { code } }
             asns.push(a)
             at += width
         }
@@ -609,6 +611,8 @@ priv fn decode_path_attr_opts(flags: u8, code: u8, val: [u8], opts: DecodeOption
             } else {
                 (std.bytes.load_u16_be(val, 0).to_u32(), 2)
             }
+            // RFC 7607 §2: AS 0 MUST NOT appear in AGGREGATOR.
+            if asn == 0u32 { fail .BadAttribute { code } }
             .Aggregator { asn, addr: std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(val, ip_off)) }
         },
         ATTR_COMMUNITIES => {
@@ -681,8 +685,11 @@ priv fn decode_path_attr_opts(flags: u8, code: u8, val: [u8], opts: DecodeOption
         ATTR_AS4_PATH => .As4Path(decode_as_segments(val, true, code)?),
         ATTR_AS4_AGGREGATOR => {
             if val.len() != 8 { fail .BadAttribute { code } }
+            let asn: u32 = std.bytes.load_u32_be(val, 0)
+            // RFC 7607 §2: AS 0 MUST NOT appear in AS4_AGGREGATOR.
+            if asn == 0u32 { fail .BadAttribute { code } }
             .As4Aggregator {
-                asn: std.bytes.load_u32_be(val, 0),
+                asn,
                 addr: std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(val, 4)),
             }
         },
@@ -776,6 +783,10 @@ pub fn decode_message_with(bytes: [u8], options: DecodeOptions) -> (Message, u64
                     (at + 3, body[at + 2].to_u64())
                 }
                 if vlen > aend - vstart { fail .Truncated }
+                // RFC 4271 §6.3: unrecognized well-known attributes MUST cause NOTIFICATION.
+                if !is_recognized_attr(code) && (flags & ATTR_FLAG_OPTIONAL) == 0u8 {
+                    fail .BadAttribute { code }
+                }
                 attrs.push(decode_path_attr_opts(flags, code, body[vstart..vstart + vlen], options)?)
                 at = vstart + vlen
             }
@@ -839,11 +850,27 @@ pub fn decode_add_path_update(bytes: [u8], options: DecodeOptions) -> (AddPathUp
             (at + 3, body[at + 2].to_u64())
         }
         if vlen > aend - vstart { fail .Truncated }
+        if !is_recognized_attr(code) && (flags & ATTR_FLAG_OPTIONAL) == 0u8 {
+            fail .BadAttribute { code }
+        }
         attrs.push(decode_path_attr_opts(flags, code, body[vstart..vstart + vlen], options)?)
         at = vstart + vlen
     }
     let nlri: Vec<AddPathPrefix> = decode_add_path_prefixes(body[aend..body.len()], false)?
     (AddPathUpdate { withdrawn, attrs, nlri }, total)
+}
+
+priv fn aggregator_asn_is_zero(code: u8, val: [u8], four_byte_asn: bool) -> bool {
+    if code == ATTR_AS4_AGGREGATOR {
+        return val.len() >= 4 && std.bytes.load_u32_be(val, 0) == 0u32
+    }
+    if code == ATTR_AGGREGATOR {
+        if four_byte_asn {
+            return val.len() >= 4 && std.bytes.load_u32_be(val, 0) == 0u32
+        }
+        return val.len() >= 2 && std.bytes.load_u16_be(val, 0) == 0u16
+    }
+    false
 }
 
 priv fn is_discardable_attr(code: u8) -> bool {
@@ -857,6 +884,17 @@ priv fn is_discardable_attr(code: u8) -> bool {
 
 /// Validates RFC 4271 / RFC 7606 §3(c) Optional (`0x80`) and Transitive (`0x40`) flag bits for
 /// recognized BGP path attributes.
+priv fn is_recognized_attr(code: u8) -> bool {
+    match code {
+        ATTR_ORIGIN | ATTR_AS_PATH | ATTR_NEXT_HOP | ATTR_MED | ATTR_LOCAL_PREF
+        | ATTR_ATOMIC_AGGREGATE | ATTR_AGGREGATOR | ATTR_COMMUNITIES | ATTR_ORIGINATOR_ID
+        | ATTR_CLUSTER_LIST | ATTR_MP_REACH_NLRI | ATTR_MP_UNREACH_NLRI | ATTR_EXT_COMMUNITIES
+        | ATTR_AS4_PATH | ATTR_AS4_AGGREGATOR | ATTR_TUNNEL_ENCAP | ATTR_BGP_LS
+        | ATTR_LARGE_COMMUNITIES | ATTR_PREFIX_SID => true,
+        _ => false,
+    }
+}
+
 priv fn attr_flags_valid(flags: u8, code: u8) -> bool {
     let opt: bool = (flags & ATTR_FLAG_OPTIONAL) != 0u8
     let tr: bool = (flags & ATTR_FLAG_TRANSITIVE) != 0u8
@@ -967,6 +1005,15 @@ pub fn decode_update_rfc7606(bytes: [u8], options: DecodeOptions) -> (UpdateOutc
         }
         seen[code.to_u64()] = true
 
+        // RFC 4271 §6.3: unrecognized well-known attributes -> session reset.
+        if !is_recognized_attr(code) && (flags & ATTR_FLAG_OPTIONAL) == 0u8 {
+            return (.SessionReset {
+                notification_code: NOTIF_UPDATE_MSG,
+                notification_subcode: 2,
+                reason: .BadAttribute { code },
+            }, total)
+        }
+
         // RFC 7606 §3(c): Optional/Transitive flags conflict -> treat-as-withdraw.
         // For MP_REACH/MP_UNREACH, still decode the body so reachable/withdrawn NLRIs are
         // extracted for treat-as-withdraw (only failing to SessionReset if body parsing fails
@@ -1003,7 +1050,10 @@ pub fn decode_update_rfc7606(bytes: [u8], options: DecodeOptions) -> (UpdateOutc
                         reason: err,
                     }, total)
                 }
-                if is_discardable_attr(code) {
+                // RFC 7607: AS 0 in AGGREGATOR / AS4_AGGREGATOR is treat-as-withdraw, not discard.
+                let as0_aggregator: bool = (code == ATTR_AGGREGATOR || code == ATTR_AS4_AGGREGATOR)
+                    && aggregator_asn_is_zero(code, body[vstart..vstart + vlen], options.four_byte_asn)
+                if is_discardable_attr(code) && !as0_aggregator {
                     discarded.push(code)
                 } else if taw_reason is .None {
                     taw_reason = .Some(err)

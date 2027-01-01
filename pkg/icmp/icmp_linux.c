@@ -403,6 +403,9 @@ static int recv_once(
     const struct sock_extended_err *ee = NULL;
     const struct sockaddr *offender = NULL;
     const int v6 = (h->family == BLOOD_ICMP_FAM_V6);
+    struct sockaddr_in6 pktinfo_local;
+    int have_pktinfo_local = 0;
+    memset(&pktinfo_local, 0, sizeof(pktinfo_local));
 
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c != NULL; c = CMSG_NXTHDR(&msg, c)) {
         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS &&
@@ -416,6 +419,12 @@ static int recv_once(
             struct in6_pktinfo pktinfo;
             memcpy(&pktinfo, CMSG_DATA(c), sizeof(pktinfo));
             scope = pktinfo.ipi6_ifindex;
+            if (!errqueue) {
+                pktinfo_local.sin6_family = AF_INET6;
+                memcpy(&pktinfo_local.sin6_addr, &pktinfo.ipi6_addr, 16);
+                pktinfo_local.sin6_scope_id = pktinfo.ipi6_ifindex;
+                have_pktinfo_local = 1;
+            }
         } else if (errqueue &&
                    c->cmsg_level == (v6 ? IPPROTO_IPV6 : IPPROTO_IP) &&
                    c->cmsg_type == (v6 ? IPV6_RECVERR : IP_RECVERR) &&
@@ -460,6 +469,16 @@ static int recv_once(
         out_rx->kind = BLOOD_ICMP_RX_PACKET;
         out_rx->origin = v6 ? BLOOD_ICMP_ORIGIN_ICMP6 : BLOOD_ICMP_ORIGIN_ICMP4;
         sockaddr_to_addr((const struct sockaddr *)&peer_ss, scope, &out_rx->peer);
+        if (have_pktinfo_local) {
+            sockaddr_to_addr((const struct sockaddr *)&pktinfo_local, scope, &out_rx->target);
+        } else {
+            struct sockaddr_storage local_ss;
+            socklen_t local_len = (socklen_t)sizeof(local_ss);
+            memset(&local_ss, 0, sizeof(local_ss));
+            if (getsockname(h->fd, (struct sockaddr *)&local_ss, &local_len) == 0) {
+                sockaddr_to_addr((const struct sockaddr *)&local_ss, scope, &out_rx->target);
+            }
+        }
     }
     return 0;
 }

@@ -5,7 +5,7 @@ Networking, ISP, routing, AAA, telemetry, OpenConfig management, and cryptograph
 - **Documentation & package catalog:** [net.bloodpkgs.org](https://net.bloodpkgs.org) (GitHub Pages: `z23.github.io/blood-net`)
 - **Upstream standard-library & shim tracker:** [`docs/UPSTREAM_BLOOD_GAPS.md`](docs/UPSTREAM_BLOOD_GAPS.md)
 
-**55 packages** · **960+ passing tests** · **0 `std.Unsafe`** · **0 lint findings** · **CI on Linux & macOS**
+**55 packages** · **960+ passing tests** · **0 `std.Unsafe`** · **CI on Linux & macOS**
 
 ## Architecture & Trust Boundary
 

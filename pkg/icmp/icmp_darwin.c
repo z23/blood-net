@@ -383,6 +383,14 @@ int32_t blood_icmp_recv(
     out_rx->has_kernel_ts = 0;
     out_rx->has_outer_ipv4 = 0u;
     sockaddr_to_addr((const struct sockaddr *)&peer_ss, &out_rx->peer);
+    {
+        struct sockaddr_storage local_ss;
+        socklen_t local_len = (socklen_t)sizeof(local_ss);
+        memset(&local_ss, 0, sizeof(local_ss));
+        if (getsockname(h->fd, (struct sockaddr *)&local_ss, &local_len) == 0) {
+            sockaddr_to_addr((const struct sockaddr *)&local_ss, &out_rx->target);
+        }
+    }
     return 0;
 }
 
