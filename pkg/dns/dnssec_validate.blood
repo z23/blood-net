@@ -1,0 +1,394 @@
+/// DNSSEC validating resolver helpers: RFC 4034 canonical name order, NSEC/NSEC3
+/// denial of existence, DS/DNSKEY chain walking, and trust-anchor authentication
+/// (`namespace net.dns`). Pure except for optional `Dns` fetches.
+namespace net.dns
+
+/// Configured DNSSEC trust anchor: either a DNSKEY or a DS for `zone`.
+@derive(std.Eq, std.Show)
+pub enum TrustAnchor {
+    Dnskey { zone: str, record: Record },
+    Ds { zone: str, record: Record },
+}
+
+priv fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn split_labels(name: str) -> Vec<str> {
+    let raw: [u8] = name
+    let labels: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '.' {
+            if i > start {
+                let lab: std.bytes.Bytes = std.bytes.Bytes.new()
+                for j in start..i { lab.push_byte(lower_ascii_byte(raw[j])) }
+                labels.push(std.text.from_utf8_slice(lab.view_of()) catch { std.Malformed { .. } => "" })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < raw.len() {
+        let lab: std.bytes.Bytes = std.bytes.Bytes.new()
+        for j in start..raw.len() { lab.push_byte(lower_ascii_byte(raw[j])) }
+        labels.push(std.text.from_utf8_slice(lab.view_of()) catch { std.Malformed { .. } => "" })
+    }
+    labels
+}
+
+/// RFC 4034 §6.1 canonical DNS name comparison. Returns `-1`, `0`, or `1`.
+pub fn canonical_name_cmp(a: str, b: str) -> i32 {
+    let la: Vec<str> = split_labels(a)
+    let lb: Vec<str> = split_labels(b)
+    let ia: u64 = la.len()
+    let ib: u64 = lb.len()
+    loop {
+        if ia == 0 && ib == 0 { return 0 }
+        if ia == 0 { return -1 }
+        if ib == 0 { return 1 }
+        ia -= 1
+        ib -= 1
+        let ca: [u8] = la[ia]
+        let cb: [u8] = lb[ib]
+        let n: u64 = if ca.len() < cb.len() { ca.len() } else { cb.len() }
+        for i in 0..n {
+            if ca[i] < cb[i] { return -1 }
+            if ca[i] > cb[i] { return 1 }
+        }
+        if ca.len() < cb.len() { return -1 }
+        if ca.len() > cb.len() { return 1 }
+    }
+}
+
+priv fn name_lt(a: str, b: str) -> bool { canonical_name_cmp(a, b) < 0 }
+priv fn name_gt(a: str, b: str) -> bool { canonical_name_cmp(a, b) > 0 }
+
+/// Returns `true` if NSEC `owner`/`next` covers `qname` in canonical order, including apex wrap.
+pub fn nsec_covers(owner: str, next: str, qname: str) -> bool {
+    if eq_domain_name(owner, qname) { return false }
+    if name_lt(owner, next) {
+        name_gt(qname, owner) && name_lt(qname, next)
+    } else {
+        name_gt(qname, owner) || name_lt(qname, next)
+    }
+}
+
+priv fn hash_cmp(a: [u8], b: [u8]) -> i32 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+priv fn nsec3_hash_covers(owner_hash: [u8], next_hash: [u8], qhash: [u8]) -> bool {
+    if hash_cmp(owner_hash, qhash) == 0 { return false }
+    if hash_cmp(owner_hash, next_hash) < 0 {
+        hash_cmp(qhash, owner_hash) > 0 && hash_cmp(qhash, next_hash) < 0
+    } else {
+        hash_cmp(qhash, owner_hash) > 0 || hash_cmp(qhash, next_hash) < 0
+    }
+}
+
+priv fn collect_section_type(msg: Message, rtype: RecordType) -> Vec<Record> {
+    let out: Vec<Record> = []
+    for i in 0..msg.answers.len() {
+        if msg.answers[i].rtype == rtype { out.push(msg.answers[i].clone()) }
+    }
+    for i in 0..msg.authorities.len() {
+        if msg.authorities[i].rtype == rtype { out.push(msg.authorities[i].clone()) }
+    }
+    for i in 0..msg.additionals.len() {
+        if msg.additionals[i].rtype == rtype { out.push(msg.additionals[i].clone()) }
+    }
+    out
+}
+
+priv fn type_in_list(types: Vec<RecordType>, want: RecordType) -> bool {
+    for i in 0..types.len() {
+        if types[i] == want { return true }
+    }
+    false
+}
+
+/// Validates NODATA / NXDOMAIN using NSEC or NSEC3 records in `msg`.
+pub fn validate_denial(msg: Message, qname: str, qtype: RecordType) -> bool {
+    let nsecs: Vec<Record> = collect_section_type(msg, .Nsec)
+    for i in 0..nsecs.len() {
+        match nsecs[i].rdata {
+            .Nsec { next_domain, types } => {
+                if eq_domain_name(nsecs[i].name, qname) {
+                    if msg.header.rcode is .NoError && !type_in_list(types, qtype) { return true }
+                } else if msg.header.rcode is .NxDomain && nsec_covers(nsecs[i].name, next_domain, qname) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    let nsec3s: Vec<Record> = collect_section_type(msg, .Nsec3)
+    for i in 0..nsec3s.len() {
+        match nsec3s[i].rdata {
+            .Nsec3 { hash_alg, iterations, salt, next_hashed, types, .. } => {
+                let qhash: Vec<u8> = match try nsec3_hash(qname, hash_alg, iterations, salt.view_of()) {
+                    .Ok(h) => h,
+                    .Err(_) => continue,
+                }
+                let owner_labels: Vec<str> = split_labels(nsec3s[i].name)
+                if owner_labels.is_empty() { continue }
+                let owner_hash: Vec<u8> = match try std.enc.base32_decode_vec(owner_labels[0], std.enc.Base32.HexNoPad) {
+                    .Ok(h) => h,
+                    .Err(_) => continue,
+                }
+                if msg.header.rcode is .NoError
+                    && hash_cmp(owner_hash.view_of(), qhash.view_of()) == 0
+                    && !type_in_list(types, qtype)
+                {
+                    return true
+                }
+                if msg.header.rcode is .NxDomain && nsec3_hash_covers(
+                    owner_hash.view_of(),
+                    next_hashed.view_of(),
+                    qhash.view_of(),
+                ) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn signer_of(msg: Message) -> Option<str> {
+    for i in 0..msg.answers.len() {
+        match msg.answers[i].rdata {
+            .Rrsig { signer_name, .. } => return .Some(signer_name.clone()),
+            _ => (),
+        }
+    }
+    for i in 0..msg.authorities.len() {
+        match msg.authorities[i].rdata {
+            .Rrsig { signer_name, .. } => return .Some(signer_name.clone()),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn parent_zone(zone: str) -> str {
+    let labels: Vec<str> = split_labels(zone)
+    if labels.len() <= 1 { return "." }
+    let out: str = labels[1].clone()
+    for i in 2..labels.len() {
+        out = "${out}.${labels[i]}"
+    }
+    out
+}
+
+priv fn find_anchor_dnskey(anchors: Vec<TrustAnchor>, zone: str) -> Option<Record> {
+    for i in 0..anchors.len() {
+        match anchors[i] {
+            .Dnskey { zone: z, record } => {
+                if eq_domain_name(z, zone) { return .Some(record.clone()) }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn find_anchor_ds(anchors: Vec<TrustAnchor>, zone: str) -> Vec<Record> {
+    let out: Vec<Record> = []
+    for i in 0..anchors.len() {
+        match anchors[i] {
+            .Ds { zone: z, record } => {
+                if eq_domain_name(z, zone) { out.push(record.clone()) }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn dnskeys_in(msg: Message, zone: str) -> Vec<Record> {
+    let out: Vec<Record> = []
+    let all: Vec<Record> = collect_section_type(msg, .Dnskey)
+    for i in 0..all.len() {
+        if eq_domain_name(all[i].name, zone) { out.push(all[i].clone()) }
+    }
+    out
+}
+
+priv fn authenticate_dnskeys(
+    keys: Vec<Record>,
+    zone: str,
+    anchors: Vec<TrustAnchor>,
+    ds_rrs: Vec<Record>,
+) -> Vec<Record> {
+    let trusted: Vec<Record> = []
+    if find_anchor_dnskey(anchors, zone) is .Some(anchor) {
+        for i in 0..keys.len() {
+            if keys[i].rdata == anchor.rdata { trusted.push(keys[i].clone()) }
+        }
+        if !trusted.is_empty() { return trusted }
+    }
+    let ds_all: Vec<Record> = []
+    let anchor_ds: Vec<Record> = find_anchor_ds(anchors, zone)
+    for i in 0..anchor_ds.len() { ds_all.push(anchor_ds[i].clone()) }
+    for i in 0..ds_rrs.len() { ds_all.push(ds_rrs[i].clone()) }
+    for i in 0..keys.len() {
+        for j in 0..ds_all.len() {
+            if verify_ds(zone, keys[i].rdata, ds_all[j].rdata) {
+                trusted.push(keys[i].clone())
+                break
+            }
+        }
+    }
+    trusted
+}
+
+priv fn query_opts(server: std.sys.SocketAddr, timeout_ms: u32) -> QueryOptions {
+    QueryOptions {
+        server,
+        timeout_ms,
+        attempts: 2,
+        dnssec_ok: true,
+        recursion_desired: true,
+        tcp_fallback: true,
+    }
+}
+
+/// Authenticates `zone` DNSKEYs against `anchors`, fetching DNSKEY/DS as needed.
+pub fn authenticate_zone(
+    zone: str,
+    anchors: Vec<TrustAnchor>,
+    server: std.sys.SocketAddr,
+    timeout_ms: u32,
+    now_unix: u32,
+) -> Vec<Record> needs { Dns } fails { Error } {
+    authenticate_zone_depth(zone, anchors, server, timeout_ms, now_unix, 0u8)?
+}
+
+priv fn authenticate_zone_depth(
+    zone: str,
+    anchors: Vec<TrustAnchor>,
+    server: std.sys.SocketAddr,
+    timeout_ms: u32,
+    now_unix: u32,
+    depth: u8,
+) -> Vec<Record> needs { Dns } fails { Error } {
+    if depth > 8u8 { fail .DnssecFailed }
+    let keys_msg: Message = Dns.query(query_opts(server, timeout_ms), zone, .Dnskey)?
+    let keys: Vec<Record> = dnskeys_in(keys_msg, zone)
+    if keys.is_empty() { fail .DnssecFailed }
+    let ds_msg: Message = match try Dns.query(query_opts(server, timeout_ms), zone, .Ds) {
+        .Ok(m) => m,
+        .Err(_) => Message { header: Header { id: 0, is_response: true } },
+    }
+    let ds_rrs: Vec<Record> = collect_section_type(ds_msg, .Ds)
+    let trusted: Vec<Record> = authenticate_dnskeys(keys.clone(), zone, anchors, ds_rrs.clone())
+    if !trusted.is_empty() {
+        if !validate_message_dnssec(keys_msg, now_unix) && find_anchor_dnskey(anchors, zone) is .None {
+            // DNSKEY RRset must itself be signed unless it is the configured trust anchor.
+            if !keys_msg.answers.is_empty() && !validate_rrset_with_keys(keys_msg, trusted, now_unix) {
+                fail .DnssecFailed
+            }
+        }
+        return trusted
+    }
+    // Walk one level to the parent DS if the child zone is not itself an anchor.
+    let parent: str = parent_zone(zone)
+    if parent == "." || eq_domain_name(parent, zone) { fail .DnssecFailed }
+    let parent_keys: Vec<Record> = authenticate_zone_depth(parent, anchors, server, timeout_ms, now_unix, depth + 1u8)?
+    if ds_rrs.is_empty() { fail .DnssecFailed }
+    if !validate_rrset_with_keys(ds_msg, parent_keys, now_unix) { fail .DnssecFailed }
+    let via_ds: Vec<Record> = authenticate_dnskeys(keys, zone, anchors, ds_rrs)
+    if via_ds.is_empty() { fail .DnssecFailed }
+    via_ds
+}
+
+priv fn validate_rrset_with_keys(msg: Message, keys: Vec<Record>, now_unix: u32) -> bool {
+    if msg.answers.is_empty() { return true }
+    let i: u64 = 0
+    while i < msg.answers.len() {
+        if msg.answers[i].rtype is .Rrsig | .Dnskey {
+            i += 1
+            continue
+        }
+        let rrset: Vec<Record> = []
+        let name: str = msg.answers[i].name.clone()
+        let rtype: RecordType = msg.answers[i].rtype
+        for j in 0..msg.answers.len() {
+            if msg.answers[j].rtype == rtype && eq_domain_name(msg.answers[j].name, name) {
+                rrset.push(msg.answers[j].clone())
+            }
+        }
+        let verified: bool = false
+        for s in 0..msg.answers.len() {
+            if !(msg.answers[s].rtype is .Rrsig) { continue }
+            if !eq_domain_name(msg.answers[s].name, name) { continue }
+            match msg.answers[s].rdata {
+                .Rrsig { type_covered, .. } => {
+                    if type_covered != rtype { continue }
+                },
+                _ => continue,
+            }
+            for k in 0..keys.len() {
+                if verify_rrsig(rrset.view_of(), msg.answers[s], keys[k], now_unix) {
+                    verified = true
+                    break
+                }
+            }
+            if verified { break }
+        }
+        if !verified { return false }
+        i += 1
+        while i < msg.answers.len()
+            && msg.answers[i].rtype == rtype
+            && eq_domain_name(msg.answers[i].name, name)
+        {
+            i += 1
+        }
+    }
+    true
+}
+
+/// Full validating check of `msg` for `(qname, qtype)` against `anchors`.
+pub fn validate_response_dnssec(
+    msg: Message,
+    qname: str,
+    qtype: RecordType,
+    anchors: Vec<TrustAnchor>,
+    server: std.sys.SocketAddr,
+    timeout_ms: u32,
+    now_unix: u32,
+) -> bool needs { Dns } {
+    if anchors.is_empty() {
+        if msg.answers.is_empty() { return validate_denial(msg, qname, qtype) }
+        return validate_message_dnssec(msg, now_unix)
+    }
+    let .Some(zone) = signer_of(msg) else {
+        if msg.answers.is_empty() { return validate_denial(msg, qname, qtype) }
+        return false
+    }
+    let keys: Vec<Record> = match try authenticate_zone(zone, anchors, server, timeout_ms, now_unix) {
+        .Ok(k) => k,
+        .Err(_) => return false,
+    }
+    if msg.answers.is_empty() || msg.header.rcode is .NxDomain {
+        if !validate_denial(msg, qname, qtype) { return false }
+        // Authority NSEC/NSEC3 RRsets must verify under the zone keys when present.
+        let auth_only: Message = Message {
+            header: msg.header,
+            answers: msg.authorities.clone(),
+        }
+        return validate_rrset_with_keys(auth_only, keys, now_unix) || msg.authorities.is_empty()
+    }
+    validate_rrset_with_keys(msg, keys, now_unix)
+}
