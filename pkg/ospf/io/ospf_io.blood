@@ -1,0 +1,135 @@
+/// Live OSPFv2 speaker: Ethernet/IPv4 encapsulation, Hello transmit/receive, neighbor FSM,
+/// and LSDB install (`namespace net.ospf.io`).
+namespace net.ospf.io
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    Protocol(net.ospf.Error),
+    Wire(net.wire.Error),
+    L2(net.l2.Error),
+    Capture(net.pcap.io.Error),
+    Timeout,
+}
+
+pub linear struct Speaker {
+    priv capture: net.pcap.io.Session,
+    priv src_mac: net.l2.MacAddr,
+    priv src_ip: std.sys.Ipv4Addr,
+    priv router_id: [u8; 4],
+    priv area_id: [u8; 4],
+    priv neighbors: Vec<net.ospf.Neighbor>,
+    priv lsdb: net.ospf.LsdbV2,
+}
+
+priv fn mcast_mac() -> net.l2.MacAddr {
+    net.l2.MacAddr { octets: [0x01u8, 0x00u8, 0x5eu8, 0x00u8, 0x00u8, 0x05u8] }
+}
+
+pub fn Speaker.open(
+    iface: str,
+    src_mac: net.l2.MacAddr,
+    src_ip: std.sys.Ipv4Addr,
+    router_id: [u8; 4],
+    area_id: [u8; 4],
+) -> Speaker needs { net.pcap.io.Capture } fails { Error } {
+    let capture: net.pcap.io.Session = net.pcap.io.Session.open(iface, net.pcap.io.DEFAULT_SNAPLEN, .Promiscuous) catch {
+        e => fail .Capture(e)
+    }
+    Speaker {
+        capture,
+        src_mac,
+        src_ip,
+        router_id,
+        area_id,
+        neighbors: [],
+        lsdb: net.ospf.LsdbV2.new(),
+    }
+}
+
+priv fn Speaker.wrap(s: Speaker, payload: [u8]) -> Vec<u8> fails { Error } {
+    let ip: Vec<u8> = net.wire.encode_ipv4_packet(
+        net.wire.Ipv4Header {
+            protocol: net.ospf.IP_PROTO_OSPF,
+            ttl: 1,
+            src: s.src_ip,
+            dst: std.sys.Ipv4Addr.from_octets(net.ospf.ALL_SPF_ROUTERS_V4),
+        },
+        payload,
+    ) catch { e => fail .Wire(e) }
+    net.l2.encode_ethernet_frame(net.l2.EthernetFrame {
+        dst: mcast_mac(),
+        src: s.src_mac,
+        ether_type: net.l2.ETHERTYPE_IPV4,
+        payload: ip,
+    }) catch { e => fail .L2(e) }
+}
+
+/// Sends an OSPFv2 Hello listing currently known neighbors.
+pub fn Speaker.send_hello(s: Speaker) needs { net.pcap.io.Capture } fails { Error } {
+    let nbrs: Vec<[u8; 4]> = []
+    for i in 0..s.neighbors.len() { nbrs.push(s.neighbors[i].router_id) }
+    let pkt: net.ospf.PacketV2 = net.ospf.PacketV2 {
+        header: net.ospf.HeaderV2 { router_id: s.router_id, area_id: s.area_id },
+        body: .Hello(net.ospf.HelloV2 {
+            network_mask: [255u8, 255u8, 255u8, 0u8],
+            hello_interval: 10,
+            options: net.ospf.OPT_V2_E,
+            router_priority: 1,
+            router_dead_interval: 40,
+            designated_router: [0u8; 4],
+            backup_designated_router: [0u8; 4],
+            neighbors: nbrs,
+        }),
+    }
+    let wire: Vec<u8> = net.ospf.encode_v2_packet(pkt) catch { e => fail .Protocol(e) }
+    let frame: Vec<u8> = s.wrap(wire.view_of())?
+    let _ = net.pcap.io.Session.inject(s.capture, frame.view_of()) catch { e => fail .Capture(e) }
+}
+
+/// Receives one OSPF frame, updates the neighbor FSM / LSDB, and returns the decoded packet.
+pub fn Speaker.recv(mut s: Speaker, timeout_ms: i32) -> Option<net.ospf.PacketV2> needs { net.pcap.io.Capture } fails { Error } {
+    let .Some(rec) = (net.pcap.io.Session.recv(s.capture, timeout_ms) catch { e => fail .Capture(e) }) else {
+        return .None
+    }
+    let eth: net.l2.EthernetFrame = net.l2.decode_ethernet_frame(rec.data.view_of()) catch { e => fail .L2(e) }
+    if eth.ether_type != net.l2.ETHERTYPE_IPV4 { return .None }
+    let ip: net.wire.Ipv4Header = net.wire.parse_ipv4_header(eth.payload.view_of()) catch { e => fail .Wire(e) }
+    if ip.protocol != net.ospf.IP_PROTO_OSPF { return .None }
+    let payload: [u8] = eth.payload.view_of()[ip.ihl_bytes..eth.payload.len()]
+    let pkt: net.ospf.PacketV2 = net.ospf.decode_v2_packet(payload) catch { e => fail .Protocol(e) }
+    match pkt.body {
+        .Hello(h) => {
+            let found: bool = false
+            for i in 0..s.neighbors.len() {
+                if s.neighbors[i].router_id == pkt.header.router_id {
+                    let _ = s.neighbors[i].handle_event(.HelloReceived)
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                let nbr: net.ospf.Neighbor = net.ospf.Neighbor.new(pkt.header.router_id, ip.src.octets(), h.router_priority)
+                let _ = nbr.handle_event(.HelloReceived)
+                s.neighbors.push(nbr)
+            }
+        },
+        .LinkStateUpdate(u) => {
+            for i in 0..u.lsas.len() {
+                let _ = s.lsdb.install(u.lsas[i].clone())
+            }
+        },
+        _ => (),
+    }
+    .Some(pkt)
+}
+
+pub fn Speaker.neighbor_count(s: Speaker) -> u64 { s.neighbors.len() }
+
+pub fn Speaker.spf(s: Speaker) -> net.ospf.SpfResult {
+    net.ospf.compute_v2_spf(s.lsdb, s.router_id)
+}
+
+pub fn Speaker.close(move s: Speaker) needs { net.pcap.io.Capture } {
+    let Speaker { capture, .. } = move s
+    net.pcap.io.Session.close_quiet(move capture)
+}

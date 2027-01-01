@@ -5,18 +5,18 @@ Networking, ISP, routing, AAA, telemetry, OpenConfig management, and cryptograph
 - **Documentation & package catalog:** [net.bloodpkgs.org](https://net.bloodpkgs.org) (GitHub Pages: `z23.github.io/blood-net`)
 - **Upstream standard-library & shim tracker:** [`docs/UPSTREAM_BLOOD_GAPS.md`](docs/UPSTREAM_BLOOD_GAPS.md)
 
-**55 packages** · **960+ passing tests** · **0 `std.Unsafe`** · **CI on Linux & macOS**
+**63 packages** · **990+ passing tests** · **0 `std.Unsafe`** · **CI on Linux & macOS**
 
 ## Architecture & Trust Boundary
 
 - **Zero `std.Unsafe`:** Every package in `z23/blood-net` contains zero `std.Unsafe`.
-- **Pure (`caps: []`) vs. Companion `*.io` Split:** **49 of 55 packages** compile as pure Blood with zero C code — **22 strictly pure** (`caps: []`, zero host capabilities) wire codecs, parsers, and sans-I/O state machines, plus **27 capability-bounded** pure-Blood I/O packages declaring minimal explicit `caps`. Five pure codecs (`net.bgp`, `net.pcep`, `net.ipfix`, `net.sflow`, `net.pcap`) pair with dedicated `*.io` transport/capture companions (`net.bgp.io`, `net.pcep.io`, `net.ipfix.io`, `net.sflow.io`, `net.pcap.io`) so offline parsers, simulators, and analyzers never need OS capabilities.
+- **Pure (`caps: []`) vs. Companion `*.io` Split:** **57 of 63 packages** compile as pure Blood with zero C code — **22 strictly pure** (`caps: []`, zero host capabilities) wire codecs, parsers, and sans-I/O state machines, plus **35 capability-bounded** pure-Blood I/O packages declaring minimal explicit `caps`. Pure codecs pair with dedicated `*.io` transport/capture companions (`net.bgp.io`, `net.pcep.io`, `net.ipfix.io`, `net.sflow.io`, `net.pcap.io`, `net.ldp.io`, `net.ospf.io`, `net.isis.io`, `net.vrrp.io`, `net.rsvp.io`, `net.multicast.io`, `net.l2.io`, `net.wireguard.tun`) so offline parsers, simulators, and analyzers never need OS capabilities.
 - **5 Narrow Temporary C11 FFI Shims:** Only [`net.icmp`](pkg/icmp), [`net.netlink`](pkg/netlink), [`net.sockopt`](pkg/sockopt), [`net.pcap.io`](pkg/pcap/io), and [`net.tuntap`](pkg/tuntap) compile platform C11 shims (`caps: []`, zero `std.Unsafe`, all foreign symbols `priv` behind a `Sys` service). Each shim is explicitly tagged for retirement in [`docs/UPSTREAM_BLOOD_GAPS.md`](docs/UPSTREAM_BLOOD_GAPS.md) once Blood's standard library exposes the underlying OS primitive natively. Additionally, [`net.cli`](pkg/cli) delegates PTY handling to Blood's first-party `pkg/pty` (`allow_ffi: true`, zero custom C code).
 - **Explicit `tls.Tls` Capability & Pre-Alpha Crypto Notice:** All TLS 1.3, HTTPS, and gRPC transports declare explicit `tls.Tls` capability so applications select `tls.awslc.Live`, `tls.Unaudited`, or `tls.Disabled` at their program root. Blood `0.x`'s `std.crypto` and `pkg/tls` are early pre-alpha and unaudited; secrets across `blood-net` implement redacted `Show` and in-place volatile zeroization (`std.crypto.Wipe`).
 
 ---
 
-## Available Packages (55)
+## Available Packages (63)
 
 ### 1. Core Primitives & Temporary OS Shims (6)
 
@@ -35,14 +35,14 @@ Networking, ISP, routing, AAA, telemetry, OpenConfig management, and cryptograph
 |---|---|---|---|
 | `net.wire` | [`pkg/wire`](pkg/wire) | pure (`caps: []`) | RFC 1071 incremental/one-shot checksums, IPv4/IPv6 + extension-header, UDP/TCP, and ICMPv4/ICMPv6 packet, quoted-error, and RFC 4884/4950/5837 MPLS/interface extension codecs |
 | `net.icmp` | [`pkg/icmp`](pkg/icmp) | `ffi` (`caps: []`) | *Temporary C11 shim (`#1848`, `GAP-NET-07`/`08`):* unprivileged `SOCK_DGRAM` and `SOCK_RAW` IPv4/IPv6 ICMP sockets (Linux `IP_RECVERR`/timestamps, macOS Darwin, Windows IP Helper), `ping_series`, `traceroute`, `discover_pmtu`, linear `Socket`, and `Icmp.Mock` |
-| `net.dns` | [`pkg/dns`](pkg/dns) | `Clock, Fs, Net, Process, Random, Scheduler` | Clean-room DNS library (RFC 1035/1995/4034/5155/5936/6698/6891/7858/7871/7873/8484/8914/8945/9460): DNSSEC (`DNSKEY`/`DS`/`RRSIG`/`NSEC`/`NSEC3` + `verify_rrsig`), `HTTPS`/`SVCB`, `NAPTR`/`TLSA`/`SSHFP`, EDNS0, TSIG, AXFR/IXFR, `/etc/resolv.conf` & `/etc/hosts`, `ResponseCache`, `StubResolver`, UDP/TCP/DoT (TLS 1.3)/DoH clients, `UdpServer`/`TcpServer`, and `Dns.Mock` |
+| `net.dns` | [`pkg/dns`](pkg/dns) | `Clock, Fs, Net, Process, Random, Scheduler` | Clean-room DNS library (RFC 1035/1995/4034/5155/5936/6698/6891/7858/7871/7873/8484/8914/8945/9460): DNSSEC (`DNSKEY`/`DS`/`RRSIG`/`NSEC`/`NSEC3` + `verify_rrsig`, trust-anchor chain walking, and NSEC/NSEC3 denial of existence), `HTTPS`/`SVCB`, `NAPTR`/`TLSA`/`SSHFP`, EDNS0, TSIG, AXFR/IXFR, `/etc/resolv.conf` & `/etc/hosts`, `ResponseCache`, `StubResolver`, UDP/TCP/DoT (TLS 1.3)/DoH clients, `UdpServer`/`TcpServer`, and `Dns.Mock` |
 | `net.bfd` | [`pkg/bfd`](pkg/bfd) | `Clock, Net, Random` | Clean-room BFD & Seamless BFD (RFC 5880/5881/5883/7130/7880/7881/8562): Control & Echo codecs, MD5/SHA-1 `KeyChain` + modular replay window, GTSM TTL checks, async/S-BFD/LAG (`LagBundle`)/Multipoint (`MultipointHead`/`MultipointTail`) FSMs, SipHash `SessionTable`, `UdpEndpoint`, `Runner`, and `Bfd.Mock` |
 | `net.ntp` | [`pkg/ntp`](pkg/ntp) | `Clock, Fs, Net, Random` | Clean-room RFC 5905 NTPv4/SNTP codec, KoD, clock offset/delay math, RFC 7822 Extension Fields, RFC 8915 NTS-KE (TLS 1.3 `NtsKeClient`/`NtsKeServer`) + RFC 5297 `AEAD_AES_SIV_CMAC_256` packet authentication, reusable UDP `Client`/`Server`, and `Ntp.Mock` |
 | `net.twamp` | [`pkg/twamp`](pkg/twamp) | `Clock, Net, Random` | Clean-room RFC 5357 TWAMP-Control/Test/Light (unauthenticated, authenticated, encrypted AES-128-CBC + PBKDF2-HMAC-SHA1) and RFC 8762/8972 STAMP (+ TLV extensions) codecs, live TCP/UDP `ControlClient`/`ControlServer`/`UdpSender`/`UdpReflector`, and OWD/RTT/jitter/loss `StatsCollector` |
 | `net.ptp` | [`pkg/ptp`](pkg/ptp) | pure (`caps: []`) | IEEE 1588-2008 / 1588-2019 (PTPv2 / PTPv2.1) wire codec, TLVs, Best Master Clock Algorithm (`run_bmca`), E2E/P2P delay computation, and sans-I/O `ClockDiscipline` |
 | `net.whois` | [`pkg/whois`](pkg/whois) | `Clock, Fs, Net, Process, Random, Scheduler` | RFC 3912 WHOIS TCP `Client` with referral chasing, RFC 9082/9083/9224 RDAP JSON `RdapClient` + IANA `BootstrapTable` over `pkg/http`, RFC 2622/4012 IRR/RPSL parser + `IrrClient`/`IrrSession`, and `Transport.Mock` |
 
-### 3. Routing, IGP, MPLS & Multicast (12)
+### 3. Routing, IGP, MPLS & Multicast (18)
 
 | Package | Path | Authority | Description |
 |---|---|---|---|
@@ -50,23 +50,30 @@ Networking, ISP, routing, AAA, telemetry, OpenConfig management, and cryptograph
 | `net.bgp.io` | [`pkg/bgp/io`](pkg/bgp/io) | `Clock, Net` | Live TCP transport companion for `net.bgp`: BGP-4 speaker (`BgpPeer`), passive `BgpListener`, BMP v3 collector (`BmpCollector`/`BmpSession`), and RPKI-to-Router client (`RtrClient`) with `borrow_fd()` hooks for optional `net.sockopt` TCP-MD5/GTSM/VRF |
 | `net.mrt` | [`pkg/mrt`](pkg/mrt) | pure (`caps: []`) | RFC 6396 / RFC 8050 MRT binary dump streaming `Reader` and `Writer` (`TABLE_DUMP`, `TABLE_DUMP_V2`, `BGP4MP`, `BGP4MP_ET`, `ADD_PATH`, `OSPFv2`/`OSPFv3`) integrated with `net.bgp` |
 | `net.ospf` | [`pkg/ospf`](pkg/ospf) | pure (`caps: []`) | OSPFv2 (RFC 2328) & OSPFv3 (RFC 5340) packet & LSA codecs (Router, Network, Summary, AS-External, NSSA, Opaque/TE, Link, Intra-Area-Prefix), Fletcher-16, RFC 5709/7474 crypto auth, `Neighbor` FSM, `elect_dr_bdr`, `LsdbV2`/`LsdbV3`, and Dijkstra SPF (`compute_v2_spf` / `compute_spf_v3`) |
+| `net.ospf.io` | [`pkg/ospf/io`](pkg/ospf/io) | `Capture` | Live OSPFv2 speaker over `net.pcap.io`: Hello transmit/receive, neighbor FSM, LSDB install, and SPF |
 | `net.isis` | [`pkg/isis`](pkg/isis) | pure (`caps: []`) | IS-IS (ISO/IEC 10589, RFC 1195/5305/5308/8667/9352) PDU & TLV codecs (L1/L2 LAN & P2P IIH, LSP, CSNP, PSNP; Extended IS/IP/IPv6, TE, SR-MPLS/SRv6 sub-TLVs, HMAC-MD5/SHA-256 auth), ISO Fletcher-16, `Lsdb`, Dijkstra SPF (`compute_spf`), `elect_dis`, and P2P/LAN adjacency FSMs |
+| `net.isis.io` | [`pkg/isis/io`](pkg/isis/io) | `Capture` | Live IS-IS P2P speaker over Ethernet LLC via `net.pcap.io` |
 | `net.vrrp` | [`pkg/vrrp`](pkg/vrrp) | pure (`caps: []`) | VRRPv2 (RFC 3768) & VRRPv3 (RFC 9568) IPv4/IPv6 packet codecs, pseudo-header checksums, virtual MAC helpers, and sans-I/O Init/Backup/Master `Router` FSM |
+| `net.vrrp.io` | [`pkg/vrrp/io`](pkg/vrrp/io) | `Capture` | Live VRRP speaker driving the sans-I/O `Router` FSM over `net.pcap.io` |
 | `net.pcep` | [`pkg/pcep`](pkg/pcep) | pure (`caps: []`) | PCEP (RFC 5440/8231/8281/8664/8253): stateful PCE, PCE-initiated LSPs, SR-TE ERO/NAI objects & TLVs, incremental `Framer`, and sans-I/O `Session` FSM |
 | `net.pcep.io` | [`pkg/pcep/io`](pkg/pcep/io) | `Clock, Fs, Net, Random` | Live TCP and RFC 8253 PCEP-over-TLS 1.3 (StartTLS) `Peer` & `Listener` companion for `net.pcep` with explicit `tls.Tls` |
 | `net.ldp` | [`pkg/ldp`](pkg/ldp) | pure (`caps: []`) | LDP (RFC 5036/7552/4447/8077) PDU, message, TLV, and FEC codecs (Hello, Initialization, KeepAlive, Notification, Address, Label Mapping/Request/Withdraw/Release), incremental `Framer`, `Lib` binding store, and sans-I/O `Session` FSM |
+| `net.ldp.io` | [`pkg/ldp/io`](pkg/ldp/io) | `Clock, Net` | Live TCP LDP speaker (`LdpPeer`) and passive `LdpListener` |
 | `net.rsvp` | [`pkg/rsvp`](pkg/rsvp) | pure (`caps: []`) | RSVP & RSVP-TE (RFC 2205/2747/2961/3209/4090) packet, Bundle, and object codecs (`Path`/`Resv`/`Hello`/`ERO`/`RRO`/`FastReroute`/`Detour`), HMAC-MD5/SHA-1 Integrity, `HelloPeer`, and `LspStateTable` |
+| `net.rsvp.io` | [`pkg/rsvp/io`](pkg/rsvp/io) | `Capture` | Live RSVP Hello/Path/Resv speaker over `net.pcap.io` |
 | `net.multicast` | [`pkg/multicast`](pkg/multicast) | pure (`caps: []`) | IP Multicast control-plane codecs & state machines: IGMPv2/v3 (RFC 2236/3376), MLDv1/v2 (RFC 2710/3810), PIM-SM (RFC 7761), `QuerierState`, `GroupFilterState`, `elect_pim_dr`, and `compare_pim_assert` |
+| `net.multicast.io` | [`pkg/multicast/io`](pkg/multicast/io) | `Capture` | Live PIM-SM Hello speaker over `net.pcap.io` |
 | `net.netlink` | [`pkg/netlink`](pkg/netlink) | `ffi` (`caps: []`) | *Temporary C11 shim (`netlink_linux.c` + cross-platform stub):* Linux `NETLINK_ROUTE` policy-aware FIB lookups, route/ECMP/RFC 5549/MPLS/SRv6/rule/nexthop/link/addr/neighbor dumps & mutations, multicast `Monitor`, and `Netlink.Mock`/`MockMutable` |
 
-### 4. Layer 2, Tunnels, Access & CPE (6)
+### 4. Layer 2, Tunnels, Access & CPE (7)
 
 | Package | Path | Authority | Description |
 |---|---|---|---|
 | `net.l2` | [`pkg/l2`](pkg/l2) | pure (`caps: []`) | Layer-2 & link-control codecs: Ethernet II/802.3 (with FCS CRC-32), 802.1Q/802.1ad QinQ, ARP (RFC 826), ICMPv6 NDP (RFC 4861), LLDP (802.1AB), CDP, LACP (802.1AX), STP/RSTP/MSTP BPDU (802.1D/1w/1s), EAPOL/802.1X, and MACsec SecTAG (802.1AE) |
+| `net.l2.io` | [`pkg/l2/io`](pkg/l2/io) | `Capture` | Live Layer-2 Ethernet/LLDP speaker over `net.pcap.io` |
 | `net.tunnel` | [`pkg/tunnel`](pkg/tunnel) | pure (`caps: []`) | Overlay & encapsulation codecs: MPLS label stacks, Pseudowire Control Word & ACH (RFC 3032/4385/5586), GRE/NVGRE (RFC 2784/2890/7637), VXLAN/VXLAN-GPE (RFC 7348), GENEVE + TLVs (RFC 8926), IP-in-IP/6in4/4in6 + RFC 6040 ECN, and SRv6 SRH + HMAC (RFC 8754) |
 | `net.pppoe` | [`pkg/pppoe`](pkg/pppoe) | pure (`caps: []`) | PPPoE Discovery & Session (RFC 2516/4638) and PPP control/auth codecs (LCP, PAP, CHAP-MD5, IPCP RFC 1332, IPv6CP RFC 5072) plus sans-I/O `DiscoveryClient`, `AccessConcentrator`, `LcpFsm`, and `NcpFsm` |
-| `net.l2tp` | [`pkg/l2tp`](pkg/l2tp) | `Clock, Net, Random` | L2TPv2 (RFC 2661) & L2TPv3 (RFC 3931) UDP/IP codecs, RFC 2661 §4.3 AVP hiding, challenge auth, sans-I/O `TunnelMachine`/`SessionMachine` FSMs, live UDP `Endpoint` (including `send_v3`/`recv_v3`), and L2TPv2 `TunnelClient`/`TunnelServer` |
+| `net.l2tp` | [`pkg/l2tp`](pkg/l2tp) | `Clock, Net, Random` | L2TPv2 (RFC 2661) & L2TPv3 (RFC 3931) UDP/IP codecs, RFC 2661 §4.3 AVP hiding, challenge auth, sans-I/O `TunnelMachine`/`SessionMachine` FSMs, live UDP `Endpoint` (including `send_v3`/`recv_v3`), L2TPv2 `TunnelClient`/`TunnelServer`, and live L2TPv3 `V3Tunnel` SCCRQ/SCCRP/SCCCN |
 | `net.gtp` | [`pkg/gtp`](pkg/gtp) | `Clock, Net, Random` | 3GPP GTPv1-U (TS 29.281), GTPv1-C (TS 29.060), and GTPv2-C (TS 29.274) headers, extension headers (QFI), Information Elements, TBCD/IMSI/APN/PLMN helpers, and live UDP `Endpoint` |
 | `net.tr069` | [`pkg/tr069`](pkg/tr069) | `Clock, Fs, Net, Process, Random, Scheduler` | Broadband Forum TR-069 CWMP v1.4 SOAP/XML RPC codecs, HTTP Digest/Basic `CwmpHttpClient` & Connection Request over `pkg/http` + `pkg/xml`, and TR-369 USP v1.3 Protobuf Record & Msg codecs over `pkg/proto` |
 
@@ -105,12 +112,13 @@ Networking, ISP, routing, AAA, telemetry, OpenConfig management, and cryptograph
 | `net.gnsi` | [`pkg/gnsi`](pkg/gnsi) | `Clock, Fs, Net, Process, Random, Scheduler` | OpenConfig gNSI (`Authz`, `Pathz`, `Certz`, `Credentialz`, `Acctz`) Protobuf codecs, rotation & accounting stream `Client`, multi-service `ServerAdapter`, and redacted `Secret` handling over `pkg/grpc` |
 | `net.yang` | [`pkg/yang`](pkg/yang) | pure (`caps: []`) | Clean-room YANG 1.0 / 1.1 (RFC 6020 / RFC 7950) lexer, AST, multi-module `SchemaContext` resolver (imports/includes/groupings/augments/identities/deviations), path lookup, and leaf value validation |
 
-### 8. Pure-Blood Cryptographic Transports (3)
+### 8. Pure-Blood Cryptographic Transports (4)
 
 | Package | Path | Authority | Description |
 |---|---|---|---|
 | `net.ssh` | [`pkg/ssh`](pkg/ssh) | `Clock, Fs, Net, Random` | Pure-Blood SSH-2 (RFC 4251–4254/5647/8308/8332/8709, OpenSSH `chacha20-poly1305`, strict-kex): `curve25519-sha256` KEX, Ed25519/ECDSA-P256/RSA host-key verification & `known_hosts`, AEAD transport, publickey/password/keyboard-interactive userauth, multiplexed channels (`exec`, `shell`+PTY, `subsystem` incl. `"netconf"`, `direct-tcpip`), SFTP v3 `SftpClient`, and live TCP `Client`/`Server` |
-| `net.wireguard` | [`pkg/wireguard`](pkg/wireguard) | `Clock, Net, Random` | Pure-Blood WireGuard (`Noise_IKpsk2` Initiation/Response/Cookie/Transport Data, X25519, BLAKE2s-256, ChaCha20-Poly1305, XChaCha20-Poly1305, TAI64N, MAC1/MAC2 DoS cookies, RFC 6479 2048-bit `ReplayWindow`, key rotation & secret zeroization, and live UDP `Endpoint`) |
+| `net.wireguard` | [`pkg/wireguard`](pkg/wireguard) | `Clock, Net, Random` | Pure-Blood WireGuard (`Noise_IKpsk2` Initiation/Response/Cookie/Transport Data, X25519, BLAKE2s-256, ChaCha20-Poly1305, XChaCha20-Poly1305, TAI64N, MAC1/MAC2 DoS cookies, RFC 6479 2048-bit `ReplayWindow`, key rotation & secret zeroization, live UDP `Endpoint`, and AllowedIPs cryptokey routing) |
+| `net.wireguard.tun` | [`pkg/wireguard/tun`](pkg/wireguard/tun) | `Clock, Net, Random, Interface` | TUN <-> WireGuard data-plane pump using AllowedIPs longest-prefix lookup |
 | `net.ike` | [`pkg/ike`](pkg/ike) | `Clock, Fs, Net, Random` | Pure-Blood IKEv2 (RFC 7296/7427/7634/8031): all core payloads, NAT-T UDP/4500 framing, DH Groups 14 (clean-room CIOS Montgomery MODP-2048) / 19 (P-256) / 20 (P-384) / 31 (Curve25519), `SKEYSEED`/`prf+` key schedule, AEAD `SK` encryption, RFC 4303 ESP `seal_esp`/`open_esp`, PSK/ECDSA/Ed25519/RSA auth, sans-I/O `Sa` FSM, and live UDP `Endpoint` |
 
 ---

@@ -1,0 +1,155 @@
+/// Live L2TPv3 control connection and session helper over UDP (`namespace net.l2tp`).
+namespace net.l2tp
+
+/// L2TPv3 control-connection state.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum V3TunnelState {
+    Idle,
+    WaitCtlReply,
+    Established,
+    Closed,
+}
+
+/// Live L2TPv3 tunnel driving SCCRQ / SCCRP / SCCCN over [[Endpoint.send_v3]] / [[Endpoint.recv_v3]].
+pub struct V3Tunnel {
+    pub local_ccid: u32,
+    pub peer_ccid: u32,
+    pub ns: u16,
+    pub nr: u16,
+    pub state: V3TunnelState,
+    pub host_name: str,
+}
+
+pub fn V3Tunnel.new(local_ccid: u32, host_name: str) -> V3Tunnel fails { Error } {
+    if local_ccid == 0u32 { fail .ZeroSessionId }
+    V3Tunnel {
+        local_ccid,
+        peer_ccid: 0,
+        ns: 0,
+        nr: 0,
+        state: .Idle,
+        host_name: host_name.clone(),
+    }
+}
+
+priv fn V3Tunnel.next_ctrl(mut t: V3Tunnel, kind: ControlMessageType, extra: Vec<Avp>) -> V3ControlPacket {
+    let avps: Vec<Avp> = [.MessageType(kind)]
+    for i in 0..extra.len() { avps.push(extra[i].clone()) }
+    let pkt: V3ControlPacket = V3ControlPacket {
+        control_conn_id: t.peer_ccid,
+        ns: t.ns,
+        nr: t.nr,
+        avps,
+    }
+    t.ns = seq_next(t.ns)
+    pkt
+}
+
+/// Sends SCCRQ and moves to `WaitCtlReply`.
+pub fn V3Tunnel.initiate(mut t: V3Tunnel, mut ep: Endpoint, peer: std.sys.SocketAddr, timeout_ms: u32) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if t.state != .Idle { fail .InvalidState { detail: "v3 tunnel not idle" } }
+    let extra: Vec<Avp> = [
+        .ProtocolVersion { version: 1, revision: 0 },
+        .HostName(t.host_name.clone()),
+        .AssignedControlConnectionId(t.local_ccid),
+    ]
+    ep.send_v3(peer, .Control(t.next_ctrl(.Sccrq, extra)), timeout_ms)?
+    t.state = .WaitCtlReply
+}
+
+/// Handles one inbound V3 packet. Returns an optional outbound control reply.
+pub fn V3Tunnel.on_packet(mut t: V3Tunnel, pkt: V3Packet) -> Option<V3ControlPacket> fails { Error } {
+    match pkt {
+        .Data(_) => .None,
+        .Control(ctrl) => {
+            if ctrl.is_zlb() { return .None }
+            t.nr = seq_next(ctrl.ns)
+            let kind: Option<ControlMessageType> = .None
+            let peer_ccid: u32 = 0
+            for i in 0..ctrl.avps.len() {
+                match ctrl.avps[i] {
+                    .MessageType(m) => kind = .Some(m),
+                    .AssignedControlConnectionId(id) => peer_ccid = id,
+                    _ => (),
+                }
+            }
+            let .Some(msg) = kind else { fail .MissingMandatoryAvp { attr_type: 0 } }
+            match (t.state, msg) {
+                (.Idle, .Sccrq) => {
+                    if peer_ccid == 0 { fail .ZeroSessionId }
+                    t.peer_ccid = peer_ccid
+                    t.state = .Established
+                    let extra: Vec<Avp> = [
+                        .ProtocolVersion { version: 1, revision: 0 },
+                        .HostName(t.host_name.clone()),
+                        .AssignedControlConnectionId(t.local_ccid),
+                    ]
+                    .Some(t.next_ctrl(.Sccrp, extra))
+                },
+                (.WaitCtlReply, .Sccrp) => {
+                    if peer_ccid == 0 { fail .ZeroSessionId }
+                    t.peer_ccid = peer_ccid
+                    t.state = .Established
+                    .Some(t.next_ctrl(.Scccn, []))
+                },
+                (.Established, .Scccn) => .None,
+                (.Established, .Hello) => .None,
+                (_, .StopCcn) => {
+                    t.state = .Closed
+                    .None
+                },
+                _ => fail .InvalidState { detail: "unexpected v3 control message" },
+            }
+        },
+    }
+}
+
+/// Completes an initiator handshake after SCCRQ was sent.
+pub fn V3Tunnel.establish_initiator(
+    mut t: V3Tunnel,
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    t.initiate(mut ep, peer, timeout_ms)?
+    let deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ms.to_u64() * 1_000_000u64)
+    loop {
+        if t.state is .Established { return }
+        if std.perf.now_ns() >= deadline { fail .Timeout }
+        match ep.recv_v3(V3SessionFormat {}, 50)? {
+            .None => (),
+            .Some((_, pkt)) => {
+                if t.on_packet(pkt)? is .Some(reply) {
+                    ep.send_v3(peer, .Control(reply), timeout_ms)?
+                }
+            },
+        }
+    }
+}
+
+/// Accepts one inbound SCCRQ and replies with SCCRP.
+pub fn V3Tunnel.accept_once(
+    mut t: V3Tunnel,
+    mut ep: Endpoint,
+    timeout_ms: u32,
+) -> Option<std.sys.SocketAddr> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let .Some((addr, pkt)) = ep.recv_v3(V3SessionFormat {}, timeout_ms)? else { return .None }
+    if t.on_packet(pkt)? is .Some(reply) {
+        ep.send_v3(addr, .Control(reply), timeout_ms)?
+    }
+    .Some(addr)
+}
+
+pub fn V3Tunnel.send_data(
+    t: V3Tunnel,
+    mut ep: Endpoint,
+    peer: std.sys.SocketAddr,
+    session_id: u32,
+    payload: [u8],
+    timeout_ms: u32,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if t.state != .Established { fail .InvalidState { detail: "v3 tunnel not established" } }
+    let body: Vec<u8> = []
+    for i in 0..payload.len() { body.push(payload[i]) }
+    ep.send_v3(peer, .Data(V3DataPacket { session_id, payload: body }), timeout_ms)?
+}
