@@ -85,7 +85,11 @@ int32_t blood_sockopt_set_tcp_md5sig(
     size_t key_len
 );
 
-/* #12183: IPv6 multicast membership and IPv4/IPv6 multicast TTL/loop options. */
+/* #12183: IPv4/IPv6 multicast membership and IPv4/IPv6 multicast TTL/loop options. */
+int32_t blood_sockopt_multicast_v4_membership(
+    uint64_t sock, const uint8_t *group_ptr, size_t group_len,
+    const uint8_t *iface_ptr, size_t iface_len, uint8_t join
+);
 int32_t blood_sockopt_multicast_v6_membership(
     uint64_t sock, const uint8_t *group_ptr, size_t group_len, uint32_t if_index, uint8_t join
 );

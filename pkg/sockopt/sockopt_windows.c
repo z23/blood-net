@@ -170,6 +170,24 @@ int32_t blood_sockopt_set_tcp_md5sig(
     return BLOOD_SO_ERR_UNSUPPORTED;
 }
 
+/* TEMPORARY SHIM [anomalyco/blood#12183]: IPv4 multicast membership */
+int32_t blood_sockopt_multicast_v4_membership(
+    uint64_t sock, const uint8_t *group_ptr, size_t group_len,
+    const uint8_t *iface_ptr, size_t iface_len, uint8_t join
+) {
+    SOCKET s = win_sock_from_u64(sock);
+    if (s == INVALID_SOCKET || group_ptr == NULL || group_len != 4u || iface_ptr == NULL || iface_len != 4u) {
+        return BLOOD_SO_ERR_INVAL;
+    }
+    struct ip_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    memcpy(&mreq.imr_multiaddr, group_ptr, 4u);
+    memcpy(&mreq.imr_interface, iface_ptr, 4u);
+    int opt = join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP;
+    int rc = setsockopt(s, IPPROTO_IP, opt, (const char *)&mreq, (int)sizeof(mreq));
+    return rc == 0 ? BLOOD_SO_OK : map_wsa_err(WSAGetLastError());
+}
+
 /* TEMPORARY SHIM [anomalyco/blood#12183]: IPv6 multicast membership */
 int32_t blood_sockopt_multicast_v6_membership(
     uint64_t sock, const uint8_t *group_ptr, size_t group_len, uint32_t if_index, uint8_t join

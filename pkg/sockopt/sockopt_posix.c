@@ -518,6 +518,24 @@ int32_t blood_sockopt_set_tcp_md5sig(
 #endif
 }
 
+/* TEMPORARY SHIM [anomalyco/blood#12183]: IPv4 multicast join/leave */
+int32_t blood_sockopt_multicast_v4_membership(
+    uint64_t sock, const uint8_t *group_ptr, size_t group_len,
+    const uint8_t *iface_ptr, size_t iface_len, uint8_t join
+) {
+    int fd = posix_fd_from_u64(sock);
+    if (fd < 0 || group_ptr == NULL || group_len != 4u || iface_ptr == NULL || iface_len != 4u) {
+        return BLOOD_SO_ERR_INVAL;
+    }
+    struct ip_mreq mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    memcpy(&mreq.imr_multiaddr, group_ptr, 4u);
+    memcpy(&mreq.imr_interface, iface_ptr, 4u);
+    int opt = join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP;
+    int rc = setsockopt(fd, IPPROTO_IP, opt, &mreq, sizeof(mreq));
+    return rc == 0 ? BLOOD_SO_OK : map_errno(errno);
+}
+
 /* TEMPORARY SHIM [anomalyco/blood#12183]: IPv6 multicast join/leave */
 int32_t blood_sockopt_multicast_v6_membership(
     uint64_t sock, const uint8_t *group_ptr, size_t group_len, uint32_t if_index, uint8_t join

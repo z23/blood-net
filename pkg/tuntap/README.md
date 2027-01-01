@@ -1,6 +1,6 @@
 # `net.tuntap` (Temporary OS TUN/TAP Shim & Mockable `Interface` Service)
 
-> **Temporary shim — marked for removal (`anomalyco/blood#3972`, `GAP-NET-06`).** Live OS operations delegate to a narrow C11 FFI shim (`blood_tuntap_*`) with zero `std.Unsafe` in Blood code, isolated for removal once Blood's standard library exposes virtual network interfaces natively.
+> **Temporary shim — marked for removal (`anomalyco/blood#3972`).** Live OS operations delegate to a narrow C11 FFI shim (`blood_tuntap_*`) with zero `std.Unsafe` in Blood code, isolated for removal once Blood's standard library exposes virtual network interfaces natively.
 
 ## Platform Support
 

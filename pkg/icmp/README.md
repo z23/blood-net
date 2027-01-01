@@ -22,7 +22,7 @@ When adding `net.icmp` as a direct dependency:
 ```blood
 Dep {
     name: "net.icmp"
-    source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.1.0", path: "pkg/icmp" }
+    source: .Git { url: "https://github.com/z23/blood-net.git", tag: "v0.9.2", path: "pkg/icmp" }
     allow_ffi: true
 }
 ```
