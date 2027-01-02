@@ -129,64 +129,64 @@ Networking, ISP, routing, AAA, telemetry, OpenConfig management, and cryptograph
 
 ## Using from Another Blood Project
 
-Install any package individually from the `v0.9.3` release tag (`@v0.9.3`) on Blood `0.0.30` (or follow `--branch main` / pin `--rev <sha>`). When a package requires transitive grants (e.g., `pkg/http`, `pkg/grpc`, `pkg/tls`, or intra-workspace deps), `blood pkg add` prints the exact `Grant` entries for your `package.blood` / `workspace.blood`:
+Install any package individually from the `v0.9.5` release tag (`@v0.9.5`) on Blood `0.0.30` (or follow `--branch main` / pin `--rev <sha>`). When a package requires transitive grants (e.g., `pkg/http`, `pkg/grpc`, `pkg/tls`, or intra-workspace deps), `blood pkg add` prints the exact `Grant` entries for your `package.blood` / `workspace.blood`:
 
 ```sh
 # Strictly pure codecs, parsers & FSMs (zero FFI, zero host capabilities)
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/prefix --name net.prefix
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/wire --name net.wire
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/bgp --name net.bgp
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/ospf --name net.ospf
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/l2 --name net.l2
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/ipfix --name net.ipfix
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/sflow --name net.sflow
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/pcap --name net.pcap
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/mib --name net.mib
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/textfsm --name net.textfsm
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/yang --name net.yang
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/prefix --name net.prefix
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/wire --name net.wire
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/bgp --name net.bgp
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/ospf --name net.ospf
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/l2 --name net.l2
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/ipfix --name net.ipfix
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/sflow --name net.sflow
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/pcap --name net.pcap
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/mib --name net.mib
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/textfsm --name net.textfsm
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/yang --name net.yang
 
 # Companion *.io live transports (zero FFI)
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/bgp/io --name net.bgp.io --caps Clock,Net
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/pcep/io --name net.pcep.io --caps Clock,Fs,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/ipfix/io --name net.ipfix.io --caps Clock,Fs,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/sflow/io --name net.sflow.io --caps Clock,Net
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/bgp/io --name net.bgp.io --caps Clock,Net
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/pcep/io --name net.pcep.io --caps Clock,Fs,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/ipfix/io --name net.ipfix.io --caps Clock,Fs,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/sflow/io --name net.sflow.io --caps Clock,Net
 
 # Narrow temporary C11 FFI shims (zero std.Unsafe; allow_ffi only)
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/icmp --name net.icmp --allow-ffi
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/netlink --name net.netlink --allow-ffi
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/sockopt --name net.sockopt --allow-ffi
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/tuntap --name net.tuntap --allow-ffi
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/pcap/io --name net.pcap.io --allow-ffi
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/icmp --name net.icmp --allow-ffi
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/netlink --name net.netlink --allow-ffi
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/sockopt --name net.sockopt --allow-ffi
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/tuntap --name net.tuntap --allow-ffi
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/pcap/io --name net.pcap.io --allow-ffi
 
 # Interactive SSH/Telnet PTY CLI driver (uses Blood's pkg/pty + pkg/regex)
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/cli --name net.cli --caps Clock --allow-ffi
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/cli --name net.cli --caps Clock --allow-ffi
 
 # Pure-Blood cryptographic transports (zero FFI)
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/ssh --name net.ssh --caps Clock,Fs,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/wireguard --name net.wireguard --caps Clock,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/ike --name net.ike --caps Clock,Fs,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/ssh --name net.ssh --caps Clock,Fs,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/wireguard --name net.wireguard --caps Clock,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/ike --name net.ike --caps Clock,Fs,Net,Random
 
 # AAA, DHCP, Timing, Probing & Telemetry (zero FFI)
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/radius --name net.radius --caps Clock,Fs,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/tacacs --name net.tacacs --caps Clock,Fs,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/ldap --name net.ldap --caps Clock,Fs,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/dhcp --name net.dhcp --caps Clock,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/bfd --name net.bfd --caps Clock,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/ntp --name net.ntp --caps Clock,Fs,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/twamp --name net.twamp --caps Clock,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/snmp --name net.snmp --caps Clock,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/syslog --name net.syslog --caps Clock,Fs,Net,Random
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/netconf --name net.netconf --caps Clock,Fs,Net,Process,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/radius --name net.radius --caps Clock,Fs,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/tacacs --name net.tacacs --caps Clock,Fs,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/ldap --name net.ldap --caps Clock,Fs,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/dhcp --name net.dhcp --caps Clock,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/bfd --name net.bfd --caps Clock,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/ntp --name net.ntp --caps Clock,Fs,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/twamp --name net.twamp --caps Clock,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/snmp --name net.snmp --caps Clock,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/syslog --name net.syslog --caps Clock,Fs,Net,Random
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/netconf --name net.netconf --caps Clock,Fs,Net,Process,Random
 
 # HTTP / gRPC / OpenConfig packages (explicit tls.Tls capability)
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/dns --name net.dns --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/whois --name net.whois --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/restconf --name net.restconf --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/gnmi --name net.gnmi --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/gnoi --name net.gnoi --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/gribi --name net.gribi --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/gnsi --name net.gnsi --caps Clock,Fs,Net,Process,Random,Scheduler
-blood pkg add github:z23/blood-net@v0.9.3 --path pkg/tr069 --name net.tr069 --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/dns --name net.dns --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/whois --name net.whois --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/restconf --name net.restconf --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/gnmi --name net.gnmi --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/gnoi --name net.gnoi --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/gribi --name net.gribi --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/gnsi --name net.gnsi --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:z23/blood-net@v0.9.5 --path pkg/tr069 --name net.tr069 --caps Clock,Fs,Net,Process,Random,Scheduler
 ```
 
 ## Development

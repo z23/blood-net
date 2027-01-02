@@ -1,4 +1,4 @@
-const VERSION = "v0.9.3";
+const VERSION = "v0.9.5";
 const REPO = "https://github.com/z23/blood-net/tree/main";
 
 function installCmd(path, name, flags = "") {
@@ -565,7 +565,7 @@ const PACKAGES = [
     badge: "pkg/grpc + pkg/proto",
     badgeClass: "badge-caps",
     rfcs: "OpenConfig gRIBI (Modify · Get · Flush · AFT · Election)",
-    desc: "Pure-Blood OpenConfig gRIBI Protobuf codecs, bidi ModifyStream, Get, Flush, AFT IPv4/IPv6/MPLS/MAC/NextHop/NextHopGroup entries, 128-bit election IDs, AftStore, Server, and Gribi.Mock with explicit tls.Tls.",
+    desc: "Pure-Blood OpenConfig gRIBI Protobuf codecs, bidi ModifyStream, Get, Flush, AFT IPv4/IPv6/MPLS/MAC/PolicyForwarding/NextHop/NextHopGroup entries, 128-bit election IDs, AftStore, Server, and Gribi.Mock with explicit tls.Tls.",
     apis: ["open_client", "Client.modify_stream", "ModifyStream.send_operations", "Client.get", "Client.flush", "AftStore", "Server", "Gribi.Mock"],
     install: installCmd("pkg/gribi", "net.gribi", "--caps Clock,Fs,Net,Process,Random,Scheduler"),
   },

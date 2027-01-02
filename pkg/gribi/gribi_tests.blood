@@ -674,7 +674,7 @@ priv fn pick_mpls_label(mut random: std.Tape) -> MplsLabel {
 }
 
 priv fn pick_payload(mut random: std.Tape) -> AftPayload {
-    match random.pick(7u64) {
+    match random.pick(8u64) {
         0 => .Ipv4(Ipv4Entry {
             prefix: "10.0.0.0/24",
             next_hop_group: if random.pick(2u64) == 0u64 { .None } else { .Some(random.pick(1000u64)) },
@@ -745,6 +745,24 @@ priv fn pick_payload(mut random: std.Tape) -> AftPayload {
             next_hop_group: .Some(random.pick(100u64)),
             next_hop_group_network_instance: .None,
             metadata: random.bytes(4u64),
+        }),
+        6 => .PolicyForwarding(PolicyForwardingEntry {
+            index: random.pick(1000u64) + 1u64,
+            ip_prefix: if random.pick(2u64) == 0u64 { .None } else { .Some("198.51.100.0/24") },
+            mac_address: if random.pick(2u64) == 0u64 { .None } else { .Some("02:11:22:33:44:55") },
+            mpls_label: if random.pick(2u64) == 0u64 { .None } else { .Some(pick_mpls_label(mut random)) },
+            mpls_tc: if random.pick(2u64) == 0u64 { .None } else { .Some(random.pick(8u64).to_u8()) },
+            ip_dscp: if random.pick(2u64) == 0u64 { .None } else { .Some(random.pick(64u64).to_u8()) },
+            ip_protocol: match random.pick(3u64) {
+                0 => .None,
+                1 => .Some(.Named(.Tcp)),
+                _ => .Some(.Numeric(random.pick(255u64) + 1u64)),
+            },
+            l4_src_port: if random.pick(2u64) == 0u64 { .None } else { .Some(random.pick(65_536u64).to_u16()) },
+            l4_dst_port: if random.pick(2u64) == 0u64 { .None } else { .Some(random.pick(65_536u64).to_u16()) },
+            next_hop_group: if random.pick(2u64) == 0u64 { .None } else { .Some(random.pick(500u64)) },
+            next_hop_group_network_instance: if random.pick(2u64) == 0u64 { .None } else { .Some("DEFAULT") },
+            metadata: random.bytes(6u64),
         }),
         _ => .BackupActivation(BackupActivation { next_hop_group: random.pick(1000u64) }),
     }
@@ -1283,12 +1301,41 @@ test "regression F13, F14, F15, F16-store: election locks params, multi-hop NHG 
         7i64,
     ).status == .RibProgrammed
 
-    // F16: PolicyForwarding returns Error.Grpc { code: .Unimplemented, .. }.
-    let pf_res: Result<Vec<AftEntry>, Error> = try store.get(
+    // F16: PolicyForwarding AFT supports Add/Replace/Get/Delete and enforces NextHopGroup referential integrity.
+    let pf_entry: PolicyForwardingEntry = PolicyForwardingEntry {
+        index: 77u64,
+        ip_prefix: .Some("198.51.100.0/24"),
+        ip_dscp: .Some(46u8),
+        ip_protocol: .Some(.Named(.Udp)),
+        l4_dst_port: .Some(4789u16),
+        mpls_label: .Some(.Numeric(16001u32)),
+        mpls_tc: .Some(5u8),
+        next_hop_group: .Some(10u64),
+        metadata: [0xCAu8, 0xFEu8],
+    }
+    assert store.apply_operation(
+        AftOperation { id: 8u64, network_instance: "DEFAULT", op: .Add, entry: .Some(.PolicyForwarding(pf_entry.clone())) },
+        .RibAck,
+        8i64,
+    ).status == .RibProgrammed
+    // Referenced NHG 10 cannot be deleted while PolicyForwardingEntry 77 points to it.
+    assert store.apply_operation(
+        AftOperation { id: 9u64, network_instance: "DEFAULT", op: .Delete, entry: .Some(.NextHopGroup(NextHopGroup { id: 10u64 })) },
+        .RibAck,
+        9i64,
+    ).status == .Failed
+    let pf_got: Vec<AftEntry> = store.get(
         GetRequest { network_instance: .All, aft: .PolicyForwarding },
         .RibAck,
-    )
-    assert pf_res is .Err(.Grpc { code: .Unimplemented, .. })
+    )?
+    assert pf_got.len() == 1u64
+    assert pf_got[0].entry == .PolicyForwarding(pf_entry)
+    assert store.apply_operation(
+        AftOperation { id: 10u64, network_instance: "DEFAULT", op: .Delete, entry: .Some(.PolicyForwarding(PolicyForwardingEntry { index: 77u64 })) },
+        .RibAck,
+        10i64,
+    ).status == .RibProgrammed
+    assert store.get(GetRequest { network_instance: .All, aft: .PolicyForwarding }, .RibAck)?.is_empty()
 
     // F15a: ALL_PRIMARY + DELETE per-session ownership preserves Client B's entries and referenced NHGs.
     let h: InMemoryHandler = InMemoryHandler.new()
@@ -1535,12 +1582,62 @@ test "regression F12 & F16-live: modify_closed fires once on message error, Stat
                     .Ok(_) => assert false,
                 }
 
-                // 3. F16: PolicyForwarding over live gRPC returns Unimplemented!
-                let pf_live: Result<Vec<AftEntry>, Error> = try client.get(
+                // 3. F16: PolicyForwarding over live gRPC supports Modify + Get round-trip!
+                let pf_empty: Vec<AftEntry> = client.get(
                     GetRequest { network_instance: .All, aft: .PolicyForwarding },
                     grpc.CallOptions.default(),
-                )
-                assert pf_live is .Err(.Grpc { code: .Unimplemented, .. })
+                )?
+                assert pf_empty.is_empty()
+                let ms_pf: ModifyStream = client.modify_stream(grpc.CallOptions.default())?
+                let pf_stream_res: Result<(), Error> = try {
+                    ms_pf.send_params(mut client, SessionParameters {
+                        redundancy: .SinglePrimary,
+                        persistence: .Preserve,
+                        ack_type: .RibAck,
+                    })?
+                    assert ms_pf.recv_response(mut client)? is .Some(_)
+                    let eid11: Uint128 = Uint128.from_u64(11u64)
+                    ms_pf.send_election_id(mut client, eid11)?
+                    assert ms_pf.recv_response(mut client)? is .Some(_)
+                    ms_pf.send_operations(mut client, [
+                        AftOperation {
+                            id: 99u64,
+                            network_instance: "DEFAULT",
+                            op: .Add,
+                            election_id: .Some(eid11),
+                            entry: .Some(.PolicyForwarding(PolicyForwardingEntry {
+                                index: 501u64,
+                                ip_prefix: .Some("203.0.113.0/24"),
+                                ip_dscp: .Some(48u8),
+                                ip_protocol: .Some(.Named(.Tcp)),
+                                l4_dst_port: .Some(179u16),
+                            })),
+                        },
+                    ])?
+                    let pmr_opt: Option<ModifyResponse> = ms_pf.recv_response(mut client)?
+                    assert pmr_opt is .Some(pmr) && pmr.results.len() == 1u64 && pmr.results[0].status == .RibProgrammed
+                    let pf_live: Vec<AftEntry> = client.get(
+                        GetRequest { network_instance: .All, aft: .PolicyForwarding },
+                        grpc.CallOptions.default(),
+                    )?
+                    assert pf_live.len() == 1u64
+                    // Delete PolicyForwarding entry 501 so the total entry count stays 3 for get_with_limit below.
+                    ms_pf.send_operations(mut client, [
+                        AftOperation {
+                            id: 100u64,
+                            network_instance: "DEFAULT",
+                            op: .Delete,
+                            election_id: .Some(eid11),
+                            entry: .Some(.PolicyForwarding(PolicyForwardingEntry { index: 501u64 })),
+                        },
+                    ])?
+                    assert ms_pf.recv_response(mut client)? is .Some(_)
+                    ms_pf.close_send(mut client)?
+                    let _ = ms_pf.recv_response(mut client)?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                ModifyStream.close(move ms_pf, mut client)
+                let _ = pf_stream_res?
 
                 // 4. F16: Bounded Client.get_with_limit rejects when entries exceed cap (3 > 2).
                 let bounded_err: Result<Vec<AftEntry>, Error> = try client.get_with_limit(
@@ -1560,12 +1657,12 @@ test "regression F12 & F16-live: modify_closed fires once on message error, Stat
                 assert gs_first? is .Some(_)
 
                 // Subsequent Flush on same channel succeeds cleanly AND confirms modify_closed fired
-                // exactly 3 times (s1, s2, s3) with zero double-firing!
+                // exactly 4 times (s1, s2, s3, ms_pf) with zero double-firing!
                 let f_ok: FlushResponse = client.flush(
                     FlushRequest { election: .Override, network_instance: .All },
                     grpc.CallOptions.default(),
                 )?
-                assert f_ok.result == .Ok && f_ok.timestamp_ns == 3i64
+                assert f_ok.result == .Ok && f_ok.timestamp_ns == 4i64
                 .Ok(true)
             } catch { e => .Err(e) }
 
